@@ -17,7 +17,8 @@ For factory execution, use [.factory/skills/factory-implement/SKILL.md](.factory
 Read [.factory/factory.yaml](.factory/factory.yaml), its configured router and
 [.factory/workflow/orchestration.md](.factory/workflow/orchestration.md).
 Factory CLI: `.factory/tooling/bin/cli help agents` (macOS/Linux); Windows: `.\.factory\tooling\bin\cli.cmd help agents`.
-factory-meta-retro → session retrospective and factory improvements
+factory-meta-retro → session retrospective
+factory-meta-self-improvement → factory improvements
 
 ## BLOCK
 
