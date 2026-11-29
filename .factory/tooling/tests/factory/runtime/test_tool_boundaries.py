@@ -49,22 +49,24 @@ def configuration() -> dict[str, Any]:
             ),
             "on_budget_exhausted": "human",
         },
-        models={"fixture": {"id": "fixture-model"}},
+        models={
+            "fixture": {"id": "fixture-model", "adapter": "native"},
+            "fixture-acp": {"id": "fixture-model", "adapter": "acp"},
+        },
         agent_workers={
             "tester": dict(
                 profile,
                 role="roles/tester.md",
                 contract="contracts/tester.md",
                 capabilities=dict(read=True, edit=False, commands=True, web=False),
-                default="tester",
-                variants={"tester": dict(model="fixture", adapter="native")},
+                model="fixture",
             ),
             "implementer": dict(
                 profile,
-                default="native",
-                variants={
-                    "native": dict(model="fixture", adapter="native"),
-                    "acp": dict(model="fixture", adapter="acp"),
+                default_profile="native",
+                profiles={
+                    "native": dict(model="fixture"),
+                    "acp": dict(model="fixture-acp"),
                 },
             ),
         },
@@ -334,7 +336,7 @@ class ToolBoundaryTests(unittest.TestCase):
     def test_disabled_escalation_survives_state_roundtrip(self) -> None:
         fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
         config_file = fixture.config_file(
-            lambda c: c["agent_workers"]["implementer"]["variants"]["implementer"].update(
+            lambda c: c["agent_workers"]["implementer"]["profiles"]["implementer"].update(
                 escalation=None
             )
         )

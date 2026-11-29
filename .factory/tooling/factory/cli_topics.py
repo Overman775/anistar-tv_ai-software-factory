@@ -7,6 +7,7 @@ import argparse
 from factory.cli_metadata.lessons import LESSONS_HELP
 from factory.cli_metadata.model import Details
 from factory.cli_metadata.operations import OPERATIONS_HELP
+from factory.cli_metadata.retro import RETRO_HELP
 from factory.cli_metadata.workflow import WORKFLOW_HELP
 from factory.cli_output import CLI_ERROR_GUIDANCE, LAUNCHER
 
@@ -37,6 +38,15 @@ Agent worker with an assignment
   {cli} workflow prepare-report NODE - EXECUTION_ID --json
   {cli} workflow prepare-report NODE DRAFT_ID EXECUTION_ID --json
   Send the returned report_id to the coordinator for workflow finish.
+
+Retro worker with an assignment
+  Use the assigned controller checkout and variant. Choose the history query.
+  {cli} retro list --status awaiting-check
+  {cli} retro search QUERY
+  {cli} retro show FINDING_ID
+  Submit only from a record assignment.
+  {cli} retro submit --dispatch DISPATCH --report FILE --json
+  Repeat the same package to recover a lost receipt. Analysis-only assignments use reads.
 
 Blocked or missing a check response
   Read workflow status and copy the attempt command from result.read_commands.
@@ -221,7 +231,7 @@ def collect_command_help(*declarations: tuple[str, Details]) -> dict[str, Detail
     return commands
 
 
-COMMAND_HELP = collect_command_help(*OPERATIONS_HELP, *WORKFLOW_HELP, *LESSONS_HELP)
+COMMAND_HELP = collect_command_help(*OPERATIONS_HELP, *WORKFLOW_HELP, *LESSONS_HELP, *RETRO_HELP)
 
 
 def help_details(path: tuple[str, ...]) -> Details:

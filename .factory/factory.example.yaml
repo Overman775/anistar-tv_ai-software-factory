@@ -16,12 +16,9 @@ router: workflow/router.md
 # Coordinator instructions for launching, waiting and accepting results.
 orchestration: workflow/orchestration.md
 
-# Reserved model alias for a future separate Orchestrator launch.
-# Skill invocation uses the current session model and effort.
-# Future separate launch requires this alias to have explicit id and effort;
-# the current loader checks the alias only.
-orchestrator:
-  model: sol
+# Reserved for a future separate coordinator. Skills use the current session.
+# orchestrator:
+#   model: sol
 
 # Shared task retry budgets; changing the worker does not reset the counter.
 execution:
@@ -38,95 +35,82 @@ execution:
     recovery: 1
   on_budget_exhausted: human
 
+# Both Retro routes use retro. Only self-improvement launches the selection Judge.
+# To change either assignment, define a named profile under the corresponding
+# role's profiles and put its profile ID here. Child Implement selects its own team.
+self_improvement:
+  retro: retro
+  selection_judge: judge
+
 # Agent workers receive goals and choose their next action within the assignment.
 # Registered checks run as command workers using the accepted check definition.
-# role and contract default to roles/<group>.md and contracts/<group>.md.
+# role and contract default to roles/<role>.md and contracts/<role>.md.
 # Explicit paths must match these canonical paths.
-# Variants do not override shared fields. Variant names are unique across the factory.
-# default required with multiple variants. Implementer always starts at that default.
-# capabilities/MCP — instruction policy, not sandbox; enforcement: required blocks generic dispatch.
+# An inline model uses the role ID as the profile ID.
+# Use profiles to keep a separate ID or offer named choices with shared permissions.
+# Profile IDs are unique across the factory. Multiple choices require default_profile.
+# Capabilities are explicit. Omitted enforcement and mcp mean instructions and an empty tool list.
+# enforcement: required blocks generic dispatch until technical isolation is available.
 # MCP servers and secrets are configured in harness, not here.
 agent_workers:
+  retro:
+    model: sol
+    capabilities: {read: true, edit: false, commands: true, web: false}
+
   implementer:
-    capabilities: {read: true, edit: true, commands: true, web: true}
-    enforcement: instructions
-    mcp:
-      - context7.resolve-library-id
-      - context7.query-docs
-    default: middle-implementer
-    variants:
+    default_profile: middle-implementer
+    profiles:
       middle-implementer:
         model: terra
-        adapter: codex
         escalation:
           to: senior-implementer
           after_failed_attempts: 1
       junior-implementer:
         model: luna
-        adapter: codex
         escalation:
           to: middle-implementer
           after_failed_attempts: 1
       senior-implementer:
         model: sol
-        adapter: codex
         escalation:
           to: human
           after_failed_attempts: 2
       implementer-deepseek:
         model: deepseek-flash-1017
-        adapter: opencode
       implementer-glm:
         model: glm-5-3
-        adapter: opencode
+    capabilities: {read: true, edit: true, commands: true, web: true}
+    mcp:
+      - context7.resolve-library-id
+      - context7.query-docs
 
   tester:
+    model: luna
     capabilities: {read: true, edit: false, commands: true, web: false}
-    enforcement: instructions
     mcp:
       - dart.analyze_files
       - dcm.dcm_analyze
-    default: tester
-    variants:
-      tester:
-        model: luna
-        adapter: codex
 
   teacher:
+    model: sol-medium
     capabilities: {read: true, edit: true, commands: true, web: false}
-    enforcement: instructions
-    mcp: []
-    default: teacher
-    variants:
-      teacher:
-        model: sol-medium
-        adapter: codex
 
   judge:
+    model: sol
     capabilities: {read: true, edit: false, commands: true, web: false}
-    enforcement: instructions
-    mcp: []
-    variants:
-      judge:
-        model: sol
-        adapter: codex
 
   code-explorer:
+    model: sol
     capabilities: {read: true, edit: false, commands: true, web: true}
-    enforcement: instructions
     mcp:
       - dart.analyze_files
       - dcm.dcm_analyze
       - context7.resolve-library-id
       - context7.query-docs
-    variants:
-      code-explorer:
-        model: sol
-        adapter: codex
 
   bug-hunter:
+    model: sol
     capabilities: {read: true, edit: false, commands: true, web: true}
-    enforcement: instructions
     mcp:
       - dart.analyze_files
       - dcm.dcm_analyze
@@ -136,93 +120,75 @@ agent_workers:
       - dart.get_runtime_errors
       - dart.hot_restart
       - dart.hot_reload
-    variants:
-      bug-hunter:
-        model: sol
-        adapter: codex
 
   doc-writer:
+    model: sol
     capabilities: {read: true, edit: true, commands: true, web: true}
-    enforcement: instructions
-    mcp: []
-    variants:
-      doc-writer:
-        model: sol
-        adapter: codex
 
   architect:
+    model: astra
     capabilities: {read: true, edit: true, commands: true, web: true}
-    enforcement: instructions
-    mcp: []
-    variants:
-      architect:
-        model: astra
-        adapter: codex
 
   task-decomposer:
+    model: sol
     capabilities: {read: true, edit: true, commands: true, web: true}
-    enforcement: instructions
-    mcp: []
-    variants:
-      task-decomposer:
-        model: sol
-        adapter: codex
 
   task-reviewer:
+    model: sol
     capabilities: {read: true, edit: true, commands: true, web: true}
-    enforcement: instructions
-    mcp: []
-    variants:
-      task-reviewer:
-        model: sol
-        adapter: codex
 
   reviewer:
+    model: sol
     capabilities: {read: true, edit: false, commands: true, web: true}
-    enforcement: instructions
     mcp:
       - dart.analyze_files
       - dcm.dcm_analyze
-    variants:
-      reviewer:
-        model: sol
-        adapter: codex
 
-# Models: exact ID and parameters, referenced by variants.
+# Each model alias binds an exact ID and optional effort to an adapter.
+# To use the same ID with a different adapter, define a separate model alias.
 models:
   sol-medium:
     id: gpt-6.2-sol
     effort: medium
+    adapter: codex
   # Primary model for native workers.
   terra:
     id: gpt-6.1-terra
     # Requested reasoning level; applies only when supported by the harness.
     effort: high
+    adapter: codex
 
   # Junior model from the accepted allocation.
   luna:
     id: gpt-6-luna
     effort: high
+    adapter: codex
 
   # Model for senior and other specialties.
   sol:
-    id: gpt-6.1-sol
+    id: gpt-6.2-sol
     effort: medium
+    adapter: codex
   astra:
-    id: gpt-6-astra
+    id: gpt-6.2-astra
     effort: medium
+    adapter: codex
 
+  # OpenCode model IDs use provider/model. Verify the exact ID in the backend catalog.
   glm-5-3:
     id: openrouter/z-ai/glm-5.3
     effort: max
+    adapter: opencode
   deepseek-flash-1017:
     id: openrouter/deepseek/deepseek-v4.1-flash-1017
     effort: max
+    adapter: opencode
 
   # Pi ACP accepts provider/model. deepseek-flash — API alias for the V4.1 Flash family.
   # Provider, key and model must be configured beforehand in Pi.
   deepseek-flash:
     id: deepseek/deepseek-flash
+    adapter: pi
 
 # Adapter connects the harness to the transport. This is not a model.
 adapters:
@@ -242,8 +208,7 @@ adapters:
     worker_instructions: adapters/worker/claude.md
     harness: claude
     runner: native
-
-
+  # Optional ZCode connection. Select a model alias bound to this adapter to use it.
   zcode:
     instructions: adapters/acpx.md
     worker_instructions: adapters/worker/acpx.md
@@ -288,6 +253,8 @@ acpx:
       args: [acp]
       max_parallel_agents: 8
       permissions: approve-all
+      # Matches OpenCode 2.2.6 and 2.2.7. Confirm the layout after changing the bridge.
+      usage_basis: opencode-acp-usage-v1
 
     # svkozak/pi-acp launches without server and uses the installed Pi.
     # MCP requires a separate Pi extension; accepted ACP mcpServers are not connected automatically.

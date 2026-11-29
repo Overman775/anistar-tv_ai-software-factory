@@ -22,6 +22,7 @@ from factory.project.profile_io import material_entries
 from factory.runtime import workflow_query
 from factory.runtime.contracts import RoleMaterial, WriteOffer
 from factory.runtime.knowledge.case_search import CaseIndex
+from factory.runtime.observability.usage import read_receipts
 from factory.runtime.packets.content import packet_response
 from factory.runtime.reports import role_material, write_handoff
 from factory.runtime.scheduling import intake
@@ -97,7 +98,8 @@ def build_parser(
     selectors.add_argument("--operation", help="Recent events for one diagnostic operation")
     diagnostic.add_argument("--cursor", type=int, default=0)
     diagnostic.add_argument("--limit", type=int, default=30)
-    command("config", _dispatch_setup)
+    cfg = command("config", _dispatch_setup)
+    cfg.add_argument("--role", help="Show the effective default profile for this worker role")
     workspace = sub.add_parser("prepare-workspace")
     workspace.add_argument("--dry-run", action="store_true", help="Preview workspace selection")
     instructions = command("read-instructions", _dispatch_setup)
@@ -276,6 +278,9 @@ def build_parser(
     f = command("finish", _dispatch_completion)
     f.add_argument("node")
     f.add_argument("report")
+    f.add_argument(
+        "--usage-file", type=Path, help="Optional provider usage from the bound native session"
+    )
     u = command("unknown", _dispatch_completion)
     u.add_argument("node")
     u.add_argument("reason")
@@ -308,15 +313,54 @@ def build_parser(
     return p
 
 
+def _show_config(args: argparse.Namespace) -> tuple[bool, object]:
+    config = load_config(args.config)
+    as_json = getattr(args, "json", False)
+    role = args.role
+    if role is None:
+        pin = instruction_pin(config)
+        if not as_json:
+            print(pin)
+            return True, None
+        return False, {"pin": pin, "profiles": config["profiles"], "limits": config["_limits"]}
+
+    name = config["_defaults"].get(role)
+    if name is None:
+        raise Invalid(
+            "Unknown worker role. Configured roles: " + ", ".join(sorted(config["_roles"]))
+        )
+    profile = config["profiles"][name]
+    model_alias = profile["model"]
+    model = config["models"][model_alias]
+    adapter_alias = profile["adapter"]
+    adapter = config["adapters"][adapter_alias]
+    route = {
+        "role": role,
+        "profile": name,
+        "model": model_alias,
+        "model_id": model["id"],
+        "effort": model.get("effort"),
+        "adapter": adapter_alias,
+        "harness": adapter["harness"],
+        "runner": adapter["runner"],
+    }
+    if "connection" in adapter:
+        route["connection"] = adapter["connection"]
+    if as_json:
+        return False, route
+    print(
+        f"{role} · profile {name} · model {model_alias} = {model['id'] or 'backend default'}"
+        f" · effort {model.get('effort', 'unspecified')} · adapter {adapter_alias}"
+        f" · harness {adapter['harness']} · runner {adapter['runner']}"
+        + (f" · connection {adapter['connection']}" if "connection" in adapter else "")
+    )
+    return True, None
+
+
 def _dispatch_setup(args: argparse.Namespace, ledger: Ledger) -> tuple[bool, object]:
     result: object = None
     if args.action == "config":
-        config = load_config(args.config)
-        pin = instruction_pin(config)
-        if not getattr(args, "json", False):
-            print(pin)
-            return True, None
-        result = {"pin": pin, "profiles": config["profiles"], "limits": config["_limits"]}
+        return _show_config(args)
     elif args.action == "read-instructions":
         if args.pin == "-":
             state = ledger.read()
@@ -582,7 +626,9 @@ def _dispatch_completion(args: argparse.Namespace, ledger: Ledger) -> tuple[bool
     result: object = None
     if args.action == "finish":
         ledger.finish(
-            args.node, parse_report(ledger.runs.read_input(ledger.root, "submission", args.report))
+            args.node,
+            parse_report(ledger.runs.read_input(ledger.root, "submission", args.report)),
+            usage=read_receipts(args.usage_file),
         )
         result = None
     elif args.action == "unknown":

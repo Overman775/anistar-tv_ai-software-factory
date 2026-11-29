@@ -4,14 +4,13 @@ import sqlite3
 from pathlib import Path
 
 from factory.database.sqlite import sqlite_history_repository, workflow_db
-from factory.database.sqlite.sqlite_lesson_index import fts_query
 from factory.runtime.knowledge.case_index import CaseMatch
 from factory.runtime.knowledge.case_reports import (
     accepted_reports,
     archived_reference,
     verified_case,
 )
-from factory.runtime.knowledge.lesson_index import search_terms
+from factory.runtime.knowledge.lesson_index import fts_query, search_terms
 from factory.runtime.workflow_core import relative
 from factory.runtime.workspace import checkout_ref
 

@@ -6,6 +6,8 @@ from factory.runtime.observability.export_feed import ObservationReader
 from factory.runtime.observability.observations import Observation
 from factory.runtime.observability.projection import observe
 
+ROOT_SPANS = {"factory.run", "factory.process.usage"}
+
 
 def timeline(
     root: Path, run: str, dispatch: str | None = None, *, reader: ObservationReader
@@ -16,7 +18,7 @@ def timeline(
         attempts = {
             item.span_id
             for item in observations
-            if item.name == "factory.attempt"
+            if item.name in {"factory.attempt", "factory.native.usage"}
             and item.attributes.get("factory.dispatch.id") == dispatch
         }
         if not attempts:
@@ -24,14 +26,14 @@ def timeline(
         observations = [
             item
             for item in observations
-            if item.name == "factory.run"
+            if item.name in ROOT_SPANS
             or item.attributes.get("factory.dispatch.id") == dispatch
             or any(link.span_id in attempts for link in item.links)
         ]
     return sorted(
         observations,
         key=lambda item: (
-            item.name != "factory.run",
+            item.name not in ROOT_SPANS,
             item.start_ns is None,
             item.start_ns or 0,
             item.span_id,

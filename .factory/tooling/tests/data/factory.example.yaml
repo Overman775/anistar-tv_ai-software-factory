@@ -23,46 +23,47 @@ execution:
 
 # Agent workers receive goals and choose their next action within the assignment.
 # Registered checks run as command workers using the accepted check definition.
-# Variants do not override shared fields. Variant names are unique across the factory.
-# default required with multiple variants; a single variant is selected automatically.
+# Named profiles share role-level permissions and have globally unique IDs.
+# Multiple profiles require default_profile. A single profile is selected automatically.
 # capabilities/MCP — instruction policy, not sandbox; enforcement: required blocks generic dispatch.
 # MCP servers and secrets are configured in harness, not here.
 agent_workers:
+  retro:
+    capabilities: {read: true, edit: false, commands: true, web: false}
+    enforcement: instructions
+    mcp: []
+    model: terra
+
   implementer:
     capabilities: {read: true, edit: true, commands: true, web: true}
     enforcement: instructions
     mcp:
       - context7.resolve-library-id
       - context7.query-docs
-    default: middle-implementer
-    variants:
+    default_profile: middle-implementer
+    profiles:
       middle-implementer:
         model: terra
-        adapter: codex
         escalation:
           to: senior-implementer
           after_failed_attempts: 1
       junior-implementer:
         model: luna
-        adapter: codex
         escalation:
           to: middle-implementer
           after_failed_attempts: 1
       senior-implementer:
         model: sol
-        adapter: codex
         escalation:
           to: human
           after_failed_attempts: 2
       middle-implementer-zcode:
         model: glm-5-3
-        adapter: zcode
         escalation:
           to: senior-implementer
           after_failed_attempts: 1
       middle-implementer-pi:
         model: deepseek-flash
-        adapter: pi
         escalation:
           to: senior-implementer
           after_failed_attempts: 1
@@ -73,11 +74,7 @@ agent_workers:
     mcp:
       - dart.analyze_files
       - dcm.dcm_analyze
-    default: tester
-    variants:
-      tester:
-        model: luna
-        adapter: codex
+    model: luna
 
   teacher:
     role: roles/teacher.md
@@ -85,11 +82,7 @@ agent_workers:
     capabilities: {read: true, edit: true, commands: true, web: false}
     enforcement: instructions
     mcp: []
-    default: teacher
-    variants:
-      teacher:
-        model: sol-medium
-        adapter: codex
+    model: sol-medium
 
   judge:
     role: roles/judge.md
@@ -97,10 +90,7 @@ agent_workers:
     capabilities: {read: true, edit: false, commands: true, web: false}
     enforcement: instructions
     mcp: []
-    variants:
-      judge:
-        model: sol
-        adapter: codex
+    model: sol
 
   code-explorer:
     role: roles/code-explorer.md
@@ -112,10 +102,7 @@ agent_workers:
       - dcm.dcm_analyze
       - context7.resolve-library-id
       - context7.query-docs
-    variants:
-      code-explorer:
-        model: sol
-        adapter: codex
+    model: sol
 
   bug-hunter:
     role: roles/bug-hunter.md
@@ -131,10 +118,7 @@ agent_workers:
       - dart.get_runtime_errors
       - dart.hot_restart
       - dart.hot_reload
-    variants:
-      bug-hunter:
-        model: sol
-        adapter: codex
+    model: sol
 
   doc-writer:
     role: roles/doc-writer.md
@@ -142,10 +126,7 @@ agent_workers:
     capabilities: {read: true, edit: true, commands: true, web: true}
     enforcement: instructions
     mcp: []
-    variants:
-      doc-writer:
-        model: sol
-        adapter: codex
+    model: sol
 
   architect:
     role: roles/architect.md
@@ -153,10 +134,7 @@ agent_workers:
     capabilities: {read: true, edit: true, commands: true, web: true}
     enforcement: instructions
     mcp: []
-    variants:
-      architect:
-        model: sol
-        adapter: codex
+    model: sol
 
   task-decomposer:
     role: roles/task-decomposer.md
@@ -164,10 +142,7 @@ agent_workers:
     capabilities: {read: true, edit: true, commands: true, web: true}
     enforcement: instructions
     mcp: []
-    variants:
-      task-decomposer:
-        model: sol
-        adapter: codex
+    model: sol
 
   task-reviewer:
     role: roles/task-reviewer.md
@@ -175,10 +150,7 @@ agent_workers:
     capabilities: {read: true, edit: true, commands: true, web: true}
     enforcement: instructions
     mcp: []
-    variants:
-      task-reviewer:
-        model: sol
-        adapter: codex
+    model: sol
 
   reviewer:
     role: roles/reviewer.md
@@ -188,31 +160,32 @@ agent_workers:
     mcp:
       - dart.analyze_files
       - dcm.dcm_analyze
-    variants:
-      reviewer:
-        model: sol
-        adapter: codex
+    model: sol
 
-# Models: exact ID and parameters, referenced by variants.
+# Models: ID, optional effort and adapter.
 models:
   sol-medium:
     id: gpt-6.2-sol
     effort: medium
+    adapter: codex
   # Primary model for native workers.
   terra:
     id: gpt-6.1-terra
     # Requested reasoning level; applies only when supported by the harness.
     effort: high
+    adapter: codex
 
   # Junior model from the accepted allocation.
   luna:
     id: gpt-6-luna
     effort: high
+    adapter: codex
 
   # Model for senior and other specialties.
   sol:
     id: gpt-6.1-sol
     effort: high
+    adapter: codex
 
   # GLM-5.3 via ZCode: copy the exact value from your bridge model configOptions.
   # Current zcode-acp publishes providerId\modelId; case and provider depend on the catalog.
@@ -220,11 +193,13 @@ models:
   # ACP effort not set: helper has no universal mapping.
   glm-5-3:
     id: 'builtin:zai-coding-plan\GLM-5.3'
+    adapter: zcode
 
   # Pi ACP accepts provider/model. deepseek-flash — API alias for the V4.1 Flash family.
   # Provider, key and model must be configured beforehand in Pi.
   deepseek-flash:
     id: deepseek/deepseek-flash
+    adapter: pi
 
 # Adapter connects the harness to the transport. This is not a model.
 adapters:

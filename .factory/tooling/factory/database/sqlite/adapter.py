@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from factory.runtime.knowledge.teacher_job_repository import TeacherJobRepository
     from factory.runtime.observability.export_feed import ExportFeed, ObservationReader
     from factory.runtime.packets.repository import PacketRepository
+    from factory.runtime.retro.repository import RetroRepository
     from factory.runtime.run_repository import RunRepository
 
 
@@ -86,6 +87,12 @@ class SQLiteDatabaseBackend:
         from factory.database.sqlite import sqlite_diagnostic_journal
 
         return sqlite_diagnostic_journal
+
+    @property
+    def retro(self) -> RetroRepository:
+        from factory.database.sqlite import sqlite_retro_repository
+
+        return sqlite_retro_repository
 
     def has_active_workflow(self, factory_root: Path) -> bool:
         """Read-only preflight runs before the factory environment or package exists."""

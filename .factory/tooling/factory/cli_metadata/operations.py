@@ -7,6 +7,38 @@ REVIEW = "A standalone review run directory. Use the pinned manifest and IDs fro
 
 OPERATIONS_HELP = (
     details(
+        "self-improvement",
+        "Review a factory and follow a single selected improvement.",
+        CONFIG,
+        "Returns the current cycle, assignment, or owner report.",
+        "run init --request manual-1",
+    ),
+    details(
+        "self-improvement run",
+        "Start, resume or inspect a manual self-improvement cycle.",
+        CONFIG,
+        "Pins the scope and assignment, resumes the same worker, and reports accepted evidence and measured usage.",
+        "init --request manual-1",
+        "status --run ID",
+        writes=("workflow-store", "retro-registry"),
+    ),
+    details(
+        "meta-retro",
+        "Run a standalone retrospective.",
+        CONFIG,
+        "Dispatches one Retro worker in the selected workspace.",
+        "run status --run ID",
+    ),
+    details(
+        "meta-retro run",
+        "Start or resume the Retro assignment.",
+        CONFIG,
+        "Pins sources, records the ticket and returns the report with any measured usage.",
+        "init --request REQUEST --source-run RUN",
+        "status --run ID",
+        writes=("workflow-store", "retro-registry"),
+    ),
+    details(
         "",
         "Project-local commands for the factory workflow, checks, and supporting tools.",
     ),
@@ -90,7 +122,7 @@ OPERATIONS_HELP = (
     ),
     details(
         "telemetry show",
-        "Read correlated local workflow observations.",
+        "Read correlated local workflow observations or usage from Retro and self-improvement.",
         "A run ID in this checkout's observation store.",
         "Prints JSON observations for the run or dispatch.",
         "--run RUN",

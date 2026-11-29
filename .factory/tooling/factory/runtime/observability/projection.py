@@ -2,9 +2,10 @@
 
 from collections.abc import Iterator, Mapping
 
-from factory.runtime.observability.acpx_usage import Session, Usage
+from factory.runtime.observability.acpx_usage import Session
 from factory.runtime.observability.export_feed import (
     ObservationSource,
+    ProcessUsageObservation,
     RunObservation,
     SearchObservation,
     TransportCall,
@@ -18,6 +19,7 @@ from factory.runtime.observability.observations import (
     ident,
     nanos,
 )
+from factory.runtime.observability.usage import NativeObservation
 
 
 def span(
@@ -93,23 +95,56 @@ def transport_span(record: RunObservation, call: TransportCall) -> Observation:
     return result
 
 
-def usage_attributes(usage: Usage) -> dict[str, int]:
-    fields = {
-        "gen_ai.usage.input_tokens": usage.input_tokens,
-        "gen_ai.usage.output_tokens": usage.output_tokens,
-        "gen_ai.usage.cache_read.input_tokens": usage.cache_read_input_tokens,
-        "gen_ai.usage.cache_creation.input_tokens": usage.cache_creation_input_tokens,
-        "factory.acpx.thought_tokens": usage.thought_tokens,
-        "factory.acpx.total_tokens": usage.total_tokens,
+def usage_attributes(fields: Mapping[str, int | None]) -> dict[str, int | None]:
+    standard = {
+        "input_tokens": "gen_ai.usage.input_tokens",
+        "output_tokens": "gen_ai.usage.output_tokens",
+        "cache_read_input_tokens": "gen_ai.usage.cache_read.input_tokens",
+        "cache_creation_input_tokens": "gen_ai.usage.cache_creation.input_tokens",
     }
-    return {key: value for key, value in fields.items() if value is not None}
+    return {standard.get(key, f"factory.usage.{key}"): value for key, value in fields.items()}
+
+
+def native_span(
+    run: str,
+    item: NativeObservation,
+    at: int | None,
+    common: Mapping[str, Scalar | None],
+    *,
+    parent: str,
+) -> Observation:
+    row = item.receipt
+    return span(
+        "factory.native.usage",
+        run,
+        ident(run, "native.usage", row.session, row.request),
+        parent,
+        at,
+        at,
+        {
+            **common,
+            **usage_attributes(item.counters),
+            "factory.node.id": item.node,
+            "factory.dispatch.id": item.dispatch,
+            "factory.request.id": row.request,
+            "factory.usage.scope": row.scope,
+            "factory.usage.basis": row.basis,
+            "gen_ai.provider.name": row.provider,
+            "gen_ai.response.model": row.model,
+            "factory.cost.amount": row.cost.amount if row.cost else None,
+            "factory.cost.currency": row.cost.currency if row.cost else None,
+            "factory.cost.scope": row.scope if row.cost else None,
+            "factory.cost.source": "observed" if row.cost else None,
+        },
+    )
 
 
 def session_spans(
-    record: RunObservation, session: Session, end: int | None
+    record: RunObservation, session: Session, end: int | None, *, disambiguate: bool = False
 ) -> Iterator[Observation]:
     run = record.run
-    session_key = ident(run, "acpx", session.connection, session.name)
+    suffix = (session.cwd, session.acpx_record_id or "") if disambiguate else ()
+    session_key = ident(run, "acpx", session.connection, session.name, *suffix)
     fields = {
         "factory.run.id": run,
         "factory.project.id": record.project,
@@ -117,6 +152,8 @@ def session_spans(
         "factory.acpx.connection": session.connection,
     }
     cost = session.cumulative_cost
+    if cost is not None and (cost.amount is None or not cost.currency):
+        cost = None
     yield span(
         "factory.acpx.session",
         run,
@@ -130,13 +167,15 @@ def session_spans(
             "factory.acpx.collection_error": session.collection_error,
             "factory.cost.amount": cost.amount if cost else None,
             "factory.cost.currency": cost.currency if cost else None,
+            "factory.cost.scope": "session_cumulative" if cost else None,
+            "factory.cost.source": "observed" if cost else None,
         },
     )
     for attempt in session.attempts:
         binding = span(
             "factory.acpx.assignment",
             run,
-            ident(run, session.name, session.connection, attempt.dispatch_id),
+            ident(run, session.name, session.connection, attempt.dispatch_id, *suffix),
             ident(run, attempt.dispatch_id),
             end,
             end,
@@ -154,15 +193,31 @@ def session_spans(
         binding.links.append(ObservationLink(binding.trace_id, session_key))
         yield binding
     for request, usage in (session.request_token_usage or {}).items():
-        tokens = usage_attributes(usage)
+        counters = session.prompt_counters(usage)
+        raw = {
+            f"factory.acpx.reported_{key}": value
+            for key, value in usage.model_dump().items()
+            if key not in {"total_tokens", "thought_tokens"}
+        }
         yield span(
             "factory.acpx.request.usage",
             run,
-            ident(run, session.name, session.connection, request, "usage"),
+            ident(run, session.name, session.connection, request, "usage", *suffix),
             session_key,
             end,
             end,
-            {**fields, "factory.request.id": request, **tokens},
+            {
+                **fields,
+                **raw,
+                **(usage_attributes(counters) if "input_tokens" in counters else {}),
+                "factory.request.id": request,
+                "factory.usage.scope": "acpx_prompt",
+                "factory.usage.basis": session.usage_basis
+                if "input_tokens" in counters
+                else "unknown",
+                "factory.acpx.thought_tokens": usage.thought_tokens,
+                "factory.acpx.total_tokens": usage.total_tokens,
+            },
         )
 
 
@@ -286,7 +341,16 @@ def run_spans(record: RunObservation) -> Iterator[Observation]:
             applied.links.append(ObservationLink(applied.trace_id, ident(search_uid)))
         yield applied
     for session in record.sessions:
-        yield from session_spans(record, session, end)
+        yield from session_spans(
+            record,
+            session,
+            end,
+            disambiguate=sum(
+                other.name == session.name and other.connection == session.connection
+                for other in record.sessions
+            )
+            > 1,
+        )
 
     # Append new span families after the historical projection to preserve partial offsets.
     for call in record.transports:
@@ -311,11 +375,26 @@ def run_spans(record: RunObservation) -> Iterator[Observation]:
             },
             failed=check.status in ("FAIL", "BLOCKED"),
         )
+    for item in record.native:
+        measured_at = finishes.get(item.dispatch, (end, None))[0]
+        yield native_span(run, item, measured_at, common, parent=ident(run, item.dispatch))
 
 
 def observe(record: ObservationSource) -> Iterator[Observation]:
     if isinstance(record, RunObservation):
         yield from run_spans(record)
+        return
+    if isinstance(record, ProcessUsageObservation):
+        end = nanos(record.at) if record.at is not None else None
+        parent = ident(record.run)
+        common = {
+            "factory.run.id": record.run,
+            "factory.project.id": record.project,
+            "factory.process": record.process,
+        }
+        yield span("factory.process.usage", record.run, parent, None, end, end, common)
+        for item in record.native:
+            yield native_span(record.run, item, end, common, parent=parent)
         return
     uid, end = record.uid, nanos(record.at)
     if isinstance(record, SearchObservation):

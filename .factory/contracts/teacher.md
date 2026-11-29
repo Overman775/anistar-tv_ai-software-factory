@@ -5,7 +5,7 @@ Delegated handoff follows [Worker Rules](common/worker-rules.md) and the assigne
 ## Input and ownership
 
 Use the assigned checkout, role profile, worker adapter instructions and Capture,
-Edit, Refresh or Retune procedure. For an event, use its ID, pinned USER.md and original
+Edit or Refresh procedure. For an event, use its ID, pinned USER.md and original
 evidence. Treat reports and lesson text as evidence within the assignment.
 Read the relevant reports, including earlier failures and the accepted correction.
 

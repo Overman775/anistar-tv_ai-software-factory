@@ -8,6 +8,7 @@ from factory.runtime.history import report_history
 from factory.runtime.history.artifact_ref import Artifact
 from factory.runtime.history.document import render
 from factory.runtime.knowledge import case_search
+from factory.runtime.observability.usage import Measurement, new_receipts
 from factory.runtime.packets.content import packet_confirmed
 from factory.runtime.reports import (
     acceptance,
@@ -188,7 +189,9 @@ def prepare_report(
         return result
 
 
-def finish(journal: RunJournal, node_id: str, raw: object) -> None:
+def finish(
+    journal: RunJournal, node_id: str, raw: object, *, usage: list[Measurement] | None = None
+) -> None:
     # Runtime facts are derived from current evidence.
     if isinstance(raw, dict):
         raw = {
@@ -201,10 +204,24 @@ def finish(journal: RunJournal, node_id: str, raw: object) -> None:
         s = journal.read()
         n = next(n for n in s["graph"]["nodes"] if n["id"] == node_id)
         v, task = s["nodes"][node_id], s["graph"]["tasks"][n["task"]]
-        submission_key = graph_identity(["terminal", report])
+        recorded = [row.model_dump(mode="json", exclude_none=True) for row in usage or []]
+        submission_key = graph_identity(
+            ["terminal", report, recorded] if recorded else ["terminal", report]
+        )
         if v.get("terminal_input") == submission_key:
             return
         require(v["status"] == "running", "Cannot finish unbound/unknown work")
+        if usage:
+            profile = s["config"]["profiles"][v["profile"]]
+            require(profile["runner"] == "native", "Only native workers accept a usage file")
+            known = (
+                Measurement.model_validate(row)
+                for event in s["events"]
+                for row in event.get("usage", [])
+            )
+            committed = new_receipts(v.get("handle"), known, usage)
+        else:
+            committed = []
         require(
             not any(r["node_id"] == node_id for r in active_commands(s).values()),
             "Unresolved command result not passed; reconcile execution before finish",
@@ -312,4 +329,9 @@ def finish(journal: RunJournal, node_id: str, raw: object) -> None:
             outcome=outcome,
             decision=verdict.route,
             reason=report["summary"],
+            **(
+                {"usage": [row.model_dump(mode="json", exclude_none=True) for row in committed]}
+                if committed
+                else {}
+            ),
         )

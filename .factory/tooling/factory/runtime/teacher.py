@@ -23,9 +23,9 @@ from factory.runtime.history.history_repository import HistoryRepository
 from factory.runtime.knowledge.case_reports import verified_case
 from factory.runtime.knowledge.teacher_job_repository import TeacherJobRepository
 from factory.runtime.knowledge.teacher_models import IncidentEvidence as IncidentEvidence
+from factory.runtime.knowledge.teacher_models import OwnerReply, TeacherProfile
 from factory.runtime.knowledge.teacher_models import SearchEvidence as SearchEvidence
 from factory.runtime.knowledge.teacher_models import TeacherJob as TeacherJob
-from factory.runtime.knowledge.teacher_models import TeacherProfile
 from factory.runtime.lessons import (
     BASE,
     Lesson,
@@ -302,25 +302,41 @@ def park(
 
 
 def reply(
-    root: Path, key: str, reference: str, answer: str, *, jobs: TeacherJobRepository | None = None
-) -> None:
+    root: Path,
+    key: str,
+    question_key: str,
+    reference: str,
+    answer: str,
+    *,
+    jobs: TeacherJobRepository | None = None,
+) -> OwnerReply:
     with lock(relative(root, f"{BASE}/teacher/write.lock"), wait=True):
         event = read_event(root, key, jobs=jobs)
         require_checkout(root, event)
         for prior in event.owner_replies:
             if prior["reference"] == reference:
-                require(prior["answer"] == answer, "Owner reply reference already used")
-                return
+                require(
+                    prior["answer"] == answer and prior["question_key"] == question_key,
+                    "Owner reply reference already used",
+                )
+                return prior
         require(
-            not event.done and event.waiting_for and reference.strip() and answer.strip(),
-            "An open owner question and cited answer are required",
+            event.question_key(key) == question_key and not event.done and event.waiting_for,
+            f"Question is closed; current question: {event.question_key(key)} {event.waiting_for}",
         )
+        require(reference.strip() and answer.strip(), "A cited owner answer is required")
         assert event.waiting_for is not None
         event.owner_replies.append(
-            {"question": event.waiting_for, "reference": reference, "answer": answer}
+            {
+                "question_key": question_key,
+                "question": event.waiting_for,
+                "reference": reference,
+                "answer": answer,
+            }
         )
         event.waiting_for = None
         update_event(root, key, event, jobs=jobs)
+        return event.owner_replies[-1]
 
 
 def route(root: Path, key: str, *, jobs: TeacherJobRepository | None = None) -> dict[str, object]:
@@ -332,6 +348,7 @@ def route(root: Path, key: str, *, jobs: TeacherJobRepository | None = None) -> 
         "observation": event.observation,
         "user_instructions": event.user_instructions,
         "waiting_for": event.waiting_for,
+        "question_key": event.question_key(key),
         "owner_replies": event.owner_replies,
         "done": event.done,
     }

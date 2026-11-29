@@ -10,7 +10,7 @@ from factory.decompose.graph.task_data import load_source_lock
 from factory.paths import FACTORY_ROOT
 from factory.project.contracts import Policy
 from factory.project.profile_io import parse_yaml, safe_path, sha
-from factory.runtime.workflow_config import expand_profiles, validate_settings
+from factory.runtime.workflow_config import execution_model, expand_profiles, validate_settings
 
 
 def atomic_write_text(path: str | Path, content: str) -> None:
@@ -138,7 +138,7 @@ def review_worker_materials(config: str | Path, selected: dict[str, str]) -> dic
         location = FACTORY_ROOT / "factory.yaml"
         settings = parse_yaml(file_reader.read_bytes(location))
     config_settings = validate_settings(settings)
-    profiles, defaults = expand_profiles(config_settings["agent_workers"])
+    profiles, defaults = expand_profiles(config_settings)
     adapters = config_settings["adapters"]
     result: dict[str, object] = {}
     for role in ("task-decomposer", "task-reviewer"):
@@ -164,7 +164,7 @@ def review_worker_materials(config: str | Path, selected: dict[str, str]) -> dic
             "profile": {
                 key: value for key, value in profile.items() if key in WORKER_PROFILE_FIELDS
             },
-            "model": settings["models"][profile["model"]],
+            "model": execution_model(config_settings["models"][profile["model"]]),
             "instructions": {
                 rel: sha(file_reader.read_bytes(safe_path(location.parent, rel)))
                 for rel, _ in materials

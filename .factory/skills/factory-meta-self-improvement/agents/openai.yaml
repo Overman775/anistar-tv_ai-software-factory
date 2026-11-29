@@ -1,0 +1,4 @@
+interface:
+  display_name: "Самоулучшение фабрики"
+  short_description: "Разобрать запуски и проверить выбранную правку фабрики"
+  default_prompt: "Use $factory-meta-self-improvement to review the factory's work and verify a justified change."

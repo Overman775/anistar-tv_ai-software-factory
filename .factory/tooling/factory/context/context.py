@@ -60,6 +60,8 @@ PROCESS_ROLES = {
         "bug-hunter",
         "code-explorer",
     },
+    "meta-retro": {"retro"},
+    "self-improvement": {"retro", "judge"},
     "planning": {"architect", "code-explorer"},
     "decompose": {"task-decomposer", "task-reviewer"},
     "code-review": {"reviewer"},
@@ -71,6 +73,7 @@ COMMON = [
     "contracts/common/communication.md",
     "contracts/common/code-discovery.md",
 ]
+SELECTION_CONTRACT = "contracts/selection-judge.md"
 DECOMPOSE_REPAIR_REFS = ("skills/factory-decompose/references/staging-contract.md",)
 DECOMPOSE_REVIEW_REFS = (
     "gates/skills/decompose/review-contract.md",
@@ -183,7 +186,9 @@ class PolicyContext(TypedDict):
 
 @with_config(ConfigDict(strict=True, extra="allow"))
 class ContextPacket(TypedDict):
-    process: Literal["implement", "planning", "decompose", "code-review"]
+    process: Literal[
+        "implement", "planning", "decompose", "code-review", "meta-retro", "self-improvement"
+    ]
     role: Nonblank
     workspace: Nonblank
     profile: WorkerProfile
@@ -266,7 +271,7 @@ def factory_files(config: Config) -> list[str]:
             "skills/factory-lessons/references/capture.md",
             "skills/factory-lessons/references/edit.md",
             "skills/factory-lessons/references/refresh.md",
-            "skills/factory-meta-retune-lessons/SKILL.md",
+            "skills/factory-meta-self-improvement/SKILL.md",
         ]
     )
     result.update(
@@ -279,6 +284,7 @@ def factory_files(config: Config) -> list[str]:
     )
     result.update(p for rule in STAGE_RULES for p in rule.paths)
     result.update(p for refs in ROLE_REFS.values() for p in refs)
+    result.add(SELECTION_CONTRACT)
     result.update(DECOMPOSE_REPAIR_REFS)
     for adapter in config["adapters"].values():
         result.add(adapter["worker_instructions"])
@@ -346,6 +352,12 @@ def factory_materials(
 ) -> list[tuple[str, str]]:
     """Select paths and reasons without reading files or changing the assignment."""
     selected = [(p, "shared worker/verification rules") for p in COMMON]
+    if process == "self-improvement" and role == "judge":
+        return [
+            *selected,
+            (SELECTION_CONTRACT, "finding selection"),
+            (worker_instructions, "worker environment"),
+        ]
     selected += [
         (profile["contract"], "role interface"),
         (profile["role"], "role procedure"),
@@ -619,7 +631,7 @@ def build(
                     and (role != "reviewer" or g["lens"] == data.get("lens"))
                     and (role != "reviewer" or g["id"] not in data.get("owned_gates", {}))
                 ]
-                if role in {"judge", "reviewer"}
+                if role in {"judge", "reviewer"} and process in {"implement", "code-review"}
                 else [],
             },
         }

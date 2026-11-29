@@ -33,10 +33,12 @@ PROCESSES = {
     "code-audit",
     "code-debt",
     "meta-retro",
+    "self-improvement",
     "pr",
     "install",
 }
 ROLES = {
+    "retro",
     "architect",
     "code-explorer",
     "task-decomposer",

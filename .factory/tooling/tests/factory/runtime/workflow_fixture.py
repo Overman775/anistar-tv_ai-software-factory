@@ -181,11 +181,10 @@ class WorkflowFixture:
         import yaml
 
         raw = yaml.safe_load((ROOT / "factory.yaml").read_text())
-        raw["agent_workers"]["implementer"]["variants"]["implementer"] = dict(
-            raw["agent_workers"]["implementer"]["variants"]["middle-implementer"]
-        )
-        raw["agent_workers"]["implementer"]["variants"]["implementer"].pop("escalation", None)
-        raw["agent_workers"]["implementer"]["default"] = "implementer"
+        implementer = raw["agent_workers"]["implementer"]
+        implementer["profiles"]["implementer"] = dict(implementer["profiles"]["middle-implementer"])
+        implementer["profiles"]["implementer"].pop("escalation", None)
+        implementer["default_profile"] = "implementer"
         mutate(raw)
         # Use absolute existing canonical file paths via a fixture bundle copy.
         import shutil

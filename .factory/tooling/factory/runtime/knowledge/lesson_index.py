@@ -1,6 +1,7 @@
 """Index checkout documents and search their current revisions."""
 
 import re
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
@@ -21,4 +22,10 @@ class LessonIndex(Protocol):
 
 
 def search_terms(query: str) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(re.findall(r"[^\W_]+", query.casefold())))
+    return tuple(
+        dict.fromkeys(re.findall(r"[^\W_]+", unicodedata.normalize("NFC", query).casefold()))
+    )
+
+
+def fts_query(terms: tuple[str, ...]) -> str:
+    return " OR ".join(f'"{word}"' for word in terms)

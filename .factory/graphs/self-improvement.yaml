@@ -1,0 +1,18 @@
+id: self-improvement
+entry: next
+nodes:
+  next:
+    decision: improvement_phase
+    routes:
+      - {outcome: intake, target: prepare}
+      - {outcome: retro, target: retro}
+      - {outcome: selection, target: judge}
+      - {outcome: implementation, target: child}
+      - {outcome: delivery, target: delivery}
+      - {outcome: finished, target: finish}
+  prepare: {operation: prepare_review}
+  retro: {operation: review_sources}
+  judge: {operation: select_finding}
+  child: {operation: advance_implement}
+  delivery: {operation: deliver_result}
+  finish: {operation: return_report}

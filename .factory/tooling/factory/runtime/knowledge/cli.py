@@ -47,13 +47,6 @@ def command_parser(
     parser = parser or argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
     sub = parser.add_subparsers(dest="command", required=True)
-    from factory.runtime.knowledge import retune
-
-    retune.options(
-        sub.add_parser(
-            "retune", help="Recover a direct Teacher assignment and matched trial results"
-        )
-    )
     search = sub.add_parser("search", help="Search active lessons and optionally history")
     search.add_argument("query")
     search.add_argument("--run", help="Run ID from the assignment packet")
@@ -91,6 +84,7 @@ def command_parser(
     park.add_argument("--dispatch", help="Bound Teacher dispatch ID")
     reply = sub.add_parser("reply", help="Return an owner answer to the same Teacher event")
     reply.add_argument("event", help="Waiting Teacher event ID")
+    reply.add_argument("question_key", help="Opening key from lessons route")
     reply.add_argument("reference", help="Stable owner reply reference")
     reply.add_argument("answer", help="Owner answer to the recorded question")
     launch = sub.add_parser("teacher-launch")
@@ -156,16 +150,6 @@ def main() -> None:
 
 
 def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
-    if args.command == "retune":
-        from factory.runtime.knowledge import retune
-
-        with diagnostic_operation(args.workspace, "lessons.retune"):
-            print(json.dumps(retune.operate(args.workspace.resolve(), args), ensure_ascii=False))
-    else:
-        run_lesson(args, parser)
-
-
-def run_lesson(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     root = args.workspace.resolve()
     database = current_database()
     result: object
@@ -221,8 +205,14 @@ def run_lesson(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Non
             elif args.command == "route":
                 result = teacher.route(root, args.event, jobs=database.teacher)
             elif args.command == "reply":
-                teacher.reply(root, args.event, args.reference, args.answer, jobs=database.teacher)
-                result = teacher.route(root, args.event, jobs=database.teacher)
+                result = teacher.reply(
+                    root,
+                    args.event,
+                    args.question_key,
+                    args.reference,
+                    args.answer,
+                    jobs=database.teacher,
+                )
             elif args.command == "wait-owner":
                 teacher.park(
                     root,

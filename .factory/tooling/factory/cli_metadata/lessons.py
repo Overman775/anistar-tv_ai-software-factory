@@ -19,14 +19,6 @@ LESSONS_HELP = (
         summary="Find lessons and coordinate Teacher jobs",
     ),
     details(
-        "lessons retune",
-        "Recover a direct Teacher assignment for the selected cases.",
-        "Case, counterexample and procedure bytes together with the owner instructions.",
-        "Stores independently observed paired trials and the Teacher comparison in SQLite.",
-        "status --run ASSIGNMENT_ID",
-        writes=("workflow-state",),
-    ),
-    details(
         "lessons search",
         "Search active lessons and accepted historical evidence.",
         "A query; use --run and --dispatch for an active assignment.",
@@ -87,7 +79,7 @@ LESSONS_HELP = (
         "Answer the open question on a Teacher event.",
         "Waiting event and owner reply reference.",
         "Resumes the same event. An identical redelivery preserves the original answer.",
-        "EVENT MESSAGE 'Use the observed case'",
+        "EVENT QUESTION_KEY MESSAGE 'Use the observed case'",
         writes=("teacher-queue", "diagnostics"),
     ),
     details(

@@ -254,11 +254,15 @@ class Adapter(TypedDict):
     connection: NotRequired[Alias]
 
 
+ProfileEnforcement = Literal["instructions", "required"]
+MCPTool = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*\.[A-Za-z0-9_-]+$")]
+
+
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class ProfilePolicy(TypedDict):
     capabilities: Capabilities
-    enforcement: Literal["instructions", "required"]
-    mcp: list[Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*\.[A-Za-z0-9_-]+$")]]
+    enforcement: ProfileEnforcement
+    mcp: list[MCPTool]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -268,14 +272,14 @@ class ProfileCommon(ProfilePolicy):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
-class ProfileVariant(TypedDict):
+class ProfileChoice(TypedDict):
     model: Alias
-    adapter: Alias
     escalation: NotRequired[EscalationPolicy | None]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
-class Profile(ProfileCommon, ProfileVariant):
+class Profile(ProfileCommon, ProfileChoice):
+    adapter: Alias
     worker_instructions: NotRequired[Nonblank]
     harness: NotRequired[Alias]
     runner: NotRequired[Literal["native", "acpx"]]
@@ -314,6 +318,7 @@ class ExecutionPolicy(TypedDict):
 class Connection(TypedDict):
     command: Nonblank
     args: NotRequired[list[Nonblank]]
+    usage_basis: NotRequired[Literal["opencode-acp-usage-v1"]]
     max_parallel_agents: Positive
     permissions: NotRequired[Literal["approve-reads", "approve-all", "deny-all"]]
 
@@ -340,13 +345,19 @@ class Orchestrator(TypedDict):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
+class SelfImprovementProfiles(TypedDict, total=False):
+    retro: Alias
+    selection_judge: Alias
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
 class Settings(TypedDict):
+    self_improvement: NotRequired[SelfImprovementProfiles]
     project: Nonblank
     router: Nonblank
     orchestration: Nonblank
     orchestrator: NotRequired[Orchestrator]
     execution: ExecutionPolicy
-    models: Annotated[dict[Alias, Model], Field(min_length=1)]
     adapters: Annotated[dict[Alias, Adapter], Field(min_length=1)]
     native: Native
     acpx: NotRequired[Acpx]
@@ -354,6 +365,7 @@ class Settings(TypedDict):
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class Config(Settings):
+    models: Annotated[dict[Alias, Model], Field(min_length=1)]
     telemetry: NotRequired[TelemetrySettings]
     logs: NotRequired[TelemetrySettings]
     profiles: dict[Alias, Profile]
@@ -796,6 +808,7 @@ class LedgerEvent(TypedDict):
     added_scope: NotRequired[list[str]]
     session: NotRequired[str]
     operation: NotRequired[str]
+    usage: NotRequired[list[dict[str, object]]]
     argv: NotRequired[list[str]]
     effort_argv: NotRequired[list[str]]
     exit_code: NotRequired[int]

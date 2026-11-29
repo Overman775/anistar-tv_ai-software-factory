@@ -4,20 +4,22 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from factory.database.sqlite import artifacts, graph_records, workflow_db
+from factory.database.sqlite import artifacts, graph_documents, graph_records, workflow_db
 from factory.database.sqlite.layout import check_layout
 from factory.database.sqlite.lesson_hits import read_hits
 from factory.database.sqlite.sqlite_teacher_job_repository import load_job
 from factory.database.sqlite.workflow_schema import SCHEMA
+from factory.processes.records import ProcessState
 from factory.runtime.contracts import ExecutionReceipt, LedgerEvent
 from factory.runtime.knowledge.lesson_trace_repository import SearchRow
 from factory.runtime.observability.acp_tools import summarize_tools
-from factory.runtime.observability.acpx_usage import ArchiveUsage
+from factory.runtime.observability.acpx_usage import ArchiveUsage, native_usage
 from factory.runtime.observability.export_feed import (
     CheckObservation,
     Correction,
     LessonApplication,
     ObservationSource,
+    ProcessUsageObservation,
     RunEvent,
     RunObservation,
     SearchObservation,
@@ -122,10 +124,8 @@ def _run(
     blob = db.execute(
         "SELECT sha256 FROM artifacts WHERE run_id=? AND path=? AND kind='usage'", (run, name)
     ).fetchone()
-    sessions = (
-        ArchiveUsage.model_validate_json(artifacts.read(db, run, name, blob[0])).sessions
-        if blob
-        else []
+    usage = (
+        ArchiveUsage.model_validate_json(artifacts.read(db, run, name, blob[0])) if blob else None
     )
     return RunObservation(
         run,
@@ -181,7 +181,7 @@ def _run(
             )
             for dispatch, lesson, revision, outcome, search, uid in applications
         ],
-        sessions,
+        usage.sessions if usage else [],
         _transports(db, run, events),
         [
             CheckObservation(
@@ -204,6 +204,7 @@ def _run(
                 (run,),
             )
         },
+        usage.native if usage else native_usage(events),
     )
 
 
@@ -215,11 +216,30 @@ def _project_id(db: sqlite3.Connection, run: str | None) -> str | None:
     return row[0] if row else None
 
 
+def _process_usage(
+    db: sqlite3.Connection, run: str, at: str | None, *, require_closed: bool
+) -> ProcessUsageObservation:
+    row = db.execute(
+        """SELECT process,state_id,subject_id FROM process_runs WHERE run_id=?
+           AND process IN ('meta-retro','self-improvement') AND (closed=1 OR NOT ?)""",
+        (run, require_closed),
+    ).fetchone()
+    if row is None:
+        raise LookupError("Unknown workflow or Retro process run")
+    process, state_id, subject_id = row
+    state = ProcessState.model_validate(graph_documents.read(db, "process-state", state_id))
+    subject = graph_documents.read(db, "process-subject", subject_id)
+    project = subject.get("project") if isinstance(subject, dict) else None
+    return ProcessUsageObservation(run, process, project, at, list(state.usage()))
+
+
 def _observation(
     db: sqlite3.Connection, kind: str, ref: str, uid: str, at: str
 ) -> ObservationSource:
     if kind == "run":
         return _run(db, ref, at)
+    if kind == "process_usage":
+        return _process_usage(db, ref, at, require_closed=True)
     if kind == "search":
         row = db.execute("SELECT * FROM lesson_searches WHERE id=?", (ref,)).fetchone()
         search = SearchRow.model_validate({**dict(row), "matches": read_hits(db, row["id"])})
@@ -250,6 +270,11 @@ def _read_snapshot(db: sqlite3.Connection, run: str) -> list[ObservationSource]:
     db.row_factory = sqlite3.Row
     db.execute("BEGIN")
     check_layout(db, SCHEMA, "workflow database")
+    if db.execute("SELECT 1 FROM runs WHERE run_id=?", (run,)).fetchone() is None:
+        closed = db.execute(
+            "SELECT at FROM telemetry_feed WHERE kind='process_usage' AND ref=?", (run,)
+        ).fetchone()
+        return [_process_usage(db, run, closed[0] if closed else None, require_closed=False)]
     closed = db.execute(
         "SELECT at FROM telemetry_feed WHERE kind='run' AND ref=?", (run,)
     ).fetchone()

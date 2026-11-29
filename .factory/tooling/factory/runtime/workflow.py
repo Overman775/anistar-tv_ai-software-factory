@@ -42,6 +42,7 @@ from factory.runtime.contracts import State as State
 from factory.runtime.contracts import agent_key as agent_key
 from factory.runtime.history import report_history
 from factory.runtime.observability import acpx_usage as telemetry
+from factory.runtime.observability.usage import Measurement
 from factory.runtime.reports import acceptance as acceptance
 from factory.runtime.reports import finish_requirements, write_handoff
 from factory.runtime.reports import review_findings as review_findings
@@ -425,9 +426,9 @@ class Ledger(RunJournal):
     ) -> Report:
         return reports.prepare_report(self, node_id, draft, receipt_ids, submit=submit)
 
-    def finish(self, node_id: str, raw: object) -> None:
+    def finish(self, node_id: str, raw: object, *, usage: list[Measurement] | None = None) -> None:
         # Runtime facts are derived from current evidence.
-        reports.finish(self, node_id, raw)
+        reports.finish(self, node_id, raw, usage=usage)
 
     def unknown(self, node_id: str, reason: str, *, expected_dispatch: str | None = None) -> None:
         with self.locked():

@@ -37,11 +37,13 @@ from factory.gates import catalog
 from factory.github import fetch_note, fetch_recent_notes
 from factory.planning import validate_plan
 from factory.processes import cli as process_cli
+from factory.processes import improvement_run, retro_run
 from factory.project import project
 from factory.review import review_run, run_tool_checks, validate_review_protocol
 from factory.runtime import workflow_cli
 from factory.runtime.knowledge import cli as lessons
 from factory.runtime.observability import cli as telemetry
+from factory.runtime.retro import cli as retro
 
 type Handler = Callable[[argparse.Namespace], int | None]
 type ParserHandler = Callable[[argparse.Namespace, argparse.ArgumentParser], int | None]
@@ -77,6 +79,12 @@ def routes() -> tuple[Command | Group, ...]:
         parser_command("workflow", workflow_cli.build_parser, workflow_cli.run),
         parser_command("checks", partial(workflow_cli.build_parser, checks=True), workflow_cli.run),
         parser_command("lessons", lessons.command_parser, lessons.run),
+        command("retro", retro.build_parser, retro.run),
+        Group(
+            "self-improvement",
+            (command("run", improvement_run.build_parser, improvement_run.execute),),
+        ),
+        Group("meta-retro", (command("run", retro_run.build_parser, retro_run.execute),)),
         parser_command("project", project.build_parser, project.run),
         parser_command("context", context.build_parser, context.run),
         command("catalog", catalog.build_parser, catalog.run),

@@ -97,7 +97,6 @@ OPERATIONS = {
     "lessons.reply",
     "lessons.teacher-launch",
     "lessons.retro",
-    "lessons.retune",
     "lessons.user",
     "lessons.delete",
     "lessons.packet",

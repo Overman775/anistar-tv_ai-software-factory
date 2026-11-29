@@ -8,7 +8,7 @@ When resuming other authorized lesson work, recover its ID from `cli lessons pen
 read `cli lessons route EVENT` for its persisted operation and pinned owner text.
 Pass [Capture](capture.md) for capture, [Edit](edit.md) for edit, and [Refresh](refresh.md)
 for audit or delete. The waiting list is for owner
-follow-up. Record a cited answer with `cli lessons reply EVENT REFERENCE ANSWER`, then reconcile that event’s original assignment. Retune supplies its own procedure.
+follow-up. Record a cited answer with `cli lessons reply EVENT QUESTION_KEY REFERENCE ANSWER`, then reconcile that event’s original assignment. Use the opening key from `lessons route EVENT`.
 
 Coordinator: run `.factory/tooling/bin/cli lessons teacher-launch EVENT` in the assigned checkout.
 Launch the worker only when the result grants `spawn` or `prepare_acp`. On `reconcile`, inspect the
@@ -16,16 +16,14 @@ existing assignment. Bind the observed handle with `lessons teacher-launch EVENT
 Pass DISPATCH to the worker for `--dispatch` on publish, delete, wait-owner and complete.
 If a launch response was lost, verify the worker's status. If it has stopped, use
 `lessons teacher-launch EVENT --stopped DISPATCH EVIDENCE` and claim with the returned `--ticket`.
-For Retune outside an event, inspect the profile with `lessons teacher-launch`. Follow the returned
-adapter instructions, its capacity rules, and the exact model ID and effort.
+Follow the returned adapter instructions, capacity and exact model ID and effort.
 For Codex native use a fresh generic worker with `model` set to the returned
 model ID, `reasoning_effort` set to its effort, and `fork_turns="none"`.
 Pass the checkout, AGENTS.md, persona, role contract, worker instructions, profile
 permissions, Teacher completion gates, common Worker Rules and the assigned
 worker reference selected by the entry skill. Keep coordinator intake, dispatch
 instructions and other worker procedures out of the assignment. Honor the configured capabilities, MCP allowlist and enforcement.
-Pass the event ID and pinned owner
-instructions for event work, or the cited cases and owner instructions for Retune.
+Pass the event ID and its pinned owner instructions.
 The assigned Teacher executes the procedure directly, without recursive dispatch.
 
 For a concrete review finding from Capture, Refresh or a worker report, queue a targeted

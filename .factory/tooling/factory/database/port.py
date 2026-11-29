@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from factory.runtime.knowledge.teacher_job_repository import TeacherJobRepository
     from factory.runtime.observability.export_feed import ExportFeed, ObservationReader
     from factory.runtime.packets.repository import PacketRepository
+    from factory.runtime.retro.repository import RetroRepository
     from factory.runtime.run_repository import RunRepository
 
 
@@ -53,6 +54,9 @@ class DatabaseBackend(Protocol):
 
     @property
     def diagnostics(self) -> DiagnosticJournal: ...
+
+    @property
+    def retro(self) -> RetroRepository: ...
 
     def has_active_workflow(self, factory_root: Path) -> bool:
         """Check for an active run before changing the venv, without initializing a database."""

@@ -609,9 +609,12 @@ class OtlpTests(unittest.TestCase):
         usage = by_name["factory.acpx.request.usage"]
         self.assertEqual(usage.parent_span_id, by_name["factory.acpx.session"].span_id)
         values = {a.key: a.value for a in usage.attributes}
-        self.assertEqual(values["gen_ai.usage.output_tokens"].int_value, 0)
-        self.assertEqual(values["gen_ai.usage.cache_read.input_tokens"].int_value, 0)
-        self.assertEqual(values["gen_ai.usage.cache_creation.input_tokens"].int_value, 3)
+        self.assertEqual(values["factory.acpx.reported_input_tokens"].int_value, 9)
+        self.assertEqual(values["factory.acpx.reported_output_tokens"].int_value, 0)
+        self.assertEqual(values["factory.acpx.reported_cache_read_input_tokens"].int_value, 0)
+        self.assertEqual(values["factory.acpx.reported_cache_creation_input_tokens"].int_value, 3)
+        self.assertNotIn("gen_ai.usage.input_tokens", values)
+        self.assertNotIn("gen_ai.usage.output_tokens", values)
         self.assertNotIn("factory.acpx.total_tokens", values)
         self.assertNotIn("factory.acpx.thought_tokens", values)
         self.assertEqual(usage.dropped_attributes_count, 1)

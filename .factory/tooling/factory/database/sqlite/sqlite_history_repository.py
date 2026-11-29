@@ -9,6 +9,7 @@ from tempfile import NamedTemporaryFile
 from pydantic import BaseModel, ConfigDict
 
 from factory.database.sqlite import artifacts, graph_documents, graph_state
+from factory.database.sqlite.review_census import census as census
 from factory.database.sqlite.workflow_db import DATABASE as DATABASE
 from factory.database.sqlite.workflow_db import database as database
 from factory.paths import MEMORY as BASE

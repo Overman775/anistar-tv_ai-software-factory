@@ -41,7 +41,7 @@ def copy_bundle(source: Path, target: Path) -> None:
         blank.touch()
     for skill in (
         "factory-lessons",
-        "factory-meta-retune-lessons",
+        "factory-meta-self-improvement",
         "factory-planning",
         "factory-implement",
         "factory-decompose",

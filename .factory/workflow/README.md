@@ -151,9 +151,9 @@ Native delivery reads the stored packet. ACPX materializes a temporary packet fo
 The workflow database retains local Teacher search evidence. Only eligible production observations enter the OTLP delivery feed. An empty database is initialized on first use. Existing databases must match the current layout. Packet receipts reference the stored packet by artifact ID and track served and acknowledged counts per recipient. Cleanup verifies the stored bytes and removes registered working copies.
 
 After closing a run, query `acpx_sessions` for collection status and session cost,
-`acpx_request_usage` for per-request counters, and `acpx_attempts` for dispatch and model
-bindings. Read these views from the same database after cleanup or restore. A missing
-counter is SQL NULL. Aggregate costs per currency from the session view.
+`acpx_request_usage` for raw prompt counters, and `acpx_attempts` for dispatch and model
+bindings. See [worker usage and cost](usage.md) for native receipts, coverage,
+read-only SQL and estimates for known tariffs.
 
 To inspect or extract saved evidence, use the logical path returned by the first command:
 
@@ -327,18 +327,26 @@ logical agents without resetting task/cause budgets.
 `factory.example.yaml` is a separate annotated example with help beside sections
 and fields; it is not loaded automatically. Maintain the example when the schema
 changes, but do not overwrite user settings from it.
-A profile group declares capabilities, MCP allowlist and enforcement; each variant declares its model and adapter.
-Role and contract paths default to `roles/<group>.md` and `contracts/<group>.md`.
+A worker role declares capabilities, MCP allowlist and enforcement for its profiles.
+Profiles select a model alias. Each alias declares the adapter used for dispatch.
+Role and contract paths default to `roles/<role>.md` and `contracts/<role>.md`.
 Explicit `role` and `contract` fields must match those paths. An adapter declares coordinator instructions, worker_instructions, harness, runner
 and (for ACP) connection. The loader validates references and freezes adapter
 instruction hashes too. Runner/harness/connection on profiles are rejected to
 avoid two competing sources. Configuration, graph and run state have no schema
 version field; graph revisions and frozen file hashes track actual changes.
 There is no repeated `roles` list. `roles/<role-id>.md` and matching contract
-define specialty; `agent_workers.<role>.default` selects its normal profile. Implementer profiles share one procedure and contract. Tester uses a separate
+define specialty. An inline profile uses the role ID. Named choices use `profiles`
+and select the normal profile through `default_profile` when there are multiple
+choices. Implementer profiles share one procedure and contract. Tester uses a separate
 read-only verification procedure.
-The annotated example additionally shows ZCode/GLM and Pi/DeepSeek; verify
-backend IDs, credentials and required tools before selecting them.
+The annotated example uses GLM-5.3 through OpenCode and shows optional ZCode
+and Pi connections. Verify backend IDs, credentials and tools before use.
+
+`cli workflow config --role implementer` shows the role's default profile,
+model alias, model ID, effort and adapter. ACP routes include the connection.
+Add `--json` for the structured result. Use plain `workflow config` for the
+instruction pin used at intake.
 
 After `claim NODE --ticket TICKET`, `cli workflow packet NODE` saves the generated inline packet in SQLite and returns it. It
 uses `cli context` to return role/contract, worker adapter, shared assignment,

@@ -54,9 +54,18 @@ class IncidentEvidence(BaseModel):
 
 
 class OwnerReply(TypedDict):
+    question_key: Nonblank
     question: Nonblank
     reference: Nonblank
     answer: Nonblank
+
+
+class ReviewOrigin(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    run_id: Nonblank
+    project: Nonblank
+    variant: Nonblank
+    source: Nonblank
 
 
 class TeacherJob(TeacherAssignment):
@@ -64,6 +73,7 @@ class TeacherJob(TeacherAssignment):
     kind: Literal["accept", "retro", "user"]
     incident: Nonblank
     source: Nonblank
+    review_origin: ReviewOrigin | None = None
     reports: list[ReportRef] = Field(default_factory=list)
     incidents: dict[str, IncidentEvidence] | None = None
     user_instructions: str = ""
@@ -95,7 +105,13 @@ class TeacherJob(TeacherAssignment):
 
     def wait_for_owner(self, question: str) -> None:
         require(not self.done and question.strip(), "Need an open event and an owner question")
+        require(self.waiting_for in {None, question.strip()}, "Answer the current question first")
         self.waiting_for = question.strip()
+
+    def question_key(self, event_id: str) -> str | None:
+        if not self.waiting_for:
+            return None
+        return graph_identity([event_id, len(self.owner_replies), self.waiting_for])
 
     def route(self) -> str:
         if self.delete_target:

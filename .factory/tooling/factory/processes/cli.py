@@ -139,6 +139,8 @@ def control(
 ) -> dict[str, Any]:
     if action == "claim":
         return engine.claim(run, selected)
+    if action == "not-sent":
+        return engine.confirm_not_sent(run, selected, data.get("dispatch"), data.get("evidence"))
     if action in {"bind", "lost", "stopped"}:
         attempt = engine.ticket(run, data.get("dispatch"))
         if action == "bind":

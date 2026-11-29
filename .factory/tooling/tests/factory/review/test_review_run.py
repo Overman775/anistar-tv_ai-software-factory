@@ -652,23 +652,22 @@ with patch('factory.review.review_run.collect_results',side_effect=lambda *a,**k
         from factory.runtime.workflow_config import load_config
         from tests.fixture_bundle import ROOT as fixture
 
-        for variants, default in [
+        for names, default in [
             (["local-review"], None),
             (["reviewer"], None),
             (["reviewer", "local-review"], "local-review"),
         ]:
-            with self.subTest(variants=variants, default=default):
+            with self.subTest(profiles=names, default=default):
                 f = self.fixture()
                 bundle = f.root / ".factory"
                 shutil.copytree(fixture, bundle)
                 config_path = bundle / "factory.yaml"
                 settings = yaml.safe_load(config_path.read_text(encoding="utf-8"))
                 group = settings["agent_workers"]["reviewer"]
-                variant = next(iter(group["variants"].values()))
-                group["variants"] = {name: deepcopy(variant) for name in variants}
-                group.pop("default", None)
+                profile = {"model": group.pop("model")}
+                group["profiles"] = {name: deepcopy(profile) for name in names}
                 if default:
-                    group["default"] = default
+                    group["default_profile"] = default
                 config_path.write_text(yaml.safe_dump(settings), encoding="utf-8")
                 config = load_config(config_path)
                 policy = load_profile(bundle / "project/project.yaml")
@@ -691,7 +690,7 @@ with patch('factory.review.review_run.collect_results',side_effect=lambda *a,**k
                 write_json(request, f.manifest)
                 with patch("factory.review.review_run.FACTORY_ROOT", bundle), chdir(f.root):
                     initialize(request, run)
-                expected = default or variants[0]
+                expected = default or names[0]
                 manifest = self.history(f, run)["subject"]["manifest"]
                 self.assertEqual([expected] * 3, [a["profile"] for a in manifest["assignments"]])
                 for direction in ("system-design", "runtime-safety", "verification-quality"):

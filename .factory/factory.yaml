@@ -1,4 +1,4 @@
-# Export approved production observations through the separate OTLP bridge.
+# Optional OTLP export.
 telemetry:
   enabled: false
   endpoint: http://localhost:4318/v1/traces
@@ -11,25 +11,12 @@ logs:
   headers:
     Authorization: "Bearer ${env:OTLP_LOGS_TOKEN}"
 
-# Application profile: documents, rules and project gates.
 project: project/project.yaml
-
-# Coordinator instructions for selecting the team and workers.
 router: workflow/router.md
-
-# Coordinator instructions for launching, waiting and accepting results.
 orchestration: workflow/orchestration.md
 
-# Reserved model alias for a future separate Orchestrator launch.
-# Skill invocation uses the current session model and effort.
-# Future separate launch requires this alias to have explicit id and effort;
-# the current loader checks the alias only.
-orchestrator:
-  model: sol
-
-# Shared task retry budgets; changing the worker does not reset the counter.
+# Retry budgets follow the task across worker changes.
 execution:
-  # Implement working directory: shared, worktree, or container (reserved).
   workspace: shared
   retry_budgets:
     static: 2
@@ -41,90 +28,71 @@ execution:
     recovery: 1
   on_budget_exhausted: human
 
-# Agent workers receive goals and choose their next action within the assignment.
-# Registered checks run as command workers using the accepted check definition.
-# Variants do not override shared fields. Variant names are unique across the factory.
+# Profiles for Retro and the outer selection Judge.
+self_improvement:
+  retro: retro
+  selection_judge: judge
+
+# Select a model inline or through named profiles.
 agent_workers:
+  retro:
+    model: sol
+    capabilities: {read: true, edit: false, commands: true, web: false}
+
   implementer:
-    capabilities: {read: true, edit: true, commands: true, web: true}
-    enforcement: instructions
-    mcp:
-      - context7.resolve-library-id
-      - context7.query-docs
-    default: middle-implementer
-    variants:
+    default_profile: middle-implementer
+    profiles:
       middle-implementer:
         model: terra
-        adapter: codex
         escalation:
           to: senior-implementer
           after_failed_attempts: 1
       junior-implementer:
         model: luna
-        adapter: codex
         escalation:
           to: middle-implementer
           after_failed_attempts: 1
       senior-implementer:
         model: sol
-        adapter: codex
         escalation:
           to: human
           after_failed_attempts: 2
       implementer-deepseek:
         model: deepseek-flash-1017
-        adapter: opencode
       implementer-glm:
         model: glm-5-3
-        adapter: opencode
+    capabilities: {read: true, edit: true, commands: true, web: true}
+    mcp:
+      - context7.resolve-library-id
+      - context7.query-docs
 
   tester:
+    model: luna
     capabilities: {read: true, edit: false, commands: true, web: false}
-    enforcement: instructions
     mcp:
       - dart.analyze_files
       - dcm.dcm_analyze
-    default: tester
-    variants:
-      tester:
-        model: luna
-        adapter: codex
 
   teacher:
+    model: sol-medium
     capabilities: {read: true, edit: true, commands: true, web: false}
-    enforcement: instructions
-    mcp: []
-    default: teacher
-    variants:
-      teacher:
-        model: sol-medium
-        adapter: codex
 
   judge:
+    model: sol
     capabilities: {read: true, edit: false, commands: true, web: false}
-    enforcement: instructions
-    mcp: []
-    variants:
-      judge:
-        model: sol
-        adapter: codex
 
   code-explorer:
+    model: sol
     capabilities: {read: true, edit: false, commands: true, web: true}
-    enforcement: instructions
     mcp:
       - dart.analyze_files
       - dcm.dcm_analyze
       - context7.resolve-library-id
       - context7.query-docs
-    variants:
-      code-explorer:
-        model: sol
-        adapter: codex
 
   bug-hunter:
+    model: sol
     capabilities: {read: true, edit: false, commands: true, web: true}
-    enforcement: instructions
     mcp:
       - dart.analyze_files
       - dcm.dcm_analyze
@@ -134,83 +102,61 @@ agent_workers:
       - dart.get_runtime_errors
       - dart.hot_restart
       - dart.hot_reload
-    variants:
-      bug-hunter:
-        model: sol
-        adapter: codex
 
   doc-writer:
+    model: sol
     capabilities: {read: true, edit: true, commands: true, web: true}
-    enforcement: instructions
-    mcp: []
-    variants:
-      doc-writer:
-        model: sol
-        adapter: codex
 
   architect:
+    model: astra
     capabilities: {read: true, edit: true, commands: true, web: true}
-    enforcement: instructions
-    mcp: []
-    variants:
-      architect:
-        model: astra
-        adapter: codex
 
   task-decomposer:
+    model: sol
     capabilities: {read: true, edit: true, commands: true, web: true}
-    enforcement: instructions
-    mcp: []
-    variants:
-      task-decomposer:
-        model: sol
-        adapter: codex
 
   task-reviewer:
+    model: sol
     capabilities: {read: true, edit: true, commands: true, web: true}
-    enforcement: instructions
-    mcp: []
-    variants:
-      task-reviewer:
-        model: sol
-        adapter: codex
 
   reviewer:
+    model: sol
     capabilities: {read: true, edit: false, commands: true, web: true}
-    enforcement: instructions
     mcp:
       - dart.analyze_files
       - dcm.dcm_analyze
-    variants:
-      reviewer:
-        model: sol
-        adapter: codex
 
-# Models: exact ID and parameters, referenced by variants.
+# Each model alias selects its adapter.
 models:
   sol-medium:
     id: gpt-6.2-sol
     effort: medium
+    adapter: codex
   terra:
     id: gpt-6.1-terra
     effort: high
+    adapter: codex
   luna:
     id: gpt-6-luna
     effort: high
+    adapter: codex
   sol:
     id: gpt-6.2-sol
     effort: medium
+    adapter: codex
   astra:
     id: gpt-6.2-astra
     effort: medium
+    adapter: codex
   glm-5-3:
     id: openrouter/z-ai/glm-5.3
     effort: max
+    adapter: opencode
   deepseek-flash-1017:
     id: openrouter/deepseek/deepseek-v4.1-flash-1017
     effort: max
+    adapter: opencode
 
-# Adapters: harness, transport and participant instructions.
 adapters:
   codex:
     instructions: adapters/codex.md
@@ -235,11 +181,11 @@ adapters:
     runner: acpx
     connection: opencode
 
-# Shared local limit native-workers, excluding the coordinator.
+# Local native-worker limit excludes the coordinator.
 native:
   max_parallel_agents: 3
 
-# Client ACP and connections; each backend has its own limit.
+# Each ACP connection has its own worker pool.
 acpx:
   command: .acpx/node_modules/.bin/acpx
   connections:
@@ -254,3 +200,4 @@ acpx:
       args: [acp]
       max_parallel_agents: 8
       permissions: approve-all
+      usage_basis: opencode-acp-usage-v1  # OpenCode 2.2.6–2.2.7

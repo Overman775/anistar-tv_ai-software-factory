@@ -7,21 +7,20 @@ from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from factory.runtime.contracts import Config, Dispatch, State
+from factory.runtime.contracts import Config, Dispatch, LedgerEvent, State
+from factory.runtime.observability.usage import (
+    Basis,
+    Measurement,
+    NativeObservation,
+    counters,
+)
+from factory.runtime.observability.usage import (
+    Usage as Usage,
+)
 
 
 class ExternalModel(BaseModel):
     model_config = ConfigDict(strict=True, extra="ignore", allow_inf_nan=False)
-
-
-class Usage(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
-    input_tokens: Annotated[int, Field(ge=0)] | None = None
-    output_tokens: Annotated[int, Field(ge=0)] | None = None
-    cache_creation_input_tokens: Annotated[int, Field(ge=0)] | None = None
-    cache_read_input_tokens: Annotated[int, Field(ge=0)] | None = None
-    thought_tokens: Annotated[int, Field(ge=0)] | None = None
-    total_tokens: Annotated[int, Field(ge=0)] | None = None
 
 
 class ExternalCost(ExternalModel):
@@ -72,6 +71,8 @@ class Session(Owned):
     agent_session_id: str | None = None
     attempts: list[Attempt] = Field(default_factory=list)
     request_token_usage: dict[str, Usage] | None = None
+    usage_basis: Basis = "unknown"
+    normalized_usage: dict[str, dict[str, int | None]] | None = None
     cumulative_cost: Cost | None = None
     collection: Literal["ok", "unavailable"] = "unavailable"
     collection_error: (
@@ -86,11 +87,29 @@ class Session(Owned):
         | None
     ) = None
 
+    def prompt_counters(self, raw: Usage) -> dict[str, int | None]:
+        fields = counters(raw, self.usage_basis)
+        if "input_tokens" not in fields:
+            fields["reported_total_tokens"] = fields.pop("total_tokens")
+        return fields
+
 
 class ArchiveUsage(Owned):
     run_id: str
     project_id: str
     sessions: list[Session]
+    native: list[NativeObservation] = Field(default_factory=list)
+
+
+def native_usage(events: list[LedgerEvent]) -> list[NativeObservation]:
+    result = []
+    for event in events:
+        if not (dispatch := event.get("dispatch_id")) or not (node := event.get("node")):
+            continue
+        for raw in event.get("usage", []):
+            row = Measurement.model_validate(raw)
+            result.append(NativeObservation.from_receipt(dispatch, node, row))
+    return result
 
 
 def _dispatches(state: State) -> dict[str, Dispatch]:
@@ -203,6 +222,12 @@ def _collect_session_usage(
                     key: Usage.model_validate(value.model_dump(exclude_unset=True))
                     for key, value in record.request_token_usage.items()
                 }
+                if session.usage_basis != "unknown":
+                    session.normalized_usage = {
+                        key: fields
+                        for key, value in session.request_token_usage.items()
+                        if "input_tokens" in (fields := session.prompt_counters(value))
+                    }
             if record.cumulative_cost is not None:
                 session.cumulative_cost = Cost.model_validate(
                     record.cumulative_cost.model_dump(exclude_unset=True)
@@ -222,6 +247,7 @@ def collect(state: State, *, probe: SessionProbe | None = None) -> dict[str, obj
     """Capture observed sessions once each, with 2 s per call and 10 s total."""
     dispatches = _dispatches(state)
     commands: dict[tuple[str, str, str], str] = {}
+    bases: dict[tuple[str, str, str], set[Basis]] = {}
     sessions: dict[tuple[str, str, str], Session] = {}
     bound_models: dict[tuple[str, str], str] = {}
     historical: list[Config] = []
@@ -251,6 +277,10 @@ def collect(state: State, *, probe: SessionProbe | None = None) -> dict[str, obj
         if cwd != state["workspace"]:
             continue
         key = (cwd, alias, name)
+        acpx = config.get("acpx")
+        connection = acpx["connections"].get(alias) if acpx else None
+        basis: Basis = connection.get("usage_basis", "unknown") if connection else "unknown"
+        bases.setdefault(key, set()).add(basis)
         session = sessions.setdefault(
             key,
             Session(
@@ -299,14 +329,20 @@ def collect(state: State, *, probe: SessionProbe | None = None) -> dict[str, obj
             session.attempts.append(attempt)
         elif effort is not None:
             previous.requested_effort = effort
-    for session in sessions.values():
+    for key, session in sessions.items():
+        if bases[key] == {"opencode-acp-usage-v1"}:
+            session.usage_basis = "opencode-acp-usage-v1"
         for attempt in session.attempts:
             bound_key = (attempt.dispatch_id, session.name)
             if bound_key in bound_models:
                 attempt.effective_model = bound_models[bound_key]
     _collect_session_usage(sessions, commands, acpx_session_probe if probe is None else probe)
-    return ArchiveUsage(
+    native = native_usage(state["events"])
+    archive = ArchiveUsage(
         run_id=state["run_id"],
         project_id=state["config"]["_project"]["data"]["id"],
         sessions=list(sessions.values()),
-    ).model_dump(exclude_unset=True)
+    )
+    if native:
+        archive.native = native
+    return archive.model_dump(exclude_unset=True)

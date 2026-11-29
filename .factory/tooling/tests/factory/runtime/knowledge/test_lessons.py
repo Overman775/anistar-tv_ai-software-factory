@@ -248,6 +248,26 @@ class LessonTests(unittest.TestCase):
         teacher.complete(self.root, skip)
         self.assertEqual([current], catalog(self.root))
 
+    def test_repeated_question_requires_its_current_opening_key(self) -> None:
+        from factory.runtime import teacher
+
+        teacher.park(self.root, self.key, "Choose a source")
+        first = teacher.read_event(self.root, self.key).question_key(self.key)
+        assert first is not None
+        receipt = teacher.reply(self.root, self.key, first, "chat-A-1", "Use source A")
+        teacher.park(self.root, self.key, "Choose a source")
+        second = teacher.read_event(self.root, self.key).question_key(self.key)
+        assert second is not None
+        self.assertNotEqual(first, second)
+        self.assertEqual(
+            receipt, teacher.reply(self.root, self.key, first, "chat-A-1", "Use source A")
+        )
+        with self.assertRaisesRegex(ValueError, second):
+            teacher.reply(self.root, self.key, first, "late-chat-B", "Use source B")
+        self.assertEqual(teacher.route(self.root, self.key)["question_key"], second)
+        teacher.reply(self.root, self.key, second, "chat-B-2", "Use source B")
+        self.assertIsNone(teacher.route(self.root, self.key)["question_key"])
+
     def test_ready_queue_preserves_operation_and_waiting_owner(self) -> None:
         def cli(*args: str) -> object:
             out = subprocess.check_output([*CLI, "lessons", "--workspace", str(self.root), *args])
@@ -935,8 +955,10 @@ class TeacherWorkflowTests(unittest.TestCase):
         self.assertNotEqual(run_b, run_a)
         before = f.ledger.read()
         next_ticket = f.ledger.next_actions()["assignment_tickets"]
+        original = held.question_key(event_a)
+        assert original is not None
         for _ in range(2):
-            cli("reply", event_a, "owner-message-27", "Use the verified symptom")
+            cli("reply", event_a, original, "owner-message-27", "Use the verified symptom")
             cli(
                 "complete",
                 event_a,
@@ -958,6 +980,7 @@ class TeacherWorkflowTests(unittest.TestCase):
         self.assertEqual(
             [
                 {
+                    "question_key": original,
                     "reference": "owner-message-27",
                     "question": "Which observation?",
                     "answer": "Use the verified symptom",
@@ -1206,7 +1229,7 @@ class ArchivedCaseSearchTests(unittest.TestCase):
 
 
 class TeacherDispatchTests(unittest.TestCase):
-    def test_launch_cli_tracks_default_variant_and_model_settings(self) -> None:
+    def test_launch_cli_tracks_default_profile_and_model_settings(self) -> None:
         import yaml
 
         f = WorkflowFixture(self.addCleanup)
@@ -1236,19 +1259,23 @@ class TeacherDispatchTests(unittest.TestCase):
         self.assertEqual("native", route["adapter"]["runner"])
 
         group = config["agent_workers"]["teacher"]
-        group["default"] = "alternate-teacher"
-        group["variants"]["alternate-teacher"] = {"model": "alternate", "adapter": "claude"}
-        config["models"]["alternate"] = {"id": "configured-model", "effort": "high"}
+        group["default_profile"] = "alternate-teacher"
+        group["profiles"] = {
+            "teacher": {"model": group.pop("model")},
+            "alternate-teacher": {"model": "alternate"},
+        }
+        model = {"id": "configured-model", "effort": "high"}
+        config["models"]["alternate"] = {**model, "adapter": "claude"}
         path.write_text(yaml.safe_dump(config))
         changed = launch()
         self.assertEqual(0, changed.returncode, changed.stderr)
         route = json.loads(changed.stdout)
         self.assertEqual("alternate-teacher", route["profile_name"])
-        self.assertEqual(config["models"]["alternate"], route["model"])
+        self.assertEqual(model, route["model"])
         self.assertEqual("claude", route["adapter"]["harness"])
 
         for incomplete in ({"id": "configured-model"}, {"id": None, "effort": "high"}):
-            config["models"]["alternate"] = incomplete
+            config["models"]["alternate"] = {**incomplete, "adapter": "claude"}
             path.write_text(yaml.safe_dump(config))
             blocked = launch()
             self.assertNotEqual(0, blocked.returncode)

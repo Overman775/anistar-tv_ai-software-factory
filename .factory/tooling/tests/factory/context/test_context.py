@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from factory.adapters.acpx_adapter import prepare_prompt
 from factory.context import context
+from factory.decompose.staging.output_safety import review_worker_materials
 from factory.runtime.history.document import render
 from factory.runtime.workflow_config import load_config
 from factory.runtime.workflow_core import Invalid
@@ -151,7 +152,7 @@ class ContextTests(unittest.TestCase):
                         p for p in self.names(self.packet(role, process)) if p.startswith("gates/")
                     }
                     expected = {"gates/common/verification-rules.md"}
-                    if role in owners:
+                    if role in owners and (process, role) != ("self-improvement", "judge"):
                         expected.add(f"gates/roles/{role}.md")
                     if role == "task-reviewer":
                         expected.add("gates/skills/decompose/review-contract.md")
@@ -175,8 +176,12 @@ class ContextTests(unittest.TestCase):
                 with self.subTest(process=process, role=role):
                     packet = self.packet(role, process)
                     names = self.names(packet)
-                    self.assertIn(f"roles/{role}.md", names)
-                    self.assertIn(f"contracts/{role}.md", names)
+                    if (process, role) == ("self-improvement", "judge"):
+                        self.assertIn("contracts/selection-judge.md", names)
+                        self.assertNotIn("contracts/judge.md", names)
+                    else:
+                        self.assertIn(f"roles/{role}.md", names)
+                        self.assertIn(f"contracts/{role}.md", names)
                     self.assertIn("contracts/common/worker-rules.md", names)
                     self.assertIn("contracts/common/communication.md", names)
                     self.assertEqual(
@@ -199,6 +204,20 @@ class ContextTests(unittest.TestCase):
                         }
                     )
                     self.assertFalse(any(name.endswith("/SKILL.md") for name in names))
+
+    def test_decompose_pin_and_packet_agree_on_model_adapter(self) -> None:
+        f = self.f
+        path = f.config_file(lambda c: c["agent_workers"]["task-reviewer"].update(model="glm-5-3"))
+        f.config = load_config(path)
+        role = "task-reviewer"
+        packet = self.packet(role, "decompose", stage="review", decompose_mode="repair")
+        pinned = review_worker_materials(path, {})[role]
+        assert isinstance(pinned, dict)
+        self.assertEqual("zcode", packet["profile"]["adapter"])
+        self.assertEqual(packet["profile"], pinned["profile"])
+        self.assertEqual({"id": r"builtin:zai-coding-plan\GLM-5.3"}, packet["model"])
+        self.assertEqual(packet["model"], pinned["model"])
+        self.assertIn("adapters/worker/acpx.md", pinned["instructions"])
 
     def test_commands_follow_reservation_not_role_alone(self) -> None:
         writing = self.names(self.packet())
@@ -237,7 +256,13 @@ class ContextTests(unittest.TestCase):
                                 for i in packet["instructions"]
                                 if i["path"].endswith("/" + relative)
                             ]
-                            self.assertEqual(int(role in owners), len(entries))
+                            self.assertEqual(
+                                int(
+                                    role in owners
+                                    and (process, role) != ("self-improvement", "judge")
+                                ),
+                                len(entries),
+                            )
                             if entries:
                                 self.assertEqual(
                                     (workflow_fixture.ROOT / relative).read_text(),
@@ -260,10 +285,15 @@ class ContextTests(unittest.TestCase):
                                 entries[0]["content"],
                             )
                         self.assertEqual(
-                            {f"roles/{role}.md"}, {n for n in names if n.startswith("roles/")}
+                            set()
+                            if (process, role) == ("self-improvement", "judge")
+                            else {f"roles/{role}.md"},
+                            {n for n in names if n.startswith("roles/")},
                         )
                         self.assertEqual(
-                            {f"contracts/{role}.md"},
+                            {"contracts/selection-judge.md"}
+                            if (process, role) == ("self-improvement", "judge")
+                            else {f"contracts/{role}.md"},
                             {n for n in names if n.startswith("contracts/") and n.count("/") == 1},
                         )
 

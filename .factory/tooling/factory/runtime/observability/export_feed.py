@@ -1,6 +1,6 @@
 """Committed observations and durable per-receiver delivery checkpoints."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
@@ -9,6 +9,7 @@ from factory.runtime.knowledge.teacher_models import TeacherJob
 from factory.runtime.observability.acp_tools import ToolSummary
 from factory.runtime.observability.acpx_usage import Session
 from factory.runtime.observability.observations import ReportReference
+from factory.runtime.observability.usage import NativeObservation
 
 
 class RunEvent(NamedTuple):
@@ -84,6 +85,7 @@ class RunObservation:
     transports: list[TransportCall]
     checks: list[CheckObservation]
     reports: dict[str, ReportReference]
+    native: list[NativeObservation] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -104,7 +106,18 @@ class TeacherObservation:
     job: TeacherJob
 
 
-type ObservationSource = RunObservation | SearchObservation | TeacherObservation
+@dataclass(frozen=True)
+class ProcessUsageObservation:
+    run: str
+    process: str
+    project: str | None
+    at: str | None
+    native: list[NativeObservation]
+
+
+type ObservationSource = (
+    RunObservation | SearchObservation | TeacherObservation | ProcessUsageObservation
+)
 
 
 class ObservationReader(Protocol):

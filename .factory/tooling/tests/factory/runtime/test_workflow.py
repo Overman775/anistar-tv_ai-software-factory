@@ -85,6 +85,74 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         with self.assertRaisesRegex(Invalid, "orchestrator model"):
             load_config(path)
 
+    def test_cli_config_reports_default_role_routes_and_preserves_pin_output(self) -> None:
+        path = self.config_file(
+            lambda c: c["agent_workers"]["implementer"].update(
+                default_profile="middle-implementer-zcode"
+            )
+        )
+        command = [
+            *CLI,
+            "workflow",
+            "--workspace",
+            str(self.root),
+            "--config",
+            str(path),
+            "config",
+        ]
+
+        def call(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [*command, *args], capture_output=True, text=True, timeout=30, check=False
+            )
+
+        plain, complete = call(), call("--json")
+        self.assertEqual(0, plain.returncode, plain.stderr)
+        self.assertEqual(0, complete.returncode, complete.stderr)
+        view = json.loads(complete.stdout)["result"]
+        self.assertEqual({"pin", "profiles", "limits"}, view.keys())
+        self.assertRegex(plain.stdout, r"^[a-f0-9]{64}\n$")
+        self.assertEqual(plain.stdout.strip(), view["pin"])
+        for role, expected in (
+            (
+                "teacher",
+                {
+                    "profile": "teacher",
+                    "model": "sol-medium",
+                    "model_id": "gpt-6.2-sol",
+                    "effort": "medium",
+                    "adapter": "codex",
+                    "harness": "codex",
+                    "runner": "native",
+                },
+            ),
+            (
+                "implementer",
+                {
+                    "profile": "middle-implementer-zcode",
+                    "model": "glm-5-3",
+                    "model_id": r"builtin:zai-coding-plan\GLM-5.3",
+                    "effort": None,
+                    "adapter": "zcode",
+                    "harness": "zcode",
+                    "runner": "acpx",
+                    "connection": "zcode",
+                },
+            ),
+        ):
+            with self.subTest(role=role):
+                text, structured = call("--role", role), call("--role", role, "--json")
+                self.assertEqual(0, text.returncode, text.stderr)
+                self.assertEqual(0, structured.returncode, structured.stderr)
+                self.assertIn(str(expected["model_id"]), text.stdout)
+                self.assertIn(f"runner {expected['runner']}", text.stdout)
+                self.assertEqual(
+                    {"role": role, **expected}, json.loads(structured.stdout)["result"]
+                )
+        invalid = call("--role", "unconfigured", "--json")
+        self.assertEqual(1, invalid.returncode)
+        self.assertIn("Unknown worker role", json.loads(invalid.stdout)["error"]["message"])
+
     def test_python_init_checks_supplied_config_pin_before_creating_run(self) -> None:
         from factory.runtime.workflow_config import instruction_pin
 
@@ -187,11 +255,7 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.assertEqual(self.config["profiles"]["middle-implementer-zcode"]["connection"], "zcode")
         adapter = str(ROOT / "adapters/acpx.md")
         self.assertIn(adapter, self.config["_files"])
-        p = self.config_file(
-            lambda c: c["agent_workers"]["implementer"]["variants"]["middle-implementer"].update(
-                adapter="missing"
-            )
-        )
+        p = self.config_file(lambda c: c["models"]["terra"].update(adapter="missing"))
         with self.assertRaisesRegex(Invalid, "known adapter"):
             load_config(p)
 
@@ -261,11 +325,11 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
 
     def test_duplicate_profile_transport_is_rejected(self) -> None:
         p = self.config_file(
-            lambda c: c["agent_workers"]["implementer"]["variants"]["middle-implementer"].update(
+            lambda c: c["agent_workers"]["implementer"]["profiles"]["middle-implementer"].update(
                 runner="native"
             )
         )
-        with self.assertRaisesRegex(Invalid, r"agent_workers.*variants.*extra field"):
+        with self.assertRaisesRegex(Invalid, r"agent_workers.*profiles.*extra field"):
             load_config(p)
 
     def test_malformed_capabilities_rejected(self) -> None:
@@ -1248,9 +1312,10 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
             raw["models"]["openrouter-glm"] = {
                 "id": "openrouter/z-ai/glm-5.3",
                 "effort": "max",
+                "adapter": "opencode",
             }
-            raw["agent_workers"]["implementer"]["variants"]["implementer"].update(
-                adapter="opencode", model="openrouter-glm"
+            raw["agent_workers"]["implementer"]["profiles"]["implementer"].update(
+                model="openrouter-glm"
             )
 
         self.config = load_config(self.config_file(configure))

@@ -173,7 +173,7 @@ class YamlTests(unittest.TestCase):
             "decompose",
             "code-review",
             "lessons",
-            "meta-retune-lessons",
+            "meta-self-improvement",
         ):
             (self.agents / "skills" / f"factory-{name}").mkdir(parents=True)
         external = self.agents.parent / "sentinel.py"

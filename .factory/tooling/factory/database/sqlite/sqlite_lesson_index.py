@@ -7,7 +7,7 @@ from pathlib import Path
 from factory.database.sqlite.layout import check_layout, preflight_recovery
 from factory.diagnostics.events import event
 from factory.diagnostics.records import error_code
-from factory.runtime.knowledge.lesson_index import IndexDocument, LessonIndexError
+from factory.runtime.knowledge.lesson_index import IndexDocument, LessonIndexError, fts_query
 from factory.runtime.workflow_core import digest, relative, require
 
 SCHEMA = """
@@ -76,7 +76,3 @@ def search(
         event("database_failed", component="lesson_index", error_code=error_code(exc))
         raise LessonIndexError(str(exc), type(exc).__name__) from exc
     return [name for (name,) in rows], revisions
-
-
-def fts_query(terms: tuple[str, ...]) -> str:
-    return " OR ".join(f'"{word}"' for word in terms)

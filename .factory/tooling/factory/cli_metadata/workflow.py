@@ -18,8 +18,10 @@ WORKFLOW_HELP = (
         "workflow config",
         "Read the resolved factory configuration.",
         CONFIG,
-        "Prints the instruction pin. --json includes the available profiles and resource limits.",
+        "Prints the instruction pin. --json includes profiles and resource limits. "
+        "--role shows a worker role's default profile, model, and transport in text or JSON.",
         "",
+        "--role implementer --json",
         default_output="text",
         writes=("diagnostics",),
     ),
@@ -272,9 +274,11 @@ WORKFLOW_HELP = (
     details(
         "workflow finish",
         "Complete a node with its validated report.",
-        RUN + " The report_id returned by workflow prepare-report.",
-        "Applies the node completion transition.",
+        RUN
+        + " The report_id returned by workflow prepare-report. Optional --usage-file contains the bound native worker's measurements.",
+        "Applies the node completion transition and records any attached measurements.",
         "NODE REPORT_ID",
+        "NODE REPORT_ID --usage-file usage.json",
         writes=("workflow-state",),
     ),
     details(

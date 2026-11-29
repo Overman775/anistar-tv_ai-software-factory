@@ -21,37 +21,39 @@ execution:
 
 # Agent workers receive goals and choose their next action within the assignment.
 # Registered checks run as command workers using the accepted check definition.
-# Variants do not override shared fields. Variant names are unique across the factory.
+# Named profiles share role-level permissions and have globally unique IDs.
 agent_workers:
+  retro:
+    capabilities: {read: true, edit: false, commands: true, web: false}
+    enforcement: instructions
+    mcp: []
+    model: terra
+
   implementer:
     capabilities: {read: true, edit: true, commands: true, web: true}
     enforcement: instructions
     mcp:
       - context7.resolve-library-id
       - context7.query-docs
-    default: middle-implementer
-    variants:
+    default_profile: middle-implementer
+    profiles:
       middle-implementer:
         model: terra
-        adapter: codex
         escalation:
           to: senior-implementer
           after_failed_attempts: 1
       junior-implementer:
         model: luna
-        adapter: codex
         escalation:
           to: middle-implementer
           after_failed_attempts: 1
       senior-implementer:
         model: sol
-        adapter: codex
         escalation:
           to: human
           after_failed_attempts: 2
       middle-implementer-zcode:
         model: glm-5-3
-        adapter: zcode
         escalation:
           to: senior-implementer
           after_failed_attempts: 1
@@ -62,11 +64,7 @@ agent_workers:
     mcp:
       - dart.analyze_files
       - dcm.dcm_analyze
-    default: tester
-    variants:
-      tester:
-        model: luna
-        adapter: codex
+    model: luna
 
   teacher:
     role: roles/teacher.md
@@ -74,11 +72,7 @@ agent_workers:
     capabilities: {read: true, edit: true, commands: true, web: false}
     enforcement: instructions
     mcp: []
-    default: teacher
-    variants:
-      teacher:
-        model: sol-medium
-        adapter: codex
+    model: sol-medium
 
   judge:
     role: roles/judge.md
@@ -86,10 +80,7 @@ agent_workers:
     capabilities: {read: true, edit: false, commands: true, web: false}
     enforcement: instructions
     mcp: []
-    variants:
-      judge:
-        model: sol
-        adapter: codex
+    model: sol
 
   code-explorer:
     role: roles/code-explorer.md
@@ -101,10 +92,7 @@ agent_workers:
       - dcm.dcm_analyze
       - context7.resolve-library-id
       - context7.query-docs
-    variants:
-      code-explorer:
-        model: sol
-        adapter: codex
+    model: sol
 
   bug-hunter:
     role: roles/bug-hunter.md
@@ -120,10 +108,7 @@ agent_workers:
       - dart.get_runtime_errors
       - dart.hot_restart
       - dart.hot_reload
-    variants:
-      bug-hunter:
-        model: sol
-        adapter: codex
+    model: sol
 
   doc-writer:
     role: roles/doc-writer.md
@@ -131,10 +116,7 @@ agent_workers:
     capabilities: {read: true, edit: true, commands: true, web: true}
     enforcement: instructions
     mcp: []
-    variants:
-      doc-writer:
-        model: sol
-        adapter: codex
+    model: sol
 
   architect:
     role: roles/architect.md
@@ -142,10 +124,7 @@ agent_workers:
     capabilities: {read: true, edit: true, commands: true, web: true}
     enforcement: instructions
     mcp: []
-    variants:
-      architect:
-        model: sol
-        adapter: codex
+    model: sol
 
   task-decomposer:
     role: roles/task-decomposer.md
@@ -153,10 +132,7 @@ agent_workers:
     capabilities: {read: true, edit: true, commands: true, web: true}
     enforcement: instructions
     mcp: []
-    variants:
-      task-decomposer:
-        model: sol
-        adapter: codex
+    model: sol
 
   task-reviewer:
     role: roles/task-reviewer.md
@@ -164,10 +140,7 @@ agent_workers:
     capabilities: {read: true, edit: true, commands: true, web: true}
     enforcement: instructions
     mcp: []
-    variants:
-      task-reviewer:
-        model: sol
-        adapter: codex
+    model: sol
 
   reviewer:
     role: roles/reviewer.md
@@ -177,27 +150,29 @@ agent_workers:
     mcp:
       - dart.analyze_files
       - dcm.dcm_analyze
-    variants:
-      reviewer:
-        model: sol
-        adapter: codex
+    model: sol
 
-# Models: exact ID and parameters, referenced by variants.
+# Models: ID, optional effort and adapter.
 models:
   sol-medium:
     id: gpt-6.2-sol
     effort: medium
+    adapter: codex
   terra:
     id: gpt-6.1-terra
     effort: high
+    adapter: codex
   luna:
     id: gpt-6-luna
     effort: high
+    adapter: codex
   sol:
     id: gpt-6.1-sol
     effort: high
+    adapter: codex
   glm-5-3:
     id: builtin:zai-coding-plan\GLM-5.3
+    adapter: zcode
 
 # Adapters: harness, transport and participant instructions.
 adapters:

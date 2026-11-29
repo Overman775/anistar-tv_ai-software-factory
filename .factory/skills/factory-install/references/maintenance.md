@@ -48,6 +48,13 @@ Keep the backup until verification completes. On interruption, stop writers, res
 all affected paths and links from that backup, verify hashes, then retry the inventory
 and comparison. A repeated install recognizes `.factory/` and preserves memory.
 
-When upgrading an existing configuration, merge missing Teacher profile and model entries from the example while preserving selected variants and existing aliases. Verify `cli lessons teacher-launch` in the installed checkout.
+Before activating updated tooling, check existing worker groups against
+[`factory.example.yaml`](../../../factory.example.yaml). Models reference a
+shared adapter with `models.<alias>.adapter`. Worker roles and named profiles
+select the model. The loader rejects `adapter` in worker groups or profiles and
+the former `variants` and `default` keys. Update the existing settings within
+the authorized scope and preserve profile IDs, model aliases and permissions.
+Merge missing Teacher profile and model entries from the example. Verify
+`cli lessons teacher-launch` in the installed checkout.
 
 Seed `.factory/memory/USER.md` empty only when missing. Preserve existing owner text and both lesson scopes on reinstall. Install factory-lessons for each enabled host. When migrating, replace the two previous factory-owned capture/refresh aliases and remove their obsolete factory skill directories after preserving local changes. The SQLite cache, Teacher queue and each run archive belong to the local checkout.

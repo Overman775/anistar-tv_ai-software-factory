@@ -53,24 +53,20 @@ def register(
 
 @lru_cache(maxsize=32)
 def program(entry: Process, definitions: tuple[tuple[str, str], ...]) -> Graph:
-    from factory.processes import decompose, planning
+    from factory.processes import decompose, improvement_run, planning, retro_run
     from factory.review import review_run
 
-    if entry == "retune":
-        from factory.runtime.scheduling.teacher_dispatch import delivery_graph
-
-        return delivery_graph("teacher", definitions)
     registries = {
         "code-review": review_run.operations,
         "planning": planning.operations,
+        "meta-retro": retro_run.operations,
+        "self-improvement": improvement_run.operations,
         "decompose": decompose.operations,
     }
     return compile_program(entry, dict(definitions), registries[entry](), batch=False)
 
 
 def resolve(run: ProcessRun) -> Offer:
-    if run.process == "retune":
-        return Offer("teacher", "teacher")
     try:
         selected = cast(
             Offer,
@@ -270,11 +266,36 @@ def claim(run: ProcessRun, selected: Offer) -> dict[str, Any]:
     return {"action": "spawn", **new.model_dump()}
 
 
+def confirm_not_sent(
+    run: ProcessRun, selected: Offer, dispatch: str | None, evidence: str | None
+) -> dict[str, Any]:
+    attempt = active(run, selected.action, dispatch)
+    require(
+        attempt.status in {"unknown", "reserved"} and not attempt.handle and evidence,
+        "Confirm this original ticket was not dispatched",
+    )
+    require(
+        not attempt.evidence or attempt.evidence[-1].get("transport") != "not-sent",
+        "Dispatch already authorized; reconcile its outcome",
+    )
+    attempt.status = "reserved"
+    attempt.evidence.append({"transport": "not-sent", "evidence": evidence})
+    return {"action": "spawn", **attempt.model_dump()}
+
+
 type Effect = Callable[[ProcessRun, Offer], dict[str, Any]]
 
 
 def change(
-    root: Path, process: Process, run_id: str, key: str, event: str, inputs: object, apply: Effect
+    root: Path,
+    process: Process,
+    run_id: str,
+    key: str,
+    event: str,
+    inputs: object,
+    apply: Effect,
+    *,
+    reconcile_dispatch: bool = False,
 ) -> dict[str, Any]:
     require(key.strip(), "Need a stable request ID")
     repo = current_database().processes
@@ -286,6 +307,13 @@ def change(
         run = repo.get(root, run_id)
         require(run.process == process, "Run belongs to another process")
         if (previous := repo.receipt(root, run_id, key, fingerprint)) is not None:
+            if reconcile_dispatch and previous.get("action") == "spawn":
+                attempt = next(
+                    a
+                    for a in run.state.attempts[previous["node"]]
+                    if a.dispatch == previous["dispatch"]
+                )
+                return {**previous, **attempt.model_dump(), "action": "reconcile"}
             return previous
         require(not run.state.terminal, "Process run is closed")
         if event not in {"cancel", "stopped"}:

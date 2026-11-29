@@ -11,6 +11,7 @@ automate mechanical rules; keep shared context small; prioritize proposals.
 
 ## Factory adaptation
 
+The [Retro role](../../roles/retro.md) carries the adapted method. The skill launches it.
 Scope includes all Factory roles, stages, tools and collaboration. Directions
 are examples, not a mandatory checklist. Broader investigation explains its
 relevance and respects user scope. Evidence gaps remain explicit; no-change

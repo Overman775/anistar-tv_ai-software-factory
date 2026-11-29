@@ -134,6 +134,48 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(sessions[0]["attempts"][0]["dispatch_id"], previous["dispatch_id"])
         self.assertEqual(sessions[1]["attempts"][0]["dispatch_id"], "second-dispatch")
 
+    def test_only_explicit_bridge_decodes_prompt_partition_and_proven_zero(self) -> None:
+        acpx = self.state["config"]["acpx"]
+        acpx["connections"]["sessions"]["usage_basis"] = "opencode-acp-usage-v1"
+        raw = self.record(self.name) | {
+            "request_token_usage": {
+                "complete": {
+                    "input_tokens": 10,
+                    "output_tokens": 4,
+                    "cache_read_input_tokens": 30,
+                    "cache_creation_input_tokens": 2,
+                    "thought_tokens": 3,
+                    "total_tokens": 49,
+                },
+                "zero": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                "mismatch": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 70},
+            },
+        }
+        result = subprocess.CompletedProcess([], 0, stdout=json.dumps(raw))
+        with patch(
+            "factory.runtime.observability.acpx_usage.acpx_session_probe", return_value=result
+        ):
+            (session,) = telemetry.ArchiveUsage.model_validate(
+                telemetry.collect(self.state)
+            ).sessions
+            acpx["connections"]["sessions"].pop("usage_basis")
+            (unknown,) = telemetry.ArchiveUsage.model_validate(
+                telemetry.collect(self.state)
+            ).sessions
+        normalized = session.normalized_usage
+        assert normalized is not None
+        self.assertEqual(set(normalized), {"complete", "zero"})
+        self.assertEqual(normalized["complete"]["input_tokens"], 42)
+        self.assertEqual(normalized["complete"]["output_tokens"], 7)
+        self.assertEqual(normalized["zero"]["cache_read_input_tokens"], 0)
+        assert unknown.request_token_usage is not None
+        self.assertIsNone(unknown.normalized_usage)
+        self.assertNotIn(
+            "input_tokens", unknown.prompt_counters(unknown.request_token_usage["complete"])
+        )
+        assert session.request_token_usage is not None
+        self.assertIsNone(session.request_token_usage["zero"].cache_read_input_tokens)
+
     def test_malformed_and_identity_mismatch(self) -> None:
         for output in ("{}", json.dumps(self.record("wrong")), "not json"):
             with (

@@ -6,7 +6,7 @@ import hashlib
 from collections.abc import Iterator
 from copy import deepcopy
 from pathlib import Path
-from typing import Annotated, NotRequired
+from typing import Annotated, Literal, NotRequired, TypedDict
 
 import yaml
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, with_config
@@ -27,14 +27,18 @@ from factory.project.profile_rules import rule_groups
 from factory.runtime.contracts import (
     Adapter,
     Alias,
+    Capabilities,
     Config,
+    EscalationPolicy,
     GraphTopology,
     LockedSource,
+    MCPTool,
+    Model,
     Node,
     Nonblank,
     Profile,
-    ProfilePolicy,
-    ProfileVariant,
+    ProfileChoice,
+    ProfileEnforcement,
     Settings,
     State,
     agent_key,
@@ -52,14 +56,24 @@ from factory.validation import validation_message
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
-class ProfileGroup(ProfilePolicy):
+class ProfileGroup(TypedDict):
     role: NotRequired[Nonblank]
     contract: NotRequired[Nonblank]
-    default: NotRequired[Alias]
-    variants: Annotated[dict[Alias, ProfileVariant], Field(min_length=1)]
+    capabilities: Capabilities
+    enforcement: NotRequired[ProfileEnforcement]
+    mcp: NotRequired[list[MCPTool]]
+    model: NotRequired[Alias]
+    escalation: NotRequired[EscalationPolicy | None]
+    default_profile: NotRequired[Alias]
+    profiles: NotRequired[Annotated[dict[Alias, ProfileChoice], Field(min_length=1)]]
 
 
 ProfileGroups = Annotated[dict[Alias, ProfileGroup], Field(min_length=1)]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class FactoryModel(Model):
+    adapter: Alias
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -67,10 +81,10 @@ class FactoryConfig(Settings):
     telemetry: NotRequired[TelemetrySettings]
     logs: NotRequired[TelemetrySettings]
     agent_workers: ProfileGroups
+    models: Annotated[dict[Alias, FactoryModel], Field(min_length=1)]
 
 
 FACTORY_CONFIG = TypeAdapter[FactoryConfig](FactoryConfig)
-PROFILE_GROUPS = TypeAdapter[ProfileGroups](ProfileGroups, config=ConfigDict(strict=True))
 RUNTIME_CONFIG = TypeAdapter[Config](Config)
 
 
@@ -94,45 +108,80 @@ def verify_instruction_pin(config: Config, pin: str) -> None:
     )
 
 
-def expand_profiles(groups: object) -> tuple[dict[str, Profile], dict[str, str]]:
-    try:
-        return _expand_profiles(PROFILE_GROUPS.validate_python(groups))
-    except ValidationError as exc:
-        raise Invalid(validation_message("Invalid profile groups", exc, PROFILE_GROUPS)) from None
+def execution_model(model: FactoryModel) -> Model:
+    """Project the model settings consumed by packets and persisted runs."""
+    result: Model = {"id": model["id"]}
+    if "effort" in model:
+        result["effort"] = model["effort"]
+    return result
 
 
-def _expand_profiles(groups: ProfileGroups) -> tuple[dict[str, Profile], dict[str, str]]:
-    """One explicit group per specialty; emit the flat runtime contract."""
+def _profile_choices(role: str, group: ProfileGroup) -> tuple[dict[str, ProfileChoice], str | None]:
+    path = f"agent_workers.{role}"
+    if "profiles" in group:
+        require(
+            "model" not in group and "escalation" not in group,
+            f"{path}: choose an inline model or named profiles",
+        )
+        choices = group["profiles"]
+        default = group.get("default_profile")
+        require(
+            default is not None or len(choices) == 1,
+            f"{path}.default_profile is required with multiple profiles",
+        )
+        require(
+            default is None or default in choices, f"{path}.default_profile must name a profile"
+        )
+        return choices, default
+
+    require("default_profile" not in group, f"{path}.default_profile requires named profiles")
+    require("model" in group, f"{path}.model is required for an inline profile")
+    inline: ProfileChoice = {"model": group["model"]}
+    if "escalation" in group:
+        inline["escalation"] = group["escalation"]
+    return {role: inline}, None
+
+
+def expand_profiles(settings: FactoryConfig) -> tuple[dict[str, Profile], dict[str, str]]:
+    """Resolve model bindings and emit the flat runtime profile catalog."""
+    models = settings["models"]
+    for alias, model in models.items():
+        require(
+            model["adapter"] in settings["adapters"],
+            f"models.{alias}.adapter must name a known adapter",
+        )
     profiles: dict[str, Profile] = {}
     defaults: dict[str, str] = {}
-    for role, group in groups.items():
+    for role, group in settings["agent_workers"].items():
         role_path = group.get("role", f"roles/{role}.md")
         contract_path = group.get("contract", f"contracts/{role}.md")
         require(
             role_path == f"roles/{role}.md" and contract_path == f"contracts/{role}.md",
             "Profile group and role/contract must identify the same specialty",
         )
-        variants = group["variants"]
-        default = group.get("default", next(iter(variants)) if len(variants) == 1 else "")
-        require(default in variants, "Multiple profiles require an explicit valid default")
-        if "default" in group:
+        choices, default = _profile_choices(role, group)
+        if default is not None:
             defaults[role_path] = default
-        for name, variant in variants.items():
+        for name, choice in choices.items():
             require(
                 name != "human" and name not in profiles,
                 f"Invalid or duplicate profile name: {name}",
+            )
+            model_alias = choice["model"]
+            require(
+                model_alias in models, f"Profile {name} uses an unknown model alias: {model_alias}"
             )
             profiles[name] = {
                 "role": role_path,
                 "contract": contract_path,
                 "capabilities": group["capabilities"].copy(),
-                "enforcement": group["enforcement"],
-                "mcp": list(group["mcp"]),
-                "model": variant["model"],
-                "adapter": variant["adapter"],
+                "enforcement": group.get("enforcement", "instructions"),
+                "mcp": list(group.get("mcp", [])),
+                "model": model_alias,
+                "adapter": models[model_alias]["adapter"],
             }
-            if "escalation" in variant:
-                profiles[name]["escalation"] = deepcopy(variant["escalation"])
+            if "escalation" in choice:
+                profiles[name]["escalation"] = deepcopy(choice["escalation"])
     return profiles, defaults
 
 
@@ -174,16 +223,26 @@ def _read_settings(path: Path) -> tuple[FactoryConfig, bytes]:
 def default_profile(path: str | Path, role: str) -> str:
     """Resolve a route from factory settings without loading project policy."""
     settings, _ = _read_settings(Path(path).resolve())
-    profiles, defaults = _expand_profiles(settings["agent_workers"])
+    profiles, defaults = expand_profiles(settings)
     _, runtime_defaults = acceptance_guard(escalation.routing, profiles, defaults)
     return runtime_defaults[role]
+
+
+def improvement_profile(config: Config, purpose: Literal["retro", "selection_judge"]) -> str:
+    """Select the parent-process worker; the child Implement owns its own defaults."""
+    role = "judge" if purpose == "selection_judge" else "retro"
+    overrides = config.get("self_improvement", {})
+    name = overrides.get(purpose) or config["_defaults"].get(role)
+    if name is None or name not in config["_roles"].get(role, []):
+        raise Invalid(f"Missing {role} worker profile for {purpose}: {name}")
+    return name
 
 
 def load_config(path: str | Path, *, policy: Policy | None = None) -> Config:
     path = Path(path).resolve()
     settings, raw = _read_settings(path)
-    profiles, defaults = _expand_profiles(settings["agent_workers"])
-    models = settings["models"]
+    profiles, defaults = expand_profiles(settings)
+    models = {name: execution_model(model) for name, model in settings["models"].items()}
     if "orchestrator" in settings:
         require(settings["orchestrator"]["model"] in models, "Unknown orchestrator model alias")
     files = {str(path): digest(raw)}
@@ -214,8 +273,6 @@ def load_config(path: str | Path, *, policy: Policy | None = None) -> Config:
     adapters = settings["adapters"]
     _validate_adapters(adapters, limits, path, files)
     for p in profiles.values():
-        require(p["adapter"] in adapters, "Profile needs known adapter")
-        require(p["model"] in models, "Unknown model alias")
         require(p["capabilities"]["read"], "Profiles must read assigned instructions")
         for name in (p["role"], p["contract"]):
             f = relative(path.parent, name)
@@ -233,7 +290,8 @@ def load_config(path: str | Path, *, policy: Policy | None = None) -> Config:
 
     roles, runtime_defaults = acceptance_guard(escalation.routing, profiles, defaults)
     result = {
-        **{key: value for key, value in settings.items() if key != "agent_workers"},
+        **{key: value for key, value in settings.items() if key not in {"agent_workers", "models"}},
+        "models": models,
         "profiles": profiles,
         "routing": {"defaults": defaults},
         "_roles": roles,

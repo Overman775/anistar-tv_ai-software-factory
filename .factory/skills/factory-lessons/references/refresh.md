@@ -25,4 +25,4 @@ cases and send the proposal through normal review. Complete the event after all
 intended changes are durable.
 
 Publish updates through `publish EVENT LESSON_ID --dispatch DISPATCH --revision HASH` with the ID from `graph_inputs.propose_lesson(workspace, Lesson(...))`. Omit runtime-owned sources and edits. If the evidence calls for
-a procedure change, return the cited cases to the coordinator for Retune.
+a procedure change, return the cited cases to the coordinator for factory self-improvement.
