@@ -61,12 +61,14 @@ validates the observation against source and report; otherwise the coordinator
 does so before acceptance, when independent review is optional. Integration covers selected source criteria,
 inspecting the retained handoff as historical process evidence rather than final
 product verification.
-Separate slice-local acceptance from final run acceptance before dispatch. Preserve
-applicable mandatory slice checks; place full-project tests/build/static and combined
-criteria on final integration. Tester executes final `verify`, then Judge performs independent `review` when required; one task's complete receipts remain bound to
-that node/dispatch. Never reuse stale slice receipts as proof of final-tree success.
-For a single-task run requiring full gates, assign that final verify to Tester
-too. Existing required checks cannot be removed to retrofit this policy mid-run.
+Separate slice-local acceptance from final run acceptance before dispatch.
+Preserve mandatory focused checks and early independent Judge when applicable.
+Declare full-project tests, build, static checks and combined criteria on final
+integration, or on the sole task of a single-task run. In `auto` and `manual`,
+Code Review executes applicable full checks on the final candidate. The final
+Verifier reads that exact report and its evidence to assess the whole request.
+In `disabled`, supply the applicable task evidence to Verifier and keep any
+unproven requirement open. Slice receipts prove only their recorded scope.
 
 Example:
 

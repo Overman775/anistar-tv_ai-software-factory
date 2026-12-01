@@ -1,18 +1,22 @@
 id: code-review
-entry: next
+entry: invocation
 nodes:
+  invocation:
+    decision: review_invocation
+    routes:
+      - {outcome: standalone, target: next}
+      - {outcome: embedded, target: embedded}
+  embedded: {operation: embedded_review}
   next:
     decision: review_boundary
     routes:
       - {outcome: intake, target: coordinate}
-      - {outcome: architecture, target: reviewer}
-      - {outcome: runtime, target: reviewer}
-      - {outcome: acceptance, target: reviewer}
       - {outcome: command, target: command}
       - {outcome: verification, target: verify}
+      - {outcome: mutation, target: mutations}
       - {outcome: archived, target: end}
   coordinate: {operation: present_review}
-  reviewer: {operation: review_assignment}
   command: {operation: run_project_check}
   verify: {operation: verify_results}
+  mutations: {call: mutation-testing}
   end: {operation: review_history}

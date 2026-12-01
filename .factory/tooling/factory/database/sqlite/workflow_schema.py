@@ -1,8 +1,8 @@
 """Current workflow store layout, shared with the dependency-free setup preflight."""
 
-SCHEMA = """
+PROCESS_SCHEMA = """
 CREATE TABLE process_runs (
-    run_id TEXT PRIMARY KEY, process TEXT NOT NULL,
+    run_id TEXT PRIMARY KEY, process TEXT NOT NULL CHECK({process_scope}),
     subject_id TEXT NOT NULL REFERENCES graph_documents, definitions_id TEXT NOT NULL REFERENCES graph_documents,
     handlers_id TEXT NOT NULL REFERENCES graph_documents, state_id TEXT NOT NULL REFERENCES graph_documents,
     revision INTEGER NOT NULL, closed INTEGER NOT NULL CHECK(closed IN (0,1))
@@ -13,6 +13,9 @@ CREATE TABLE process_transitions (
     result_id TEXT NOT NULL REFERENCES graph_documents, state_id TEXT NOT NULL REFERENCES graph_documents,
     PRIMARY KEY(run_id,revision), UNIQUE(run_id,request_id)
 ) STRICT;
+"""
+
+WORKFLOW_SCHEMA = """
 CREATE TABLE runs (
     run_id TEXT PRIMARY KEY NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('active','completed','cancelled')),
@@ -215,6 +218,9 @@ CREATE VIRTUAL TABLE cases USING fts5(
     workspace UNINDEXED, tokenize='porter unicode61'
 );
 
+"""
+
+DOCUMENT_SCHEMA = """
 CREATE TABLE graph_documents (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL
 ) STRICT;
@@ -224,3 +230,10 @@ CREATE TABLE graph_document_fields (
     value ANY, PRIMARY KEY(document_id,ordinal)
 ) STRICT, WITHOUT ROWID;
 """
+
+SCHEMA = (
+    PROCESS_SCHEMA.format(process_scope="process != 'code-review'")
+    + WORKFLOW_SCHEMA
+    + DOCUMENT_SCHEMA
+)
+REVIEW_SCHEMA = PROCESS_SCHEMA.format(process_scope="process = 'code-review'") + DOCUMENT_SCHEMA

@@ -1,63 +1,33 @@
 """Resolve and commit one transition of a pinned standalone process."""
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Never, cast
+from typing import Any, cast
 from uuid import uuid4
 
-from pydantic_graph import Graph, StepContext
-from pydantic_graph.step import StepFunction
+from pydantic_graph import Graph
 
 from factory.database.provider import current_database
 from factory.dependency_graph import run_program
 from factory.graphs.definition import load
-from factory.graphs.program import Operations, compile_program
+from factory.graphs.program import compile_program
 from factory.paths import FACTORY_ROOT
 from factory.processes.records import Attempt, Process, ProcessRun, ProcessState
+from factory.processes.routing import Offer as Offer
+from factory.processes.routing import active as active
+from factory.processes.routing import offer as offer
+from factory.processes.routing import register as register
 from factory.runtime.workflow_core import Invalid, digest, graph_identity, lock, relative, require
-
-
-@dataclass(frozen=True)
-class Offer:
-    action: str
-    role: str | None = None
-    reason: str | None = None
-
-
-def offer(action: str, role: str | None = None) -> StepFunction:
-    async def execute(ctx: StepContext) -> Offer:
-        return Offer(action, role)
-
-    return execute
-
-
-def reject(_: ProcessRun, reason: str) -> Never:
-    raise Invalid(reason)
-
-
-def register(
-    phases: tuple[str, ...], decision: str, actions: Mapping[str, StepFunction]
-) -> Operations:
-    def at(phase: str) -> Callable[[ProcessRun], bool]:
-        return lambda run: run.state.phase == phase
-
-    return Operations(
-        actions,
-        {decision: {phase: at(phase) for phase in phases}},
-        reject,
-        inputs=dict.fromkeys([decision, *actions], ProcessRun),
-    )
 
 
 @lru_cache(maxsize=32)
 def program(entry: Process, definitions: tuple[tuple[str, str], ...]) -> Graph:
     from factory.processes import decompose, improvement_run, planning, retro_run
-    from factory.review import review_run
+    from factory.review import graph as review_graph
 
     registries = {
-        "code-review": review_run.operations,
+        "code-review": review_graph.operations,
         "planning": planning.operations,
         "meta-retro": retro_run.operations,
         "self-improvement": improvement_run.operations,
@@ -236,15 +206,6 @@ def status(run: ProcessRun, *, verify: bool = True) -> dict[str, Any]:
     }
 
 
-def active(run: ProcessRun, node: str, dispatch: str | None) -> Attempt:
-    attempts = run.state.attempts.get(node, [])
-    require(
-        attempts and dispatch and attempts[-1].dispatch == dispatch,
-        "Wrong process assignment ticket",
-    )
-    return attempts[-1]
-
-
 def ticket(run: ProcessRun, dispatch: str | None) -> Attempt:
     for attempts in run.state.attempts.values():
         if attempts and attempts[-1].dispatch == dispatch:
@@ -252,7 +213,7 @@ def ticket(run: ProcessRun, dispatch: str | None) -> Attempt:
     raise Invalid("Wrong process assignment ticket")
 
 
-def claim(run: ProcessRun, selected: Offer) -> dict[str, Any]:
+def claim(run: ProcessRun, selected: Offer, *, max_attempts: int = 3) -> dict[str, Any]:
     role = selected.role
     require(role is not None, "Step belongs to the coordinator or owner")
     assert role is not None
@@ -260,7 +221,7 @@ def claim(run: ProcessRun, selected: Offer) -> dict[str, Any]:
     if attempts and attempts[-1].status != "failed" and attempts[-1].status != "done":
         prior = attempts[-1]
         return {"action": "reconcile", **prior.model_dump()}
-    require(len(attempts) < 3, "Assignment attempt budget exhausted")
+    require(len(attempts) < max_attempts, "Assignment attempt budget exhausted")
     new = Attempt(node=selected.action, role=role, dispatch=uuid4().hex, number=len(attempts) + 1)
     attempts.append(new)
     return {"action": "spawn", **new.model_dump()}
@@ -315,11 +276,22 @@ def change(
                 )
                 return {**previous, **attempt.model_dump(), "action": "reconcile"}
             return previous
-        require(not run.state.terminal, "Process run is closed")
+        reopened = (
+            run.state.terminal == "completed"
+            and process == "code-review"
+            and event in {"reintake", "question", "raise-depth"}
+        )
+        require(not run.state.terminal or reopened, "Process run is closed")
         if event not in {"cancel", "stopped"}:
             require(handlers() == run.handlers, "Registered process handlers changed")
         if event not in {"resume", "cancel", "stopped"}:
             require(not run.state.paused, "Process is paused")
+        prior = graph_identity(run.state.facts) if reopened else None
         result = apply(run, resolve(run))
+        if reopened:
+            if graph_identity(run.state.facts) == prior:
+                return result
+            run.state.terminal = None
+            run.state.phase = "intake"
         repo.save(root, run, key, fingerprint, event, result)
         return result

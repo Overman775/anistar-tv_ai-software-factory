@@ -3,9 +3,9 @@
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from factory.runtime import teacher
+from factory.runtime import teacher, verifier
 from factory.runtime.agent_commands import command_shell, factory_command
-from factory.runtime.contracts import Dispatch, State
+from factory.runtime.contracts import Dispatch, ReviewBinding, State
 from factory.runtime.history import report_history
 from factory.runtime.history.history_repository import HistoryRepository
 from factory.runtime.knowledge.teacher_job_repository import TeacherJobRepository
@@ -33,6 +33,26 @@ class EvidenceLedger(Protocol):
     history: HistoryRepository
 
     def read(self) -> State: ...
+
+
+def review_outcomes(root: Path, bindings: dict[str, ReviewBinding]) -> dict[str, Any]:
+    results = {}
+    for key, binding in bindings.items():
+        try:
+            outcome = verifier.review_outcome(root, binding)
+        except (OSError, ValueError) as exc:
+            results[key] = {"reference": binding.get("report"), "error": str(exc)}
+        else:
+            if outcome is not None:
+                if outcome["next_action"] == "repair_candidate":
+                    outcome["correction_evidence"] = {
+                        "evidence_node": key,
+                        "evidence_dispatch_id": outcome["reference"]["sha256"],
+                        "cause": "review",
+                        "kind": "quality",
+                    }
+                results[key] = outcome
+    return results
 
 
 def lookup_state(ledger: EvidenceLedger, run_id: str | None) -> State:
@@ -246,6 +266,8 @@ def next_actions(
     corrections: dict[str, list[str]] = {}
     handoffs: dict[str, list[dict[str, object]]] = {}
     repair_routes = {}
+    review_commands = {}
+    review_questions = {}
     source_stops: dict[str, dict[str, str]] = {}
     config_error = None
     if state["status"] == "active":
@@ -265,6 +287,11 @@ def next_actions(
         checkpoint = Checkpoint(state, nodes, ledger, blockers.get("run"))
         source_stops = checkpoint.source_stops
         outcomes = checkpoint.evaluate(list(state["nodes"]))
+        review_questions = {
+            key: questions
+            for key, node in nodes.items()
+            if (questions := verifier.review_questions(state, node))
+        }
         for key, current in state["nodes"].items():
             report = current.get("report")
             if report and current.get("dispatch_id") not in state.get("processed_results", []):
@@ -280,6 +307,23 @@ def next_actions(
                     blockers[key] = outcome.reason
                 if outcome.corrections:
                     corrections[key] = list(outcome.corrections)
+                if outcome.required == "review_sync" or (
+                    key in review_questions
+                    and not (checkpoint.active or checkpoint.commands or config_error)
+                ):
+                    binding = state.get("review_bindings", {}).get(key)
+                    manual = state["final_review"]["launch"] == "manual" and not (
+                        binding and binding.get("review_id")
+                    )
+                    review_commands[key] = factory_command(
+                        ledger.root,
+                        config,
+                        "workflow",
+                        "review-sync",
+                        key,
+                        *(["--manual-run", "REVIEW_ID"] if manual else []),
+                        shell=shell,
+                    )
                 if outcome.corrections and outcome.next_role:
                     handoffs[key] = [
                         {
@@ -348,6 +392,7 @@ def next_actions(
         key: assignment_ticket(run_id, state["revision"], key, state["nodes"][key]["attempt"] + 1)
         for key in ready
     }
+    bound_reviews = state.get("review_bindings", {})
     result = {
         **result,
         "run_id": run_id,
@@ -361,6 +406,16 @@ def next_actions(
         "corrections": corrections,
         "repair_routes": repair_routes,
         "handoffs": handoffs,
+        **({"review_commands": review_commands} if review_commands else {}),
+        **({"review_questions": review_questions} if review_questions else {}),
+        **(
+            {
+                "review_bindings": bound_reviews,
+                "review_outcomes": review_outcomes(ledger.root, bound_reviews),
+            }
+            if bound_reviews
+            else {}
+        ),
         "source_stops": source_stops,
         "task_stops": {
             task: {"stop_id": stop_identity(state, task), "reason": stop["reason"]}

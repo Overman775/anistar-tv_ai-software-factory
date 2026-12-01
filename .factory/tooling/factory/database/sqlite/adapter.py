@@ -98,12 +98,13 @@ class SQLiteDatabaseBackend:
         """Read-only preflight runs before the factory environment or package exists."""
         import sqlite3
 
+        from factory.database.sqlite import review_db
         from factory.database.sqlite.layout import layout_present, read_snapshot
-        from factory.database.sqlite.workflow_schema import SCHEMA
+        from factory.database.sqlite.workflow_schema import REVIEW_SCHEMA, SCHEMA
+        from factory.runtime.workflow_core import relative
+        from factory.runtime.workspace import controlling_checkout
 
         state = factory_root / "memory/workflow.sqlite3"
-        if not state.exists():
-            return False
 
         def active(db: sqlite3.Connection) -> bool:
             return (
@@ -115,6 +116,17 @@ class SQLiteDatabaseBackend:
             )
 
         try:
-            return read_snapshot(state.resolve(), active, 5)
-        except sqlite3.Error as exc:
+            if state.is_file() and read_snapshot(state.resolve(), active, 5):
+                return True
+            review = relative(controlling_checkout(factory_root.parent), review_db.DATABASE)
+
+            def active_review(db: sqlite3.Connection) -> bool:
+                return (
+                    layout_present(db, REVIEW_SCHEMA, "Code Review database")
+                    and db.execute("SELECT 1 FROM process_runs WHERE closed=0 LIMIT 1").fetchone()
+                    is not None
+                )
+
+            return review.is_file() and read_snapshot(review.resolve(), active_review, 5)
+        except (sqlite3.Error, ValueError) as exc:
             raise RuntimeError(f"Workflow database: {exc}") from exc

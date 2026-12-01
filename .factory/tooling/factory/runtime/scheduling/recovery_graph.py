@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, cast
 from pydantic_graph import Graph, GraphBuilder, StepContext
 
 from factory.dependency_graph import run_program
-from factory.runtime import upstream
+from factory.runtime import upstream, verifier
 from factory.runtime.contracts import State, agent_key
 from factory.runtime.reports import approval
 from factory.runtime.scheduling import dispatch, escalation
@@ -89,6 +89,10 @@ async def retry_gate(ctx: StepContext) -> ValidatedRetry:
     nodes = {n["id"]: n for n in s["graph"]["nodes"]}
     n, v = nodes[node_id], s["nodes"][node_id]
     dispatch.check_identity(v, expected_dispatch)
+    require(
+        not verifier.review_questions(s, n),
+        "Resolve the open Verifier question through Review or record the owner's answer",
+    )
     require(terminal_evidence and reason, "Reconcile old writer and explain retry")
     require(not ledger.active_commands(s), "Unresolved project commands")
     require(v["status"] != "unknown", "Resolve the previous assignment before retry")

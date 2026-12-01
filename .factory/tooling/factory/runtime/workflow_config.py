@@ -228,6 +228,11 @@ def default_profile(path: str | Path, role: str) -> str:
     return runtime_defaults[role]
 
 
+def review_mode(path: Path) -> Literal["auto", "low", "medium", "high"]:
+    settings, _ = _read_settings(path)
+    return settings.get("review", {}).get("mode", "auto")
+
+
 def improvement_profile(config: Config, purpose: Literal["retro", "selection_judge"]) -> str:
     """Select the parent-process worker; the child Implement owns its own defaults."""
     role = "judge" if purpose == "selection_judge" else "retro"
@@ -530,6 +535,11 @@ def freeze_project(config: Config, graph: GraphTopology, workspace: str | Path) 
             **selection,
         )
     }
+    paths.update(
+        str(acceptance_guard(context.accepted_path, result, workspace, document["path"]))
+        for document in policy["data"].get("documents", {}).values()
+        if document.get("category") == "definition-of-done"
+    )
     paths.add(str(acceptance_guard(context.accepted_path, result, workspace, "AGENTS.md")))
     for name in {p for node in graph["nodes"] for p in node.get("read", [])}:
         file = acceptance_guard(context.accepted_path, result, workspace, name, exists=False)

@@ -1,0 +1,521 @@
+"""Executable controls for the Review mutation assignment and separate physical results."""
+
+import subprocess
+import sys
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+from unittest import TestCase
+
+from factory.dependency_graph import run_program
+from factory.graphs.definition import load
+from factory.graphs.program import compile_program
+from factory.paths import FACTORY_ROOT
+from factory.processes.records import Attempt, ProcessRun, ProcessState
+from factory.processes.routing import Offer
+from factory.review import command_execution, decisions, local_snapshot, mutations, reviewer_jobs
+from factory.review.mutations.contracts import CommandRef
+from factory.runtime.workflow_core import digest
+
+PRODUCT = """\
+import sqlite3
+
+def deliver(path):
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, points INTEGER)")
+        db.execute("INSERT OR IGNORE INTO orders VALUES ('same', 100)")
+    return True
+
+def balance(path):
+    with sqlite3.connect(path) as db:
+        return db.execute("SELECT points FROM orders").fetchone()[0]
+
+def quote(price):
+    return price - 100 if price >= 1000 else price
+"""
+
+CHECKS = """\
+import json
+import sys
+from pathlib import Path
+import product
+
+mode = sys.argv[1]
+if mode.startswith("balance"):
+    path = Path(mode + ".sqlite")
+    assert not path.exists()
+    assert product.deliver(path)
+    assert product.deliver(path)
+    actual, expected, scenario = product.balance(path), 100, "S1"
+    if mode == "balance-unit":
+        expected = actual
+else:
+    actual, expected, scenario = product.quote(1000), 900, "S2"
+if mode.endswith("obs"):
+    print("FACTORY_MUTATION_ACTIVATION " + json.dumps(
+        {"scenario_id": scenario, "observed": str(actual)}))
+    sys.exit(0)
+print("FACTORY_TEST_SELECTION " + json.dumps(
+    {"mode": "full", "selected": 1, "completed": 1, "tests": [mode]}))
+if actual != expected:
+    print("FACTORY_MUTATION_ASSERTION " + json.dumps({
+        "scenario_id": scenario, "test": mode, "assertion": mode + " assertion",
+        "expected": str(expected), "observed": str(actual)}))
+    sys.exit(1)
+"""
+
+INSERT = """        db.execute("INSERT OR IGNORE INTO orders VALUES ('same', 100)")"""
+DOUBLE = """        db.execute("INSERT INTO orders VALUES ('same', 100) ON CONFLICT(id) DO UPDATE SET points=points+100")"""
+
+
+def git(root: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
+
+
+def command(key: str, script: str = "checks.py") -> dict[str, Any]:
+    return {
+        "id": key,
+        "kind": "static" if key.endswith("obs") else "tests",
+        "method": f"Execute {key}",
+        "level": "final",
+        "execution": {
+            "argv": [sys.executable, "-B", script, key],
+            "cwd": ".",
+            "timeout_seconds": 10,
+        },
+    }
+
+
+def scenario(key: str, subject: str, expected: str, activated: str, *levels: str) -> dict[str, Any]:
+    observer = subject + "-obs"
+    return {
+        "id": key,
+        "finding_id": f"F-{key}",
+        "requirement_id": "R-01",
+        "expectation_source": "R-01 independent example",
+        "expected": expected,
+        "activated": activated,
+        "trigger": "Deliver the same order across reopen" if key == "S1" else "Quote 1000",
+        "fault": f"Fault in {subject}",
+        "activation": {"tool_id": observer, "stage_id": observer},
+        "paths": ["product.py"],
+        "tests": [
+            {
+                "tool_id": (test := f"{subject}-{level}"),
+                "stage_id": test,
+                "test": test,
+                "assertion": test + " assertion",
+                "level": level,
+            }
+            for level in levels or ("unit",)
+        ],
+    }
+
+
+def fault(old: str, new: str) -> dict[str, Any]:
+    lines = (PRODUCT + "\n# Checked candidate baseline\n").splitlines()
+    line = lines.index(old)
+    diff = (
+        "diff --git a/product.py b/product.py\n--- a/product.py\n+++ b/product.py\n"
+        f"@@ -{line},3 +{line},3 @@\n {lines[line - 1]}\n-{old}\n+{new}\n {lines[line + 1]}\n"
+    )
+    return {"diff": diff, "sha256": digest(diff.encode()), "paths": ["product.py"]}
+
+
+def answer(probability: float, **fields: Any) -> dict[str, Any]:
+    return {
+        "answer": {
+            "probability": probability,
+            "source": "Reviewer",
+            "reason": "Scoped sensitivity",
+        },
+        **fields,
+    }
+
+
+class MutationTests(TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        git(self.root, "init", "-q")
+        self.product = self.root / "product.py"
+        self.product.write_text(PRODUCT)
+        (self.root / "checks.py").write_text(CHECKS)
+        (self.root / ".gitignore").write_text(".factory/memory/\n*.sqlite\n")
+        git(self.root, "add", ".")
+        git(
+            self.root,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "baseline",
+        )
+        self.candidate = PRODUCT + "\n# Checked candidate baseline\n"
+        self.product.write_text(self.candidate)
+        local = local_snapshot.capture(self.root, base=None, scope=None)
+        self.manifest: dict[str, Any] = {
+            "schema_version": "5",
+            "review_id": "review-loyalty",
+            "mode": "local",
+            "base_sha": local["base_sha"],
+            "head_sha": local["head_sha"],
+            "scope_hash": "a" * 64,
+            "snapshot_id": local["id"],
+            "local_snapshot": local,
+            "scope_files": list(local["files"]),
+            "context": {"requirements": [{"id": "R-01", "text": "One order awards 100 points"}]},
+            "assignments": [],
+            "project_policy": {"sha256": "b" * 64},
+            "checks": [
+                command(key, str(self.root / "checks.py")) if key == "balance-obs" else command(key)
+                for key in (
+                    "balance-obs",
+                    "balance-unit",
+                    "balance-e2e",
+                    "threshold-obs",
+                    "threshold-unit",
+                )
+            ],
+        }
+        self.author_requirements = {
+            "profile": "author-profile",
+            "instructions": "pinned",
+            "context": "task",
+        }
+        self.process = ProcessRun(
+            run_id="review-loyalty",
+            process="code-review",
+            state=ProcessState(phase="verification"),
+            revision=0,
+            definitions={},
+            handlers={},
+            subject={
+                "manifest": self.manifest,
+                "workspace": str(self.root),
+                "mutation_author_requirements": self.author_requirements,
+            },
+        )
+        self.process.state.attempts[reviewer_jobs.MAIN] = [
+            Attempt(
+                role="reviewer",
+                node=reviewer_jobs.MAIN,
+                dispatch="reviewer-dispatch",
+                number=1,
+                status="done",
+                handle="reviewer-session",
+            )
+        ]
+        self.process.state.facts["checks"] = {}
+        for check in self.manifest["checks"]:
+            key = check["id"]
+            with command_execution.project_checks(
+                self.root, self.manifest, key, "baseline"
+            ) as marker:
+                receipt = command_execution.run_check(
+                    self.root, self.manifest, key, "baseline", marker=marker
+                )
+            self.assertEqual(receipt["status"], "PASS")
+            self.process.state.facts["checks"][key] = [receipt]
+        choices = {
+            "review-product-impact": ("critical", {"critical": 1.0, "material": 0.0, "minor": 0.0}),
+            "review-verification-scope": (
+                "cross-check",
+                {"direct": 0.0, "trace": 0.0, "cross-check": 1.0},
+            ),
+        }
+        decisions.record_decisions(
+            self.process,
+            self.manifest,
+            {
+                "answers": {
+                    key: {
+                        "choice": choice,
+                        "probabilities": probabilities,
+                        "confidence": 1.0,
+                        "source": "Reviewer",
+                        "reason": "Durable wrong balance",
+                    }
+                    for key, (choice, probabilities) in choices.items()
+                }
+            },
+        )
+
+    def author(self, handle: str = "author-session") -> dict[str, Any]:
+        return {
+            **self.author_requirements,
+            "handle": handle,
+            "snapshot_id": self.manifest["snapshot_id"],
+            "role": "implementer",
+        }
+
+    def prepare(
+        self, scenarios: list[dict[str, Any]], answers: dict[str, Any], **extra: Any
+    ) -> dict[str, Any]:
+        return mutations.prepare(
+            self.process,
+            self.manifest,
+            {
+                "snapshot_id": self.manifest["snapshot_id"],
+                "scenarios": scenarios,
+                "decisions": answers,
+                **extra,
+            },
+        )
+
+    def patches(
+        self, batch: dict[str, Any], patches: dict[str, Any], handle: str = "author-session"
+    ) -> None:
+        dispatch = batch["author"]["dispatch"]
+        self.submit("bind", dispatch=dispatch, session=self.author(handle))
+        self.submit("patches", dispatch=dispatch, handle=handle, patches=patches)
+        mutations.clean_author_copy(self.process, self.root)
+
+    def submit(self, action: str, **fields: Any) -> dict[str, Any]:
+        return mutations.submit(self.process, self.manifest, {"action": action, **fields})
+
+    def record(self, action: str, **fields: Any) -> dict[str, Any]:
+        return mutations.record(self.process, self.manifest, {"action": action, **fields})
+
+    def claim(self, key: str, request: str = "original") -> str:
+        return str(self.record("claim", scenario_id=key, request=request)["attempt"]["id"])
+
+    def execute(self, key: str, attempt: str) -> dict[str, Any]:
+        return mutations.execute(self.process, self.manifest, self.root, key, attempt)
+
+    def offer(self) -> Offer:
+        definitions = load(FACTORY_ROOT / "graphs", "mutation-testing")
+        graph = compile_program(
+            "mutation-testing", definitions, mutations.operations(), batch=False
+        )
+        offered = run_program(graph, inputs=self.process)
+        assert isinstance(offered, Offer)
+        return offered
+
+    def test_batch_preserves_accepted_result_when_sibling_receipt_is_missing(self) -> None:
+        s1, s2 = scenario("S1", "balance", "100", "200"), scenario("S2", "threshold", "900", "1000")
+        s3, s4 = {**s2, "id": "S3"}, {**s2, "id": "S4"}
+        answers = {
+            "S1": answer(1.0),
+            "S2": answer(1.0),
+            "S4": answer(0.5),
+            "S3": answer(0.0, disposition={"kind": "alternative", "reason": "Use other evidence"}),
+        }
+        initial = self.prepare([s1, s2, s3, s4], answers, author=self.author())
+        self.assertEqual(initial, self.prepare([s1, s2, s3, s4], answers, author=self.author()))
+        batch = initial["batch"]
+        self.assertEqual(self.offer(), Offer("mutation-author", "implementer"))
+        self.assertEqual(batch["approved"], ["S1", "S2"])
+        self.assertEqual(batch["author"]["preferred_handle"], "author-session")
+        self.assertEqual(batch["reviewer"]["handle"], "reviewer-session")
+        self.assertEqual(
+            sum(
+                attempt.role == "implementer"
+                for attempts in self.process.state.attempts.values()
+                for attempt in attempts
+            ),
+            1,
+        )
+        packet = mutations.author_copy(self.process, self.manifest, self.root)
+        self.assertEqual([item["id"] for item in packet["scenarios"]], ["S1", "S2"])
+        copy = Path(packet["path"])
+        (copy / "product.py").write_text("author temporary edit")
+        self.patches(
+            batch,
+            {
+                "S1": fault(INSERT, DOUBLE),
+                "S2": fault(
+                    "    return price - 100 if price >= 1000 else price",
+                    "    return price - 100 if price > 1000 else price",
+                ),
+            },
+        )
+        self.assertEqual(self.offer(), Offer("mutation-execute"))
+        self.assertFalse(copy.exists())
+
+        first = self.claim("S1")
+        self.assertEqual(first, self.claim("S1"))
+        self.assertTrue(mutations.has_unsettled_execution(self.process))
+        self.process.state.terminal = "cancelled"
+        with self.assertRaisesRegex(ValueError, "Cannot start mutation execution"):
+            self.execute("S1", first)
+        self.process.state.terminal = None
+        s1_receipt = self.execute("S1", first)
+        self.assertEqual(s1_receipt["baseline"][0]["activation"]["observed"], "100")
+        self.assertEqual(s1_receipt["mutant"][0]["activation"]["observed"], "200")
+        evidence = self.record("result", result=s1_receipt)
+        self.assertEqual(evidence["scenarios"]["S1"]["outcome"], "survived")
+
+        second = self.claim("S2")
+        earlier_delivery = self.process.model_copy(deep=True)
+        self.assertIsNone(mutations.reconcile(self.process, self.manifest, self.root, "S2", second))
+        missing = self.record("missing", scenario_id="S2", attempt_id=second, reason="No receipt")
+        self.assertEqual(missing["scenarios"]["S2"]["reason"], "No receipt")
+        self.assertEqual(self.offer(), Offer("mutation-reconcile"))
+        self.assertEqual(missing["scenarios"]["S1"]["attempts"][0]["result"], s1_receipt)
+        self.process = ProcessRun.model_validate_json(self.process.model_dump_json())
+        with self.assertRaisesRegex(ValueError, "Reconcile the original"):
+            self.claim("S2", "too-early")
+        self.assertIsNone(
+            mutations.reconcile(self.process, self.manifest, self.root, "S2", second, stopped=True)
+        )
+        self.record("stopped", scenario_id="S2", attempt_id=second, reason="No launch journal")
+
+        with self.assertRaisesRegex(ValueError, "No receipt"):
+            mutations.execute(earlier_delivery, self.manifest, self.root, "S2", second)
+        recovered = self.claim("S2", "after-stop")
+        s2_receipt = self.execute("S2", recovered)
+        self.assertEqual(
+            s2_receipt, mutations.reconcile(self.process, self.manifest, self.root, "S2", recovered)
+        )
+        evidence = self.record("result", result=s2_receipt)
+        self.assertEqual(evidence["scenarios"]["S2"]["outcome"], "detected")
+        self.assertEqual(self.offer(), Offer("mutation-review", "reviewer"))
+        conclusions = {
+            "S1": {
+                "outcome": "defect",
+                "reason": "The wrong balance survived",
+                "attempt_ids": [first],
+            },
+            "S2": {
+                "outcome": "sufficient",
+                "reason": "Threshold assertion failed",
+                "attempt_ids": [recovered],
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "original main Reviewer"):
+            self.submit("review", handle="different", conclusions=conclusions)
+        final = self.submit("review", handle="reviewer-session", conclusions=conclusions)
+        self.assertEqual(final["defects"], ["S1"])
+        self.assertCountEqual(final["open"], ["S3", "S4"])
+        self.assertFalse(final["active"])
+        self.assertEqual(self.product.read_text(), self.candidate)
+        self.assertEqual((self.root / "checks.py").read_text(), CHECKS)
+
+    def test_end_to_end_detection_keeps_explicit_unit_requirement_open(self) -> None:
+        s1 = {**scenario("S1", "balance", "100", "200", "unit", "e2e"), "required_level": "unit"}
+        state = self.prepare(
+            [s1], {"S1": answer(1.0)}, author={**self.author(), "snapshot_id": "f" * 64}
+        )
+        self.assertEqual(state["batch"]["author"]["mode"], "new")
+        self.assertIn("different candidate", state["batch"]["author"]["reason"])
+        dispatch = state["batch"]["author"]["dispatch"]
+        with self.assertRaisesRegex(ValueError, "requires a new session"):
+            self.submit("bind", dispatch=dispatch, session=self.author())
+        self.patches(state["batch"], {"S1": fault(INSERT, DOUBLE)}, handle="new-author-session")
+        status = self.record("result", result=self.execute("S1", self.claim("S1")))
+        self.assertEqual(status["scenarios"]["S1"]["outcome"], "level_missing")
+        self.assertEqual(status["open"], ["S1"])
+
+    def test_equal_mutant_balance_does_not_establish_sensitivity(self) -> None:
+        s1 = scenario("S1", "balance", "100", "200")
+        state = self.prepare([s1], {"S1": answer(1.0)})
+        neutral = """        db.execute("INSERT INTO orders VALUES ('same', 100) ON CONFLICT(id) DO NOTHING")"""
+        self.patches(state["batch"], {"S1": fault(INSERT, neutral)})
+        result = self.execute("S1", self.claim("S1"))
+        self.assertEqual(result["mutant"][0]["activation"]["observed"], "100")
+        self.assertEqual(self.record("result", result=result)["scenarios"]["S1"]["outcome"], "open")
+
+    def test_observed_intermittence_and_baseline_failure_are_distinguished(self) -> None:
+        s1 = scenario("S1", "balance", "100", "200", "unit", "e2e")
+        state = self.prepare([s1], {"S1": answer(1.0)})
+        self.patches(state["batch"], {"S1": fault(INSERT, DOUBLE)})
+        original = self.execute("S1", self.claim("S1"))
+        self.assertEqual(
+            self.record("result", result=original)["scenarios"]["S1"]["outcome"], "detected"
+        )
+
+        def witnessed_earlier(request: str) -> dict[str, Any]:
+            claimed = self.record(
+                "claim",
+                scenario_id="S1",
+                request=request,
+                repeat_reason="Observed conflicting exits",
+            )["attempt"]["id"]
+            observed = {**deepcopy(original), "attempt_id": claimed}
+            for lane in ("baseline", "mutant"):
+                for item in observed[lane]:
+                    command = CommandRef(tool_id=item["tool_id"], stage_id=item["stage_id"])
+                    item["execution_id"] = mutations.execution_identity(claimed, lane, command)
+            return observed
+
+        surviving = witnessed_earlier("confirmed-green")
+        surviving["mutant"][-1].update(status="PASS", exit_code=0, target_failures=[])
+        result = self.record("result", result=surviving)["scenarios"]["S1"]
+        self.assertEqual(result["outcome"], "intermittent")
+        self.assertEqual(len(result["attempt_ids"]), 2)
+        self.assertEqual(
+            self.record("result", result=original)["scenarios"]["S1"]["outcome"], "intermittent"
+        )
+
+        unstable = witnessed_earlier("unstable-baseline")
+        unstable["baseline"][-1].update(status="FAIL", exit_code=1)
+        unstable.update(error="Baseline failed", mutant=[])
+        result = self.record("result", result=unstable)["scenarios"]["S1"]
+        self.assertEqual(result["outcome"], "open")
+        self.assertIn("unstable", result["reason"])
+
+    def test_approved_exact_test_and_mocked_path_have_distinct_false_dispositions(self) -> None:
+        s2 = scenario("S2", "threshold", "900", "1000")
+        evidence = {
+            "tool_id": "threshold-unit",
+            "stage_id": "threshold-unit",
+            "test": "threshold-unit",
+            "exact_assertion": "threshold-unit assertion",
+            "expected": "900",
+            "expectation_source": s2["expectation_source"],
+            "exercises_target": True,
+            "independent_expectation": True,
+            "mocked_target": False,
+        }
+        state = self.prepare(
+            [s2, {**s2, "id": "S3"}],
+            {
+                "S2": answer(
+                    0.0,
+                    disposition={
+                        "kind": "direct",
+                        "reason": "Exact assertion",
+                        "evidence": evidence,
+                    },
+                ),
+                "S3": answer(
+                    0.0,
+                    disposition={
+                        "kind": "direct",
+                        "reason": "Wrapper assertion",
+                        "evidence": {**evidence, "mocked_target": True},
+                    },
+                ),
+            },
+        )
+        self.assertEqual(state["batch"]["approved"], [])
+        self.assertEqual(state["scenarios"]["S2"]["outcome"], "sufficient")
+        self.assertEqual(state["open"], ["S3"])
+        self.assertFalse(state["active"])
+
+    def test_out_of_scope_patch_and_candidate_drift_preserve_source(self) -> None:
+        s1 = scenario("S1", "balance", "100", "200")
+        state = self.prepare([s1], {"S1": answer(1.0)})
+        dispatch = state["batch"]["author"]["dispatch"]
+        self.submit("bind", dispatch=dispatch, session=self.author())
+        patch = fault(INSERT, DOUBLE)
+        before = mutations.status(self.process, self.manifest)
+        with self.assertRaisesRegex(ValueError, "paths or digest"):
+            self.submit(
+                "patches",
+                dispatch=dispatch,
+                handle="author-session",
+                patches={"S1": {**patch, "paths": ["checks.py"]}},
+            )
+        self.assertEqual(before, mutations.status(self.process, self.manifest))
+        self.product.write_text(self.candidate + "# drift\n")
+        self.submit("patches", dispatch=dispatch, handle="author-session", patches={"S1": patch})
+        result = self.execute("S1", self.claim("S1"))
+        self.assertIn("candidate drifted", result["error"])
+        self.assertEqual(self.record("result", result=result)["open"], ["S1"])
+        self.assertTrue(self.product.read_text().endswith("# drift\n"))

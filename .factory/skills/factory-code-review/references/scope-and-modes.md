@@ -1,5 +1,19 @@
 # Scope and Modes
 
+## Local
+
+Use `mode: local` for the working candidate, including staged or unstaged edits,
+tracked deletions and non-ignored untracked additions. Supply `base_sha` to
+compare against an accepted commit. The default is the current `HEAD`. Supply
+`scope_files` to limit capture to exact repository-relative paths. Omit it to
+discover changed paths in the checkout. At least one change must be present.
+
+Intake reads the base and the current working bytes. It captures the patch and
+the old and new sides, with file modes and SHA-256 hashes for present sides.
+An absent side marks an addition or deletion. Capture uses Git read operations
+and temporary files. A change to candidate bytes can change `snapshot_id` even
+under the same `HEAD`. Restart on snapshot drift.
+
 ## Branch
 
 Resolve verified base and immutable head, persist exact three-dot diff:
@@ -18,37 +32,38 @@ complete diff, and exact changed paths. Truncated/collapsed diff is `NOT_RUN`.
 ## Feature
 
 Resolve requested path to sorted nonempty current files. Feature mode has no
-branch diff and uses current-source evidence. Use explicit feature scope for
-uncommitted current source, including intended untracked files; hash those bytes.
-Feature mode does not represent deleted files or a staged/unstaged patch. Never
-reset or stash user work to create scope.
+branch diff and uses current-source evidence. Include intended untracked files
+in explicit feature scope and hash their current bytes. Use local mode to review
+additions, deletions and edits as a patch. Preserve user work during intake.
 
 ## Manifest
 
 ```json
 {
-  "schema_version": "4",
+  "schema_version": "5",
   "review_id": "unique id",
-  "mode": "branch | pr | feature",
+  "mode": "local | branch | pr | feature",
   "target": "resolved target",
   "base_sha": "full Git commit ID or null for feature",
   "head_sha": "full Git commit ID",
   "scope_files": ["sorted/relative/path.dart"],
-  "source_sha256": {"sorted/relative/path.dart": "sha256 for feature"},
-  "diff_file": ".factory/memory/state/review.diff",
-  "diff_sha256": "sha256 or null for feature",
+  "snapshot_id": "sha256",
   "scope_hash": "sha256"
 }
 ```
 
-`scope_hash` is SHA-256 of compact sorted-key JSON containing `mode`, `target`,
+Every mode has a `snapshot_id`. Local mode uses the ID of the captured checkout,
+base, head, changed sides and patch. For other modes, identity binds the
+checkout, mode, revisions, scope and applicable patch or source hashes.
 Use the repository's full lowercase commit IDs, 40 hex digits for SHA-1 or
 64 for SHA-256.
 
-`base_sha`, `head_sha`, `scope_files`, `diff_sha256`, plus feature source hashes, captured context, assignments, command plan and contextual source evidence.
-The authoritative field list is `canonical_scope_hash` in the [review protocol](../../../tooling/factory/review/protocol/contracts.py).
+`scope_hash` also binds the captured context, accepted policy, assignments,
+planned checks and contextual evidence. The canonical field lists live in the
+[review protocol](../../../tooling/factory/review/protocol/contracts.py).
 
-Branch/PR diff contains one unique `diff --git` section per scoped path.
+Branch/PR supply `diff_file` and its `diff_sha256`. The diff contains one unique
+`diff --git` section per scoped path.
 Preserve full extended headers, including `old mode`/`new mode` and
 `rename from`/`rename to`; metadata-only sections are reviewable. Scope uses
 section destination paths, including renamed destinations. Operation evidence
@@ -75,9 +90,10 @@ it with head_sha and read linked source tasks using project instructions.
 
 ## Accepted project policy
 
-Before calculating scope_hash, attach the complete accepted `project_policy`
-snapshot produced by `cli project review-policy --revision FULL_BASE_SHA`. Branch/PR
-source is `git:<base_sha>`; feature needs an explicit prior accepted snapshot.
-The snapshot hash is part of scope_hash. Helpers reject missing/corrupt policy.
-Pass the snapshot and exact scope_files in Reviewer assignments; rules and documents
-come from accepted bytes even when the diff changes the profile.
+For branch and PR, supply the accepted `project_policy` snapshot from
+`cli project review-policy --revision FULL_BASE_SHA`. Its source is
+`git:<base_sha>`. Local intake derives the same policy from its captured base.
+Feature intake takes an explicit accepted snapshot. When Git tracks the project
+profile at the pinned head, the snapshot must match that revision. Reviewer
+assignments carry the accepted rules and exact scope even when the candidate
+changes the project profile.

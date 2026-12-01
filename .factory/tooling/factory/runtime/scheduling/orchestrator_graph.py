@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, cast
@@ -12,8 +12,10 @@ from pydantic_graph.step import StepFunction
 from typing_extensions import TypedDict
 
 from factory.dependency_graph import run_program
+from factory.graphs.definition import parse
 from factory.graphs.program import Operations, compile_program
-from factory.runtime import upstream
+from factory.review import graph as review_graph
+from factory.runtime import upstream, verifier
 from factory.runtime.commands.evidence import check_generated
 from factory.runtime.contracts import (
     Dispatch,
@@ -21,6 +23,7 @@ from factory.runtime.contracts import (
     Node,
     Report,
     ReportRef,
+    ReviewLaunch,
     State,
     agent_key,
 )
@@ -55,6 +58,7 @@ class Candidate:
     node: Node
     dispatch: Dispatch
     source_holds: tuple[str, ...]
+    final_verifier: bool = False
 
 
 @dataclass(frozen=True)
@@ -125,20 +129,11 @@ def repair_targets(state: State, node: Node) -> tuple[RepairTarget, ...]:
     ref = source.get("report_ref")
     if ref is None or source["status"] != "blocked":
         return ()
-    debts = {
-        f["owner_node_id"]
-        for items in state.get("review_findings", {}).values()
-        for f in items.values()
-        if f["status"] == "open" and f.get("reviewed", {}).get("dispatch_id") == ref["dispatch_id"]
-    }
+    owners = escalation.repair_owners(state, node, ref)
     graph = state["graph"]
-    if not debts:
-        debts = {
-            n["id"] for n in graph["nodes"] if n["task"] == node["task"] and n.get("owns")
-        } or {node["id"]}
     targets: list[RepairTarget] = []
     for target in graph["nodes"]:
-        if target["id"] not in debts or not (
+        if target["id"] not in owners or not (
             dispatch_id := state["nodes"][target["id"]].get("dispatch_id")
         ):
             continue
@@ -214,6 +209,7 @@ class Checkpoint:
                 self.nodes[key],
                 self.run["nodes"][key],
                 tuple(self.source_stops.get(self.nodes[key]["task"], {}).values()),
+                verifier.is_verifier(self.run, self.nodes[key]),
             )
             for key in keys
         ]
@@ -240,6 +236,35 @@ else:
 
 async def assignment_gate(ctx: Context) -> Eligible | Hold:
     return authorize_assignment(ctx.state, ctx.inputs)
+
+
+@dataclass(frozen=True)
+class ReviewRoute:
+    launch: ReviewLaunch
+    permit: Eligible | Hold
+
+
+async def prepare_final_review(ctx: Context) -> ReviewRoute:
+    return ReviewRoute(
+        ctx.state.run["final_review"]["launch"], authorize_assignment(ctx.state, ctx.inputs)
+    )
+
+
+async def embedded_review(ctx: StepContext) -> ReviewRoute:
+    route = cast(ReviewRoute, ctx.inputs)
+    if isinstance(route.permit, Hold):
+        return route
+    checkpoint = cast(Checkpoint, ctx.state)
+    node_id = route.permit.node_id
+    try:
+        verifier.accepted_review(checkpoint.evidence.root, checkpoint.run, node_id)
+    except (Invalid, OSError, ValueError) as exc:
+        return ReviewRoute(route.launch, Hold(node_id, str(exc), required="review_sync"))
+    return route
+
+
+async def final_review_delivery(ctx: StepContext) -> Eligible | Hold:
+    return cast(ReviewRoute, ctx.inputs).permit
 
 
 def authorize_assignment(cp: Checkpoint, candidate: Candidate) -> Eligible | Hold:
@@ -466,6 +491,15 @@ async def direct_diagnosis(ctx: StepContext) -> Hold:
 
 async def diagnose_failed_attempt(ctx: StepContext) -> Hold:
     item = cast(BlockedAttempt, ctx.inputs)
+    if item.dispatch.get("role") == "verifier" and item.report is not None:
+        if item.report["outcome"] == "BLOCKED":
+            return Hold(item.node["id"], item.reason, required="verifier_evidence")
+        if not item.targets:
+            return Hold(
+                item.node["id"],
+                "Identify the assignment responsible for the confirmed Verifier defect",
+                required="repair_owner",
+            )
     targets = item.targets if item.available else ()
     return Hold(
         item.node["id"], item.reason, tuple(dict.fromkeys(t["action"] for t in targets)), targets
@@ -506,8 +540,13 @@ def requested_checks(b: BlockedAttempt) -> bool:
 
 
 def routing_operations() -> Operations:
+    review = review_graph.operations()
     return Operations(
         actions={
+            **review.actions,
+            "prepare_final_review": prepare_final_review,
+            "embedded_review": embedded_review,
+            "final_review_delivery": final_review_delivery,
             "verification_gate": verification_gate,
             "verified_assignment": verified_assignment,
             "wait_for_verification": wait_for_verification,
@@ -530,6 +569,13 @@ def routing_operations() -> Operations:
             "request_diagnosis": direct_diagnosis,
         },
         decisions={
+            **review.decisions,
+            "review_invocation": {"standalone": lambda _: False, "embedded": lambda _: True},
+            "final_review_launch": {
+                "auto": lambda route: route.launch == "auto",
+                "manual": lambda route: route.launch == "manual",
+                "disabled": lambda route: route.launch == "disabled",
+            },
             "tester_state": {
                 "started": lambda c: c.dispatch["status"] != "pending",
                 "prerequisite": lambda c: bool(c.source_holds),
@@ -545,6 +591,7 @@ def routing_operations() -> Operations:
                 "unknown": lambda c: c.dispatch["status"] == "unknown",
                 "blocked": lambda c: c.dispatch["status"] == "blocked",
                 "started": lambda c: c.dispatch["status"] != "pending",
+                "verifier": lambda c: c.dispatch["status"] == "pending" and c.final_verifier,
                 "prerequisite": lambda c: bool(c.source_holds),
                 "acceptance": lambda c: c.node["stage"] == "accept",
                 "pending": lambda c: c.dispatch["status"] == "pending",
@@ -571,12 +618,23 @@ def routing_operations() -> Operations:
                 "terminal_worker": lambda b: bool(
                     b.report
                     and b.report["terminal"]
-                    and b.dispatch.get("role") in {"implementer", "tester", "judge"}
+                    and b.dispatch.get("role") in {"implementer", "tester", "judge", "verifier"}
                 ),
                 "blocked": lambda _: True,
             },
         },
         inputs={
+            **review.inputs,
+            "prepare_final_review": Candidate,
+            **dict.fromkeys(
+                (
+                    "review_invocation",
+                    "final_review_launch",
+                    "embedded_review",
+                    "final_review_delivery",
+                ),
+                ReviewRoute,
+            ),
             "tester_state": Candidate,
             "verification_gate": Candidate,
             **dict.fromkeys(
@@ -619,7 +677,19 @@ def routing_operations() -> Operations:
 
 @lru_cache(maxsize=16)
 def _compile(documents: tuple[tuple[str, str], ...]) -> Graph:
-    return compile_program("implement", dict(documents), routing_operations(), batch=True)
+    definitions = dict(documents)
+    operations = routing_operations()
+    if "prepare_review" not in parse("implement", definitions["implement"]).nodes:
+        operations = replace(
+            operations,
+            decisions={
+                **operations.decisions,
+                "attempt": {
+                    k: v for k, v in operations.decisions["attempt"].items() if k != "verifier"
+                },
+            },
+        )
+    return compile_program("implement", definitions, operations, batch=True)
 
 
 def orchestrator_graph(documents: dict[str, str]) -> Graph:

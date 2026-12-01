@@ -8,6 +8,8 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -26,11 +28,14 @@ from factory.runtime.contracts import (
 from factory.runtime.workflow_config import check_config
 from factory.runtime.workflow_core import (
     Invalid,
+    atomic_json,
+    read_json,
     relative,
     require,
     snapshot,
 )
 from factory.runtime.workflow_core import lock as lock
+from factory.runtime.workspace import controlling_checkout
 
 if TYPE_CHECKING:
     from factory.runtime.run_journal import RunJournal
@@ -80,6 +85,28 @@ def group_live(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+@contextmanager
+def project_check_resource(root: Path, owner: str, *, wait: bool = False) -> Iterator[Path]:
+    """Serialize physical project checks, retaining ownership through unknown exits."""
+    root = controlling_checkout(root)
+    resource = relative(root, ".factory/memory/project-checks.lock")
+    marker = relative(root, ".factory/memory/project-checks-owner.json")
+    with lock(resource, wait=wait):
+        if marker.is_file():
+            active = read_json(marker)
+            if active.get("kind") == "implement":
+                execution_id, pid = active["owner"], active["pid"]
+                live = windows_job.live(execution_id) if os.name == "nt" else group_live(pid)
+                if not live:
+                    marker.unlink()
+            if marker.is_file():
+                require(
+                    active.get("owner") == owner,
+                    "project-checks has an unresolved owner; reconcile the original execution",
+                )
+        yield marker
 
 
 def own(ledger: RunJournal, execution_id: str) -> ExecutionReceipt:
@@ -224,7 +251,14 @@ def selection_error(
 
 
 def supervise(ledger: RunJournal, execution_id: str) -> None:
-    record = own(ledger, execution_id)
+    with project_check_resource(ledger.root, execution_id, wait=True) as marker:
+        record = own(ledger, execution_id)
+        atomic_json(marker, {"kind": "implement", "owner": execution_id, "pid": os.getpid()})
+        _execute(ledger, execution_id, record)
+        marker.unlink()
+
+
+def _execute(ledger: RunJournal, execution_id: str, record: ExecutionReceipt) -> None:
     composite = record.get("composite_stages", [])
     stages = composite or [
         {"execution_id": execution_id, "spec": record["spec"], "output": record["output"]}

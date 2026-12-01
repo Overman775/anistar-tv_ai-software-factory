@@ -11,8 +11,9 @@ from typing_extensions import TypedDict
 
 from factory.context import context
 from factory.dependency_graph import compile_dependencies
-from factory.runtime import upstream
-from factory.runtime.agent_commands import check_commands, factory_command
+from factory.review.protocol.shapes import ReviewReportRef
+from factory.runtime import upstream, verifier
+from factory.runtime.agent_commands import check_commands, factory_command, launcher_command
 from factory.runtime.contracts import (
     FindingView,
     LockedSource,
@@ -20,6 +21,7 @@ from factory.runtime.contracts import (
     ReportRef,
     ReportSummary,
     State,
+    VerifierOwnerRecord,
     agent_key,
 )
 from factory.runtime.history import report_history
@@ -31,7 +33,7 @@ from factory.runtime.reports.summary import (
     unchanged_readiness,
 )
 from factory.runtime.scheduling import escalation
-from factory.runtime.workflow_core import graph_identity
+from factory.runtime.workflow_core import graph_identity, snapshot
 from factory.tasks.contracts import Task
 from factory.validation import validation_message
 
@@ -73,6 +75,12 @@ class ImplementPacket(context.ContextPacket):
     source_resolutions: NotRequired[dict[str, str]]
     report_command: str
     check_commands: NotRequired[list[dict[str, str]]]
+    final_candidate: NotRequired[dict[str, str]]
+    verifier_requirements: NotRequired[dict[str, dict[str, str]]]
+    verifier_owner: NotRequired[dict[str, VerifierOwnerRecord]]
+    verifier_prior_owner: NotRequired[dict[str, VerifierOwnerRecord]]
+    review_report: NotRequired[ReviewReportRef]
+    review_report_command: NotRequired[str]
 
 
 IMPLEMENT_PACKET = TypeAdapter[ImplementPacket](ImplementPacket)
@@ -147,7 +155,11 @@ def correction_context(state: State, task_id: str) -> escalation.WorkerCorrectio
     correction = escalation.worker_context(state, task_id)
     nodes = {node["id"]: node for node in state["graph"]["nodes"]}
     failures: list[escalation.VerificationFailureHandoff] = []
-    seen = {entry["evidence"]["node_id"] for entry in correction.get("history", [])}
+    seen = {
+        entry["evidence"]["node_id"]
+        for entry in correction.get("history", [])
+        if "evidence" in entry
+    }
     for event in reversed(state["events"]):
         node_id = event.get("node")
         if node_id is None or node_id in seen or node_id not in nodes:
@@ -344,6 +356,29 @@ def implement_packet(state: State, node_id: str) -> dict[str, Any]:
     )
     if resolutions := upstream.resolution_evidence(state, node["task"]):
         packet["source_resolutions"] = resolutions
+    if role == "verifier":
+        root = Path(state["workspace"])
+        packet["final_candidate"] = snapshot(root, task["scope"])
+        packet["verifier_requirements"] = verifier.verifier_requirements(state, node)
+        if decisions := verifier.owner_records(root, state, node):
+            packet["verifier_owner"] = decisions
+        if prior_decisions := verifier.prior_owner_records(root, state, node):
+            packet["verifier_prior_owner"] = prior_decisions
+        binding = state.get("review_bindings", {}).get(node_id)
+        if binding is not None and (reference := binding.get("report")):
+            packet["review_report"] = reference
+            packet["review_report_command"] = launcher_command(
+                "review",
+                "run",
+                "report",
+                "--workspace",
+                str(root),
+                "--json",
+                "--run",
+                reference["review_id"],
+                "--version",
+                str(reference["version"]),
+            )
     packet["task"] = projected_task(task, node, obligations)
     if "project-checks" in node.get("resources", []):
         packet["check_commands"] = [

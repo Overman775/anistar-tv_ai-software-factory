@@ -1,19 +1,21 @@
 # QA and Reporting
 
-QA reads source findings and parent tool failures. It challenges high-risk
-PASS/NOT_APPLICABLE and proposed verdict in reasoning, not machine artifacts.
-QA cannot erase findings silently.
+QA reads the pinned subject, command receipts and accepted direction reports
+from the main ticket. Challenge high-risk PASS/NOT_APPLICABLE assessments with
+primary evidence. Record every dismissal and merge. Copy all identity fields
+from the run into the QA submission.
 
 ## QA Output
 
 ```json
 {
-  "schema_version": "4",
+  "schema_version": "5",
   "review_id": "id",
-  "mode": "branch | pr | feature",
+  "mode": "local | branch | pr | feature",
   "base_sha": "sha or null",
   "head_sha": "sha",
   "scope_hash": "sha256",
+  "snapshot_id": "sha256",
   "code_verdict": "APPROVE | NEEDS_WORK | RETHINK",
   "semantic_gap": null,
   "added_findings": [{
@@ -56,6 +58,12 @@ QA cannot erase findings silently.
       ]
     }
   }],
+  "finding_resolutions": [{
+    "finding_id": "PRIOR-1",
+    "status": "resolved",
+    "reason": "Current code proves the originally reported case now produces one entry.",
+    "evidence": [{"kind": "source", "path": "file.dart", "line": 10, "side": "new"}]
+  }],
   "notes": []
 }
 ```
@@ -86,15 +94,40 @@ QA cannot erase findings silently.
 - Manual merge requires at least two valid source IDs and preserves them.
 - Invalid merge leaves source findings intact and makes pipeline incomplete.
 - `RETHINK` requires nonempty `semantic_gap`; other verdicts require null.
+- On a linked candidate, assess each `previous_findings` ID. In
+  `finding_resolutions`, record `resolved` with current evidence or `open` with
+  the remaining issue. Prior findings without a supported resolution stay open.
+  For a finding tied to mutation sensitivity, submit the required mutation
+  result for the same scenario on the current candidate as well.
 - Active Critical/High or executed tool failure prohibits `APPROVE`.
   Dismissal never clears tool failures, missing work, or structural errors.
 
-## Validator Boundary
+`file_coverage` records the operations associated with each candidate path.
+Use exact old-side, new-side, binary or operation evidence to show what Review
+read. A path without a citation is shown as skipped with a reason. Command
+receipts and unchanged consumer evidence keep their own context.
+
+## Publication and validator boundary
+
+Publish the assessed result with `review run finish --run RUN --input QA_FILE
+--request KEY`. Read that exact publication using `review run report --run RUN
+--version VERSION`. The reference binds the run ID, publication number,
+snapshot and structured result hash. Publish `APPROVE`, `NEEDS_WORK` or
+`RETHINK` only as the technical verdict. The tool records `pipeline_status`
+separately and can publish an incomplete result without a verdict when an
+entry check stops the run.
+
+For the owner, summarize in the dialogue language. Lead with the observed
+effect, the failed route and next action, or the confirmed result. Cite the
+exact publication number and command to read its details. When citing an
+acceptance criterion, preserve its original wording, ID, and outcome. Keep
+worker reports in English. Keep related baseline defects in an informational
+line with their evidence.
 
 Validator checks:
 
-- manifest identity and authoritative scope/diff hash;
-- exactly three unique lens outputs;
+- schema 5 manifest identity, snapshot and authoritative scope/diff hash;
+- exactly three unique direction outputs in the main Review submission;
 - exact universal/conditional gate coverage;
 - gate statuses, reasons, and structured evidence;
 - finding ownership, scoped path, added/deleted/binary/file-operation evidence, fix,
@@ -109,9 +142,8 @@ Policy/Graph as gates, or defend against a writer controlling shared workspace.
 
 Selected command cannot be waived with NOT_APPLICABLE.
 `NOT_RUN` remains incomplete. Command records carry bounded stdout/stderr
-excerpts and truncation flags. Validator JSON and collapsed report internals
-retain only nonzero command records with argv, cwd, exit code, excerpts, and
-truncation flags.
+excerpts and truncation flags. The finalized Review result carries check
+receipts, including execution identities, per-stage outcomes and log hashes.
 
 ## Partial Truth
 

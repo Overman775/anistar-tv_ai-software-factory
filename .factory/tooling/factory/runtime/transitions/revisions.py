@@ -11,6 +11,7 @@ from factory import file_reader
 from factory.context.context import accepted_bytes, accepted_path
 from factory.decisions.decision_contract import preserve_obligations
 from factory.project.profile_io import load_profile
+from factory.runtime import verifier
 from factory.runtime.commands.evidence import active_commands, check_receipts
 from factory.runtime.contracts import (
     Config,
@@ -563,10 +564,22 @@ def reintake(
             )
         previous, previous_nodes = s["graph"], s["nodes"]
         s["graph"], s["revision"] = locked_graph, s["revision"] + 1
+        prior_state: State = {**s, "graph": previous, "config": old_config}
+        obsolete_questions = {
+            node["id"]
+            for node in new_nodes.values()
+            if verifier.is_verifier(s, node)
+            and node["id"] in previous_nodes
+            and previous_nodes[node["id"]].get("report", {}).get("outcome") == "BLOCKED"
+            and verifier.review_obligations(prior_state, node)
+            != verifier.review_obligations(s, node)
+        }
         s["nodes"] = {
             n["id"]: (
                 previous_nodes[n["id"]]
-                if n["id"] in previous_nodes and previous_nodes[n["id"]]["status"] == "blocked"
+                if n["id"] in previous_nodes
+                and previous_nodes[n["id"]]["status"] == "blocked"
+                and n["id"] not in obsolete_questions
                 else invalidate_attempt(previous_nodes[n["id"]])
                 if n["id"] in previous_nodes
                 else {"status": "pending", "attempt": 0}

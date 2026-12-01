@@ -13,7 +13,6 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
-from factory.review.protocol.contracts import canonical_scope_hash
 from factory.review.protocol.diff import parse_diff
 from factory.review.protocol.evidence import validate_evidence
 from factory.review.render_review_report import render_report
@@ -23,7 +22,6 @@ from tests.factory.review.fixture_protocol import (
     SCRIPTS,
     ProtocolFixture,
     binary_evidence,
-    command,
     expected_gates,
     identity,
     source_evidence,
@@ -36,15 +34,17 @@ class CurrentProtocolScenarios(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         return temp, ProtocolFixture(Path(temp.name), **kwargs)
 
-    def test_lens_lifecycle_contract_is_identity_bound_and_preserves_partial_truth(self) -> None:
+    def test_current_lifecycle_contract_pins_one_ticket_and_published_evidence(self) -> None:
         contract = (
             SCRIPTS.parents[2] / "skills/factory-code-review/references/run-contract.md"
         ).read_text()
         self.assertIn("scope_hash", contract)
-        self.assertIn("Only the assigned direction", contract)
-        self.assertIn("affected direction within its retry budget", contract)
+        self.assertIn("snapshot_id", contract)
+        self.assertIn("--id reviewer-main", contract)
+        self.assertIn("one object with `reports` containing all three", contract)
+        self.assertIn("Published results retain their", contract)
         skill = (SCRIPTS.parents[2] / "skills/factory-code-review/SKILL.md").read_text()
-        self.assertIn("valid findings while another direction is incomplete", skill)
+        self.assertIn("One main Reviewer returns the three direction results together", skill)
 
     def test_policy_snapshot_includes_nested_validators_with_distinct_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -61,6 +61,41 @@ class CurrentProtocolScenarios(unittest.TestCase):
             inner.write_text("# revised", encoding="utf-8")
             self.assertEqual(validator_sources(package)["protocol/__init__.py"], "# revised")
 
+    def test_same_path_delete_and_create_keeps_both_sides(self) -> None:
+        deleted = (
+            "diff --git a/lib/one b/lib/one\n"
+            "deleted file mode 100644\n"
+            "--- a/lib/one\n"
+            "+++ /dev/null\n"
+            "@@ -1 +0,0 @@\n"
+            "-previous content\n"
+        )
+        created = (
+            "diff --git a/lib/one b/lib/one\n"
+            "new file mode 120000\n"
+            "--- /dev/null\n"
+            "+++ b/lib/one\n"
+            "@@ -0,0 +1 @@\n"
+            "+other\n"
+        )
+        parsed = parse_diff(deleted + created)
+        self.assertEqual(parsed["paths"], ["lib/one"])
+        self.assertEqual(parsed["sections"], {"lib/one": ["remove", "create"]})
+        self.assertEqual(parsed["old"], {("lib/one", 1)})
+        self.assertEqual(parsed["new"], {("lib/one", 1)})
+        with self.assertRaisesRegex(ValueError, "duplicate file section"):
+            parse_diff(created + created)
+
+    def test_validation_rejects_an_older_schema_artifact(self) -> None:
+        temp, fixture = self.fixture()
+        with temp:
+            fixture.tools[0]["schema_version"] = "4"
+            completed, result, _ = fixture.execute()
+            self.assertEqual(2, completed.returncode)
+            self.assertEqual("INCOMPLETE", result["pipeline_status"])
+            self.assertIsNone(result["code_verdict"])
+            self.assertIn("schema_version", " ".join(result["errors"]))
+
     def test_clean_feature_complete_approve(self) -> None:
         temp, fixture = self.fixture(path="docs/review.md")
         with temp:
@@ -71,6 +106,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(completed.returncode, 0)
             self.assertEqual(result["pipeline_status"], "COMPLETE")
             self.assertEqual(result["code_verdict"], "APPROVE")
+            self.assertNotIn("done_signal", result)
             self.assertNotIn("static", result["tool_statuses"])
             fixture.add_finding(severity="high")
             fixture.qa["code_verdict"] = "NEEDS_WORK"
@@ -89,6 +125,32 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(completed.returncode, 0)
             self.assertEqual(result["code_verdict"], "NEEDS_WORK")
             self.assertEqual([item["finding_id"] for item in result["findings"]], ["RUN-1"])
+
+    def test_confidence_is_retained_without_changing_the_evidence_verdict(self) -> None:
+        for kind in ("confirmed", "unsupported"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
+                fixture = ProtocolFixture(Path(temporary))
+                fixture.add_finding(severity="high")
+                finding = fixture.lenses[1]["findings"][0]
+                fixture.qa["code_verdict"] = "NEEDS_WORK"
+                if kind == "unsupported":
+                    finding["evidence"] = [source_evidence("lib/unrelated.dart")]
+                verdicts = []
+                for confidence in ("low", "high"):
+                    finding["confidence"] = confidence
+                    _, result, markdown = fixture.execute()
+                    verdicts.append((result["pipeline_status"], result["code_verdict"]))
+                    summary, _, details = markdown.partition("<details>")
+                    self.assertNotIn("Reviewer confidence", summary)
+                    if kind == "confirmed":
+                        self.assertEqual(result["findings"][0]["confidence"], confidence)
+                        self.assertIn(f"`RUN-1`: {confidence}", details)
+                    else:
+                        self.assertFalse(result["findings"])
+                expected = (
+                    ("COMPLETE", "NEEDS_WORK") if kind == "confirmed" else ("INCOMPLETE", None)
+                )
+                self.assertEqual(verdicts, [expected, expected])
 
     def test_qa_added_findings_validate_and_remain_partial_truth(self) -> None:
         temp, fixture = self.fixture()
@@ -163,19 +225,19 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(result["pipeline_status"], "INCOMPLETE")
             self.assertEqual([item["finding_id"] for item in result["findings"]], ["QA-1"])
 
-    def test_tool_failure_is_complete_evidence(self) -> None:
+    def test_tool_failure_blocks_review_and_preserves_the_receipt(self) -> None:
         temp, fixture = self.fixture()
         with temp:
-            fixture.tools[1]["status"] = "FAIL"
-            fixture.tools[1]["commands"] = [command(1)]
+            fixture.tools[1] = fixture._tool("tests", "FAIL")
             for verdict in ("APPROVE", "RETHINK"):
                 fixture.qa["code_verdict"] = verdict
                 fixture.qa["semantic_gap"] = "blocked behavior" if verdict == "RETHINK" else None
                 completed, result, report = fixture.execute()
-                self.assertEqual(completed.returncode, 0)
-                self.assertEqual(result["pipeline_status"], "COMPLETE")
-                self.assertEqual(result["code_verdict"], "NEEDS_WORK")
+                self.assertEqual(completed.returncode, 2)
+                self.assertEqual(result["pipeline_status"], "INCOMPLETE")
+                self.assertIsNone(result["code_verdict"])
                 self.assertIsNone(result["semantic_gap"])
+                self.assertEqual(result["stop_reason"], "check_failed")
                 self.assertEqual(result["tool_failures"], ["tests"])
                 self.assertEqual(result["failing_commands"][0]["exit_code"], 1)
                 self.assertEqual(result["failing_commands"][0]["stderr_excerpt"], "failed\n")
@@ -185,21 +247,20 @@ class CurrentProtocolScenarios(unittest.TestCase):
             fixture.tools[1]["status"] = "PASS"
             completed, result, _ = fixture.execute()
             self.assertEqual(completed.returncode, 2)
-            self.assertIn("contradicts exit codes", " ".join(result["errors"]))
+            self.assertIn("disagrees with stage outcomes", " ".join(result["errors"]))
 
     def test_execution_blocker_keeps_review_incomplete_with_or_without_failure(self) -> None:
         temp, fixture = self.fixture()
         with temp:
-            blocked = command(0) | {"exit_code": None, "error": "TimeoutExpired"}
             for failed in (False, True):
                 with self.subTest(failed=failed):
-                    fixture.tools[1]["status"] = "FAIL" if failed else "BLOCKED"
-                    fixture.tools[1]["commands"] = ([command(1)] if failed else []) + [blocked]
+                    fixture.tools[0] = fixture._tool("static", "FAIL" if failed else "PASS")
+                    fixture.tools[1] = fixture._tool("tests", "BLOCKED")
                     completed, result, report = fixture.execute()
                     self.assertEqual(2, completed.returncode)
                     self.assertEqual("INCOMPLETE", result["pipeline_status"])
-                    self.assertEqual("NEEDS_WORK", result["code_verdict"])
-                    self.assertEqual(["tests"] if failed else [], result["tool_failures"])
+                    self.assertIsNone(result["code_verdict"])
+                    self.assertEqual(["static"] if failed else [], result["tool_failures"])
                     self.assertEqual(2 if failed else 1, len(result["failing_commands"]))
                     self.assertIn("TimeoutExpired", report)
 
@@ -247,11 +308,17 @@ class CurrentProtocolScenarios(unittest.TestCase):
     def test_not_run_makes_incomplete(self) -> None:
         temp, fixture = self.fixture()
         with temp:
-            fixture.tools[1].update(status="NOT_RUN", reason="device unavailable", commands=[])
+            fixture.tools[1] = {
+                **identity(fixture.manifest),
+                "tool_id": "tests",
+                "status": "NOT_RUN",
+                "reason": "device unavailable",
+                "commands": [],
+            }
             completed, result, _ = fixture.execute()
             self.assertEqual(completed.returncode, 2)
             self.assertEqual(result["pipeline_status"], "INCOMPLETE")
-            self.assertEqual(result["code_verdict"], "NEEDS_WORK")
+            self.assertIsNone(result["code_verdict"])
             fixture.tools[1] = fixture._tool("tests")
             gate = fixture.lenses[1]["gates"][0]
             gate.update(status="NOT_RUN", reason="source unavailable")
@@ -441,7 +508,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             ]
             completed, result, _ = fixture.execute()
             self.assertEqual(completed.returncode, 2)
-            self.assertEqual(result["code_verdict"], "NEEDS_WORK")
+            self.assertIsNone(result["code_verdict"])
             self.assertEqual(
                 {item["finding_id"] for item in result["findings"]},
                 {"RUN-1", "VER-2"},
@@ -533,7 +600,38 @@ class CurrentProtocolScenarios(unittest.TestCase):
             for check in fixture.manifest["additional_checks"]:
                 check["execution"]["argv"] = [sys.executable, "-c", "print('x' * 40000)"]
             fixture.rebind()
+            request = fixture.root / "runner-request.json"
             manifest_path = fixture.root / "runner-manifest.json"
+            write_json(request, fixture.manifest)
+            intake = subprocess.run(
+                [
+                    *CLI,
+                    "review",
+                    "run",
+                    "init",
+                    "--run",
+                    "runner-validation",
+                    "--input",
+                    str(request),
+                ],
+                cwd=fixture.root,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(0, intake.returncode, intake.stderr)
+            run = json.loads(intake.stdout)["run_id"]
+            saved = subprocess.run(
+                [*CLI, "review", "run", "history", "--run", run],
+                cwd=fixture.root,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(0, saved.returncode, saved.stderr)
+            fixture.manifest = json.loads(saved.stdout)["subject"]["manifest"]
+            for artifact in [*fixture.lenses, fixture.qa]:
+                artifact.update(identity(fixture.manifest))
             write_json(manifest_path, fixture.manifest)
             produced = []
             for tool_id in ("static", "tests", "deps"):
@@ -553,6 +651,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                     cwd=fixture.root,
                     text=True,
                     capture_output=True,
+                    check=False,
                 )
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 produced.append(json.loads(output.read_text()))
@@ -578,6 +677,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                     cwd=fixture.root,
                     text=True,
                     capture_output=True,
+                    check=False,
                 )
                 self.assertEqual(completed.returncode, 2)
 
@@ -669,7 +769,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                     fixture.qa["dismissals"] = [{"finding_id": "RUN-1", **fields}]
                     completed, result, _ = fixture.execute()
                     self.assertEqual(completed.returncode, 2)
-                    self.assertEqual(result["code_verdict"], "NEEDS_WORK")
+                    self.assertIsNone(result["code_verdict"])
                     self.assertEqual(result["dismissed_findings"], [])
                     self.assertEqual([item["finding_id"] for item in result["findings"]], ["RUN-1"])
 
@@ -715,7 +815,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             completed, result, _ = fixture.execute()
             self.assertEqual(completed.returncode, 2)
             self.assertEqual([item["finding_id"] for item in result["findings"]], ["VER-1"])
-            self.assertEqual(result["code_verdict"], "NEEDS_WORK")
+            self.assertIsNone(result["code_verdict"])
             fixture.qa["dismissals"].append(
                 {
                     "finding_id": "VER-1",
@@ -723,14 +823,13 @@ class CurrentProtocolScenarios(unittest.TestCase):
                     "evidence": [deepcopy(fixture.evidence)],
                 }
             )
-            fixture.tools[1]["commands"] = [command(1)]
-            fixture.tools[1]["status"] = "FAIL"
+            fixture.tools[1] = fixture._tool("tests", "FAIL")
             completed, result, _ = fixture.execute()
-            self.assertEqual(completed.returncode, 0)
+            self.assertEqual(completed.returncode, 2)
             self.assertEqual(result["findings"], [])
             self.assertEqual(len(result["dismissed_findings"]), 2)
             self.assertEqual(result["tool_failures"], ["tests"])
-            self.assertEqual(result["code_verdict"], "NEEDS_WORK")
+            self.assertIsNone(result["code_verdict"])
 
     def test_dismissal_precedes_merges_without_reusing_source_ids(self) -> None:
         temp, fixture = self.fixture()
@@ -781,7 +880,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                     fixture.add_finding(severity="high")
                     completed, result, report = fixture.execute()
                     self.assertEqual(completed.returncode, 2)
-                    self.assertEqual(result["code_verdict"], "NEEDS_WORK")
+                    self.assertIsNone(result["code_verdict"])
                     self.assertEqual(len(result["findings"]), 1)
                     self.assertIsNone(result["findings"][0]["line"])
                     self.assertIn("scripts/start.sh:file operation", report)
@@ -888,9 +987,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             diff_path = Path(fixture.manifest["diff_file"])
             diff_path.write_text(diff, encoding="utf-8")
             fixture.manifest["diff_sha256"] = hashlib.sha256(diff.encode()).hexdigest()
-            fixture.manifest["scope_hash"] = canonical_scope_hash(fixture.manifest)
-            for artifact in [*fixture.tools, *fixture.lenses, fixture.qa]:
-                artifact.update(identity(fixture.manifest))
+            fixture.rebind()
             finding = fixture.add_finding(severity="high")
             finding["evidence"].append(
                 {
@@ -983,11 +1080,11 @@ class CurrentProtocolScenarios(unittest.TestCase):
     def test_current_report_keeps_visual_pr_format_and_escaping(self) -> None:
         temp, fixture = self.fixture()
         with temp:
-            fixture.add_finding()
+            finding = fixture.add_finding()
             fixture.qa["code_verdict"] = "NEEDS_WORK"
             completed, result, rendered = fixture.execute()
             self.assertEqual(completed.returncode, 0)
-            self.assertIn("## 🔎 Factory Review · 🚧 NEEDS\\_WORK", rendered)
+            self.assertIn(f"## 🔎 {finding['description']}", rendered)
             self.assertIn("- ✅ **Protocol:** `COMPLETE`", rendered)
             self.assertIn("🚧 **Review does not permit approval:**", rendered)
             self.assertIn("### 🟡 Medium", rendered)
@@ -997,11 +1094,15 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertIn("<summary>🧰 Review internals</summary>", rendered)
 
             result["pipeline_status"] = "INCOMPLETE"
+            result["code_verdict"] = None
+            result["stop_reason"] = "evidence_missing"
+            result["next_action"] = "obtain_evidence"
             result["review_id"] = "<script>alert(1)</script>"
             report_path = fixture.root / "visual-report.md"
             render_report(report_path, result)
             rendered = report_path.read_text(encoding="utf-8")
-            self.assertIn("⚠️ **Review does not permit approval:** review incomplete", rendered)
+            self.assertIn("- ⚠️ **Protocol:** `INCOMPLETE`", rendered)
+            self.assertIn(r"**Next action:** `obtain\_evidence`", rendered)
             self.assertNotIn("<script>", rendered)
             self.assertIn(r"\<script\>alert\(1\)\</script\>", rendered)
 

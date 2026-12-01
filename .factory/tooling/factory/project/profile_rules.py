@@ -15,8 +15,10 @@ from factory.decisions.decision_contract import validate_answers, validate_defin
 from factory.dependency_graph import DependencyGraph, compile_dependencies
 from factory.project.contracts import (
     BoundaryGate,
+    Gate,
     Nonblank,
     ProjectCheck,
+    ProjectCommand,
     ProjectData,
     ReviewCriterion,
     Rule,
@@ -46,6 +48,7 @@ ROLES = {
     "implementer",
     "tester",
     "judge",
+    "verifier",
     "reviewer",
     "doc-writer",
     "bug-hunter",
@@ -302,6 +305,10 @@ def select_rules(
 
 def registered_check(profile: ProjectData, check_id: str, scope: list[str]) -> CheckSpec:
     """Resolve an explicit opt-in to one frozen project check, without changing task gates."""
+    require(
+        all(check["id"] != check_id for check in review_followup_commands(profile)),
+        "registered Review follow-up check belongs to Review",
+    )
     item = next((check for check in project_checks(profile) if check["id"] == check_id), None)
     require(item is not None, "unknown registered check")
     if item is None:
@@ -402,12 +409,14 @@ def document_paths(profile: ProjectData, rule: Rule) -> list[str]:
 
 # Project policy supplements only implemented boundaries. Skill-owned plan/graph
 # publication gates remain in those skills; no arbitrary expression evaluator.
+REVIEW_FOLLOWUP_BOUNDARY = "code-review.followup"
 CHECK_BOUNDARIES = {
     "implement.work",
     "implement.docs",
     "implement.verify",
     "decompose.complete",
     "code-review.complete",
+    REVIEW_FOLLOWUP_BOUNDARY,
 }
 REVIEW_BOUNDARIES = {"implement.review", "code-review.complete"}
 
@@ -418,6 +427,16 @@ def project_checks(profile: ProjectData, *, all_processes: bool = True) -> list[
         for gate in profile.get("gates", [])
         if all_processes or any(at.startswith("implement.") for at in gate["at"])
         for check in gate.get("checks", [])
+    ]
+
+
+def review_followup_commands(profile: ProjectData) -> list[ProjectCommand]:
+    return [
+        check
+        for gate in profile.get("gates", [])
+        if REVIEW_FOLLOWUP_BOUNDARY in gate["at"]
+        for check in gate.get("checks", [])
+        if check["kind"] != "observation"
     ]
 
 
@@ -460,6 +479,26 @@ def review_criteria(profile: ProjectData, boundary: str | None = None) -> list[R
     ]
 
 
+def _validate_review_followup(gate: Gate) -> None:
+    require(
+        gate["at"] == [REVIEW_FOLLOWUP_BOUNDARY],
+        "Review follow-up checks require an exclusive boundary",
+    )
+    for check in gate.get("checks", []):
+        if check["kind"] != "tests":
+            raise ValueError("Project policy: a Review follow-up check must run tests")
+        execution = check["execution"]
+        require(
+            check["level"] == "slice"
+            and execution.get("mode") == "filtered"
+            and not check.get("after")
+            and not {"decision", "approval_action", "approval_path_regex"} & check.keys()
+            and not execution.get("stages")
+            and not execution.get("outputs"),
+            "Review follow-up checks must be independent filtered slice tests",
+        )
+
+
 def validate_gate_containers(profile: ProjectData) -> None:
     gates = profile.get("gates", [])
     seen = set()
@@ -474,6 +513,8 @@ def validate_gate_containers(profile: ProjectData) -> None:
         key = next(iter(choices))
         allowed = CHECK_BOUNDARIES if key == "checks" else REVIEW_BOUNDARIES
         require(set(gate["at"]) <= allowed, "unsupported gate boundary/type")
+        if REVIEW_FOLLOWUP_BOUNDARY in gate["at"]:
+            _validate_review_followup(gate)
         if "code-review.complete" in gate["at"] and key == "checks":
             require(
                 gate["at"] == ["code-review.complete"], "review commands need their own boundary"

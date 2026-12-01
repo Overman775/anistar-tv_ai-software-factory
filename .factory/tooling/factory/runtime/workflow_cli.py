@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from factory import file_reader
 from factory.context.context import accepted_bytes, accepted_path
 from factory.database.provider import current_database
 from factory.database.sqlite.workflow_db import read_only
@@ -226,6 +227,23 @@ def build_parser(
     )
     for name in ("accept", "packet"):
         command(name, _dispatch_workflow).add_argument("node")
+    review = command(
+        "review-sync", _dispatch_workflow, help="Open, resume or bind final Code Review"
+    )
+    review.add_argument("node", help="Ready final Verifier node")
+    review.add_argument("--manual-run", help="Matching standalone Review intake name or ID")
+    review.add_argument(
+        "--dry-run", action="store_true", help="Show the binding without writing it"
+    )
+    owner = command(
+        "verifier-owner",
+        _dispatch_verifier_owner,
+        help="Record the owner's answer to an open Verifier question",
+    )
+    owner.add_argument("node", help="Blocked final Verifier node")
+    owner.add_argument(
+        "--input", type=Path, required=True, help="JSON answers keyed by criterion ID"
+    )
     prepare = command("prepare-packet", _dispatch_packets_checks)
     prepare.add_argument("node")
     prepare.add_argument("--with-diagnostics", action="store_true")
@@ -524,9 +542,16 @@ def _dispatch_workflow(
         result = None
     elif args.action == "claim":
         result = ledger.claim(args.node, ticket=args.ticket, dry_run=args.dry_run)
+    elif args.action == "review-sync":
+        result = ledger.sync_review(args.node, args.manual_run, dry_run=args.dry_run)
     elif args.action in {"accept", "packet"}:
         result = getattr(ledger, args.action)(args.node)
     return False, result
+
+
+def _dispatch_verifier_owner(args: argparse.Namespace, ledger: Ledger) -> tuple[bool, object]:
+    records = json.loads(file_reader.read_text(args.input, encoding="utf-8"))
+    return False, ledger.record_verifier_owner(args.node, records)
 
 
 def _dispatch_packets_checks(args: argparse.Namespace, ledger: Ledger) -> tuple[bool, object]:

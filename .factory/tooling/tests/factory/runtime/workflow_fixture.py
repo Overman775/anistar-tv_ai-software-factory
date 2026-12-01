@@ -84,6 +84,14 @@ class WorkflowFixture:
     def init(self) -> State:
         return self.ledger.init(self.g, self.config)
 
+    def enable_verifier(self) -> None:
+        verifier = deepcopy(self.config["profiles"]["judge"])
+        verifier["role"] = "roles/verifier.md"
+        verifier["contract"] = "contracts/verifier.md"
+        self.config["profiles"]["verifier"] = verifier
+        self.config["_roles"]["verifier"] = ["verifier"]
+        self.config["_defaults"]["verifier"] = "verifier"
+
     def claim(self, node: str) -> dict[str, object]:
         state = self.ledger.read()
         ticket = assignment_ticket(

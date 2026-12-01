@@ -35,6 +35,15 @@ execution:
     recovery: 1
   on_budget_exhausted: human
 
+implement:
+  # auto runs Review, manual waits for a matching report, disabled goes directly to Verifier.
+  review_launch: auto
+
+review:
+  # Applies to standalone and embedded Review. auto lets the graph choose depth.
+  # low, medium and high set a minimum.
+  mode: auto
+
 # Both Retro routes use retro. Only self-improvement launches the selection Judge.
 # To change either assignment, define a named profile under the corresponding
 # role's profiles and put its profile ID here. Child Implement selects its own team.
@@ -96,6 +105,10 @@ agent_workers:
     capabilities: {read: true, edit: true, commands: true, web: false}
 
   judge:
+    model: sol
+    capabilities: {read: true, edit: false, commands: true, web: false}
+
+  verifier:
     model: sol
     capabilities: {read: true, edit: false, commands: true, web: false}
 

@@ -1,0 +1,18 @@
+id: mutation-testing
+entry: next
+nodes:
+  next:
+    decision: mutation_boundary
+    routes:
+      - {outcome: author, target: author}
+      - {outcome: wait, target: wait}
+      - {outcome: execute, target: execute}
+      - {outcome: reconcile, target: reconcile}
+      - {outcome: review, target: review}
+      - {outcome: settled, target: settled}
+  author: {operation: mutation_author}
+  wait: {operation: mutation_wait}
+  execute: {operation: mutation_execute}
+  reconcile: {operation: mutation_reconcile}
+  review: {operation: mutation_review}
+  settled: {operation: mutation_settled}

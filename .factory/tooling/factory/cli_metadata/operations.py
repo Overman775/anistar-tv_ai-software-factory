@@ -3,7 +3,9 @@
 from factory.cli_metadata.model import CONFIG, RUN, details
 from factory.cli_output import LAUNCHER
 
-REVIEW = "A standalone review run directory. Use the pinned manifest and IDs from review status."
+REVIEW = (
+    "A current Code Review intake name or ID. Use the pinned manifest and IDs from review status."
+)
 
 OPERATIONS_HELP = (
     details(
@@ -253,7 +255,7 @@ OPERATIONS_HELP = (
     ),
     details(
         "review",
-        "Run standalone code review and validate review evidence.",
+        "Run Code Review and validate its pinned evidence.",
         "A pinned review target and accepted baseline policy.",
         "Depends on the selected command.",
         "run status --run review",
@@ -261,10 +263,12 @@ OPERATIONS_HELP = (
     ),
     details(
         "review run",
-        "Initialize, inspect, or advance a standalone review run.",
+        "Initialize, inspect, or advance Code Review in its dedicated SQLite store.",
         REVIEW + " Init needs the review input JSON.",
         "May write review state, evidence or logs. Status can reconcile interrupted checks.",
         "status --run review",
+        "diagnose-check --run review --id CHECK",
+        "followup-check --run review --id TESTER --dispatch TICKET --handle HANDLE",
         writes=("output-files",),
         external=("configured-check-command",),
     ),

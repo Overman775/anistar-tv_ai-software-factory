@@ -6,11 +6,13 @@ import subprocess
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from typing import NotRequired, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from factory.environment import settings
-from factory.runtime.contracts import Config
 from factory.runtime.workflow_core import Invalid, require
+
+if TYPE_CHECKING:
+    from factory.runtime.contracts import Config
 
 BRANCH_PREFIX = "worktree/factory-"
 
@@ -67,6 +69,47 @@ def _worktree_config(root: Path, config: Config) -> Path:
         path.is_relative_to(root / ".factory"), "Use the factory config in the selected checkout"
     )
     return path.relative_to(root)
+
+
+def controlling_checkout(root: Path) -> Path:
+    """Return the primary Git worktree that owns shared project coordination state."""
+    root = root.resolve()
+    if not (root / ".git").is_file():
+        return root
+    gitdir, common = _git_directories(root)
+    if gitdir == common:
+        return root
+    result = subprocess.run(
+        ["git", "--no-optional-locks", "worktree", "list", "--porcelain", "-z"],
+        cwd=root,
+        check=False,
+        capture_output=True,
+    )
+    require(result.returncode == 0, "Unable to locate the controlling Code Review checkout")
+    first = result.stdout.split(b"\0\0", 1)[0].split(b"\0")
+    require(first[0].startswith(b"worktree "), "Cannot read Git worktree inventory")
+    main = Path(first[0].removeprefix(b"worktree ").decode()).resolve()
+    if not (main / ".git").exists():
+        # Git lists the metadata directory itself for an externally placed gitdir.
+        configured = settings().get("FACTORY_CONTROL_CHECKOUT")
+        require(
+            bool(configured),
+            "Set FACTORY_CONTROL_CHECKOUT to the primary working tree for this Git layout",
+        )
+        assert configured is not None
+        main = Path(configured).resolve()
+    require(
+        (main / ".git").exists() and _git_directories(main) == (common, common),
+        "The controlling checkout does not own this Git repository",
+    )
+    return main
+
+
+def _git_directories(root: Path) -> tuple[Path, Path]:
+    gitdir, common = _git(
+        root, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"
+    ).splitlines()
+    return Path(gitdir).resolve(), Path(common).resolve()
 
 
 def check_workspace(root: Path, config: Config) -> None:

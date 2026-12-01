@@ -144,7 +144,8 @@ class ContextTests(unittest.TestCase):
             self.assertEqual(criteria, judge["project_policy"]["review_criteria"])
 
     def test_gate_documents_are_role_scoped_not_whole_directory(self) -> None:
-        owners = {"implementer", "tester", "judge", "reviewer"}
+        self.f.enable_verifier()
+        owners = {"implementer", "tester", "judge", "reviewer", "verifier"}
         for process, roles in context.PROCESS_ROLES.items():
             for role in roles:
                 with self.subTest(process=process, role=role):
@@ -171,6 +172,7 @@ class ContextTests(unittest.TestCase):
         )
 
     def test_every_supported_role_receives_own_contract_without_coordinator(self) -> None:
+        self.f.enable_verifier()
         for process, roles in context.PROCESS_ROLES.items():
             for role in roles:
                 with self.subTest(process=process, role=role):
@@ -230,6 +232,7 @@ class ContextTests(unittest.TestCase):
         self.assertIn("contracts/common/implement-result.md", checking)
 
     def test_principles_delivered_once_to_applicable_profiles_only(self) -> None:
+        self.f.enable_verifier()
         recipients: dict[str, Any] = {
             "coding-principles": {"implementer"},
             "testing-principles": {"implementer", "tester"},

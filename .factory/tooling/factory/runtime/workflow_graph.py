@@ -148,10 +148,15 @@ def validate_task_topology(g: Graph, config: Config, nodes: dict[str, Node]) -> 
         require(set(own) - {accept} <= upstream, "Task has work outside acceptance path")
         verify = [k for k, n in own.items() if n["stage"] == "verify"]
         full_verify = [k for k in verify if "required_check_ids" not in nodes[k]]
-        require(full_verify, "Missing full final verification")
+        final_verifier = [
+            k
+            for k, n in own.items()
+            if n["stage"] == "review" and agents[agent_key(n)]["role"] == "verifier"
+        ]
+        require(full_verify or final_verifier, "Missing final verification")
         writers = {k for k, n in own.items() if n.get("owns")}
         require(
-            any(writers <= graph.ancestors(v) for v in full_verify),
+            any(writers <= graph.ancestors(v) for v in [*full_verify, *final_verifier]),
             "Verification must follow all writers",
         )
         for check in task["required_checks"]:
@@ -275,7 +280,10 @@ def _validate_nodes(
         if n["stage"] == "verify":
             require(agents[agent_key(n)]["role"] == "tester", "Verification needs Tester")
         if n["stage"] == "review":
-            require(agents[agent_key(n)]["role"] == "judge", "Integrated review needs Judge")
+            require(
+                agents[agent_key(n)]["role"] in {"judge", "verifier"},
+                "Integrated review needs Judge or Verifier",
+            )
         if n.get("owns"):
             role = agents[agent_key(n)]["role"]
             require(

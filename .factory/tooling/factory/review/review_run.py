@@ -1,66 +1,42 @@
-"""Coordinate three independent review assignments on the pinned process graph."""
+"""Coordinate one current Review protocol on the pinned process graph."""
 
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import subprocess
+from contextlib import chdir, nullcontext
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from uuid import uuid4
-
-from pydantic import TypeAdapter
-from pydantic_graph import StepContext
 
 from factory.cli_output import emit_json
 from factory.database.provider import current_database
 from factory.dependency_graph import compile_dependencies
-from factory.graphs.program import Operations
 from factory.paths import FACTORY_ROOT
 from factory.processes import engine
-from factory.processes.records import Attempt, ProcessRun
-from factory.review import subject
+from factory.processes.records import ProcessRun
+from factory.review import (
+    check_failure_origin,
+    command_execution,
+    cycle_runtime,
+    decisions,
+    followup_checks,
+    mutations,
+    prior_findings,
+    subject,
+)
 from factory.review.protocol.artifact_io import load_object
-from factory.review.protocol.contracts import IDENTITY_FIELDS
 from factory.review.protocol.diff import load_diff_context
 from factory.review.protocol.evidence import validate_tool_results
 from factory.review.protocol.lenses import validate_lens
-from factory.review.protocol.plan import questions
-from factory.review.protocol.shapes import CommandResult, ReviewAssignment
+from factory.review.protocol.shapes import LocalSnapshot, ReviewReportRef
 from factory.review.render_review_report import render_report_text
-from factory.review.run_tool_checks import collect_results, run_command
+from factory.review.report_versions import REFERENCE, read_report, versioned_report
 from factory.review.validate_review_protocol import validate_protocol
+from factory.runtime.contracts import ReviewMode
+from factory.runtime.workflow_config import default_profile, review_mode
 from factory.runtime.workflow_core import graph_identity, lock, require
-
-REVIEW_ASSIGNMENT = TypeAdapter[ReviewAssignment](ReviewAssignment)
-DIRECTIONS = {
-    "system-design": "architecture",
-    "runtime-safety": "runtime",
-    "verification-quality": "acceptance",
-}
-
-
-async def review_assignment(ctx: StepContext) -> engine.Offer:
-    phase = cast(ProcessRun, ctx.inputs).state.phase
-    direction = next((name for name, expected in DIRECTIONS.items() if phase == expected), None)
-    if direction is None:
-        return engine.Offer("hold", reason="A Reviewer assignment requires an eligible direction")
-    return engine.Offer(direction, "reviewer")
-
-
-def operations() -> Operations:
-    return engine.register(
-        ("intake", "architecture", "runtime", "acceptance", "command", "verification", "archived"),
-        "review_boundary",
-        {
-            "present_review": engine.offer("coordinate"),
-            "review_assignment": review_assignment,
-            "run_project_check": engine.offer("check"),
-            "verify_results": engine.offer("finish"),
-            "review_history": engine.offer("history"),
-        },
-    )
 
 
 def identifier(name: str | Path) -> str:
@@ -76,30 +52,153 @@ def record(name: str | Path) -> ProcessRun:
     return current_database().processes.get(Path.cwd(), identifier(name))
 
 
-def initialize(request: Path, name: str | Path) -> dict[str, Any]:
+def initialize(
+    request: Path,
+    name: str | Path,
+    *,
+    depth: ReviewMode | None = None,
+    previous_report: ReviewReportRef | None = None,
+) -> dict[str, Any]:
+    return initialize_request(
+        load_object(request), name, depth=depth, previous_report=previous_report
+    )
+
+
+def initialize_request(
+    raw: dict[str, Any],
+    name: str | Path,
+    *,
+    candidate: LocalSnapshot | None = None,
+    mode: ReviewMode | None = None,
+    depth: ReviewMode | None = None,
+    preferred_author: dict[str, str] | None = None,
+    previous_report: ReviewReportRef | None = None,
+) -> dict[str, Any]:
     root = Path.cwd()
     run_id = identifier(name)
-    raw = load_object(request)
     repo = current_database().processes
+    request_hash = graph_identity(
+        {"input": raw, "owner_depth": depth, "previous_report": previous_report}
+    )
     if repo.exists(root, run_id):
         run = repo.get(root, run_id)
         require(
-            run.subject["request_hash"] == graph_identity(raw),
+            run.subject["request_hash"] == request_hash,
             "Review intake already binds a different subject",
         )
+        if raw.get("mode") == "local":
+            stored = subject.fresh(run.subject)["local_snapshot"]
+            require(candidate is None or stored == candidate, "Review intake candidate differs")
     else:
         require(run_id != str(name), "Unknown review ID; use a new intake name")
-        captured = subject.capture(request, FACTORY_ROOT)
-        captured["request_hash"] = graph_identity(raw)
+        intake = {**raw, "review_id": run_id}
+        captured = subject.capture(intake, FACTORY_ROOT, candidate=candidate)
+        captured["request_hash"] = request_hash
+        captured["review_mode"] = mode or review_mode(FACTORY_ROOT / "factory.yaml")
+        captured["review_depth"] = depth or "auto"
+        captured["mutation_author_requirements"] = {
+            "profile": preferred_author["profile"]
+            if preferred_author
+            else default_profile(FACTORY_ROOT / "factory.yaml", "implementer"),
+            "instructions": preferred_author["instructions"]
+            if preferred_author
+            else graph_identity(captured["files"]),
+            "context": preferred_author["context"]
+            if preferred_author
+            else graph_identity(captured["manifest"]["context"]),
+        }
+        if preferred_author is not None:
+            captured["preferred_mutation_author"] = preferred_author
+        if previous_report is not None:
+            prior = read_report(repo, root, previous_report)
+            require(
+                prior["snapshot_id"] != captured["manifest"]["snapshot_id"],
+                "Use follow-up on the same Review for an unchanged snapshot",
+            )
+            captured["previous_review"] = {
+                **prior_review_work(previous_report, prior),
+                **prior_findings.prior_reading(
+                    repo, root, previous_report, prior, captured["manifest"]
+                ),
+            }
         run = engine.start(
             root,
             "code-review",
             str(name),
             captured,
             FACTORY_ROOT / "graphs",
-            definitions=subject.accepted_graph(captured["manifest"], FACTORY_ROOT),
+            definitions=subject.accepted_graph(FACTORY_ROOT),
         )
     return {"run_id": run.run_id, **inspect(run, run.subject["manifest"])}
+
+
+def prior_review_work(reference: ReviewReportRef, report: dict[str, Any]) -> dict[str, Any]:
+    mutation = report.get("mutation", {})
+    rechecks = dict(report.get("required_mutation_rechecks", {}))
+    for key in mutation.get("defects", []):
+        row = mutation["scenarios"][key]
+        rechecks[key] = {"scenario": row["scenario"], "patch": row["patch"]}
+    return {
+        "reference": reference,
+        "blockers": report.get("blocking_finding_ids", []),
+        "mutation_rechecks": rechecks,
+    }
+
+
+def apply_previous_work(
+    report: dict[str, Any],
+    manifest: dict[str, Any],
+    previous: dict[str, Any],
+    mutation: dict[str, Any],
+    resolutions: object,
+) -> dict[str, Any]:
+    current = mutation["scenarios"]
+    required = {
+        key: work
+        for key, work in previous["mutation_rechecks"].items()
+        if key not in current or not mutation_recheck_passed(work["scenario"], current[key])
+    }
+    open_findings, recorded = prior_findings.resolved_findings(
+        manifest, report["check_receipts"], previous, resolutions
+    )
+    value = {
+        **report,
+        **prior_findings.blocked_metadata(previous),
+        "open_prior_findings": open_findings,
+        "finding_resolutions": recorded,
+        "required_mutation_rechecks": required,
+    }
+    if open_findings and report["code_verdict"] in {None, "APPROVE"}:
+        value = cycle_runtime.incomplete_result(
+            value, manifest, "Prior findings need current-candidate dispositions"
+        )
+    if required and report["code_verdict"] in {None, "APPROVE"}:
+        return cycle_runtime.incomplete_result(
+            value,
+            manifest,
+            "A prior test-sensitivity finding needs evidence on the current candidate",
+        )
+    return value
+
+
+def mutation_recheck_passed(original: dict[str, Any], result: dict[str, Any]) -> bool:
+    current = result["scenario"]
+    return (
+        result["outcome"] == "detected"
+        and (result.get("conclusion") or {}).get("outcome") == "sufficient"
+        and all(
+            current[key] == original[key]
+            for key in (
+                "finding_id",
+                "requirement_id",
+                "required_level",
+                "expectation_source",
+                "expected",
+                "trigger",
+                "activated",
+            )
+        )
+    )
 
 
 def inspect(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
@@ -132,59 +231,7 @@ def inspect(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
             ]
         )
     else:
-        for direction in registry:
-            attempts = run.state.attempts.get(direction, [])
-            last = attempts[-1] if attempts else None
-            if select(run, DIRECTIONS[direction]).action != direction:
-                continue
-            if last is None or (last.status == "failed" and len(attempts) < 2):
-                commands.append(
-                    [
-                        "review",
-                        "run",
-                        "assignment",
-                        "--id",
-                        direction,
-                        "--run",
-                        run.run_id,
-                        "--request",
-                        "REQUEST_ID",
-                    ]
-                )
-            elif last.status == "running":
-                commands.append(
-                    [
-                        "review",
-                        "run",
-                        "packet",
-                        "--id",
-                        direction,
-                        "--run",
-                        run.run_id,
-                        "--dispatch",
-                        last.dispatch,
-                        "--handle",
-                        last.handle or "HANDLE",
-                    ]
-                )
-            elif last.status in {"reserved", "unknown"}:
-                commands.append(
-                    [
-                        "review",
-                        "run",
-                        "bind",
-                        "--id",
-                        direction,
-                        "--run",
-                        run.run_id,
-                        "--dispatch",
-                        last.dispatch,
-                        "--handle",
-                        "OBSERVED_HANDLE",
-                        "--request",
-                        "REQUEST_ID",
-                    ]
-                )
+        commands.extend(cycle_runtime.pending_commands(run, manifest, ["review", "run"]))
         for check in manifest["checks"]:
             key = check["id"]
             history = checks.get(key, [])
@@ -206,6 +253,12 @@ def inspect(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
                         "REQUEST_ID",
                     ]
                 )
+                continue
+            if history and history[-1]["status"] == "FAIL":
+                if history[-1]["attempt_id"] not in facts.get("check_failure_origins", {}):
+                    commands.append(
+                        ["review", "run", "diagnose-check", "--run", run.run_id, "--id", key]
+                    )
                 continue
             if len(history) >= 2:
                 continue
@@ -260,138 +313,25 @@ def inspect(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
         },
         "outstanding_checks": facts.get("executing", {}),
         "terminal": run.state.terminal,
+        **(
+            {"reason": facts["reason"], "cancelled_by": facts["cancelled_by"]}
+            if run.state.terminal == "cancelled"
+            else {}
+        ),
+        "decision_route": decisions.decision_route(run),
+        "questions": cycle_runtime.plan_questions(run, manifest),
+        **({"mutation": mutations.status(run, manifest)} if mutations.active(run) else {}),
+        **(
+            {"snapshot_id": local["id"], "candidate_files": local["files"]}
+            if (local := manifest.get("local_snapshot")) is not None
+            else {}
+        ),
     }
 
 
 def select(run: ProcessRun, phase: str) -> engine.Offer:
     focused = run.model_copy(update={"state": run.state.model_copy(update={"phase": phase})})
     return engine.resolve(focused)
-
-
-def packet(run: ProcessRun, manifest: dict[str, Any], attempt: Attempt) -> dict[str, Any]:
-    direction = attempt.node
-    assignment = next(a for a in manifest["assignments"] if a["id"] == direction)
-    return dict(
-        REVIEW_ASSIGNMENT.validate_python(
-            {
-                **{k: manifest[k] for k in IDENTITY_FIELDS},
-                "dispatch": attempt.dispatch,
-                "name": assignment["name"],
-                "profile": assignment["profile"],
-                "lens": direction,
-                "source": {"kind": "review", "target": manifest["target"]},
-                "task": {"scope": manifest["scope_files"]},
-                "project_policy": manifest["project_policy"],
-                "manifest": run.run_id,
-                "context": manifest["context"],
-                "owned_gates": questions(manifest, direction),
-                "parent_evidence": list(run.state.facts.get("checks", {})),
-                "check_receipts": {
-                    key: bucket[-1] for key, bucket in run.state.facts.get("checks", {}).items()
-                },
-            }
-        )
-    )
-
-
-def worker_action(
-    run: ProcessRun, manifest: dict[str, Any], args: argparse.Namespace, value: dict[str, Any]
-) -> dict[str, Any]:
-    direction = args.id
-    require(direction in DIRECTIONS, "Unknown reviewer direction")
-    selected = select(run, DIRECTIONS[direction])
-    require(
-        selected.role == "reviewer" and selected.action == direction,
-        "Direction is unavailable in the pinned graph",
-    )
-    if args.action == "assignment":
-        attempts = run.state.attempts.get(direction, [])
-        if not attempts or attempts[-1].status == "failed":
-            require(len(attempts) < 2, "recovery exhausted; retain partial results")
-            engine.claim(run, selected)
-        worker = run.state.attempts[direction][-1]
-        require(
-            worker.status in {"reserved", "running", "unknown"},
-            "Healthy assignment cannot be replaced",
-        )
-        return packet(run, manifest, worker)
-    worker = engine.active(run, direction, args.dispatch)
-    require(worker.status in {"reserved", "running", "unknown"}, "Assignment is closed")
-    require(
-        worker.status != "unknown" or args.action in {"bind", "stopped", "lost"},
-        "Reconcile the original reviewer handle",
-    )
-    if args.action == "bind":
-        require(
-            args.handle and worker.handle in {None, args.handle}, "Bind the actual reviewer handle"
-        )
-        require(
-            not any(
-                a.handle == args.handle
-                for k, attempts in run.state.attempts.items()
-                if k != direction
-                for a in attempts
-            ),
-            "Each direction needs an independent reviewer",
-        )
-        worker.handle, worker.status = args.handle, "running"
-        return {"dispatch": worker.dispatch, "handle": worker.handle}
-    require(
-        (worker.handle and args.handle == worker.handle)
-        or (args.action == "stopped" and worker.handle is None and not args.handle),
-        "Report or next step must use the original reviewer handle",
-    )
-    if args.action == "lost":
-        require(args.evidence, "Supply the session observation")
-        worker.status = "unknown"
-        worker.evidence.append({"transport": "unknown", "observation": args.evidence})
-        return {"dispatch": worker.dispatch, "action": "reconcile", "handle": worker.handle}
-    if args.action == "stopped":
-        require(args.evidence, "Supply evidence the previous reviewer stopped")
-        worker.status = "failed"
-        worker.evidence.append({"transport": "stopped", "observation": args.evidence})
-        return {
-            "dispatch": worker.dispatch,
-            "action": "retry" if worker.number < 2 else "exhausted",
-        }
-    if args.action == "note":
-        require(args.evidence, "Supply partial observations")
-        worker.evidence.append({"observation": args.evidence})
-        return {"dispatch": worker.dispatch, "observations": worker.evidence}
-    require(args.action == "submit" and value.get("lens") == direction, "Wrong assignment")
-    reports = run.state.facts.setdefault("reports", {}).setdefault(direction, [])
-    require(len(reports) < 2, "recovery exhausted; retain partial results")
-    diff, _ = load_diff_context(manifest)
-    checks = run.state.facts.get("checks", {})
-    _, counts, _, _ = validate_tool_results([b[-1] for b in checks.values()], manifest)
-    registry = {a["id"]: a["criteria"] for a in manifest["assignments"]}
-    if reports:
-        retained = validate_lens(reports[-1], manifest, diff, counts, registry)[1]
-        supplied = value.get("findings")
-        findings = list(supplied) if isinstance(supplied, list) else []
-        for finding in retained:
-            original = {k: v for k, v in finding.items() if k not in {"found_by", "source_ids"}}
-            matches = [
-                f
-                for f in findings
-                if isinstance(f, dict) and f.get("finding_id") == finding["finding_id"]
-            ]
-            require(
-                all(f == original for f in matches), "Recovery cannot rewrite a validated finding"
-            )
-            if not matches:
-                findings.append(original)
-        value = {**value, "findings": findings}
-    reports.append(value)
-    issues = validate_lens(value, manifest, diff, counts, registry)[2]
-    worker.status = "failed" if issues else "done"
-    worker.outcome = "INCOMPLETE" if issues else "COMPLETE"
-    return {
-        "lens": direction,
-        "dispatch": worker.dispatch,
-        "status": worker.outcome,
-        "errors": issues,
-    }
 
 
 def check_lock(root: Path, run_id: str, key: str) -> Path:
@@ -402,10 +342,16 @@ def check(name: str, key: str, request: str) -> dict[str, Any]:
     root = Path.cwd()
     run_id = identifier(name)
     with lock(check_lock(root, run_id, key)):
-        return execute_check(root, run_id, key, request)
+        run = current_database().processes.get(root, run_id)
+        with command_execution.project_checks(
+            root, run.subject["manifest"], key, request
+        ) as marker:
+            return execute_check(root, run_id, key, request, marker=marker)
 
 
-def execute_check(root: Path, run_id: str, key: str, request: str) -> dict[str, Any]:
+def execute_check(
+    root: Path, run_id: str, key: str, request: str, *, marker: Path
+) -> dict[str, Any]:
     repo = current_database().processes
 
     def reserve(run: ProcessRun, _: engine.Offer) -> dict[str, Any]:
@@ -457,22 +403,15 @@ def execute_check(root: Path, run_id: str, key: str, request: str) -> dict[str, 
         "An interrupted check has unknown outcome; reconcile the original execution",
     )
     manifest = subject.fresh(run.subject)
-    declaration = next(c for c in manifest["checks"] if c["id"] == key)["execution"]
-    execution = {k: v for k, v in declaration.items() if k in {"argv", "cwd", "timeout_seconds"}}
-
-    def accepted_tool(argv: list[str], cwd: str, timeout: int) -> CommandResult:
-        with subject.command_arguments(run.subject["tool_revision"], argv, cwd) as effective:
-            observation = run_command(
-                effective, cwd, timeout, log_dir=root / ".factory/memory/review-logs" / run_id
-            )
-            observation["argv"] = argv
-            return observation
-
-    value = collect_results(
+    prior = cycle_runtime.receipts(run).get(key)
+    value = command_execution.run_check(
+        root,
         manifest,
         key,
-        [json.dumps(execution)],
-        run=accepted_tool,
+        request,
+        marker=marker,
+        revision=run.subject["tool_revision"],
+        prior=prior,
     )
 
     def finish(record: ProcessRun, _: engine.Offer) -> dict[str, Any]:
@@ -480,6 +419,7 @@ def execute_check(root: Path, run_id: str, key: str, request: str) -> dict[str, 
         require(facts["executing"][key]["request"] == request, "Different pending check")
         del facts["executing"][key]
         facts.setdefault("checks", {}).setdefault(key, []).append(value)
+        cycle_runtime.publish_check_stop(record, manifest, value)
         return value
 
     result = engine.change(root, "code-review", run_id, finish_key, "check", inputs, finish)
@@ -488,36 +428,74 @@ def execute_check(root: Path, run_id: str, key: str, request: str) -> dict[str, 
 
 
 def reconcile_check(
-    run: ProcessRun, key: str, original: str | None, evidence: str | None
+    run: ProcessRun, key: str, original: str | None, recovered: dict[str, Any]
 ) -> dict[str, Any]:
     facts = run.state.facts
     pending = facts.get("executing", {}).get(key)
-    require(
-        pending and original == pending["request"] and evidence and evidence.strip(),
-        "Identify the original execution and supply an observation that it stopped",
-    )
-    manifest = run.subject["manifest"]
-    operation = next(c["execution"] for c in manifest["checks"] if c["id"] == key)
-    result = {
-        **{field: manifest[field] for field in IDENTITY_FIELDS},
-        "tool_id": key,
-        "status": "BLOCKED",
-        "commands": [
-            {
-                **{k: v for k, v in operation.items() if k in {"argv", "cwd", "timeout_seconds"}},
-                "exit_code": None,
-                "error": "Stopped without a confirmed exit status: " + str(evidence),
-                "stdout_excerpt": "",
-                "stderr_excerpt": "",
-                "stdout_truncated": False,
-                "stderr_truncated": False,
-            }
-        ],
-    }
+    require(pending and original == pending["request"], "Identify the original command execution")
     del facts["executing"][key]
-    facts.setdefault("checks", {}).setdefault(key, []).append(result)
-    facts.setdefault("check_reconciliations", {})[original] = result
-    return result
+    facts.setdefault("checks", {}).setdefault(key, []).append(recovered)
+    facts.setdefault("check_reconciliations", {})[original] = recovered
+    cycle_runtime.publish_check_stop(run, run.subject["manifest"], recovered)
+    return recovered
+
+
+def diagnose_check(run: ProcessRun, key: str, stopped: str | None) -> dict[str, Any]:
+    require(bool(key), "Specify the failed mandatory check ID")
+    root = Path.cwd()
+    repository = current_database().processes
+    with lock(check_lock(root, run.run_id, key)):
+        run = repository.get(root, run.run_id)
+        manifest = subject.fresh(run.subject)
+        receipt = cycle_runtime.receipts(run).get(key)
+        require(
+            receipt is not None and receipt["status"] == "FAIL", "Need the current failed check"
+        )
+        assert receipt is not None
+        attempt_id = receipt["attempt_id"]
+        if saved := run.state.facts.get("check_failure_origins", {}).get(attempt_id):
+            return dict(saved)
+        origin = (
+            dict(
+                check_failure_origin.compare(
+                    root,
+                    manifest,
+                    key,
+                    receipt,
+                    revision=run.subject["tool_revision"],
+                    stopped=stopped,
+                )
+            )
+            if manifest["mode"] == "local"
+            else {
+                "check_id": key,
+                "candidate_attempt_id": attempt_id,
+                "baseline_status": "UNAVAILABLE",
+                "next_action": "diagnose_failure",
+                "reason": "Compare outside this run against the accepted revision; automatic baseline comparison requires a local Review.",
+                "settled": True,
+            }
+        )
+        if not origin["settled"]:
+            return origin
+
+        def publish(current: ProcessRun, _: engine.Offer) -> dict[str, Any]:
+            subject.fresh(current.subject)
+            require(cycle_runtime.receipts(current).get(key) == receipt, "Failed check changed")
+            cycle_runtime.publish_check_stop(current, manifest, receipt, origin=origin)
+            result = {**origin, "report_ref": versioned_report(current)[0]}
+            current.state.facts.setdefault("check_failure_origins", {})[attempt_id] = result
+            return result
+
+        return engine.change(
+            root,
+            "code-review",
+            run.run_id,
+            "internal:review-check-origin:" + attempt_id,
+            "diagnose-check",
+            {"attempt_id": attempt_id, "check": key},
+            publish,
+        )
 
 
 def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.ArgumentParser:
@@ -536,14 +514,29 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
             "lost",
             "stopped",
             "check",
+            "diagnose-check",
+            "followup-check",
             "reconcile-check",
             "cancel",
             "submit",
             "finish",
+            "decision-packet",
+            "decision-submit",
+            "raise-depth",
+            "reintake",
+            "question",
+            "mutation-prepare",
+            "mutation-status",
+            "mutation-copy",
+            "mutation-submit",
+            "mutation-record",
+            "mutation-execute",
+            "mutation-reconcile",
             "clean",
             "report",
         ],
     )
+    parser.add_argument("--workspace", type=Path, help="Workspace for opening a published report")
     parser.add_argument("--run", required=True, help="Stable intake name or returned process ID")
     parser.add_argument(
         "--input", type=Path, help="Delivered review subject, report or QA evidence"
@@ -555,31 +548,100 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
         "--original-request", help="Reservation being reconciled after confirmed stop"
     )
     parser.add_argument("--evidence", help="Partial observation")
+    parser.add_argument("--actor", help="Recorded cancellation author (defaults to coordinator)")
     parser.add_argument("--request", help="Stable mutation ID; reuse after a lost reply")
+    parser.add_argument("--version", type=int, help="Read an exact published report version")
+    parser.add_argument(
+        "--depth", choices=("auto", "low", "medium", "high"), help="Owner's minimum depth at intake"
+    )
+    parser.add_argument("--attempt", help="Original mutation command attempt ID")
+    parser.add_argument(
+        "--previous-report",
+        type=Path,
+        help="JSON reference to the exact report before candidate repair",
+    )
     return parser
 
 
-def operate(args: argparse.Namespace) -> dict[str, Any]:
-    name = args.run
-    if args.dispatch and args.action in {
-        "assignment",
-        "history",
-        "report",
-        "check",
-        "reconcile-check",
-        "cancel",
-        "finish",
-        "init",
-        "clean",
-        "diagram",
-    }:
-        raise ValueError("The worker ticket permits only its own packet, observations or report")
-    if args.action == "status" and args.dispatch:
-        args.action = "packet"
-    if args.action == "init":
-        require(args.input, "Supply the authorized review --input")
-        return initialize(args.input, name)
-    saved = record(name)
+def review_mutation(
+    current: ProcessRun, manifest: dict[str, Any], args: argparse.Namespace, value: dict[str, Any]
+) -> dict[str, Any]:
+    if args.action == "decision-submit":
+        require(
+            cycle_runtime.checks_green(current, manifest),
+            "Mandatory command receipts must pass before Decision submission",
+        )
+        return dict(decisions.record_decisions(current, manifest, value))
+    if args.action == "raise-depth":
+        require(bool(args.depth), "Supply the owner-requested Review depth")
+        return dict(decisions.raise_depth(current, args.depth))
+    if args.action == "reintake":
+        return dict(decisions.record_reintake(current, manifest, value))
+    if args.action == "question":
+        return cycle_runtime.register_question(current, manifest, value)
+    if args.action == "mutation-prepare":
+        require(
+            cycle_runtime.checks_green(current, manifest)
+            and decisions.decision_route(current)["depth"] in {"medium", "high"},
+            "Mutation planning requires a green Review at medium or high depth",
+        )
+        preferred = current.subject.get("preferred_mutation_author")
+        if preferred is not None:
+            require(
+                value.get("author", preferred) == preferred,
+                "Mutation author does not match the accepted Implement session",
+            )
+            value = {**value, "author": preferred}
+        return mutations.prepare(current, manifest, value)
+    if args.action == "mutation-submit":
+        return mutations.submit(current, manifest, value)
+    if args.action == "mutation-record":
+        require(
+            value.get("action") not in {"result", "stopped"},
+            "Use the registered mutation executor or reconciliation to observe this result",
+        )
+        return mutations.record(current, manifest, value)
+    return cycle_runtime.worker_action(current, manifest, args, value)
+
+
+def run_mutation_command(run: ProcessRun, args: argparse.Namespace) -> dict[str, Any]:
+    require(args.id and args.attempt, "Supply the original mutation scenario and attempt IDs")
+    root = Path.cwd()
+    manifest = subject.fresh(run.subject)
+    result: dict[str, Any] | None
+    if args.action == "mutation-execute":
+        result = mutations.execute(run, manifest, root, args.id, args.attempt)
+    else:
+        result = mutations.reconcile(
+            run, manifest, root, args.id, args.attempt, stopped=bool(args.evidence)
+        )
+    value = (
+        {"action": "result", "result": result}
+        if result is not None
+        else {
+            "action": "stopped",
+            "scenario_id": args.id,
+            "attempt_id": args.attempt,
+            "reason": args.evidence,
+        }
+    )
+    require(
+        result is not None or bool(args.evidence),
+        "The original mutation attempt still has unknown outcome",
+    )
+    request = "internal:mutation:" + graph_identity([args.attempt, value["action"]])
+    return engine.change(
+        root,
+        "code-review",
+        run.run_id,
+        request,
+        "mutation-result",
+        value,
+        lambda current, _: mutations.record(current, subject.fresh(current.subject), value),
+    )
+
+
+def read_run(saved: ProcessRun, args: argparse.Namespace) -> dict[str, Any] | None:
     repo = current_database().processes
     if args.action == "history":
         return {
@@ -595,33 +657,104 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
         require(saved.state.terminal, "Only a completed review can be cleaned")
         return {"run_id": saved.run_id, "history": "retained"}
     if args.action == "report":
-        require(saved.state.facts.get("final"), "No QA report yet")
-        return {"markdown": render_report_text(saved.state.facts["final"][-1]["result"])}
+        reference, result = versioned_report(saved, args.version)
+        return {
+            "reference": reference,
+            "result": result,
+            "markdown": render_report_text(result, reference),
+        }
+    if args.action == "mutation-status":
+        manifest = subject.fresh(saved.subject)
+        return {"route": select(saved, "mutation").action, **mutations.status(saved, manifest)}
+    if args.action == "mutation-copy":
+        return mutations.author_copy(saved, subject.fresh(saved.subject), Path.cwd())
+    if args.action == "diagnose-check":
+        return diagnose_check(saved, args.id, args.evidence)
+    if args.action == "followup-check":
+        require(args.dispatch and args.handle, "Need the bound Tester ticket and handle")
+        return followup_checks.execute(
+            Path.cwd(), saved, args.id, args.dispatch, args.handle, args.evidence
+        )
+    if args.action in {"mutation-execute", "mutation-reconcile"}:
+        return run_mutation_command(saved, args)
     if args.action == "status":
         return {"run_id": saved.run_id, **inspect(saved, subject.fresh(saved.subject))}
+    if args.action == "decision-packet":
+        manifest = subject.fresh(saved.subject)
+        require(
+            cycle_runtime.checks_green(saved, manifest),
+            "Mandatory command receipts must pass before Decision intake",
+        )
+        return decisions.decision_packet(saved, manifest)
     if args.action == "packet":
         worker = engine.active(saved, args.id, args.dispatch)
         require(
             args.handle and worker.handle == args.handle and worker.status == "running",
             "Need the live ticket and its bound handle",
         )
-        return {
-            **packet(saved, subject.fresh(saved.subject), worker),
-            "observations": worker.evidence,
-        }
+        manifest = subject.fresh(saved.subject)
+        return cycle_runtime.packet(saved, manifest, worker)
+    return None
+
+
+def operate(args: argparse.Namespace) -> dict[str, Any]:
+    name = args.run
+    require(not args.actor or args.action == "cancel", "Actor applies only to cancellation")
+    if args.dispatch and args.action in {
+        "assignment",
+        "history",
+        "report",
+        "check",
+        "diagnose-check",
+        "reconcile-check",
+        "cancel",
+        "finish",
+        "init",
+        "clean",
+        "diagram",
+        "decision-packet",
+        "decision-submit",
+        "raise-depth",
+        "reintake",
+        "question",
+        "mutation-prepare",
+        "mutation-record",
+        "mutation-execute",
+        "mutation-reconcile",
+    }:
+        raise ValueError("The worker ticket permits only its own packet, observations or report")
+    if args.action == "status" and args.dispatch:
+        args.action = "packet"
+    if args.action == "init":
+        require(args.input, "Supply the authorized review --input")
+        previous = (
+            REFERENCE.validate_python(load_object(args.previous_report))
+            if args.previous_report
+            else None
+        )
+        return initialize(args.input, name, depth=args.depth, previous_report=previous)
+    saved = record(name)
+    if (read := read_run(saved, args)) is not None:
+        return read
     request = args.request or uuid4().hex
     require(not request.startswith("internal:"), "Reserved internal request namespace")
     if args.action == "check":
         return check(name, args.id, request)
     value = load_object(args.input) if args.input else {}
 
+    recovered = None
+
     def apply(current: ProcessRun, _: engine.Offer) -> dict[str, Any]:
         if args.action == "reconcile-check":
-            return reconcile_check(current, args.id, args.original_request, args.evidence)
+            require(recovered is not None, "Original command attempt still has unknown outcome")
+            assert recovered is not None
+            return reconcile_check(current, args.id, args.original_request, recovered)
         if args.action == "cancel":
             require(
                 args.evidence
                 and not current.state.facts.get("executing")
+                and not current.state.facts.get("followup_executing")
+                and not mutations.has_unsettled_execution(current)
                 and not any(
                     a.status in {"reserved", "running", "unknown"}
                     for group in current.state.attempts.values()
@@ -630,22 +763,28 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
                 "Reconcile active checks and stop outstanding workers before cancellation",
             )
             current.state.terminal = "cancelled"
+            actor = args.actor or "coordinator"
+            require(bool(actor.strip()), "Cancellation author must be nonblank")
             current.state.facts["reason"] = args.evidence
-            return {"terminal": "cancelled", "reason": args.evidence}
+            current.state.facts["cancelled_by"] = actor
+            return {"terminal": "cancelled", "reason": args.evidence, "cancelled_by": actor}
         manifest = (
             current.subject["manifest"]
             if args.action == "stopped"
             else subject.fresh(current.subject)
         )
         if args.action != "finish":
-            return worker_action(current, manifest, args, value)
+            return review_mutation(current, manifest, args, value)
         require(
             select(current, "verification").action == "finish", "Final review gate is unavailable"
         )
         require(args.input, "Supply QA evidence")
         facts = current.state.facts
-        require(not facts.get("executing"), "Reconcile outstanding checks before QA")
-        result, exit_code = validate_protocol(
+        require(
+            not (facts.get("executing") or facts.get("followup_executing")),
+            "Reconcile outstanding checks before QA",
+        )
+        result, _exit_code = validate_protocol(
             argparse.Namespace(
                 manifest=manifest,
                 qa_output=value,
@@ -654,11 +793,37 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
             )
         )
         subject.fresh(current.subject)
-        facts.setdefault("final", []).append({"qa": value, "result": result})
-        if result["pipeline_status"] == "COMPLETE":
+        published = cycle_runtime.enrich_result(current, manifest, dict(result))
+        mutation_report = mutations.status(current, manifest)
+        if mutation_report["batch"] is not None:
+            published["mutation"] = mutation_report
+            if mutation_report["active"] or mutation_report["open"]:
+                published = cycle_runtime.incomplete_result(
+                    published, manifest, "Mutation testing still has an open scenario"
+                )
+            elif mutation_report["defects"] and published["pipeline_status"] == "COMPLETE":
+                if published["code_verdict"] == "APPROVE":
+                    published["code_verdict"] = "NEEDS_WORK"
+                published["next_action"] = "repair_candidate"
+                blockers = set(published.get("blocking_finding_ids", []))
+                blockers.update(
+                    mutation_report["scenarios"][key]["scenario"]["finding_id"]
+                    for key in mutation_report["defects"]
+                )
+                published["blocking_finding_ids"] = sorted(blockers)
+        resolutions = value.get("finding_resolutions", [])
+        if previous_work := current.subject.get("previous_review"):
+            published = apply_previous_work(
+                published, manifest, previous_work, mutation_report, resolutions
+            )
+        else:
+            require(not resolutions, "No previous Review findings to resolve")
+        facts.setdefault("final", []).append({"qa": value, "result": published})
+        if published["pipeline_status"] == "COMPLETE":
             current.state.terminal = "completed"
             current.state.phase = "archived"
-        return dict(result)
+        reference = versioned_report(current)[0]
+        return {**published, "report_ref": reference}
 
     inputs = {
         "id": args.id,
@@ -667,20 +832,41 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
         "evidence": args.evidence,
         "value": value,
         "original_request": args.original_request,
+        "depth": args.depth,
+        "actor": args.actor,
     }
     if args.action == "reconcile-check":
         with lock(check_lock(Path.cwd(), saved.run_id, args.id)):
+            require(bool(args.original_request), "Specify the original command attempt")
+            recovered = command_execution.reconcile(
+                Path.cwd(),
+                saved.subject["manifest"],
+                args.id,
+                args.original_request,
+                stopped=args.evidence,
+                revision=saved.subject["tool_revision"],
+            )
             return engine.change(
                 Path.cwd(), "code-review", saved.run_id, request, args.action, inputs, apply
             )
-    return engine.change(
+    result = engine.change(
         Path.cwd(), "code-review", saved.run_id, request, args.action, inputs, apply
     )
+    if args.action == "cancel" or (
+        args.action == "mutation-submit" and value.get("action") in {"patches", "author-stopped"}
+    ):
+        mutations.clean_author_copy(record(saved.run_id), Path.cwd())
+    return result
 
 
 def run(args: argparse.Namespace) -> int:
     try:
-        emit_json(operate(args))
+        require(
+            args.workspace is None or args.action == "report",
+            "Workspace override is for reading a report",
+        )
+        with chdir(args.workspace) if args.workspace is not None else nullcontext():
+            emit_json(operate(args))
     except (
         ValueError,
         OSError,

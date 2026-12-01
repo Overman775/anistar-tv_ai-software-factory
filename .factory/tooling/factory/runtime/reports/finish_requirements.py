@@ -52,7 +52,7 @@ def requirements(
     required = gated | (verification_ids if full else set(selected or []))
     if selected is not None:
         acceptance.ensure(set(selected) <= set(by_id), "Unknown node required check")
-    if role == "judge":
+    if role in {"judge", "verifier"}:
         required = {cid for cid in required if by_id[cid]["kind"] == "observation"}
         required.update(
             check["id"]
@@ -69,7 +69,10 @@ def requirements(
         for check in all_checks
         if (selected is None or check["id"] in required)
         and (
-            (check["kind"] == "observation" and check.get("assessor") in {None, role})
+            (
+                check["kind"] == "observation"
+                and check.get("assessor") in {None, "judge" if role == "verifier" else role}
+            )
             or (
                 check["kind"] != "observation"
                 and commands
@@ -149,7 +152,7 @@ def requirements(
             and not any(c["kind"] == kind for c in all_checks)
         ],
         "require_test_receipt": test_receipt,
-        "require_approval": stage == "review",
+        "require_approval": stage == "review" and role != "verifier",
         "require_writes_ready": role == "implementer"
         and bool(node.get("owns"))
         and not any(check["kind"] == "codegen" for check in allowed),

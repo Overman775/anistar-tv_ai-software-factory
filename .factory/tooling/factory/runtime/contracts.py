@@ -11,6 +11,7 @@ from factory.checks.command import CommandExecution
 from factory.checks.contracts import CheckId, CheckSpec, ExecutableCheck
 from factory.gates.gate_contract import GateResult
 from factory.project.contracts import BoundaryGate, Policy
+from factory.review.protocol.shapes import ReviewReportRef
 from factory.runtime.commands.verification import Verification
 from factory.runtime.observability.configuration import TelemetrySettings
 from factory.tasks.contracts import Criterion, Task
@@ -350,9 +351,42 @@ class SelfImprovementProfiles(TypedDict, total=False):
     selection_judge: Alias
 
 
+ReviewLaunch = Literal["auto", "manual", "disabled"]
+ReviewMode = Literal["auto", "low", "medium", "high"]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class ImplementSettings(TypedDict, total=False):
+    review_launch: ReviewLaunch
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class ReviewSettings(TypedDict, total=False):
+    mode: ReviewMode
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class FinalReview(TypedDict):
+    base_sha: Nonblank | None
+    launch: ReviewLaunch
+    mode: ReviewMode
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class ReviewBinding(TypedDict):
+    key: Nonblank
+    snapshot_id: Nonblank
+    obligations: Nonblank
+    review_id: NotRequired[Nonblank]
+    report: NotRequired[ReviewReportRef]
+    previous_report: NotRequired[ReviewReportRef]
+
+
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class Settings(TypedDict):
     self_improvement: NotRequired[SelfImprovementProfiles]
+    implement: NotRequired[ImplementSettings]
+    review: NotRequired[ReviewSettings]
     project: Nonblank
     router: Nonblank
     orchestration: Nonblank
@@ -570,10 +604,44 @@ class CriterionAssessment(TypedDict):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
+class VerifierAssessment(TypedDict):
+    source: Nonblank
+    status: Literal[
+        "confirmed",
+        "defect",
+        "missing",
+        "not_applicable",
+        "owner_observed",
+        "risk_accepted",
+        "waived",
+    ]
+    observation: Nonblank
+    evidence: list[Nonblank]
+    owner_decision_reuse: NotRequired[Nonblank]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class VerifierOwnerAnswer(TypedDict):
+    status: Literal["owner_observed", "risk_accepted", "waived"]
+    question: Nonblank
+    response: Nonblank
+    reference: Nonblank
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class VerifierOwnerRecord(TypedDict):
+    answer: VerifierOwnerAnswer
+    dispatch_id: Nonblank
+    candidate: Nonblank
+    obligation: Nonblank
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
 class ReportEvidence(TypedDict, total=False):
     coverage_notes: list[Nonblank]
     role_material: list[RoleMaterial]
     criterion_assessments: dict[Nonblank, CriterionAssessment]
+    verifier_assessments: dict[Nonblank, VerifierAssessment]
     write_result: WriteOffer
     applied_lessons: list[AppliedLesson]
     applied_cases: list[AppliedCase]
@@ -805,6 +873,7 @@ class LedgerEvent(TypedDict):
     retry_cause: NotRequired[str]
     test_retry: NotRequired[TestRetry]
     request_id: NotRequired[str]
+    verifier_owner: NotRequired[dict[str, VerifierOwnerRecord]]
     added_scope: NotRequired[list[str]]
     session: NotRequired[str]
     operation: NotRequired[str]
@@ -825,8 +894,9 @@ class CorrectionSummary(TypedDict):
     cause: Literal["static", "tests", "docs", "review"]
     reason: Nonblank
     handoff: Nonblank
-    evidence: ReportSummary
-    report_ref: ReportRef
+    evidence: NotRequired[ReportSummary]
+    report_ref: NotRequired[ReportRef]
+    review_report_ref: NotRequired[ReviewReportRef]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -867,6 +937,9 @@ class Session(TypedDict):
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class State(TypedDict):
     route_holds: NotRequired[dict[str, str]]
+    final_review: NotRequired[FinalReview]
+    review_bindings: NotRequired[dict[str, ReviewBinding]]
+    verifier_owner: NotRequired[dict[str, dict[str, VerifierOwnerRecord]]]
     definitions: dict[str, Nonblank]
     contract_baseline: dict[str, str]
     lesson_run_checkout: str | None

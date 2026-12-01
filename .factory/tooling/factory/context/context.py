@@ -56,6 +56,7 @@ PROCESS_ROLES = {
         "implementer",
         "tester",
         "judge",
+        "verifier",
         "doc-writer",
         "bug-hunter",
         "code-explorer",
@@ -102,6 +103,7 @@ ROLE_REFS = {
     ],
     "task-reviewer": list(DECOMPOSE_REVIEW_REFS),
     "judge": ["gates/roles/judge.md", "contracts/common/review-principles.md"],
+    "verifier": ["gates/roles/verifier.md"],
     "reviewer": [
         "gates/roles/reviewer.md",
         "contracts/common/review-principles.md",
@@ -149,7 +151,7 @@ STAGE_RULES = (
         (REVIEW_FINDINGS_CONTRACT,),
         "Implement review interface",
         "implement",
-        roles=frozenset({"judge", "tester"}),
+        roles=frozenset({"judge", "tester", "verifier"}),
     ),
     MaterialRule((WRITE_RESULT_CONTRACT,), "Implement write handoff", "implement", roles=AUTHORS),
 )

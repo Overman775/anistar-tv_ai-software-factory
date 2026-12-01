@@ -3,24 +3,30 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from graphlib import CycleError
-from typing import Any
+from typing import Any, cast
 
-from pydantic import ConfigDict, TypeAdapter, ValidationError
+from pydantic import TypeAdapter, ValidationError
 
-from factory.checks.command import validate_execution
-from factory.dependency_graph import compile_dependencies
-from factory.project.contracts import ProjectData
+from factory.project.contracts import ProjectCommand, ProjectData
 from factory.project.profile_io import validate_snapshot
-from factory.project.profile_rules import matches, require
+from factory.project.profile_rules import matches, require, review_followup_commands
 from factory.project.review_definition import CORE_CRITERIA, DIRECTIONS
-from factory.review.protocol.contracts import expected_gates, gates_for_profile, parse_manifest
-from factory.review.protocol.shapes import AdditionalCheck, Manifest, ReviewContext
+from factory.review.command_plan import (
+    active_commands,
+    normalize,
+    ordered_commands,
+    selected_commands,
+)
+from factory.review.protocol.contracts import (
+    SCHEMA_VERSION,
+    canonical_snapshot_id,
+    expected_gates,
+    gates_for_profile,
+    parse_manifest,
+)
+from factory.review.protocol.shapes import Manifest, ReviewContext
 from factory.validation import validation_message
 
-ADDITIONAL_CHECKS = TypeAdapter[list[AdditionalCheck]](
-    list[AdditionalCheck], config=ConfigDict(strict=True)
-)
 CONTEXT = TypeAdapter[ReviewContext](ReviewContext)
 
 
@@ -29,42 +35,19 @@ def review_checks(
 ) -> list[dict[str, Any]]:
     if profile is None:
         profile = validate_snapshot(manifest["project_policy"])
-    checks: list[dict[str, Any]] = [
-        dict(deepcopy(c))
-        for g in profile.get("gates", [])
-        if "code-review.complete" in g["at"]
-        for c in g.get("checks", [])
-        if matches(c.get("for", {}), process="code-review", scope=manifest["scope_files"])
-    ]
-    try:
-        extra = ADDITIONAL_CHECKS.validate_python(manifest.get("additional_checks", []))
-    except ValidationError as exc:
-        raise ValueError(
-            validation_message("Invalid additional_checks", exc, ADDITIONAL_CHECKS)
-        ) from None
-    checks.extend(dict(c) for c in extra)
-    seen = set()
-    for c in checks:
-        cid = c["id"]
-        require(cid not in seen, "duplicate review check")
-        seen.add(cid)
-        require("decision" not in c, "review decision routing is not enabled")
-        execution = {"cwd": ".", "timeout_seconds": 600, **c["execution"]}
-        c["execution"] = validate_execution(execution)
-        require("stages" not in c["execution"], "composite execution is not supported in review")
-        from factory.project.profile_rules import relative
+    return ordered_commands(active_commands(manifest, profile))
 
-        relative(c["execution"]["cwd"])
-        for path in c["execution"].get("inputs", []):
-            relative(path)
-    for c in checks:
-        if not (all(x in seen and x != c["id"] for x in c.get("after", []))):
-            raise ValueError("Project policy: " + "inactive/unknown review dependency")
-    try:
-        compile_dependencies({c["id"]: c.get("after", []) for c in checks})
-    except CycleError as exc:
-        raise ValueError("Project policy: review dependency cycle") from exc
-    return checks
+
+def followup_checks(
+    manifest: dict[str, Any] | Manifest, *, profile: ProjectData | None = None
+) -> list[ProjectCommand]:
+    if profile is None:
+        profile = validate_snapshot(manifest["project_policy"])
+    return [
+        cast(ProjectCommand, normalize(dict(check)))
+        for check in review_followup_commands(profile)
+        if matches(check.get("for", {}), process="code-review", scope=manifest["scope_files"])
+    ]
 
 
 def assignments(
@@ -129,9 +112,18 @@ def validate_plan(
     )
     if profile is None:
         profile = validate_snapshot(manifest["project_policy"])
+    _, applicability = selected_commands(manifest, profile)
+    require(
+        manifest.get("command_applicability", {}) == applicability,
+        "project command applicability changed",
+    )
     require(
         manifest.get("checks") == review_checks(manifest, profile=profile),
         "missing/changed mandatory commands",
+    )
+    require(
+        manifest.get("followup_checks") == followup_checks(manifest, profile=profile),
+        "missing/changed registered Review follow-up commands",
     )
     planned = manifest.get("assignments", [])
     reviewer = planned[0].get("profile") if planned and isinstance(planned[0], dict) else None
@@ -164,12 +156,25 @@ def validate_plan(
 
 def prepare(manifest: dict[str, Any], reviewer_profile: str = "reviewer") -> dict[str, Any]:
     manifest = deepcopy(manifest)
-    manifest["schema_version"] = "4"
+    require(
+        manifest.get("schema_version", SCHEMA_VERSION) == SCHEMA_VERSION,
+        "Unsupported Review schema",
+    )
+    manifest["schema_version"] = SCHEMA_VERSION
     manifest["core_criteria"] = [list(c) for c in CORE_CRITERIA]
     manifest.setdefault("additional_checks", [])
     manifest.setdefault("source_evidence", {})
     manifest["assignments"] = assignments(manifest, reviewer_profile)
-    manifest["checks"] = review_checks(manifest)
+    profile = validate_snapshot(manifest["project_policy"])
+    _, manifest["command_applicability"] = selected_commands(manifest, profile)
+    manifest["checks"] = review_checks(manifest, profile=profile)
+    manifest["followup_checks"] = followup_checks(manifest, profile=profile)
+    snapshot_id = canonical_snapshot_id(manifest)
+    require(
+        manifest.get("snapshot_id", snapshot_id) == snapshot_id,
+        "snapshot_id differs from the pinned Review snapshot",
+    )
+    manifest["snapshot_id"] = snapshot_id
     from factory.review.protocol.contracts import canonical_scope_hash
 
     manifest["scope_hash"] = canonical_scope_hash(manifest)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import re
@@ -21,10 +23,11 @@ from factory.project.profile_rules import review_criteria as review_criteria
 from factory.project.review_definition import CORE_CRITERIA as CORE_CRITERIA
 from factory.project.review_definition import DIRECTIONS as DIRECTIONS
 from factory.review.protocol.shapes import Manifest
+from factory.runtime.workflow_core import graph_identity
 from factory.validation import validation_message
 
 MANIFEST = TypeAdapter[Manifest](Manifest)
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 
 
 LENSES = ("system-design", "runtime-safety", "verification-quality")
@@ -39,7 +42,7 @@ TOOL_STATUSES = {"PASS", "FAIL", "BLOCKED", "NOT_APPLICABLE", "NOT_RUN"}
 SEVERITIES = {"critical", "high", "medium"}
 
 
-CONFIDENCES = {"high", "medium"}
+CONFIDENCES = {"high", "medium", "low"}
 
 
 VERDICTS = {"APPROVE", "NEEDS_WORK", "RETHINK"}
@@ -52,6 +55,7 @@ IDENTITY_FIELDS = (
     "base_sha",
     "head_sha",
     "scope_hash",
+    "snapshot_id",
 )
 
 
@@ -62,6 +66,25 @@ UNIVERSAL_GATES = {lens: tuple(c[0] for c in CORE_CRITERIA if c[1] == lens) for 
 
 def sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def canonical_snapshot_id(manifest: dict[str, Any] | Manifest) -> str:
+    if local := manifest.get("local_snapshot"):
+        return str(local["id"])
+    return graph_identity(
+        {
+            field: manifest.get(field)
+            for field in (
+                "mode",
+                "candidate_checkout",
+                "base_sha",
+                "head_sha",
+                "scope_files",
+                "diff_sha256",
+                "source_sha256",
+            )
+        }
+    )
 
 
 def canonical_scope_hash(manifest: dict[str, Any] | Manifest) -> str:
@@ -76,13 +99,20 @@ def canonical_scope_hash(manifest: dict[str, Any] | Manifest) -> str:
         "context": manifest.get("context"),
         "assignments": manifest.get("assignments"),
         "checks": manifest.get("checks"),
+        "followup_checks": manifest.get("followup_checks"),
         "additional_checks": manifest.get("additional_checks"),
         "command_selection_reason": manifest.get("command_selection_reason"),
         "source_evidence": manifest.get("source_evidence"),
         "project_policy_sha256": manifest.get("project_policy", {}).get("sha256"),
+        "snapshot_id": manifest.get("snapshot_id"),
+        "policy_decisions": manifest.get("policy_decisions"),
+        "command_applicability": manifest.get("command_applicability"),
     }
     if manifest.get("mode") == "feature":
         payload["source_sha256"] = manifest.get("source_sha256")
+    if local := manifest.get("local_snapshot"):
+        payload["observed"] = local["observed"]
+        payload["entire_checkout"] = local["entire_checkout"]
     return sha256_text(json.dumps(payload, sort_keys=True, separators=(",", ":")))
 
 
@@ -141,7 +171,7 @@ def validate_manifest(raw: object) -> list[str]:
         if profile is None:
             profile = validate_snapshot(manifest.get("project_policy"))
         gates_for_profile(manifest.get("scope_files", []), profile)
-        if manifest.get("mode") in {"branch", "pr"} and manifest["project_policy"][
+        if manifest.get("mode") in {"branch", "pr", "local"} and manifest["project_policy"][
             "source"
         ] != "git:" + str(manifest.get("base_sha")):
             errors.append("manifest: project policy must come from the pinned base SHA")
@@ -164,11 +194,55 @@ def validate_manifest(raw: object) -> list[str]:
         if manifest.get("diff_file") is not None or manifest.get("diff_sha256") is not None:
             errors.append("manifest: feature forbids diff_file and diff_sha256")
         errors.extend(feature_source_errors(manifest))
-    if mode in {"branch", "pr"} and manifest.get("source_sha256") not in (None, {}):
-        errors.append("manifest: branch/PR source_sha256 must be absent or null")
+    elif mode == "local":
+        errors.extend(local_snapshot_errors(manifest))
+    if mode != "local" and "local_snapshot" in manifest:
+        errors.append("manifest: local snapshot fields require local mode")
+    if manifest["snapshot_id"] != canonical_snapshot_id(manifest):
+        errors.append("manifest: snapshot_id mismatch")
+    if mode in {"branch", "pr", "local"} and manifest.get("source_sha256") not in (None, {}):
+        errors.append("manifest: branch/PR/local source_sha256 must be absent or null")
     if manifest.get("scope_hash") != canonical_scope_hash(manifest):
         errors.append("manifest: scope_hash mismatch")
     return errors
+
+
+def local_snapshot_errors(manifest: Manifest) -> list[str]:
+    local = manifest.get("local_snapshot")
+    if local is None:
+        return ["manifest: local review requires a captured snapshot"]
+    expected = {
+        key: value
+        for key, value in local.items()
+        if key not in {"id", "diff_base64", "observed", "entire_checkout"}
+    }
+    if (
+        manifest.get("snapshot_id") != local["id"]
+        or local["id"] != graph_identity(expected)
+        or manifest["base_sha"] != local["base_sha"]
+        or manifest["head_sha"] != local["head_sha"]
+        or manifest.get("diff_sha256") != local["diff_sha256"]
+        or manifest.get("diff_file") is not None
+        or manifest["scope_files"] != sorted(local["files"])
+        or any(sides["old"] == sides["new"] for sides in local["files"].values())
+    ):
+        return ["manifest: local snapshot identity mismatch"]
+    if any(not valid_scope_path(path) for path in local["observed"]) or any(
+        path not in local["observed"] or local["observed"][path] != sides["new"]
+        for path, sides in local["files"].items()
+    ):
+        return ["manifest: local snapshot observations differ from captured change"]
+    try:
+        raw = base64.b64decode(local["diff_base64"], validate=True)
+    except ValueError, binascii.Error:
+        return ["manifest: local diff is not valid Base64"]
+    if hashlib.sha256(raw).hexdigest() != local["diff_sha256"]:
+        return ["manifest: local diff sha256 mismatch"]
+    return []
+
+
+def wire_identity(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    return {field: manifest[field] for field in IDENTITY_FIELDS}
 
 
 def identity_errors(

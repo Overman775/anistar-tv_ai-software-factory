@@ -5,11 +5,14 @@ import json
 import subprocess
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from factory.paths import FACTORY_ROOT
 from factory.project.profile_io import load_profile, snapshot
+from factory.review.command_plan import plan_hash, stage_execution_id, stages_for
 from factory.review.protocol.contracts import expected_gates as resolve_gates
+from factory.review.protocol.contracts import wire_identity
+from factory.runtime.workflow_core import graph_identity
 from tests import CLI
 from tests.fixture_bundle import ROOT as FIXTURE_ROOT
 
@@ -24,14 +27,6 @@ def expected_gates(paths: list[str]) -> dict[str, list[str]]:
 
 SCRIPTS = FACTORY_ROOT / "gates/skills/code-review"
 REPOSITORY_ROOT = SCRIPTS.parents[3]
-IDENTITY_FIELDS = (
-    "schema_version",
-    "review_id",
-    "mode",
-    "base_sha",
-    "head_sha",
-    "scope_hash",
-)
 
 
 def write_json(path: Path, value: Any) -> None:
@@ -40,7 +35,7 @@ def write_json(path: Path, value: Any) -> None:
 
 
 def identity(manifest: dict[str, Any]) -> dict[str, Any]:
-    return {field: manifest[field] for field in IDENTITY_FIELDS}
+    return wire_identity(manifest)
 
 
 def source_evidence(path: str, line: int = 1, side: str = "new") -> dict[str, Any]:
@@ -119,7 +114,7 @@ class ProtocolFixture:
             else:
                 self.evidence = source_evidence(path)
         self.manifest: dict[str, Any] = {
-            "schema_version": "4",
+            "candidate_checkout": str(root.resolve()),
             "review_id": f"review-{mode}-{diff_kind}",
             "mode": mode,
             "target": path,
@@ -131,6 +126,13 @@ class ProtocolFixture:
             "source_sha256": source_sha256,
         }
         self.manifest["project_policy"] = {**POLICY}
+        self.manifest["policy_decisions"] = {
+            "application-changes": {
+                "probability": 0.01,
+                "source": "fixture:accepted scope",
+                "reason": "The disposable fixture exercises Review and has no AniStar application.",
+            }
+        }
         from factory.project.profile_io import fingerprint
 
         if self.manifest["mode"] in {"branch", "pr"}:
@@ -219,13 +221,55 @@ class ProtocolFixture:
             "+int value = 1;\n"
         )
 
-    def _tool(self, tool_id: str) -> dict[str, Any]:
+    def _tool(
+        self,
+        tool_id: str,
+        status: Literal["PASS", "FAIL", "BLOCKED"] = "PASS",
+        *,
+        error: str = "TimeoutExpired",
+    ) -> dict[str, Any]:
+        (spec,) = stages_for(self.manifest, tool_id)
+        attempt_id = graph_identity([self.manifest["snapshot_id"], "fixture-attempt", tool_id])
+        physical = command(1 if status == "FAIL" else 0)
+        physical.update(
+            {field: spec["execution"][field] for field in ("argv", "cwd", "timeout_seconds")}
+        )
+        if status == "BLOCKED":
+            physical.update(exit_code=None, error=error)
+        stage_id = stage_execution_id(attempt_id, spec["id"])
+        hashes = {}
+        for stream in ("stdout", "stderr"):
+            log = self.root / ".fixture-logs" / f"{stage_id}.{stream}"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            content = physical[f"{stream}_excerpt"].encode()
+            log.write_bytes(content)
+            physical[f"{stream}_path"] = str(log)
+            hashes[f"{stream}_path"] = hashlib.sha256(content).hexdigest()
         return {
             **identity(self.manifest),
             "tool_id": tool_id,
-            "status": "PASS",
-            "reason": None,
-            "commands": [command()],
+            "status": status,
+            "commands": [physical],
+            "attempt_id": attempt_id,
+            "plan_hash": plan_hash(self.manifest, tool_id),
+            "input_hash": graph_identity([self.manifest["snapshot_id"], "fixture-input"]),
+            "stages": [
+                {
+                    "id": spec["id"],
+                    "execution_id": stage_id,
+                    "status": status,
+                    "launched": True,
+                    "command_index": 0,
+                    "reason": error
+                    if status == "BLOCKED"
+                    else "Command exited 1"
+                    if status == "FAIL"
+                    else None,
+                    "selection": None,
+                    "observations": [],
+                    "log_hashes": hashes,
+                }
+            ],
         }
 
     def _lens(self, lens: str) -> dict[str, Any]:
@@ -285,8 +329,18 @@ class ProtocolFixture:
     def rebind(self) -> None:
         from factory.review.protocol.plan import prepare
 
+        self.manifest.pop("snapshot_id", None)
+        defined = {
+            item["id"] for item in self.manifest["project_policy"]["profile"].get("decisions", [])
+        }
+        self.manifest["policy_decisions"] = {
+            key: answer
+            for key, answer in self.manifest.get("policy_decisions", {}).items()
+            if key in defined
+        }
         self.manifest = prepare(self.manifest)
-        for artifact in [*self.tools, *self.lenses, self.qa]:
+        self.tools = [self._tool(check["id"]) for check in self.manifest["checks"]]
+        for artifact in [*self.lenses, self.qa]:
             artifact.update(identity(self.manifest))
 
     def execute(self) -> tuple[subprocess.CompletedProcess[str], dict[str, Any], str]:

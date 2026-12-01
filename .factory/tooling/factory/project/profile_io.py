@@ -171,7 +171,7 @@ def load_profile(
         if workspace_root is not None
         else profile_workspace(path).resolve()
     )
-    profile_root = str(path.parent.relative_to(workspace))
+    profile_root = path.parent.relative_to(workspace).as_posix()
     raw = read_bytes(path)
     files = {str(path): sha(raw)}
 
@@ -189,7 +189,7 @@ def load_profile(
             files[str(file)] = sha(read_bytes(file))
     composition = {
         "data": data,
-        "files": {str(Path(p).relative_to(path.parent)): h for p, h in files.items()},
+        "files": {Path(p).relative_to(path.parent).as_posix(): h for p, h in files.items()},
     }
     return {
         "data": data,
@@ -288,7 +288,7 @@ def snapshot(
     for p, expected in policy["files"].items():
         raw = file_reader.read_bytes(Path(p))
         require(sha(raw) == expected, "policy changed while capturing snapshot")
-        contents[str(Path(p).relative_to(Path(policy["path"]).parent))] = raw.decode("utf-8")
+        contents[Path(p).relative_to(Path(policy["path"]).parent).as_posix()] = raw.decode("utf-8")
     payload = {
         "profile": policy["data"],
         "manifest": Path(policy["path"]).name,
@@ -296,7 +296,7 @@ def snapshot(
         "contents": contents,
         "documents": documents or {},
         "files": {
-            str(Path(p).relative_to(Path(policy["path"]).parent)): h
+            Path(p).relative_to(Path(policy["path"]).parent).as_posix(): h
             for p, h in policy["files"].items()
         },
     }

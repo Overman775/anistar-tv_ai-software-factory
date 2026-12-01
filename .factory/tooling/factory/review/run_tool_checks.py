@@ -8,18 +8,18 @@ import json
 import sys
 import tempfile
 from collections.abc import Callable, Mapping
-from functools import partial
 from pathlib import Path
 from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 
 from factory import file_reader
-from factory.cli_output import LAUNCHER, emit_error
-from factory.review.protocol.contracts import IDENTITY_FIELDS
+from factory.cli_output import emit_error
+from factory.review.protocol.contracts import wire_identity
 from factory.review.protocol.evidence import COMMAND_RESULT, TOOL_RESULT, command_outcome
 from factory.review.protocol.shapes import CommandResult, Manifest, ReviewCommand
 from factory.runtime.commands.process import run_process
+from factory.runtime.workflow_core import graph_identity
 from factory.validation import validation_message
 
 EXCERPT_BYTES = 24 * 1024
@@ -57,7 +57,7 @@ def load_manifest(path: Path) -> Manifest:
 
 
 def identity(manifest: Mapping[str, object]) -> dict[str, object]:
-    return {field: manifest[field] for field in IDENTITY_FIELDS}
+    return wire_identity(manifest)
 
 
 REVIEW_COMMAND = TypeAdapter[ReviewCommand](ReviewCommand)
@@ -78,7 +78,13 @@ def excerpt(value: bytes) -> tuple[str, bool]:
 
 
 def run_command(
-    argv: list[str], cwd: str, timeout_seconds: int = 600, *, log_dir: str | Path | None = None
+    argv: list[str],
+    cwd: str,
+    timeout_seconds: int = 600,
+    *,
+    log_dir: str | Path | None = None,
+    on_started: Callable[[int], None] | None = None,
+    declaration_cwd: str | None = None,
 ) -> CommandResult:
     log_dir = Path(log_dir or Path(cwd) / ".factory/memory/state/review-logs").resolve()
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -88,6 +94,7 @@ def run_command(
         {"argv": argv, "cwd": cwd, "timeout_seconds": timeout_seconds},
         Path(cwd),
         stdout,
+        on_started,
         stderr=stderr,
     )
     # Bound memory as well as the report; full output remains in the log files.
@@ -97,7 +104,7 @@ def run_command(
         stderr_excerpt, stderr_truncated = excerpt(stream.read(EXCERPT_BYTES + 1))
     return {
         "argv": argv,
-        "cwd": cwd,
+        "cwd": declaration_cwd if declaration_cwd is not None else cwd,
         "timeout_seconds": timeout_seconds,
         **result,
         "stdout_path": str(stdout),
@@ -189,31 +196,25 @@ def run(args: argparse.Namespace) -> int:
         check = next((c for c in manifest["checks"] if c["id"] == args.tool_id), None)
         if check is None:
             raise ValueError("check not in pinned plan")
-        if check.get("after"):
-            raise ValueError(
-                f"Run dependent checks with `{LAUNCHER} review run check --run RUN_DIR --id CHECK_ID`"
-            )
-        if args.not_applicable_reason:
+        if args.not_run_reason or args.not_applicable_reason:
             raise ValueError("planned check cannot be waived")
-        planned = {
-            k: check["execution"][k]
-            for k in ("argv", "cwd", "timeout_seconds")
-            if k in check["execution"]
-        }
-        if args.command and [parse_command(x) for x in args.command] != [
-            parse_command(json.dumps(planned))
-        ]:
-            raise ValueError("command differs from pinned plan")
-        args.command = [] if args.not_run_reason else [json.dumps(planned)]
+        if args.command:
+            if check["execution"].get("stages"):
+                raise ValueError("composite checks use the pinned stage declarations")
+            planned = {k: check["execution"][k] for k in ("argv", "cwd", "timeout_seconds")}
+            if [parse_command(raw) for raw in args.command] != [parse_command(json.dumps(planned))]:
+                raise ValueError("command differs from pinned plan")
+        from factory.database.provider import current_database
+        from factory.review import review_run
+
+        root = Path.cwd()
+        run_id = review_run.identifier(manifest["review_id"])
+        run = current_database().processes.get(root, run_id)
+        if run.subject["manifest"] != manifest:
+            raise ValueError("manifest differs from the persisted Review subject")
+        request = "review-checks:" + graph_identity([manifest["snapshot_id"], args.tool_id])
+        result = review_run.check(run_id, args.tool_id, request)
         output = args.output or args.manifest.parent / default_output(args.tool_id)
-        result = collect_results(
-            manifest,
-            args.tool_id,
-            args.command,
-            not_run_reason=args.not_run_reason,
-            not_applicable_reason=args.not_applicable_reason,
-            run=partial(run_command, log_dir=output.parent / (output.stem + "-logs")),
-        )
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(
             json.dumps(result, ensure_ascii=False, indent=2) + "\n",

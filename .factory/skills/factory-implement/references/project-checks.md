@@ -7,9 +7,11 @@ timeout and mandatory inputs. Add exact task-specific input files (command defin
 configuration, tests and dependencies outside task scope); never remove profile inputs.
 The runner snapshots their union with task scope. Unknown applicability blocks execution.
 
-Slice tests remain mandatory. Run-wide checks belong to the final verification
-assignment (the sole task in a one-task run). Tester executes the final registered checks on the integrated tree. Judge reads
-those receipts and reviews the diff when independent review is required. Serialize shared project checks.
+Slice tests remain mandatory. Code Review runs the registered full checks for the
+final candidate, including an applicable one-task run. Tester handles focused
+checks and addressed follow-ups. Verifier reads the exact Review evidence when
+Review is enabled. Early independent Judge remains available for slice-level
+acceptance. Serialize shared project checks.
 The profile adds requirements, never changes role permissions or verdict authority.
 
 ## Diagnose before a broad rerun

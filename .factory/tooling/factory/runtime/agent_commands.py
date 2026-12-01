@@ -67,12 +67,25 @@ def factory_command(
     shell: str | None = None,
     trailing: tuple[str, ...] = (),
 ) -> str:
+    return launcher_command(
+        family,
+        "--workspace",
+        str(root),
+        "--config",
+        config,
+        "--json",
+        *args,
+        shell=shell,
+        trailing=trailing,
+    )
+
+
+def launcher_command(*args: str, shell: str | None = None, trailing: tuple[str, ...] = ()) -> str:
     shell = command_shell() if shell is None else shell
-    argv = [family, "--workspace", str(root), "--config", config, "--json", *args]
     if shell == "PowerShell":
         launcher = str(PureWindowsPath(FACTORY_ROOT) / "tooling/bin/cli.cmd")
-        return _windows_command(launcher, argv, trailing)
-    return shlex.join(["sh", str(FACTORY_ROOT / "tooling/bin/cli"), *argv, *trailing])
+        return _windows_command(launcher, list(args), trailing)
+    return shlex.join(["sh", str(FACTORY_ROOT / "tooling/bin/cli"), *args, *trailing])
 
 
 def check_commands(

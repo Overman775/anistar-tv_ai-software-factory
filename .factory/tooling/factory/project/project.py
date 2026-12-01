@@ -163,7 +163,9 @@ def review_snapshot(
         target = root / profile_path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(profile_raw)
-        local_paths = definition_paths + local_policy_files(data, str(Path(profile_path).parent))
+        local_paths = definition_paths + local_policy_files(
+            data, Path(profile_path).parent.as_posix()
+        )
         for rel in local_paths:
             dest = target.parent / rel
             dest.parent.mkdir(parents=True, exist_ok=True)

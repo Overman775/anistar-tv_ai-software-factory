@@ -1,17 +1,22 @@
 # Reviewer completion gates
 
-## Protocol
+## Main ticket
 
-Inspect authoritative diff/current source freely, then account for every
-minimal owned gate once. Challenge high-risk PASS and `NOT_APPLICABLE` in
-reasoning; do not emit challenge phases or machine artifacts.
+Account for every applicable gate across the three directions. Ground each
+assessment in the pin for the current snapshot, and each requirement claim in
+its source and applicable receipt. Challenge weak PASS and
+`NOT_APPLICABLE` assessments using primary evidence. A confirmed additional
+finding may use `gate_id: null`.
 
-Use the supplied [lens result schema](../../skills/factory-code-review/references/lens-result.md).
-Additional findings may use gate_id null; no advisory registry is required.
-Reviewer never reports tool execution.
+Submit three [direction results](../../skills/factory-code-review/references/lens-result.md)
+on the single `reviewer-main` ticket. Each direction uses
+`"done_signal": "COMPLETE"` after accounting for its gates and
+`"done_signal": "FAILED"` for an explicit failed handoff. QA supplies the verdict.
 
-## Done Signal
+## Follow-up
 
-Return standalone lens JSON with `"done_signal": "COMPLETE"`. Explicit failed
-handoff uses `"done_signal": "FAILED"`. Never return a verdict; parent QA owns
-verdict. Output matches dispatch schema exactly.
+Answer the exact question and criterion on the pinned snapshot. A targeted
+answer continues the main session and preserves prior finding IDs. An
+independent answer comes from a fresh isolated session and states its own
+evidence. A `cross-check` needs an independent reference and the observed
+result. Record any remaining evidence gap.

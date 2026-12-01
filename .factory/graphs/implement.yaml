@@ -12,6 +12,7 @@ nodes:
       - {outcome: unknown, priority: 60, target: reconcile}
       - {outcome: blocked, priority: 50, target: recovery}
       - {outcome: tester, priority: 45, target: verify}
+      - {outcome: verifier, priority: 42, target: prepare_review}
       - {outcome: started, priority: 40, target: observe}
       - {outcome: prerequisite, priority: 30, target: wait_source}
       - {outcome: acceptance, priority: 20, target: accept}
@@ -25,3 +26,13 @@ nodes:
   authorize: {operation: assignment_gate, after: delivery}
   delivery: {call: worker-delivery}
   verify: {call: tester}
+  prepare_review: {operation: prepare_final_review, after: review_launch}
+  review_launch:
+    decision: final_review_launch
+    routes:
+      - {outcome: auto, target: nested_review}
+      - {outcome: manual, target: manual_review}
+      - {outcome: disabled, target: review_delivery}
+  nested_review: {call: code-review, after: review_delivery}
+  manual_review: {operation: embedded_review, after: review_delivery}
+  review_delivery: {operation: final_review_delivery, after: delivery}

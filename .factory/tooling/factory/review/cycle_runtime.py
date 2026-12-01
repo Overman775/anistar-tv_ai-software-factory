@@ -1,0 +1,500 @@
+"""Transitions for the current Review protocol and its covered assignments."""
+
+import argparse
+from typing import Any, cast
+
+from factory.gates.catalog import core_result
+from factory.gates.gate_contract import digest, evidence
+from factory.processes import engine
+from factory.processes.records import Attempt, ProcessRun
+from factory.review import decisions, file_coverage, prior_findings, reviewer_jobs
+from factory.review.protocol.contracts import wire_identity
+from factory.review.protocol.diff import load_diff_context
+from factory.review.protocol.evidence import validate_tool_results
+from factory.review.protocol.lenses import validate_lens
+from factory.runtime.workflow_core import Invalid, require
+
+
+def receipts(run: ProcessRun) -> dict[str, Any]:
+    return {key: bucket[-1] for key, bucket in run.state.facts.get("checks", {}).items() if bucket}
+
+
+def checks_green(run: ProcessRun, manifest: dict[str, Any]) -> bool:
+    found = receipts(run)
+    return (
+        not run.state.facts.get("executing")
+        and all(found.get(check["id"], {}).get("status") == "PASS" for check in manifest["checks"])
+        and not validate_tool_results(list(found.values()), manifest)[2]
+    )
+
+
+def _main(run: ProcessRun) -> Attempt | None:
+    return next(
+        (a for a in reversed(run.state.attempts.get(reviewer_jobs.MAIN, [])) if a.status == "done"),
+        None,
+    )
+
+
+def _current_main(run: ProcessRun) -> Attempt | None:
+    attempt = _main(run)
+    if run.state.facts.get("main_basis") != _basis(run):
+        return None
+    return attempt
+
+
+def _basis(run: ProcessRun) -> list[object]:
+    route = decisions.decision_route(run)
+    return [route["revision"], route["depth"]]
+
+
+def _remaining(run: ProcessRun, node: str, attempts: list[Attempt]) -> bool:
+    if node != reviewer_jobs.MAIN:
+        return len(attempts) < 2
+    basis = _basis(run)
+    return (
+        sum(
+            any(note.get("main_route") == basis for note in attempt.evidence)
+            for attempt in attempts
+        )
+        < 2
+    )
+
+
+def questions(run: ProcessRun) -> dict[str, Any]:
+    return cast(dict[str, Any], run.state.facts.setdefault("cycle_questions", {}))
+
+
+def plan_questions(run: ProcessRun, manifest: dict[str, Any]) -> list[reviewer_jobs.QuestionPlan]:
+    return [
+        reviewer_jobs.plan_question(run, manifest, saved["question"], saved["assessment"])
+        for saved in run.state.facts.get("cycle_questions", {}).values()
+    ]
+
+
+def register_question(
+    run: ProcessRun, manifest: dict[str, Any], value: dict[str, Any]
+) -> dict[str, Any]:
+    require(_main(run) is not None, "An accepted main Reviewer result must ground the follow-up")
+    require(
+        set(value) <= {"question", "assessment"} and "question" in value,
+        "Supply a question and its main assessment",
+    )
+    plan = reviewer_jobs.plan_question(run, manifest, value["question"], value.get("assessment"))
+    question = plan["question"]
+    saved = {"question": question, "assessment": value.get("assessment")}
+    existing = questions(run).setdefault(question["id"], saved)
+    require(
+        existing == saved, "Review question ID already binds a different question or assessment"
+    )
+    return dict(plan)
+
+
+def _offered(run: ProcessRun, manifest: dict[str, Any], node: str) -> engine.Offer:
+    require(
+        checks_green(run, manifest),
+        "All mandatory command receipts must pass before Reviewer intake",
+    )
+    if node == reviewer_jobs.MAIN:
+        require(
+            decisions.decision_route(run)["verification"] is not None,
+            "Review needs an accepted verification Decision",
+        )
+        return engine.Offer(node, "reviewer")
+    for plan in plan_questions(run, manifest):
+        if plan["assignment"] == node:
+            return engine.Offer(node, "tester" if plan["action"] == "tester" else "reviewer")
+    raise Invalid("Review question has no open assignment with this ID")
+
+
+def _question(run: ProcessRun, node: str) -> dict[str, Any]:
+    return next(
+        item["question"]
+        for item in questions(run).values()
+        if node
+        in {
+            reviewer_jobs.question_job_id(kind, item["question"])
+            for kind in ("targeted", "tester", "independent")
+        }
+    )
+
+
+def packet(run: ProcessRun, manifest: dict[str, Any], worker: Attempt) -> dict[str, Any]:
+    if worker.node == reviewer_jobs.MAIN:
+        result = reviewer_jobs.main_packet(run, manifest, worker)
+        if previous := _main(run):
+            result["continuation"] = {
+                "previous_dispatch": previous.dispatch,
+                "prior_findings": run.state.facts.get("cycle_findings", []),
+                "investigate": decisions.decision_packet(run, manifest).get("reintake"),
+            }
+        return result
+    question = _question(run, worker.node)
+    main = _main(run)
+    require(main is not None, "The main Reviewer attempt is unavailable")
+    assert main is not None
+    if worker.node.startswith("reviewer-targeted:"):
+        return reviewer_jobs.targeted_packet(
+            run, manifest, worker, question, main, run.state.facts.get("cycle_findings", [])
+        )
+    if worker.node.startswith("reviewer-independent:"):
+        return reviewer_jobs.independent_packet(run, manifest, worker, question, main)
+    command = (question.get("test_subject") or {}).get("followup_check_id")
+    return {
+        **decisions.review_materials(manifest),
+        "dispatch": worker.dispatch,
+        "job": "tester",
+        "question": question,
+        "check_receipts": receipts(run),
+        **(
+            {
+                "followup_command": [
+                    "review",
+                    "run",
+                    "followup-check",
+                    "--run",
+                    run.run_id,
+                    "--id",
+                    worker.node,
+                    "--dispatch",
+                    worker.dispatch,
+                    "--handle",
+                    worker.handle or "OBSERVED_HANDLE",
+                ]
+            }
+            if command
+            else {}
+        ),
+    }
+
+
+def _submit_main(run: ProcessRun, manifest: dict[str, Any], value: dict[str, Any]) -> list[str]:
+    require(
+        set(value) == {"reports"} and isinstance(value.get("reports"), list),
+        "Submit the required direction results together on the main ticket",
+    )
+    registry = {item["id"]: item["criteria"] for item in manifest["assignments"]}
+    indexed = {item.get("lens"): item for item in value["reports"] if isinstance(item, dict)}
+    require(
+        indexed.keys() == registry.keys() and len(indexed) == len(value["reports"]),
+        "Missing or duplicate main Review direction",
+    )
+    diff, errors = load_diff_context(manifest)
+    _, counts, tool_errors, _ = validate_tool_results(list(receipts(run).values()), manifest)
+    issues = [*errors, *tool_errors]
+    findings = []
+    for lens, item in indexed.items():
+        history = run.state.facts.setdefault("reports", {}).setdefault(lens, [])
+        item = retain_findings(item, history, manifest, diff, counts, registry)
+        _, confirmed, invalid, _ = validate_lens(item, manifest, diff, counts, registry)
+        issues.extend(invalid)
+        findings.extend(confirmed)
+        history.append(item)
+    if not issues:
+        run.state.facts["cycle_findings"] = findings
+        run.state.facts["main_basis"] = _basis(run)
+    return issues
+
+
+def retain_findings(
+    item: dict[str, Any],
+    history: list[dict[str, Any]],
+    manifest: dict[str, Any],
+    diff: dict[str, Any],
+    counts: dict[str, int],
+    registry: dict[str, list[str]],
+) -> dict[str, Any]:
+    submitted = item.get("findings")
+    if not isinstance(submitted, list) or not history:
+        return item
+    confirmed = validate_lens(history[-1], manifest, diff, counts, registry)[1]
+    findings = list(submitted)
+    supplied_gates = item.get("gates")
+    gates = (
+        {gate.get("gate_id"): gate for gate in supplied_gates if isinstance(gate, dict)}
+        if isinstance(supplied_gates, list)
+        else {}
+    )
+    previous_gates = {
+        gate.get("gate_id"): gate for gate in history[-1].get("gates", []) if isinstance(gate, dict)
+    }
+    for finding in confirmed:
+        original = {
+            key: value for key, value in finding.items() if key not in {"found_by", "source_ids"}
+        }
+        repeated = [
+            raw
+            for raw in findings
+            if isinstance(raw, dict) and raw.get("finding_id") == finding["finding_id"]
+        ]
+        require(
+            all(raw == original for raw in repeated),
+            "Review retry cannot rewrite a validated finding",
+        )
+        if not repeated:
+            findings.append(original)
+        gate_id = finding.get("gate_id")
+        if (
+            gate_id in previous_gates
+            and gate_id in gates
+            and gates[gate_id].get("status") != "FINDING"
+        ):
+            gates[gate_id] = previous_gates[gate_id]
+    if isinstance(supplied_gates, list):
+        supplied_gates = [
+            gates[gate.get("gate_id")] if isinstance(gate, dict) else gate
+            for gate in supplied_gates
+        ]
+    return {**item, "findings": findings, "gates": supplied_gates}
+
+
+def worker_action(
+    run: ProcessRun, manifest: dict[str, Any], args: argparse.Namespace, value: dict[str, Any]
+) -> dict[str, Any]:
+    worker = None
+    if args.action == "assignment":
+        offered = _offered(run, manifest, args.id)
+        attempts = run.state.attempts.get(args.id, [])
+        continuing = (
+            args.id == reviewer_jobs.MAIN and _current_main(run) is None and _main(run) is not None
+        )
+        if (
+            not attempts
+            or attempts[-1].status == "failed"
+            or continuing
+            and attempts[-1].status == "done"
+        ):
+            require(_remaining(run, args.id, attempts), "Assignment attempt budget exhausted")
+            engine.claim(run, offered, max_attempts=max(3, len(attempts) + 1))
+            if args.id == reviewer_jobs.MAIN:
+                run.state.attempts[args.id][-1].evidence.append({"main_route": _basis(run)})
+        worker = run.state.attempts[args.id][-1]
+        require(worker.status in {"reserved", "running", "unknown"}, "Assignment already submitted")
+        return packet(run, manifest, worker)
+    worker = engine.active(run, args.id, args.dispatch)
+    require(worker.status in {"reserved", "running", "unknown"}, "Review assignment is closed")
+    if args.action == "bind":
+        require(
+            bool(args.handle) and worker.handle in {None, args.handle},
+            "Bind the actual session handle",
+        )
+        reviewer_jobs.validate_session(run, worker, args.handle)
+        if worker.node == reviewer_jobs.MAIN and (previous := _main(run)):
+            require(
+                args.handle == previous.handle or bool(args.evidence),
+                "Continue the original Reviewer or record why the session is unavailable",
+            )
+        worker.handle, worker.status = args.handle, "running"
+        return {"dispatch": worker.dispatch, "handle": worker.handle}
+    require(worker.handle == args.handle, "Use the original Review session binding")
+    if args.action in {"note", "lost", "stopped"}:
+        require(bool(args.evidence), "Supply the actual observation")
+        if args.action == "stopped":
+            require(
+                worker.node.removeprefix("reviewer-tester:")
+                not in run.state.facts.get("followup_executing", {}),
+                "Reconcile the original Tester command before closing its ticket",
+            )
+        worker.evidence.append({"observation": args.evidence, "event": args.action})
+        if args.action == "lost":
+            worker.status = "unknown"
+        elif args.action == "stopped":
+            worker.status = "failed"
+        return {"dispatch": worker.dispatch, "status": worker.status}
+    require(
+        args.action == "submit" and worker.status == "running" and bool(worker.handle),
+        "Submit through the bound live ticket",
+    )
+    if worker.node == reviewer_jobs.MAIN:
+        require(
+            any(note.get("main_route") == _basis(run) for note in worker.evidence),
+            "Reviewer ticket predates the current Review Decision",
+        )
+        errors = _submit_main(run, manifest, value)
+    else:
+        question = _question(run, worker.node)
+        require(
+            question["id"] not in run.state.facts.get("followup_executing", {}),
+            "Reconcile the Tester command before submitting its answer",
+        )
+        reviewer_jobs.record_answer(run, manifest, question, worker, value)
+        errors = []
+    worker.status = "failed" if errors else "done"
+    worker.outcome = "INCOMPLETE" if errors else "COMPLETE"
+    return {"dispatch": worker.dispatch, "status": worker.outcome, "errors": errors}
+
+
+def pending_commands(
+    run: ProcessRun, manifest: dict[str, Any], prefix: list[str]
+) -> list[list[str]]:
+    if not checks_green(run, manifest):
+        return []
+    route = decisions.decision_route(run)
+    if route["verification"] is None or route["depth"] is None:
+        commands = [[*prefix, "decision-packet", "--run", run.run_id]]
+    else:
+        commands = []
+    jobs = (
+        [reviewer_jobs.MAIN]
+        if route["verification"] is not None and _current_main(run) is None
+        else []
+    )
+    jobs.extend(plan["assignment"] for plan in plan_questions(run, manifest) if plan["assignment"])
+    for node in jobs:
+        attempts = run.state.attempts.get(node, [])
+        last = attempts[-1] if attempts else None
+        if last is None or last.status in {"done", "failed"} and _remaining(run, node, attempts):
+            commands.append(
+                [
+                    *prefix,
+                    "assignment",
+                    "--run",
+                    run.run_id,
+                    "--id",
+                    node,
+                    "--request",
+                    "REQUEST_ID",
+                ]
+            )
+        elif last.status == "running":
+            commands.append(
+                [
+                    *prefix,
+                    "packet",
+                    "--run",
+                    run.run_id,
+                    "--id",
+                    node,
+                    "--dispatch",
+                    last.dispatch,
+                    "--handle",
+                    last.handle or "HANDLE",
+                ]
+            )
+        elif last.status in {"reserved", "unknown"}:
+            commands.append(
+                [
+                    *prefix,
+                    "bind",
+                    "--run",
+                    run.run_id,
+                    "--id",
+                    node,
+                    "--dispatch",
+                    last.dispatch,
+                    "--handle",
+                    "OBSERVED_HANDLE",
+                    "--request",
+                    "REQUEST_ID",
+                ]
+            )
+    return commands
+
+
+def enrich_result(
+    run: ProcessRun, manifest: dict[str, Any], result: dict[str, Any]
+) -> dict[str, Any]:
+    route = decisions.decision_route(run)
+    plans = plan_questions(run, manifest)
+    unresolved = [plan["question"]["criterion_id"] for plan in plans if plan["action"] != "closed"]
+    working = any(
+        attempt.status in {"reserved", "running", "unknown"}
+        for attempts in run.state.attempts.values()
+        for attempt in attempts
+    )
+    if not (
+        checks_green(run, manifest)
+        and route["depth"]
+        and _current_main(run)
+        and not unresolved
+        and not working
+    ):
+        result = incomplete_result(
+            result, manifest, "An assigned Review question or check remains open"
+        )
+    if result["code_verdict"] == "NEEDS_WORK":
+        result["next_action"] = "repair_candidate"
+        result["blocking_finding_ids"] = [
+            item["finding_id"]
+            for item in result["findings"]
+            if item["severity"] in {"critical", "high"}
+        ]
+    elif result["code_verdict"] == "RETHINK":
+        result["next_action"] = "reconsider_approach"
+    return {
+        **result,
+        "decision_route": route,
+        "open_criteria": sorted(set(unresolved)),
+        "file_coverage": file_coverage.summarize(
+            manifest, run.state.facts.get("reports", {}), result["findings"]
+        ),
+        "followup_check_receipts": run.state.facts.get("followup_receipts", {}),
+        "question_answers": [
+            {"question": plan["question"], "answer": plan["answer"]}
+            for plan in plans
+            if "answer" in plan
+        ],
+        "check_receipts": receipts(run),
+    }
+
+
+def incomplete_result(
+    result: dict[str, Any], manifest: dict[str, Any], message: str
+) -> dict[str, Any]:
+    return {
+        **result,
+        "pipeline_status": "INCOMPLETE",
+        "code_verdict": None,
+        "semantic_gap": None,
+        "stop_reason": result.get("stop_reason", "evidence_missing"),
+        "next_action": result.get("next_action", "obtain_evidence"),
+        "gate_result": core_result(
+            "code-review.complete",
+            str(manifest["review_id"]),
+            str(manifest["project_policy"]["sha256"]),
+            digest(result),
+            [evidence("review-protocol", "BLOCKED", message, [str(manifest["snapshot_id"])])],
+        ),
+    }
+
+
+def publish_check_stop(
+    run: ProcessRun,
+    manifest: dict[str, Any],
+    value: dict[str, Any],
+    *,
+    origin: dict[str, Any] | None = None,
+) -> None:
+    if value["status"] not in {"FAIL", "BLOCKED"}:
+        return
+    unknown = value["status"] == "BLOCKED" and any(
+        item.get("exit_code") is None for item in value["commands"]
+    )
+    stop, action = (
+        ("execution_unknown", "reconcile_check")
+        if unknown
+        else ("check_failed", "diagnose_failure")
+        if value["status"] == "FAIL"
+        else ("evidence_missing", "obtain_evidence")
+    )
+    found = receipts(run)
+    result = {
+        **wire_identity(manifest),
+        "pipeline_status": "INCOMPLETE",
+        "code_verdict": None,
+        "semantic_gap": None,
+        "stop_reason": stop,
+        "next_action": origin["next_action"] if origin else action,
+        "blocked_check": value["tool_id"],
+        "tool_statuses": {key: item["status"] for key, item in found.items()},
+        "check_receipts": found,
+        "file_coverage": file_coverage.summarize(manifest, {}, []),
+        "findings": [],
+    }
+    if origin is not None:
+        result["check_failure_origin"] = origin
+    if previous := run.subject.get("previous_review"):
+        result.update(prior_findings.blocked_metadata(previous))
+    report = incomplete_result(
+        result, manifest, f"Mandatory check {value['tool_id']} is {value['status']}"
+    )
+    run.state.facts.setdefault("final", []).append({"result": report, "qa": None})

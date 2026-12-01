@@ -10,16 +10,19 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from factory.review.protocol.contracts import SCHEMA_VERSION
 from factory.review.protocol.evidence import validate_tool_results
 from factory.review.protocol.plan import review_checks
 from factory.review.render_review_report import render_report_text
 from factory.review.run_tool_checks import EXCERPT_BYTES, collect_results, run_command
+from tests.factory.review.test_cycle_checks import fixture
 
 
 class ReviewBoundaryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.manifest = dict(
-            schema_version="4",
+            schema_version=SCHEMA_VERSION,
+            snapshot_id="d" * 64,
             review_id="r",
             mode="branch",
             base_sha="a" * 40,
@@ -92,12 +95,19 @@ class ReviewBoundaryTests(unittest.TestCase):
             ):
                 collect_results(self.manifest, "tests", ['{"argv": ["check"]}'], run=run)
 
-    def test_composite_review_check_is_rejected_when_building_plan(self) -> None:
+    def test_composite_stage_without_declaration_cannot_enter_plan(self) -> None:
         profile = {
             "gates": [
                 {
                     "at": ["code-review.complete"],
-                    "checks": [{"id": "composite", "execution": {"argv": [], "stages": ["unit"]}}],
+                    "checks": [
+                        {
+                            "id": "composite",
+                            "kind": "static",
+                            "level": "slice",
+                            "execution": {"argv": [], "stages": ["unit"]},
+                        }
+                    ],
                 }
             ]
         }
@@ -108,7 +118,9 @@ class ReviewBoundaryTests(unittest.TestCase):
         }
         with (
             patch("factory.review.protocol.plan.validate_snapshot", return_value=profile),
-            self.assertRaisesRegex(ValueError, "composite execution is not supported in review"),
+            self.assertRaisesRegex(
+                ValueError, "composite stages require distinct active command declarations"
+            ),
         ):
             review_checks(manifest)
 
@@ -129,36 +141,36 @@ class ReviewBoundaryTests(unittest.TestCase):
 
     def test_missing_command_is_blocked_and_cannot_complete_review(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            result = collect_results(
-                self.manifest,
-                "tests",
-                [json.dumps({"argv": [str(Path(tmp) / "missing")], "cwd": tmp})],
-            )
-            self.assertEqual("BLOCKED", result["status"])
-            self.assertIsNone(result["commands"][0]["exit_code"])
-            self.assertTrue(Path(result["commands"][0]["stderr_path"]).is_file())
-            report = Path(tmp) / "result.json"
-            report.write_text(json.dumps(result))
-            _, counts, errors, failures = validate_tool_results([report], self.manifest)
-            self.assertNotIn("tests", counts)
-            self.assertTrue(any("unavailable" in e for e in errors))
-            self.assertEqual([], failures)
+            with fixture(overrides={"format": [str(Path(tmp) / "missing")]}) as f:
+                result = f.run("check", "missing-command")
+                self.assertEqual("BLOCKED", result["status"])
+                self.assertIsNone(result["commands"][0]["exit_code"])
+                self.assertTrue(Path(result["commands"][0]["stderr_path"]).is_file())
+                report = Path(tmp) / "result.json"
+                report.write_text(json.dumps(result), encoding="utf-8")
+                _, counts, errors, failures = validate_tool_results([report], f.manifest)
+                self.assertEqual(0, counts.get("check", 0))
+                self.assertTrue(any("FileNotFoundError" in error for error in errors))
+                self.assertEqual([], failures)
 
-    def test_failed_command_and_timeout_retain_both_causes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            commands = [
-                json.dumps({"argv": [sys.executable, "-c", code], "cwd": tmp, "timeout_seconds": 1})
-                for code in ["raise SystemExit(3)", "import time; time.sleep(20)"]
-            ]
-            result = collect_results(self.manifest, "tests", commands)
+    def test_failed_command_and_timeout_remain_distinct(self) -> None:
+        timeout = [sys.executable, "-c", "import time; time.sleep(20)"]
+        with fixture(
+            overrides={"format": [sys.executable, "-c", "raise SystemExit(3)"], "unit": timeout}
+        ) as f:
+            result = f.run("check", "red-command")
             self.assertEqual("FAIL", result["status"])
             self.assertEqual(3, result["commands"][0]["exit_code"])
-            self.assertIn("TimeoutExpired", result["commands"][1]["error"])
-            report = Path(tmp) / "result.json"
-            report.write_text(json.dumps(result))
-            _, _, errors, failures = validate_tool_results([report], self.manifest)
-            self.assertIn("tests", failures)
-            self.assertTrue(any("unavailable" in e for e in errors))
+            self.assertEqual("NOT_RUN", result["stages"][1]["status"])
+            self.assertEqual(["check"], validate_tool_results([result], f.manifest)[3])
+        with fixture(overrides={"format": timeout}, timeout=1) as f:
+            result = f.run("check", "expired-command")
+            self.assertEqual("BLOCKED", result["status"])
+            self.assertIn("TimeoutExpired", result["commands"][0]["error"])
+            self.assertEqual("NOT_RUN", result["stages"][1]["status"])
+            _, _, errors, failures = validate_tool_results([result], f.manifest)
+            self.assertTrue(any("TimeoutExpired" in error for error in errors))
+            self.assertEqual([], failures)
 
     def test_full_output_persists_beyond_report_excerpt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -193,7 +205,7 @@ class ReviewBoundaryTests(unittest.TestCase):
             text = render_report_text(
                 {
                     "pipeline_status": "INCOMPLETE",
-                    "code_verdict": "NEEDS_WORK",
+                    "code_verdict": None,
                     "errors": ["missing evidence"],
                 }
             )

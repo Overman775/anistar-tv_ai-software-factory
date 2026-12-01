@@ -73,6 +73,7 @@ class CLIHelpTests(unittest.TestCase):
                 ("acpx", "setup"),
                 ("checks", "run"),
                 ("workflow", "claim"),
+                ("workflow", "review-sync"),
                 ("workflow", "handoff"),
                 ("workflow", "prepare-workspace"),
                 ("workflow", "retry"),

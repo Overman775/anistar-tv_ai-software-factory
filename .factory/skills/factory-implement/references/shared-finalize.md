@@ -7,9 +7,10 @@
    If the current source changed the locked outcome or checks, keep completion
    blocked until the owner's applicable authorization is recorded and the
    revision is bound by `workflow reintake`.
-   Run the required checks again on the accepted revision and final file
-   hashes. Retain the actual logs. Keep the run resumable if the accepted
-   source or required evidence cannot be established.
+   Read the applicable checks for the accepted revision and final file hashes.
+   Reuse matching full Code Review receipts when Review is enabled. If the
+   candidate changed, refresh affected evidence through the appropriate stage.
+   Keep the run resumable while accepted source or required evidence is missing.
 2. Confirm every dispatched writer is actually terminal. Cancel/close using real
    runtime operations where available; bookkeeping retirement alone is not proof
    of termination. While any writer's outcome is unknown, stop new dispatch and
@@ -27,6 +28,12 @@
    `reported_runtime` or a version printed by that check itself. The receipt's
    `environment.factory_python` (legacy `environment.python`) is the Factory
    interpreter. If the check's version is unavailable, state that explicitly.
+   Tell the owner in the dialogue language. Open with the concrete user-visible
+   outcome or the failed scenario and its next action. Make each delivery
+   self-contained. Give each relevant criterion's ID, original wording and
+   outcome. When Review was used, include its exact run ID and publication
+   number or read command in this delivery. Include scoped owner decisions and
+   informational baseline defects.
 5. Save additional required evidence under the run's history directory. Then
    `cli workflow archive completed "<summary>"` publishes verified terminal history and returns its path.
    Record the run ID together with the returned workflow database path.

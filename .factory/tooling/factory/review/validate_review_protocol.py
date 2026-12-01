@@ -168,6 +168,7 @@ def validate_protocol(args: argparse.Namespace) -> tuple[ProtocolResult, int]:
         verdict = "NEEDS_WORK"
     if verdict != "RETHINK":
         semantic_gap = None
+    complete = not errors and not tool_failures
     failing_commands: list[dict[str, Any]] = []
     _collect_failing_commands(tools, failing_commands)
     result = {
@@ -176,9 +177,9 @@ def validate_protocol(args: argparse.Namespace) -> tuple[ProtocolResult, int]:
     }
     result.update(
         {
-            "pipeline_status": "INCOMPLETE" if errors else "COMPLETE",
-            "code_verdict": verdict,
-            "semantic_gap": semantic_gap,
+            "pipeline_status": "COMPLETE" if complete else "INCOMPLETE",
+            "code_verdict": verdict if complete else None,
+            "semantic_gap": semantic_gap if complete else None,
             "findings": findings,
             "dismissed_findings": dismissed_findings,
             "tool_statuses": {
@@ -192,11 +193,18 @@ def validate_protocol(args: argparse.Namespace) -> tuple[ProtocolResult, int]:
                 for lens in LENSES
             },
             "qa_notes": notes,
+            "source_requirements": manifest.get("context", {}).get("requirements", []),
             "context_limitations": manifest.get("context", {}).get("limitations", []),
             "errors": errors,
-            "done_signal": "FAILED" if errors else "COMPLETE",
         }
     )
+    if not complete:
+        result["stop_reason"] = "check_failed" if tool_failures else "evidence_missing"
+        result["next_action"] = "diagnose_failure" if tool_failures else "obtain_evidence"
+    if manifest:
+        result["snapshot_id"] = manifest["snapshot_id"]
+    if local := manifest.get("local_snapshot"):
+        result["candidate_files"] = local["files"]
     result["gate_result"] = core_result(
         "code-review.complete",
         str(manifest.get("review_id") or args.manifest),
@@ -219,13 +227,14 @@ def validate_protocol(args: argparse.Namespace) -> tuple[ProtocolResult, int]:
         [
             evidence(
                 "review-protocol",
-                "BLOCKED" if errors else "PASS",
-                "; ".join(errors) or "Review report complete; code verdict is separate",
+                "PASS" if complete else "BLOCKED",
+                "; ".join([*errors, *tool_failures])
+                or "Review report complete; code verdict is separate",
                 [str(manifest.get("review_id") or args.manifest)],
             )
         ],
     )
-    return PROTOCOL_RESULT.validate_python(result), 2 if errors else 0
+    return PROTOCOL_RESULT.validate_python(result), 0 if complete else 2
 
 
 def main() -> int:

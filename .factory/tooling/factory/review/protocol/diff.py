@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import re
 from pathlib import Path
@@ -46,7 +47,14 @@ def decode_git_path(value: str) -> str:
 
 
 def _read_operation_metadata(line: str, metadata: dict[str, str]) -> None:
-    for field in ("old mode", "new mode", "rename from", "rename to"):
+    for field in (
+        "old mode",
+        "new mode",
+        "rename from",
+        "rename to",
+        "deleted file mode",
+        "new file mode",
+    ):
         if line.startswith(field + " "):
             if field in metadata:
                 raise ValueError("diff: duplicate operation metadata")
@@ -61,12 +69,29 @@ def _read_operation_metadata(line: str, metadata: dict[str, str]) -> None:
             break
 
 
+def _read_header(line: str) -> tuple[str, str]:
+    same_path = re.fullmatch(r'diff --git (?P<q>"?)a/(.*)(?P=q) (?P=q)b/\2(?P=q)', line)
+    if same_path:
+        old, new = "a/" + same_path[2], "b/" + same_path[2]
+    else:
+        match = re.fullmatch(
+            r'diff --git ("(?:[^"\\]|\\.)*"|a/.*) ("(?:[^"\\]|\\.)*"|b/.*)',
+            line,
+        )
+        if match is None:
+            raise ValueError("diff: malformed file header")
+        old, new = (value[1:-1] if value.startswith('"') else value for value in match.groups())
+    if not old.startswith("a/") or not new.startswith("b/"):
+        raise ValueError("diff: malformed file header")
+    return decode_git_path(old[2:]), decode_git_path(new[2:])
+
+
 def parse_diff(diff: str) -> dict[str, Any]:
-    paths: list[str] = []
     added: set[tuple[str, int]] = set()
     deleted: set[tuple[str, int]] = set()
     binary: set[str] = set()
     operations: dict[str, list[dict[str, str]]] = {}
+    sections: dict[str, list[str]] = {}
     current: str | None = None
     previous: str | None = None
     metadata: dict[str, str] = {}
@@ -97,31 +122,39 @@ def parse_diff(diff: str) -> dict[str, Any]:
                 raise ValueError("diff: incomplete or inconsistent rename")
             assert old_path is not None and new_path is not None
             records.append({"operation": "rename", "old_path": old_path, "new_path": new_path})
-        operations[current] = records
+        presence = [
+            kind
+            for kind, field in (("remove", "deleted file mode"), ("create", "new file mode"))
+            if field in metadata
+        ]
+        if presence:
+            field = "deleted file mode" if presence[0] == "remove" else "new file mode"
+            if (
+                len(presence) != 1
+                or previous != current
+                or records
+                or not re.fullmatch(r"[0-7]{6}", metadata[field])
+                or (presence[0] == "remove" and section_added)
+                or (presence[0] == "create" and section_deleted)
+            ):
+                raise ValueError("diff: invalid file creation or deletion")
+        sections.setdefault(current, []).extend(presence or ["edit"])
+        operations.setdefault(current, []).extend(records)
 
     old_line: int | None = None
     new_line: int | None = None
+    section_added = section_deleted = False
     for line in diff.splitlines():
         if line.startswith("diff --git "):
             finish_section()
             # Git leaves spaces unquoted in file headers. Extended rename headers
             # below must still match both paths before they can prove an operation.
-            match = re.fullmatch(
-                r'diff --git ("(?:[^"\\]|\\.)*"|a/.*) ("(?:[^"\\]|\\.)*"|b/.*)',
-                line,
-            )
-            if match is None:
-                raise ValueError("diff: malformed file header")
-            old, new = (value[1:-1] if value.startswith('"') else value for value in match.groups())
-            if not old.startswith("a/") or not new.startswith("b/"):
-                raise ValueError("diff: malformed file header")
-            previous = decode_git_path(old[2:])
-            current = decode_git_path(new[2:])
+            previous, current = _read_header(line)
             if not valid_scope_path(previous) or not valid_scope_path(current):
                 raise ValueError("diff: invalid file path")
             metadata = {}
-            paths.append(current)
             old_line = new_line = None
+            section_added = section_deleted = False
             continue
         if current is None:
             continue
@@ -137,19 +170,22 @@ def parse_diff(diff: str) -> dict[str, Any]:
         if old_line is None or new_line is None or line.startswith("\\ No newline"):
             continue
         if line.startswith("+"):
+            section_added = True
             added.add((current, new_line))
             new_line += 1
         elif line.startswith("-"):
+            section_deleted = True
             deleted.add((current, old_line))
             old_line += 1
         else:
             old_line += 1
             new_line += 1
     finish_section()
-    if len(paths) != len(set(paths)):
+    if any(len(items) > 1 and items != ["remove", "create"] for items in sections.values()):
         raise ValueError("diff: duplicate file section")
     return {
-        "paths": sorted(paths),
+        "paths": sorted(sections),
+        "sections": sections,
         "new": added,
         "old": deleted,
         "binary": binary,
@@ -167,11 +203,16 @@ def load_diff_context(manifest: dict[str, Any]) -> tuple[dict[str, Any], list[st
             "feature_sources_valid": not feature_source_errors(manifest),
         }, []
     try:
-        diff_bytes = file_reader.read_bytes(Path(manifest["diff_file"]))
+        local = manifest.get("local_snapshot")
+        diff_bytes = (
+            base64.b64decode(local["diff_base64"], validate=True)
+            if local is not None
+            else file_reader.read_bytes(Path(manifest["diff_file"]))
+        )
         errors = []
         if hashlib.sha256(diff_bytes).hexdigest() != manifest.get("diff_sha256"):
             errors.append("diff: sha256 mismatch")
-        context = parse_diff(diff_bytes.decode("utf-8"))
+        context = parse_diff(diff_bytes.decode("utf-8", errors="replace" if local else "strict"))
         if context["paths"] != manifest.get("scope_files"):
             errors.append("diff: paths do not equal manifest scope")
         if errors:

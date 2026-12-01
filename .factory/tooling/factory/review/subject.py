@@ -6,18 +6,32 @@ import tempfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from factory import file_reader
-from factory.graphs.definition import closure, load
+from factory.graphs.definition import load
+from factory.project.profile_io import parse_yaml
+from factory.project.profile_rules import relative
 from factory.project.project import review_snapshot
-from factory.review.protocol.artifact_io import load_object
+from factory.review import local_snapshot
+from factory.review.command_plan import command_inputs
+from factory.review.protocol.artifact_io import Document, load_object
 from factory.review.protocol.contracts import validate_manifest
 from factory.review.protocol.diff import load_diff_context
 from factory.review.protocol.plan import prepare
-from factory.runtime.workflow_config import default_profile
+from factory.review.protocol.shapes import LocalSnapshot
 from factory.runtime.workflow_core import require
+
+_PYTHON_PROJECT_ENTRY = """\
+import runpy
+import sys
+
+script, project_directory, *arguments = sys.argv[1:]
+sys.path.insert(0, project_directory)
+sys.argv = [script, *arguments]
+runpy.run_path(script, run_name="__main__")
+"""
 
 
 def hashes(paths: Iterable[str]) -> dict[str, str | None]:
@@ -27,45 +41,40 @@ def hashes(paths: Iterable[str]) -> dict[str, str | None]:
     }
 
 
-def accepted_graph(manifest: dict[str, Any], factory_root: Path) -> dict[str, str]:
-    feature = manifest["mode"] == "feature"
-    if feature and not factory_root.resolve().is_relative_to(Path.cwd()):
-        return load(factory_root / "graphs", "code-review")
-    base = "HEAD" if feature else manifest["base_sha"]
+def accepted_graph(factory_root: Path) -> dict[str, str]:
+    return load(factory_root / "graphs", "code-review")
 
-    def blob(revision: str, path: str) -> subprocess.CompletedProcess[bytes]:
-        return subprocess.run(
-            ["git", "show", f"{revision}:./{path}"], capture_output=True, check=False
-        )
 
-    entry = ".factory/graphs/code-review.yaml"
-    if blob(base, entry).returncode:
-        # The delivery may be untracked in the consumer. Only accept an independent
-        # installation if the candidate introduces the entry itself.
-        if feature:
-            require(
-                not any(p.startswith(".factory/graphs/") for p in manifest["scope_files"]),
-                "Use an accepted factory checkout to review untracked graph definitions",
-            )
-        require(
-            blob("HEAD", entry).returncode or not factory_root.resolve().is_relative_to(Path.cwd()),
-            "Use an accepted factory checkout for the new review graph",
-        )
-        return load(factory_root / "graphs", "code-review")
-
-    def read(name: str) -> str:
-        raw = blob(base, ".factory/graphs/" + name + ".yaml")
-        require(raw.returncode == 0, f"Missing accepted review graph {name}")
-        return raw.stdout.decode()
-
-    return closure("code-review", read)
+def feature_policy_path(revision: str, supplied: str) -> str | None:
+    configuration = subprocess.run(
+        ["git", "show", revision + ":./.factory/factory.yaml"],
+        check=False,
+        capture_output=True,
+    )
+    if configuration.returncode == 0:
+        settings = parse_yaml(configuration.stdout)
+        require(isinstance(settings, dict), "Invalid accepted factory configuration")
+        return (PurePosixPath(".factory") / relative(settings.get("project"))).as_posix()
+    return next(
+        (
+            path
+            for path in dict.fromkeys((".factory/project/project.yaml", supplied))
+            if subprocess.run(
+                ["git", "cat-file", "-e", f"{revision}:./{path}"], check=False, capture_output=True
+            ).returncode
+            == 0
+        ),
+        None,
+    )
 
 
 def accepted_revision(manifest: dict[str, Any], factory_root: Path) -> str | None:
     root = Path.cwd().resolve()
-    if manifest["mode"] in {"branch", "pr"}:
+    pinned = manifest["project_policy"]
+    profile = Path(pinned["profile_root"]) / pinned["manifest"]
+    if manifest["mode"] in {"branch", "pr", "local"}:
         revision = str(manifest["base_sha"])
-        policy = review_snapshot(root, revision)
+        policy = review_snapshot(root, revision, profile.as_posix())
         require(
             policy == manifest["project_policy"], "Review policy differs from accepted Git revision"
         )
@@ -77,16 +86,9 @@ def accepted_revision(manifest: dict[str, Any], factory_root: Path) -> str | Non
             return None
         revision = head.stdout.strip()
         require(revision == manifest["head_sha"], "Feature review requires the current Git head")
-        if (
-            subprocess.run(
-                ["git", "cat-file", "-e", revision + ":./.factory/project/project.yaml"],
-                check=False,
-                capture_output=True,
-            ).returncode
-            == 0
-        ):
+        if feature_profile := feature_policy_path(revision, profile.as_posix()):
             require(
-                review_snapshot(root, revision) == manifest["project_policy"],
+                review_snapshot(root, revision, feature_profile) == pinned,
                 "Feature review policy differs from accepted Git revision",
             )
     if factory_root.resolve().is_relative_to(root):
@@ -97,6 +99,7 @@ def accepted_revision(manifest: dict[str, Any], factory_root: Path) -> str | Non
             ".factory/gates/",
             ".factory/skills/factory-code-review/",
             ".factory/adapters/",
+            ".factory/graphs/",
         )
         changed = (
             subprocess.check_output(
@@ -182,13 +185,36 @@ def command_arguments(revision: str | None, argv: list[str], cwd: str) -> Iterat
                 f"Missing accepted check tool: {path}",
             )
             effective[index] = str(program)
-        yield effective
+        project_script = next(
+            (index for index, path in paths.items() if index and path.parts[0] != ".factory"), None
+        )
+        if executable.name.startswith("python") and project_script is not None:
+            yield [
+                *effective[:project_script],
+                "-c",
+                _PYTHON_PROJECT_ENTRY,
+                effective[project_script],
+                str((root / paths[project_script]).parent),
+                *effective[project_script + 1 :],
+            ]
+        else:
+            yield effective
 
 
-def capture(request: Path, factory_root: Path) -> dict[str, Any]:
-    manifest = prepare(
-        load_object(request), default_profile(factory_root / "factory.yaml", "reviewer")
+def capture(
+    request: Document, factory_root: Path, *, candidate: LocalSnapshot | None = None
+) -> dict[str, Any]:
+    from factory.runtime.workflow_config import default_profile
+
+    raw = load_object(request)
+    checkout = str(Path.cwd().resolve())
+    require(
+        raw.get("candidate_checkout", checkout) == checkout, "Open the captured candidate checkout"
     )
+    raw = {**raw, "candidate_checkout": checkout}
+    if raw.get("mode") == "local":
+        raw = local_request(raw, candidate)
+    manifest = prepare(raw, default_profile(factory_root / "factory.yaml", "reviewer"))
     errors = validate_manifest(manifest)
     _, diff_errors = load_diff_context(manifest)
     if errors or diff_errors:
@@ -223,12 +249,16 @@ def capture(request: Path, factory_root: Path) -> dict[str, Any]:
         ):
             raise ValueError("source evidence does not match reviewed checkout")
     revision = accepted_revision(manifest, factory_root)
-    paths = list(manifest["scope_files"]) + list(manifest["source_evidence"])
+    paths = list(manifest["source_evidence"])
+    if manifest["mode"] != "local":
+        paths.extend(manifest["scope_files"])
     for c in manifest["checks"]:
-        for p in c["execution"].get("inputs", []):
+        for p in command_inputs(manifest, c["id"]):
             if not Path(p).is_file():
                 raise ValueError(f"missing check input: {p}")
             paths.append(p)
+    for c in manifest["followup_checks"]:
+        paths.extend(c["execution"].get("inputs", []))
     paths += [
         str(p.resolve())
         for directory, pattern in [
@@ -259,18 +289,81 @@ def capture(request: Path, factory_root: Path) -> dict[str, Any]:
     paths.append(str(Path(__file__).resolve()))
     if manifest.get("diff_file"):
         paths.append(manifest["diff_file"])
-    return {
+    captured = {
         "manifest": manifest,
         "files": hashes(paths),
         "workspace": str(Path.cwd().resolve()),
         "tool_revision": revision,
     }
+    if manifest["mode"] == "local":
+        fresh(captured)
+    return captured
+
+
+def local_request(raw: dict[str, Any], candidate: LocalSnapshot | None) -> dict[str, Any]:
+    base, scope = raw.get("base_sha"), raw.get("scope_files")
+    require(base is None or isinstance(base, str), "Local review base_sha must be text")
+    require(
+        scope is None or isinstance(scope, list) and all(isinstance(path, str) for path in scope),
+        "Local review scope_files must be a list of paths",
+    )
+    root = Path.cwd()
+    local = local_snapshot.capture(root, base=base, scope=scope)
+    if candidate is not None:
+        require(candidate == local, "Implement candidate differs from the local Review snapshot")
+    request = dict(raw)
+    profile = request.pop("project_profile", ".factory/project/project.yaml")
+    require(isinstance(profile, str), "Local Review project_profile must be a path")
+    policy = review_snapshot(root, local["base_sha"], profile)
+    for key, value in {
+        "head_sha": local["head_sha"],
+        "snapshot_id": local["id"],
+        "local_snapshot": local,
+        "diff_sha256": local["diff_sha256"],
+        "diff_file": None,
+        "project_policy": policy,
+    }.items():
+        if key in raw:
+            require(raw[key] == value, f"Local review {key} differs from the captured input")
+    return {
+        **request,
+        "base_sha": local["base_sha"],
+        "head_sha": local["head_sha"],
+        "scope_files": sorted(local["files"]),
+        "snapshot_id": local["id"],
+        "local_snapshot": local,
+        "diff_sha256": local["diff_sha256"],
+        "project_policy": policy,
+        "source_evidence": {**unchanged_sources(local), **raw.get("source_evidence", {})},
+    }
+
+
+def unchanged_sources(local: LocalSnapshot) -> dict[str, dict[str, str]]:
+    result = {}
+    for path, recorded in local["observed"].items():
+        if path in local["files"] or recorded is None or recorded["mode"] == "120000":
+            continue
+        content = file_reader.read_bytes(Path(path))
+        require(
+            sha256(content).hexdigest() == recorded["sha256"], "Local source changed during intake"
+        )
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        if "\0" not in text:
+            result[path] = {"content": text, "sha256": recorded["sha256"]}
+    return result
 
 
 def fresh(subject: dict[str, Any]) -> dict[str, Any]:
     manifest = subject["manifest"]
     if Path.cwd().resolve() != Path(subject["workspace"]):
         raise ValueError("Open the reviewed workspace")
+    if manifest["mode"] == "local" and not local_snapshot.matches_checkout(
+        manifest["local_snapshot"], Path.cwd()
+    ):
+        raise ValueError("review local snapshot drift; start a new run")
     if hashes(subject["files"]) != subject["files"]:
         raise ValueError("review source drift; start a new run")
     if manifest["mode"] in {"pr", "branch"}:

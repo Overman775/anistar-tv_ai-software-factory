@@ -1,20 +1,54 @@
-"""Typed standalone states and receipts share the workflow database across CLI processes."""
+"""Persist typed process states and receipts, with a separate store for new Review runs."""
 
 import json
 import sqlite3
 import time
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, cast
 
 from factory.database.sqlite import graph_documents as docs
+from factory.database.sqlite import review_db
+from factory.database.sqlite.layout import layout_present, read_snapshot
 from factory.database.sqlite.workflow_db import database
+from factory.database.sqlite.workflow_schema import REVIEW_SCHEMA
 from factory.processes.records import ProcessRun
 from factory.runtime.observability import export_policy
-from factory.runtime.workflow_core import graph_identity, require
+from factory.runtime.workflow_core import Invalid, graph_identity, relative, require
+from factory.runtime.workspace import controlling_checkout
+
+
+def _review_exists(root: Path, run_id: str) -> bool:
+    path = relative(controlling_checkout(root), review_db.DATABASE).absolute()
+    if not path.is_file():
+        return False
+
+    def inspect(db: sqlite3.Connection) -> bool:
+        return (
+            layout_present(db, REVIEW_SCHEMA, "Code Review database")
+            and db.execute("SELECT 1 FROM process_runs WHERE run_id=?", (run_id,)).fetchone()
+            is not None
+        )
+
+    try:
+        return read_snapshot(path, inspect, 5)
+    except sqlite3.Error as exc:
+        raise Invalid(f"Code Review database: {exc}") from exc
+
+
+def _store(
+    root: Path, run_id: str, *, write: bool = False
+) -> AbstractContextManager[sqlite3.Connection]:
+    if run_id.startswith("code-review-"):
+        return review_db.database(root, write=write)
+    return database(root)
 
 
 def create(root: Path, run: ProcessRun) -> ProcessRun:
-    with database(root) as db:
+    store = (
+        review_db.database(root, create=True) if run.process == "code-review" else database(root)
+    )
+    with store as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute(
             "SELECT subject_id FROM process_runs WHERE run_id=?", (run.run_id,)
@@ -44,6 +78,8 @@ def create(root: Path, run: ProcessRun) -> ProcessRun:
 
 
 def exists(root: Path, run_id: str) -> bool:
+    if run_id.startswith("code-review-"):
+        return _review_exists(root, run_id)
     with database(root) as db:
         return (
             db.execute("SELECT 1 FROM process_runs WHERE run_id=?", (run_id,)).fetchone()
@@ -52,7 +88,7 @@ def exists(root: Path, run_id: str) -> bool:
 
 
 def get(root: Path, run_id: str) -> ProcessRun:
-    with database(root) as db:
+    with _store(root, run_id) as db:
         row = db.execute(
             "SELECT process,subject_id,definitions_id,handlers_id,state_id,revision FROM process_runs WHERE run_id=?",
             (run_id,),
@@ -73,7 +109,7 @@ def get(root: Path, run_id: str) -> ProcessRun:
 
 
 def receipt(root: Path, run_id: str, key: str, command: str) -> dict[str, Any] | None:
-    with database(root) as db:
+    with _store(root, run_id) as db:
         row = db.execute(
             "SELECT command,result_id FROM process_transitions WHERE run_id=? AND request_id=?",
             (run_id, key),
@@ -87,7 +123,7 @@ def receipt(root: Path, run_id: str, key: str, command: str) -> dict[str, Any] |
 def save(
     root: Path, run: ProcessRun, key: str, command: str, event: str, result: dict[str, Any]
 ) -> None:
-    with database(root) as db:
+    with _store(root, run.run_id, write=True) as db:
         db.execute("BEGIN IMMEDIATE")
         if run.state.otlp_eligible:
             run.state.otlp_eligible = export_policy.enabled(root)
@@ -99,8 +135,14 @@ def save(
             )
         state = docs.write(db, "process-state", run.state.model_dump())
         matched = db.execute(
-            "UPDATE process_runs SET state_id=?,revision=revision+1,closed=? WHERE run_id=? AND revision=? AND closed=0",
-            (state, int(run.state.terminal is not None), run.run_id, run.revision),
+            "UPDATE process_runs SET state_id=?,revision=revision+1,closed=? WHERE run_id=? AND revision=? AND (closed=0 OR (process='code-review' AND ?))",
+            (
+                state,
+                int(run.state.terminal is not None),
+                run.run_id,
+                run.revision,
+                event in {"reintake", "question", "raise-depth"},
+            ),
         )
         require(matched.rowcount == 1, "Standalone run advanced or closed; reread its status")
         db.execute(
@@ -124,7 +166,7 @@ def save(
 
 
 def history(root: Path, run_id: str) -> list[dict[str, Any]]:
-    with database(root) as db:
+    with _store(root, run_id) as db:
         return [
             {
                 "revision": rev,

@@ -1,18 +1,20 @@
-# Standalone lens result
+# Review direction result
 
-For factory-code-review only. Read the assigned lens criteria in
-`.factory/contracts/common/review-principles.md`, requested behavior, manifest,
-authoritative diff/source and parent tool evidence. Do not run project checks
-or return a verdict. Inspect the code and return the assigned lens JSON.
+Read each direction's criteria, Review Principles, requested behavior, manifest,
+authoritative diff or source and pinned command receipts. On the main ticket,
+submit the three direction objects in one `reports` array. Copy the identity
+fields from the packet into each object. Command workers execute project checks.
+QA owns the technical verdict.
 
 ```json
 {
-  "schema_version": "4",
+  "schema_version": "5",
   "review_id": "id",
-  "mode": "branch | pr | feature",
+  "mode": "local | branch | pr | feature",
   "base_sha": "sha or null",
   "head_sha": "sha",
   "scope_hash": "sha256",
+  "snapshot_id": "sha256",
   "lens": "system-design | runtime-safety | verification-quality",
   "done_signal": "COMPLETE | FAILED",
   "gates": [{
@@ -30,7 +32,7 @@ or return a verdict. Inspect the code and return the assigned lens JSON.
     "description": "concrete impact",
     "fix": "bounded correction",
     "severity": "critical | high | medium",
-    "confidence": "high | medium",
+    "confidence": "high | medium | low",
     "evidence": [
       {"kind": "source", "path": "scoped/file.dart", "line": 10, "side": "new"},
       {"kind": "tool", "tool_id": "tests", "command_index": 0}
@@ -53,7 +55,7 @@ Evidence forms:
 Diff evidence resolves to exact added/deleted hunk line. Feature evidence
 resolves to current file line. Binary or file-operation finding uses `line: null`.
 File-operation evidence requires exact paired mode or rename extended headers
-in authoritative branch/PR diff. `path` is the section's destination path;
+in the authoritative diff. `path` is the section's destination path;
 rename includes exact old/new names. Explain how the operation causes the
 reported failure, including affected consumers. Feature mode has no operation
 evidence. Tool evidence supplements source/binary/operation evidence; it cannot

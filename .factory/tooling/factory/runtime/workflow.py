@@ -19,7 +19,8 @@ from factory.paths import FACTORY_ROOT as FACTORY_ROOT
 from factory.project.profile_io import check_frozen
 from factory.project.profile_rules import boundary_gates as boundary_gates
 from factory.project.profile_rules import project_checks as project_checks
-from factory.runtime import teacher, workflow_query
+from factory.review import local_snapshot
+from factory.runtime import final_review, teacher, verifier, workflow_query
 from factory.runtime.commands import evidence as check_evidence
 from factory.runtime.commands.evidence import check_generated, check_receipts
 from factory.runtime.commands.process import execute_check as execute_check
@@ -32,6 +33,8 @@ from factory.runtime.contracts import (
     Report,
     ReportDraft,
     RetroNote,
+    ReviewBinding,
+    VerifierOwnerRecord,
 )
 from factory.runtime.contracts import Config as Config
 from factory.runtime.contracts import Dispatch as Dispatch
@@ -52,7 +55,7 @@ from factory.runtime.run_journal import RunJournal
 from factory.runtime.scheduling import dispatch, intake, lifecycle_graph, recovery_graph
 from factory.runtime.scheduling import escalation as escalation
 from factory.runtime.scheduling.assignment import implement_packet as implement_packet
-from factory.runtime.scheduling.attempt_graph import advance
+from factory.runtime.scheduling.attempt_graph import advance, invalidate
 from factory.runtime.scheduling.orchestrator_graph import (
     Accept,
     Assign,
@@ -127,6 +130,9 @@ class Ledger(RunJournal):
         input_graph = graph
         graph = expand_intake_checks(graph, config)
         intake.configure(graph, config, definitions)
+        cycle = final_review.settings(self.root, config)
+        if cycle is not None:
+            final_review.configure_verifier(graph, config)
         validate_graph(graph, config, self.root)
         validate_assignment_lineage(graph, config)
         acceptance_guard(check_frozen, config["_files"])
@@ -179,6 +185,8 @@ class Ledger(RunJournal):
                 "handle_owners": {},
                 "nodes": {n["id"]: {"status": "pending", "attempt": 0} for n in graph["nodes"]},
             }
+            if cycle is not None:
+                state["final_review"] = cycle
             check_config(state)
             self.save(state, "created")
             input_graph["sources"] = parse_graph(locked_graph)["sources"]
@@ -558,6 +566,156 @@ class Ledger(RunJournal):
                 self, self.read(), recovery_graph.ResumeApproval(node_id, request_id, evidence)
             )
 
+    def sync_review(
+        self, node_id: str, manual_run: str | None = None, *, dry_run: bool = False
+    ) -> dict[str, Any]:
+        with nullcontext() if dry_run else self.locked(wait=True):
+            state = self.read()
+            check_config(state)
+            nodes = validate_graph(state["graph"], state["config"], self.root)
+            node = nodes[node_id]
+            require(verifier.is_verifier(state, node), "Need a final Verifier node")
+            cycle = state["final_review"]
+            require(cycle["launch"] != "disabled", "Final Review is not enabled for this task")
+            checkpoint = Checkpoint(state, nodes, self)
+            permit = checkpoint.evaluate([node_id])[node_id]
+            questions = verifier.review_questions(state, node)
+            existing = state.get("review_bindings", {}).get(node_id)
+            completed = bool(
+                existing
+                and existing.get("report")
+                and state["nodes"][node_id]["status"] == "done"
+                and not any(
+                    n["task"] == node["task"]
+                    and n["stage"] == "accept"
+                    and state["nodes"][key]["status"] == "done"
+                    for key, n in nodes.items()
+                )
+            )
+            if questions or completed:
+                checkpoint.authorize()
+                require(
+                    not checkpoint.commands and not checkpoint.active, "Unresolved project work"
+                )
+                require(completed or node_id in checkpoint.ready, "Dependencies not complete")
+                require(
+                    not checkpoint.source_stops.get(node["task"]),
+                    "External prerequisites are not resolved",
+                )
+                self.check_sources(state, state["graph"]["tasks"][node["task"]])
+            require(
+                bool(questions)
+                or completed
+                or isinstance(permit, Assign)
+                or isinstance(permit, Hold)
+                and permit.required == "review_sync",
+                "Final Verifier boundary is not ready for Review",
+            )
+            scope = state["graph"]["tasks"][node["task"]]["scope"]
+            obligations = verifier.review_obligations(state, node)
+            if existing is not None and existing["obligations"] != obligations:
+                existing = None
+            if existing is not None:
+                verifier.ensure_review_binding_available(self.root, existing)
+            candidate = local_snapshot.capture(self.root, base=cycle["base_sha"], scope=scope)
+            require(
+                not (questions or completed)
+                or existing is not None
+                and existing["snapshot_id"] == candidate["id"],
+                "Verifier follow-up requires the original Review snapshot",
+            )
+            previous = None
+            if existing is not None and existing["snapshot_id"] != candidate["id"]:
+                previous = existing.get("report") or existing.get("previous_report")
+                existing = None
+            binding: ReviewBinding = existing or {
+                "key": final_review.binding_key(state, node, candidate["id"]),
+                "snapshot_id": candidate["id"],
+                "obligations": obligations,
+            }
+            if previous is not None:
+                binding["previous_report"] = previous
+            if dry_run:
+                return {"node": node_id, "launch": cycle["launch"], **binding}
+            if existing is None:
+                state.setdefault("review_bindings", {})[node_id] = binding
+                self.save(state, "review_reserved", node=node_id, request_id=binding["key"])
+            status, updated = final_review.sync(
+                self.root, state, node, binding, candidate, manual_run
+            )
+            after = updated.get("report")
+            outcome = verifier.review_outcome(self.root, updated)
+            reopens = False
+            if questions or completed:
+                before = binding.get("report")
+                reopens = (
+                    before is not None
+                    and after is not None
+                    and after["version"] > before["version"]
+                    and (
+                        outcome is not None
+                        and verifier.blocks_approval(outcome)
+                        or bool(questions)
+                        and verifier.resolves_review_question(self.root, before, after, questions)
+                    )
+                )
+                if not reopens:
+                    return {**status, "binding": binding, "latest_report": after}
+            if updated != binding:
+                state["review_bindings"][node_id] = updated
+                previous_nodes = {}
+                if reopens:
+                    blocked = state["nodes"][node_id]
+                    previous_nodes[node_id] = blocked
+                    state["nodes"][node_id] = invalidate(blocked)
+                self.save(
+                    state,
+                    "review_linked",
+                    node=node_id,
+                    request_id=binding["key"],
+                    handoff=updated["review_id"],
+                    **({"previous_nodes": previous_nodes} if previous_nodes else {}),
+                    **({"sha256": updated["report"]["sha256"]} if "report" in updated else {}),
+                )
+            return {
+                **status,
+                "binding": updated,
+                "review_outcome": outcome,
+            }
+
+    def record_verifier_owner(self, node_id: str, raw: object) -> dict[str, VerifierOwnerRecord]:
+        with self.locked(wait=True):
+            state = self.read()
+            check_config(state)
+            nodes = validate_graph(state["graph"], state["config"], self.root)
+            node = nodes[node_id]
+            checkpoint = Checkpoint(state, nodes, self)
+            checkpoint.authorize()
+            require(not checkpoint.commands and not checkpoint.active, "Unresolved project work")
+            require(node_id in checkpoint.ready, "Dependencies not complete")
+            require(
+                not checkpoint.source_stops.get(node["task"]),
+                "External prerequisites are not resolved",
+            )
+            self.check_sources(state, state["graph"]["tasks"][node["task"]])
+            prior = state.get("verifier_owner", {}).get(node_id, {})
+            updated = verifier.owner_submission(self.root, state, node, raw)
+            if updated == prior:
+                return verifier.owner_records(self.root, state, node)
+            blocked = state["nodes"][node_id]
+            state.setdefault("verifier_owner", {})[node_id] = updated
+            state["nodes"][node_id] = invalidate(blocked)
+            self.save(
+                state,
+                "verifier_owner_recorded",
+                node=node_id,
+                previous_nodes={node_id: blocked},
+                verifier_owner={
+                    key: value for key, value in updated.items() if prior.get(key) != value
+                },
+            )
+            return verifier.owner_records(self.root, state, node)
+
     def accept(self, node_id: str) -> None:
         with self.locked():
             s = self.read()
@@ -599,6 +757,7 @@ class Ledger(RunJournal):
         acceptance_guard(finish_requirements.validate_pass, obligations, report)
         check_receipts(self.root, state, node["id"], report.get("checks", []), complete=False)
         require(report["files"] == snapshot(self.root, task["scope"]), stale_message)
+        verifier.validate_verifier_report(self.root, state, node, report)
         acceptance_guard(
             transition_gates.evaluate, state["config"]["_project"]["data"], node, task, report
         )

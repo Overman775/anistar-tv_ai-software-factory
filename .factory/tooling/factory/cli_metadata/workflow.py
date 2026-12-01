@@ -113,7 +113,8 @@ WORKFLOW_HELP = (
     details(
         "workflow correct",
         "Apply a diagnosed task correction.",
-        RUN + " A correction ID from graph_inputs.propose_correction.",
+        RUN
+        + " A correction ID from graph_inputs.propose_correction. For a confirmed Code Review repair, use the correction evidence in workflow status.",
         "Updates the task attempt, routing, and handoff.",
         "NODE CORRECTION_ID",
         writes=("workflow-state",),
@@ -189,6 +190,22 @@ WORKFLOW_HELP = (
         RUN + " A node assigned to the acceptance stage with all current obligations met.",
         "Records task acceptance and marks the acceptance node done.",
         "NODE",
+        writes=("workflow-state",),
+    ),
+    details(
+        "workflow review-sync",
+        "Open or resume final Code Review and bind its exact report.",
+        RUN + " A ready final Verifier node. Supply --manual-run for a manual Review.",
+        "Reserves the stable call, opens or reads Review, and records its immutable report reference when published.",
+        "NODE --dry-run",
+        writes=("workflow-state", "output-files"),
+    ),
+    details(
+        "workflow verifier-owner",
+        "Record the owner's answers to open final Verifier questions.",
+        RUN + " A blocked Verifier and owner responses keyed by criterion ID.",
+        "Pins the owner responses to the current candidate and reopens Verifier.",
+        "NODE --input OWNER_ANSWERS.json",
         writes=("workflow-state",),
     ),
     details(

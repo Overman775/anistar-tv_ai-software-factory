@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from factory.runtime import verifier
 from factory.runtime.commands.evidence import active_commands, check_receipts
 from factory.runtime.contracts import Node, Report, ReportDraft
 from factory.runtime.history import report_history
@@ -251,7 +252,11 @@ def finish(
                 "Confirm native packet before finishing successful work",
             )
             check_config(s)
-        acceptance_guard(review_findings.consistent, report, n["stage"] == "review")
+        acceptance_guard(
+            review_findings.consistent,
+            report,
+            n["stage"] == "review" and v.get("role") != "verifier",
+        )
         if journal.source_drifted(s, task, outcome):
             report["observed_source_drift"] = True
         obligations = finish_requirements.for_node(s, n)
@@ -266,6 +271,7 @@ def finish(
             report.get("files") == snapshot(journal.root, scope),
             "Stale/incomplete file evidence",
         )
+        verifier.validate_verifier_report(journal.root, s, n, report)
         checks = report.get("checks", [])
         findings = report.get("findings", [])
         if outcome == "PASS" and n["stage"] not in {"verify", "review"}:

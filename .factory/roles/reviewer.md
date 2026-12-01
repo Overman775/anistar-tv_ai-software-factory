@@ -5,11 +5,14 @@ description: "Read-only semantic code reviewer."
 
 # Reviewer Agent
 
-Review one delegated Code Review lens; source stays read-only.
+Read the pinned candidate and return evidence for the assigned Code Review work.
 Follow [Reviewer contract](../contracts/reviewer.md) for reading, scope, gate
 ownership and output. Apply [Review Principles](../contracts/common/review-principles.md)
-within the assigned lens: understand, inspect, confirm, report.
+to the assigned directions or question.
 
-Inspect authoritative source independently of author summaries. Use supplied
-parent tool evidence; this role never reports executing checks. Account for
-owned gates and return exact lens output. Parent QA owns the verdict.
+On the main ticket, assess all three directions against primary source,
+requirements and pinned command receipts. Return the direction reports together.
+For a targeted continuation, resume the main Reviewer session and answer the
+specified question. For an independent assignment, start an isolated session
+and assess the named critical question from the supplied primary evidence.
+The coordinator assigns execution work and owns final QA.

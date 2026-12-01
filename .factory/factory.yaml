@@ -28,6 +28,14 @@ execution:
     recovery: 1
   on_budget_exhausted: human
 
+implement:
+  # auto runs Review, manual waits for a matching report, disabled goes directly to Verifier.
+  review_launch: auto
+
+review:
+  # auto lets the Review graph choose depth. low, medium and high set a minimum.
+  mode: auto
+
 # Profiles for Retro and the outer selection Judge.
 self_improvement:
   retro: retro
@@ -78,6 +86,10 @@ agent_workers:
     capabilities: {read: true, edit: true, commands: true, web: false}
 
   judge:
+    model: sol
+    capabilities: {read: true, edit: false, commands: true, web: false}
+
+  verifier:
     model: sol
     capabilities: {read: true, edit: false, commands: true, web: false}
 

@@ -9,11 +9,12 @@ from typing import Any, Literal
 from pydantic import TypeAdapter, ValidationError
 
 from factory import file_reader
+from factory.review.command_plan import receipt_errors
 from factory.review.protocol.artifact_io import Document, load_object
 from factory.review.protocol.contracts import (
     identity_errors,
 )
-from factory.review.protocol.shapes import CommandResult, Evidence, ToolResult
+from factory.review.protocol.shapes import CommandResult, CompletedTool, Evidence, ToolResult
 from factory.validation import validation_message
 
 EVIDENCE = TypeAdapter[Evidence](Evidence)
@@ -115,6 +116,20 @@ def validate_evidence(
     return True, ""
 
 
+def _audited_receipt(
+    manifest: dict[str, Any], value: CompletedTool, label: str
+) -> tuple[int | None, bool, list[str]]:
+    errors = receipt_errors(manifest, value)
+    if errors:
+        return None, False, [f"{label}: {problem}" for problem in errors]
+    stages = value.get("stages", [])
+    count = sum(stage["status"] in {"PASS", "FAIL"} for stage in stages)
+    if value["status"] == "BLOCKED":
+        blocked = next(stage for stage in stages if stage["status"] == "BLOCKED")
+        return count, False, [f"{label}: {blocked['id']}: {blocked['reason']}"]
+    return count, value["status"] == "FAIL", []
+
+
 def validate_tool_results(
     paths: Sequence[Document],
     manifest: dict[str, Any],
@@ -140,55 +155,22 @@ def validate_tool_results(
             local.append(f"{label}: unknown tool_id")
         elif tool_id in results:
             local.append(f"{label}: duplicate result")
-        status = value.get("status")
-        if tool_id in planned and status == "NOT_APPLICABLE":
-            local.append(f"{label}: planned command cannot be waived")
-        if tool_id in planned and status not in {"NOT_RUN", "NOT_APPLICABLE"}:
-            expected = planned[tool_id]["execution"]
-            actual = value.get("commands")
-            if (
-                not isinstance(actual, list)
-                or len(actual) != 1
-                or not isinstance(actual[0], dict)
-                or any(
-                    actual[0].get(k, 600 if k == "timeout_seconds" else None)
-                    != expected.get(k, 600 if k == "timeout_seconds" else None)
-                    for k in ("argv", "cwd", "timeout_seconds")
-                )
-            ):
-                local.append(f"{label}: command differs from pinned plan")
-        commands = value.get("commands")
-        command_schema_valid = True
-        if status == "NOT_RUN":
-            local.append(f"{label}: NOT_RUN")
-        if status in {"PASS", "FAIL", "BLOCKED"}:
-            derived, invalid = command_outcome(value.get("commands") or [])
-            for index, message in invalid:
-                local.append(f"{label}[{index}]: {message}")
-            command_schema_valid = not invalid
-            for index, command in enumerate(value.get("commands") or []):
-                execution_error = command.get("error")
-                if execution_error is not None:
-                    local.append(f"{label}[{index}]: command unavailable: {execution_error}")
-            if status != derived:
-                local.append(f"{label}: status {status} contradicts exit codes")
-            if derived == "FAIL":
-                failures.append(tool_id)
-        errors.extend(local)
-        if (
-            isinstance(tool_id, str)
-            and tool_id in planned
-            and tool_id not in results
-            and not identity_errors(value, manifest, label)
-        ):
-            results[tool_id] = value
-            if (
-                status in {"PASS", "FAIL"}
-                and isinstance(commands, list)
-                and command_schema_valid
-                and not any(c.get("error") for c in commands)
-            ):
-                command_counts[tool_id] = len(commands)
+        if local:
+            errors.extend(local)
+            continue
+        results[tool_id] = value
+        if value["status"] == "NOT_APPLICABLE":
+            errors.append(f"{label}: planned command cannot be waived")
+            continue
+        if value["status"] == "NOT_RUN":
+            errors.append(f"{label}: NOT_RUN")
+            continue
+        count, failed, audit = _audited_receipt(manifest, value, label)
+        errors.extend(audit)
+        if count is not None:
+            command_counts[tool_id] = count
+        if failed:
+            failures.append(tool_id)
     errors.extend(
         f"tool {tool_id}: missing result" for tool_id in sorted(set(planned) - set(results))
     )

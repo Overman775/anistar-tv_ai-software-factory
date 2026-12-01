@@ -185,10 +185,10 @@ def apply(state: State, node: Node, report: Report) -> None:
     """Validate a complete report before committing a copied registry to state."""
     role = state["graph"]["agents"][agent_key(node)]["role"]
     reviewer = (node["stage"] == "verify" and role == "tester") or (
-        node["stage"] == "review" and role == "judge"
+        node["stage"] == "review" and role in {"judge", "verifier"}
     )
     review = node["stage"] == "review" and reviewer
-    consistent(report, review)
+    consistent(report, review and role != "verifier")
     registry = deepcopy(state.get("review_findings", {}))
     allowed = review_tasks(state, node["task"]) if reviewer else [node["task"]]
     updates = report.get("finding_updates", [])

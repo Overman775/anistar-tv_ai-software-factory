@@ -15,6 +15,11 @@ from typing import Literal, NotRequired, Protocol, cast
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
 from typing_extensions import TypedDict
 
+from factory.database.provider import current_database
+from factory.review import local_snapshot
+from factory.review.protocol.shapes import ReviewReportRef
+from factory.review.report_versions import read_report, versioned_report
+from factory.runtime import verifier
 from factory.runtime.contracts import (
     Agent,
     CorrectionRecord,
@@ -90,7 +95,8 @@ class CorrectionEvidence:
     assignment: Agent
     profile_id: str
     policy: EscalationPolicy
-    report: Report
+    report: Report | None
+    review: ReviewReportRef | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +107,49 @@ class CorrectionDecision:
     budget: RetryBudget
     target: str
     decision: Literal["blocked", "human", "retry", "escalate"]
+
+
+def repair_owners(state: State, node: Node, reference: ReportRef) -> set[str]:
+    """Select the assigned writers justified by the current correction evidence."""
+    final_verifier = verifier.is_verifier(state, node)
+    if final_verifier:
+        report = state["nodes"][node["id"]].get("report")
+        if report is None or not report["terminal"] or report["outcome"] != "FAIL":
+            return set()
+    finding_owners = {
+        (task_id, finding["owner_node_id"])
+        for task_id, findings in state.get("review_findings", {}).items()
+        for finding in findings.values()
+        if finding["status"] == "open"
+        and finding.get("reviewed", {}).get("dispatch_id") == reference["dispatch_id"]
+        and (not final_verifier or finding["blocking"])
+    }
+    graph = state["graph"]
+    if finding_owners:
+        if not final_verifier:
+            return {owner for _, owner in finding_owners}
+        upstream = ancestors(
+            {candidate["id"]: candidate for candidate in graph["nodes"]}, node["id"]
+        )
+        allowed_tasks = set(review_findings.review_tasks(state, node["task"]))
+        return {
+            candidate["id"]
+            for candidate in graph["nodes"]
+            if (candidate["task"], candidate["id"]) in finding_owners
+            and candidate["id"] in upstream
+            and candidate["task"] in allowed_tasks
+            and candidate.get("owns")
+        }
+    task_writers = {
+        candidate["id"]
+        for candidate in graph["nodes"]
+        if candidate["task"] == node["task"] and candidate.get("owns")
+    }
+    if final_verifier:
+        if graph["tasks"][node["task"]]["kind"] == "integration" or len(task_writers) != 1:
+            return set()
+        return task_writers
+    return task_writers or {node["id"]}
 
 
 def correct(ledger: CorrectionLedger, state: State, node_id: str, raw: object) -> CorrectionRecord:
@@ -124,9 +173,78 @@ def correct(ledger: CorrectionLedger, state: State, node_id: str, raw: object) -
             "Conflicting decision for the same evidence",
         )
         return copy(existing)  # Replay never spends budget or replaces a session.
-    evidence = validate_correction(ledger, state, node_id, request, identity)
+    binding = state.get("review_bindings", {}).get(request["evidence_node"])
+    reference = binding.get("report") if binding is not None else None
+    evidence = (
+        validate_review_correction(ledger, state, node_id, request, reference)
+        if reference and reference["sha256"] == request["evidence_dispatch_id"]
+        else validate_correction(ledger, state, node_id, request, identity)
+    )
     decision = choose_correction(state, request, evidence)
     return apply_correction(ledger, state, node_id, request, identity, evidence, decision)
+
+
+def validate_review_correction(
+    ledger: CorrectionLedger,
+    state: State,
+    node_id: str,
+    request: CorrectionRequest,
+    reference: ReviewReportRef,
+) -> CorrectionEvidence:
+    nodes = validate_graph(state["graph"], state["config"], ledger.root)
+    gate_id = request["evidence_node"]
+    ensure(node_id in nodes and gate_id in nodes, "Unknown correction node")
+    node, gate = nodes[node_id], nodes[gate_id]
+    assignment = state["graph"]["agents"][agent_key(node)]
+    profile_id = assignment["profile"]
+    policy = state["config"]["profiles"][profile_id].get("escalation")
+    ensure(
+        policy is not None and assignment["role"] == "implementer", "Unsupported correction profile"
+    )
+    assert policy is not None
+    task_id = node["task"]
+    guard(state, task_id, profile_id, node_id)
+    ensure(
+        request["kind"] == "quality" and request["cause"] == "review",
+        "Expected Review quality correction",
+    )
+    ensure(
+        not any(attempt["status"] in ACTIVE for attempt in state["nodes"].values()),
+        "Quiesce runtime before correction decision",
+    )
+    author = state["nodes"][node_id]
+    ensure(
+        author.get("dispatch_id") == request["author_dispatch_id"]
+        and author["status"] == "done"
+        and author.get("profile") == profile_id
+        and node_id in ancestors(nodes, gate_id)
+        and state["nodes"][gate_id]["status"] == "pending",
+        "Review correction requires the current finished author and pending Review boundary",
+    )
+    repository = current_database().processes
+    report = read_report(repository, ledger.root, reference)
+    run = repository.get(ledger.root, reference["review_id"])
+    ensure(versioned_report(run)[0] == reference, "Synchronize the latest Review evidence first")
+    candidate = run.subject["manifest"]["local_snapshot"]
+    ensure(
+        local_snapshot.matches_checkout(candidate, ledger.root),
+        "Review correction evidence is stale",
+    )
+    ensure(
+        report.get("next_action") == "repair_candidate", "Review has no confirmed candidate repair"
+    )
+    paths = {
+        finding["path"]
+        for finding in report.get("findings", [])
+        if finding["finding_id"] in report.get("blocking_finding_ids", []) and finding.get("path")
+    }
+    if not paths:
+        paths = set(candidate["files"])
+    owns = set(node.get("owns", []))
+    ensure(bool(owns & paths), "Review repair evidence does not point to this author's files")
+    ledger.check_sources(state, state["graph"]["tasks"][task_id])
+    ledger.check_sources(state, state["graph"]["tasks"][gate["task"]])
+    return CorrectionEvidence(nodes, node, task_id, assignment, profile_id, policy, None, reference)
 
 
 def validate_correction(
@@ -173,12 +291,14 @@ def validate_correction(
         report.get("terminal") is True and report.get("outcome") in {"FAIL", "BLOCKED"},
         "Need terminal failed/blocked report",
     )
+    final_verifier = verifier.is_verifier(state, evidence_node)
     integration_evidence = evidence_node["task"] != task_id
     if integration_evidence:
+        evidence_role = state["graph"]["agents"][agent_key(evidence_node)]["role"]
+        expected_role = "tester" if evidence_node["stage"] == "verify" else "judge"
         ensure(
             evidence_node["stage"] in {"verify", "review"}
-            and state["graph"]["agents"][agent_key(evidence_node)]["role"]
-            == ("tester" if evidence_node["stage"] == "verify" else "judge")
+            and (evidence_role == expected_role or final_verifier)
             and task_id in review_findings.review_tasks(state, evidence_node["task"]),
             "Cross-task correction needs integration review evidence",
         )
@@ -209,6 +329,15 @@ def validate_correction(
         and evidence["status"] == "blocked",
         "Historical failure was superseded; need a current unresolved obligation",
     )
+    if final_verifier:
+        reference = evidence.get("report_ref")
+        ensure(
+            reference is not None
+            and request["kind"] == "quality"
+            and request["cause"] == "review"
+            and node_id in repair_owners(state, evidence_node, reference),
+            "Verifier correction needs a confirmed defect assigned to this author",
+        )
     evidence_task = state["graph"]["tasks"][evidence_node["task"]]
     ensure(
         report["stage_result"] not in {"APPROVAL_REQUIRED", "CHECKS_REQUESTED"},
@@ -276,7 +405,8 @@ def validate_correction(
             "Diagnose the real blocker first",
         )
         ensure(
-            report.get("unsuccessful_attempt")
+            final_verifier
+            or report.get("unsuccessful_attempt")
             or report.get("evidence")
             or (
                 evidence_node["stage"] == "verify"
@@ -306,23 +436,26 @@ def first_baseline_repair(
     state: State, request: CorrectionRequest, evidence: CorrectionEvidence
 ) -> bool:
     """A supplemental repro on an untouched, previously verified candidate starts its first repair."""
+    report = evidence.report
+    if report is None:
+        return False
     source = evidence.nodes[request["evidence_node"]]
     author = state["nodes"][evidence.node["id"]]
     baseline = author.get("initial_owned_files")
     failed_checks = {
         c["id"]
-        for c in evidence.report.get("checks", [])
+        for c in report.get("checks", [])
         if c.get("execution_id") and c.get("result") == "FAIL"
     }
     if (
         request["kind"] != "quality"
-        or evidence.report["stage_result"] not in {"FAIL_CODE", "FAIL_TEST"}
+        or report["stage_result"] not in {"FAIL_CODE", "FAIL_TEST"}
         or source["stage"] != "verify"
         or not failed_checks.intersection(source.get("required_check_ids", []))
         or source["task"] != evidence.task_id
         or not baseline
         or not unchanged_readiness(author)
-        or any(evidence.report["files"].get(path) != sha for path, sha in baseline.items())
+        or any(report["files"].get(path) != sha for path, sha in baseline.items())
         or any(record["node_id"] == evidence.node["id"] for record in state.get("corrections", []))
     ):
         return False
@@ -333,8 +466,8 @@ def first_baseline_repair(
         and state["nodes"][node["id"]]["status"] == "done"
         and (verified := state["nodes"][node["id"]].get("report")) is not None
         and verified["outcome"] == "PASS"
-        and verified["source_hash"] == evidence.report["source_hash"]
-        and verified["files"] == evidence.report["files"]
+        and verified["source_hash"] == report["source_hash"]
+        and verified["files"] == report["files"]
         for node in evidence.nodes.values()
     )
 
@@ -376,10 +509,6 @@ def apply_correction(
     assignment, profile_id, report = evidence.assignment, evidence.profile_id, evidence.report
     failures, budget_cause, budget = choice.failures, choice.budget_cause, choice.budget
     target, decision = choice.target, choice.decision
-    summary = REPORT_SUMMARY.validate_python({k: v for k, v in report.items() if k != "files"})
-    evidence_node = evidence.nodes[request["evidence_node"]]
-    if evidence_node["stage"] == "verify":
-        summary = compact_tester_report(state, evidence_node["id"], summary)
     record: CorrectionRecord = dict(
         identity=identity,
         request_hash=graph_identity(request),
@@ -395,12 +524,22 @@ def apply_correction(
         handoff=request["handoff"],
         failure_count=failures,
         decision=decision,
-        evidence=summary,
-        report_ref=state["report_index"][request["evidence_dispatch_id"]],
         at=time.time(),
         budget_cause=budget_cause,
         budget_remaining=budget.remaining,
     )
+    if evidence.review is not None:
+        record["review_report_ref"] = evidence.review
+    else:
+        assert report is not None
+        summary = REPORT_SUMMARY.validate_python({k: v for k, v in report.items() if k != "files"})
+        evidence_node = evidence.nodes[request["evidence_node"]]
+        record["evidence"] = (
+            compact_tester_report(state, evidence_node["id"], summary)
+            if evidence_node["stage"] == "verify"
+            else summary
+        )
+        record["report_ref"] = state["report_index"][request["evidence_dispatch_id"]]
     if choice.baseline_repair:
         record["baseline_repair"] = True
     if decision in {"blocked", "human"}:
@@ -490,8 +629,9 @@ class WorkerCorrectionSummary(TypedDict):
     cause: Literal["static", "tests", "docs", "review"]
     reason: str
     handoff: str
-    evidence: ReportSummary
-    report_ref: ReportRef
+    evidence: NotRequired[ReportSummary]
+    report_ref: NotRequired[ReportRef]
+    review_report_ref: NotRequired[ReviewReportRef]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -513,8 +653,11 @@ class WorkerCorrection(TypedDict):
 
 def worker_context(state: State, task_id: str) -> WorkerCorrection:
     """Facts for this task only, without the coordinator's target/threshold policy."""
-    history: list[WorkerCorrectionSummary] = [
-        {
+    history: list[WorkerCorrectionSummary] = []
+    for record in state.get("corrections", []):
+        if record["task_id"] != task_id:
+            continue
+        item: WorkerCorrectionSummary = {
             "identity": list(record["identity"]),
             "source_hash": record["source_hash"],
             "from_profile": record["from_profile"],
@@ -522,12 +665,14 @@ def worker_context(state: State, task_id: str) -> WorkerCorrection:
             "cause": record["cause"],
             "reason": record["reason"],
             "handoff": record["handoff"],
-            "evidence": deepcopy(record["evidence"]),
-            "report_ref": record["report_ref"],
         }
-        for record in state.get("corrections", [])
-        if record["task_id"] == task_id
-    ]
+        if "evidence" in record:
+            item["evidence"] = deepcopy(record["evidence"])
+        if "report_ref" in record:
+            item["report_ref"] = record["report_ref"]
+        if "review_report_ref" in record:
+            item["review_report_ref"] = record["review_report_ref"]
+        history.append(item)
     remaining = {
         k: RetryBudget(f"{task_id}:{k}", v, state["counters"]).remaining
         for k, v in limits(state, task_id).items()
