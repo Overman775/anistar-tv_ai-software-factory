@@ -129,3 +129,38 @@ A question's `test_subject.followup_check_id` selects one applicable
 declaration. Review records its receipt under the question ID in
 `followup_check_receipts`. Cite its exact command index in the response.
 Successful registration alone supplies no execution evidence.
+
+## Review rule selection and scope
+
+```sh
+cli review preview --input review-request.json --json
+cli review rules check --path lib/payments/refund.dart
+cli review rules check --path lib/payments/refund.dart --show-text project
+cli review run prepare-rules --run RUN_ID --json
+cli review run explain --run RUN_ID --path lib/payments/refund.dart --side new --json
+```
+
+A rule check can report `project · lib/payments/** ·
+.factory/project/instructions/payments.md`. It uses the working version of the
+project rule map with accepted access filters. Preview uses the graph's selection
+and counts without saving a Review or running tests. Explain reads the saved
+role, matches and rule text for one candidate side. It makes no OCR calls.
+
+After green receipts, prepare-rules records the selected rule texts and their
+links in SQLite. Reviewers load the package from their ticket. `project_policy`
+identifies the accepted profile and its hash. Decision receives its selected
+`coordinator_rules`. Reviewer and Tester receive their own `worker_rules`.
+Review command responses, replay, history and reports expose structured
+receipts. Raw process output remains in the command's internal record.
+File paths and check IDs remain intact in packets, history and reports.
+Source ranges and citations follow Git line positions, using LF as the delimiter.
+
+A publication with a valid rule citation supplies a `rule-text` lookup with the
+run, candidate path, side and text hash. A warning can supply the same lookup
+when the stored instruction is available for the permitted path.
+
+For a group proposal, use `group-layout` on the main ticket. Read material with
+`group-read`, `group-diff`, and `group-search`. Preserve read receipts in
+`group-submit` and record open questions with `group-checkpoint`. Use
+`review run --help --json` for required flags. Status reports distinct accepted
+groups and remains available through Implement review-sync.

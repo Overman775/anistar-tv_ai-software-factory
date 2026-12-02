@@ -15,6 +15,7 @@ from factory.review.protocol.contracts import wire_identity
 from factory.runtime.workflow_core import graph_identity
 from tests import CLI
 from tests.fixture_bundle import ROOT as FIXTURE_ROOT
+from tests.ocr_fixture import provision
 
 POLICY = snapshot(
     load_profile(FIXTURE_ROOT / "project/project.yaml"), source="fixture:accepted-baseline"
@@ -69,6 +70,8 @@ class ProtocolFixture:
     ) -> None:
         self.evidence: dict[str, Any]
         self.root = root
+        if mode == "feature":
+            provision(root)
         self.path = path
         self.mode = mode
         self.diff_kind = diff_kind

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Iterable
-from pathlib import Path
+from collections.abc import Callable, Collection, Iterable
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, NotRequired, Unpack, cast
 
 import yaml
@@ -161,6 +161,7 @@ def load_profile(
     read_bytes: Callable[[Path], bytes] = file_reader.read_bytes,
     resolve: Callable[[str | Path, str], Path] = safe_path,
     workspace_root: str | Path | None = None,
+    omit_local_files: Collection[str] = (),
 ) -> Policy:
     """Read a profile, explicit gate/decision files and local rules once. Never run project code."""
     path = Path(path).absolute()
@@ -184,6 +185,8 @@ def load_profile(
     data, _ = compose_profile(raw, read_definition)
     local_paths = local_policy_files(data, profile_root)
     for rel in local_paths:
+        if rel in omit_local_files:
+            continue
         file = resolve(path.parent, rel)
         if str(file) not in files:
             files[str(file)] = sha(read_bytes(file))
@@ -281,7 +284,11 @@ def check_frozen(files: dict[str, str]) -> None:
 
 
 def snapshot(
-    policy: Policy, *, source: str, documents: dict[str, AcceptedDocument] | None = None
+    policy: Policy,
+    *,
+    source: str,
+    documents: dict[str, AcceptedDocument] | None = None,
+    withheld_materials: Collection[str] = (),
 ) -> Snapshot:
     """Portable review snapshot. Source is the coordinator's pinned policy baseline."""
     contents: dict[str, str] = {}
@@ -301,6 +308,8 @@ def snapshot(
         },
     }
     payload["profile_root"] = policy["profile_root"]
+    if withheld_materials:
+        payload["withheld_materials"] = sorted(set(withheld_materials))
     value = _snapshot_data(payload | {"sha256": "0" * 64})
     value["sha256"] = fingerprint({k: v for k, v in value.items() if k != "sha256"})
     return value
@@ -338,10 +347,21 @@ def validate_snapshot(raw: object) -> ProjectData:
         return value["contents"][rel]
 
     composed, _ = compose_profile(value["contents"][value["manifest"]], read_definition)
+    prefix = relative(value["profile_root"])
+    withheld = {relative(path) for path in value.get("withheld_materials", [])}
     require(
-        set(local_policy_files(composed, relative(value["profile_root"])))
-        <= set(value["contents"]),
+        all(
+            rel in value["contents"] or (PurePosixPath(prefix) / rel).as_posix() in withheld
+            for rel in local_policy_files(composed, prefix)
+        ),
         "missing pinned local policy file",
+    )
+    require(
+        not withheld.intersection(value["documents"])
+        and not withheld.intersection(
+            (PurePosixPath(prefix) / rel).as_posix() for rel in value["contents"]
+        ),
+        "withheld Review material contains bytes",
     )
     require(composed == value["profile"], "parsed profile differs from pinned manifest bytes")
     for path, doc in value["documents"].items():
@@ -350,6 +370,47 @@ def validate_snapshot(raw: object) -> ProjectData:
             sha(doc["content"].encode("utf-8")) == doc["sha256"], f"invalid pinned document: {path}"
         )
     return composed
+
+
+def filter_review_snapshot(value: Snapshot, permits: Callable[[str], bool]) -> Snapshot:
+    """Project an accepted snapshot to the paths Review is authorized to retain."""
+    validate_snapshot(value)
+    root = PurePosixPath(value["profile_root"])
+    withheld = set(value.get("withheld_materials", []))
+    documents = {}
+    contents = {}
+    raw_manifest = PROFILE_MANIFEST.validate_python(
+        parse_yaml(value["contents"][value["manifest"]])
+    )
+    control = {
+        value["manifest"],
+        *raw_manifest.get("gate_files", []),
+        *raw_manifest.get("decision_files", []),
+    }
+    for path, data in value["documents"].items():
+        if permits(path):
+            documents[path] = data
+        else:
+            withheld.add(path)
+    for rel, text in value["contents"].items():
+        path = (root / rel).as_posix()
+        if permits(path):
+            contents[rel] = text
+        elif rel in control:
+            raise ValueError(f"Review policy excludes its accepted configuration input: {path}")
+        else:
+            withheld.add(path)
+    result: Snapshot = {
+        **value,
+        "documents": documents,
+        "contents": contents,
+        "files": {rel: value["files"][rel] for rel in contents},
+    }
+    if withheld:
+        result["withheld_materials"] = sorted(withheld)
+    result["sha256"] = fingerprint({k: v for k, v in result.items() if k != "sha256"})
+    validate_snapshot(result)
+    return result
 
 
 def review_materials(
@@ -361,6 +422,7 @@ def review_materials(
     stage: str | None = None,
     scope: list[str] | None = None,
     audience: str = "worker",
+    available_only: bool = False,
 ) -> list[MaterialEntry]:
     """Deliver accepted policy bytes even when candidate modifies its own rules."""
     data = validate_snapshot(value)
@@ -368,15 +430,21 @@ def review_materials(
         data, process="code-review", audience=audience, role=role, stage=stage, scope=scope
     )
     entries: dict[str, MaterialEntry] = {}
+    withheld = set(value.get("withheld_materials", []))
     for rule in rules:
         local = rule.get("file")
         for rel in [local] if local else document_paths(data, rule):
+            scoped_path = (PurePosixPath(value["profile_root"]) / rel).as_posix() if local else rel
+            if scoped_path in withheld:
+                continue
             if local:
                 require(rel in value["contents"], f"missing pinned rule: {rel}")
                 content, digest = value["contents"][rel], value["files"][rel]
                 # Paths locate provenance only; never read candidate bytes here.
                 path = str(Path(workspace) / value["profile_root"] / rel)
             else:
+                if available_only and rel not in value["documents"]:
+                    continue
                 require(rel in value["documents"], f"missing pinned project document: {rel}")
                 content, digest = (
                     value["documents"][rel]["content"],
@@ -397,7 +465,10 @@ def review_materials(
             entry["rules"].append(
                 cast(Rule, {k: rule[k] for k in ("id", "for", "usage") if k in rule})
             )
-    require("AGENTS.md" in value["documents"], "missing accepted AGENTS.md for review")
+    require(
+        "AGENTS.md" in value["documents"] or "AGENTS.md" in withheld,
+        "missing accepted AGENTS.md for review",
+    )
     user_path = ".factory/memory/USER.md"
     key = str(Path(workspace) / user_path)
     if user_path in value["documents"] and key not in entries:
@@ -409,12 +480,12 @@ def review_materials(
             reason="accepted user instructions",
             audience="project",
         )
-    agents_document = value["documents"]["AGENTS.md"]
-    entries[str(Path(workspace) / "AGENTS.md")] = MaterialEntry(
-        content=agents_document["content"],
-        sha256=agents_document["sha256"],
-        path=str(Path(workspace) / "AGENTS.md"),
-        reason="accepted project instructions: " + value["source"],
-        audience="project",
-    )
+    if agents_document := value["documents"].get("AGENTS.md"):
+        entries[str(Path(workspace) / "AGENTS.md")] = MaterialEntry(
+            content=agents_document["content"],
+            sha256=agents_document["sha256"],
+            path=str(Path(workspace) / "AGENTS.md"),
+            reason="accepted project instructions: " + value["source"],
+            audience="project",
+        )
     return list(entries.values())

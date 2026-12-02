@@ -1,0 +1,6 @@
+rules: []
+# To add a rule, replace the line above with the block below
+# and create the referenced Markdown file.
+# rules:
+#   - paths: ["src/billing/**"]
+#     file: instructions/billing.md

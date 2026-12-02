@@ -10,6 +10,7 @@
 /memory/lessons/*/*/
 /.venv/
 /.python/
+/.ocr/
 /.venv.setup.lock
 __pycache__/
 *.py[cod]

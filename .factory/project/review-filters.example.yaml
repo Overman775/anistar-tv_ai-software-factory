@@ -1,0 +1,9 @@
+# Copy to review-filters.yaml and fill the lists your project needs.
+exclude_patterns: []
+# exclude_patterns: ["artifacts/reports/**"]
+include_patterns: []
+# Example value: ["tests/fixtures/payment.log"]
+test_patterns: []
+# Example value: ["tests/fixtures/payment.log"]
+secret_patterns: []
+# secret_patterns: ["private/credentials/**"]

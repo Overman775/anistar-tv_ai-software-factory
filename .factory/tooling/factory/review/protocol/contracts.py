@@ -6,6 +6,8 @@ import base64
 import binascii
 import hashlib
 import json
+import ntpath
+import os
 import re
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
@@ -13,7 +15,6 @@ from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
 
-from factory import file_reader
 from factory.project.contracts import ProjectData
 from factory.project.contracts import Snapshot as Snapshot
 from factory.project.profile_io import validate_snapshot as validate_snapshot
@@ -22,7 +23,7 @@ from factory.project.profile_rules import require as require
 from factory.project.profile_rules import review_criteria as review_criteria
 from factory.project.review_definition import CORE_CRITERIA as CORE_CRITERIA
 from factory.project.review_definition import DIRECTIONS as DIRECTIONS
-from factory.review.protocol.shapes import Manifest
+from factory.review.protocol.shapes import Manifest, SelectedOperation
 from factory.runtime.workflow_core import graph_identity
 from factory.validation import validation_message
 
@@ -71,6 +72,24 @@ def sha256_text(value: str) -> str:
 def canonical_snapshot_id(manifest: dict[str, Any] | Manifest) -> str:
     if local := manifest.get("local_snapshot"):
         return str(local["id"])
+    if manifest.get("selection"):
+        return graph_identity(
+            {
+                "mode": manifest["mode"],
+                "candidate_checkout": manifest.get("candidate_checkout"),
+                "base_sha": manifest.get("base_sha"),
+                "head_sha": manifest["head_sha"],
+                "paths": sorted(
+                    {
+                        path
+                        for row in manifest["selection"]
+                        for path in (row["old"], row["new"])
+                        if path is not None
+                    }
+                ),
+                "candidate_sha256": manifest.get("candidate_sha256"),
+            }
+        )
     return graph_identity(
         {
             field: manifest.get(field)
@@ -108,6 +127,9 @@ def canonical_scope_hash(manifest: dict[str, Any] | Manifest) -> str:
         "policy_decisions": manifest.get("policy_decisions"),
         "command_applicability": manifest.get("command_applicability"),
     }
+    if rows := manifest.get("selection"):
+        payload["selection"] = rows
+        payload["selection_error"] = manifest.get("selection_error")
     if manifest.get("mode") == "feature":
         payload["source_sha256"] = manifest.get("source_sha256")
     if local := manifest.get("local_snapshot"):
@@ -117,10 +139,36 @@ def canonical_scope_hash(manifest: dict[str, Any] | Manifest) -> str:
 
 
 def valid_scope_path(value: Any) -> bool:
-    if not isinstance(value, str) or not value:
+    if (
+        not isinstance(value, str)
+        or not value
+        or "\0" in value
+        or "\\" in value
+        or ntpath.splitdrive(value)[0]
+        or (os.name == "nt" and ntpath.isreserved(value))
+    ):
         return False
     path = PurePosixPath(value)
-    return not path.is_absolute() and ".." not in path.parts and str(path) == value
+    return (
+        not path.is_absolute()
+        and ".." not in path.parts
+        and all(part.casefold() != ".git" for part in path.parts)
+        and str(path) == value
+    )
+
+
+def feature_bytes(manifest: dict[str, Any] | Manifest, path: str) -> bytes:
+    from factory.review.local_snapshot import current_blob
+
+    expected = (manifest.get("source_sha256") or {}).get(path)
+    if not valid_scope_path(path) or path not in manifest.get("scope_files", ()) or not expected:
+        raise ValueError(f"feature source outside the pinned scope: {path}")
+    blob = current_blob(Path.cwd(), path)
+    if blob is None:
+        raise ValueError(f"feature source missing for {path}")
+    if blob.identity()["sha256"] != expected:
+        raise ValueError(f"feature source bytes changed for {path}")
+    return blob.content
 
 
 def feature_source_errors(manifest: dict[str, Any] | Manifest) -> list[str]:
@@ -137,12 +185,9 @@ def feature_source_errors(manifest: dict[str, Any] | Manifest) -> list[str]:
             errors.append(f"manifest: feature source_sha256 invalid for {path}")
             continue
         try:
-            current = hashlib.sha256(file_reader.read_bytes(Path(path))).hexdigest()
-        except OSError:
-            errors.append(f"manifest: feature source missing for {path}")
-            continue
-        if current != digest:
-            errors.append(f"manifest: feature source bytes changed for {path}")
+            feature_bytes(manifest, path)
+        except (OSError, ValueError) as exc:
+            errors.append(f"manifest: {exc}")
     return errors
 
 
@@ -178,13 +223,17 @@ def validate_manifest(raw: object) -> list[str]:
     except (ValueError, TypeError) as exc:
         errors.append(str(exc))
     scope = manifest["scope_files"]
-    if any(not valid_scope_path(path) for path in scope) or scope != sorted(set(scope)):
+    if (
+        (not scope and not manifest.get("selection"))
+        or any(not valid_scope_path(path) for path in scope)
+        or scope != sorted(set(scope))
+    ):
         errors.append("manifest: scope_files must be nonempty, sorted, unique relative paths")
     mode = manifest.get("mode")
     if mode in {"branch", "pr"}:
         if manifest["base_sha"] is None:
             errors.append(f"manifest: {mode} requires full base_sha")
-        if manifest.get("diff_file") is None:
+        if manifest.get("diff_file") is None and "diff_base64" not in manifest:
             errors.append(f"manifest: {mode} requires diff_file")
         if manifest.get("diff_sha256") is None:
             errors.append(f"manifest: {mode} requires diff_sha256")
@@ -212,10 +261,22 @@ def local_snapshot_errors(manifest: Manifest) -> list[str]:
     if local is None:
         return ["manifest: local review requires a captured snapshot"]
     expected = {
-        key: value
-        for key, value in local.items()
-        if key not in {"id", "diff_base64", "observed", "entire_checkout"}
+        key: local[key] for key in ("workspace", "base_sha", "head_sha", "files", "diff_sha256")
     }
+    rows: list[SelectedOperation] | None = local.get("selection")
+    expected_scope = sorted(local["files"])
+    if rows is not None:
+        from factory.review.selection import paths, visible_paths
+
+        if (
+            not rows
+            or paths(rows) != expected_scope
+            or rows != manifest.get("selection")
+            or local.get("selection_error") != manifest.get("selection_error")
+        ):
+            return ["manifest: local snapshot selection mismatch"]
+        expected_scope = visible_paths(rows)
+        del expected["diff_sha256"]
     if (
         manifest.get("snapshot_id") != local["id"]
         or local["id"] != graph_identity(expected)
@@ -223,7 +284,7 @@ def local_snapshot_errors(manifest: Manifest) -> list[str]:
         or manifest["head_sha"] != local["head_sha"]
         or manifest.get("diff_sha256") != local["diff_sha256"]
         or manifest.get("diff_file") is not None
-        or manifest["scope_files"] != sorted(local["files"])
+        or manifest["scope_files"] != expected_scope
         or any(sides["old"] == sides["new"] for sides in local["files"].values())
     ):
         return ["manifest: local snapshot identity mismatch"]

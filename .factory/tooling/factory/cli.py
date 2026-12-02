@@ -11,7 +11,7 @@ from functools import partial
 
 from pydantic import ValidationError
 
-from factory import quality
+from factory import ocr_cli, quality
 from factory.adapters import acpx_adapter
 from factory.cli_help import (
     ArgumentParser,
@@ -39,7 +39,14 @@ from factory.planning import validate_plan
 from factory.processes import cli as process_cli
 from factory.processes import improvement_run, retro_run
 from factory.project import project
-from factory.review import review_run, run_tool_checks, validate_review_protocol
+from factory.review import (
+    policy_import,
+    preview_cli,
+    review_run,
+    rules_cli,
+    run_tool_checks,
+    validate_review_protocol,
+)
 from factory.runtime import workflow_cli
 from factory.runtime.knowledge import cli as lessons
 from factory.runtime.observability import cli as telemetry
@@ -90,6 +97,17 @@ def routes() -> tuple[Command | Group, ...]:
         command("catalog", catalog.build_parser, catalog.run),
         command("telemetry", telemetry.build_parser, telemetry.run),
         parser_command("acpx", acpx_adapter.build_parser, acpx_adapter.run),
+        Group(
+            "ocr",
+            (
+                command(
+                    "install", ocr_cli.build_install_parser, partial(ocr_cli.run, install=True)
+                ),
+                command(
+                    "diagnose", ocr_cli.build_diagnose_parser, partial(ocr_cli.run, install=False)
+                ),
+            ),
+        ),
         Group("tooling", (parser_command("check", quality.build_parser, quality.run),)),
         Group(
             "planning",
@@ -110,6 +128,9 @@ def routes() -> tuple[Command | Group, ...]:
             "review",
             (
                 command("run", review_run.build_parser, review_run.run),
+                command("rules", rules_cli.build_parser, rules_cli.run),
+                command("preview", preview_cli.build_parser, preview_cli.run),
+                command("policy-import", policy_import.build_parser, policy_import.run),
                 command(
                     "validate",
                     validate_review_protocol.build_parser,

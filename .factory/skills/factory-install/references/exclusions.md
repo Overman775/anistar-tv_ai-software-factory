@@ -51,6 +51,7 @@ when needed, without replacing user rules.
 /memory/lessons/*/*/
 /.venv/
 /.python/
+/.ocr/
 /.venv.setup.lock
 /.env
 /diagnostics/
@@ -73,6 +74,7 @@ Add these entries only for the selected installation/host; use actual paths:
 | Local artifact | Git and Graphify rule |
 | --- | --- |
 | Factory virtualenv and managed Python, if located here | `/.factory/.venv/`, `/.factory/.python/` |
+| Open Code Review binary and temporary staging | `/.factory/.ocr/` |
 | Python bytecode under factory tools/skills | `/.factory/**/__pycache__/`, `/.factory/**/*.pyc`, `/.factory/**/*.pyo` |
 | Test/linter caches created under the factory | `/.factory/**/.pytest_cache/`, `/.factory/**/.mypy_cache/`, `/.factory/**/.ruff_cache/` |
 | Personal root instructions | `/AGENTS.local.md`, `/CLAUDE.local.md` |
@@ -139,6 +141,7 @@ discovery aliases if present. Existing application exclusions stay outside the b
 # Local data is excluded explicitly, independently of .gitignore.
 /.factory/.venv/
 /.factory/.python/
+/.factory/.ocr/
 /.factory/.venv.setup.lock
 /.factory/.env
 /.factory/diagnostics/
@@ -204,7 +207,7 @@ report the profile and rules as not indexed): roles/tools/skills absent; factory
 application code/tests/docs present. Do not rely on text pattern inspection alone.
 If Graphify is absent, report its exclusions as configured but unverified.
 
-Representative negative checks: virtualenv interpreter, bytecode, runtime lock,
+Representative negative checks: virtualenv interpreter, OCR executable, bytecode, runtime lock,
 history log, local ACP registry and Graphify memory are excluded. Positive checks:
 factory.yaml, project rules/gates/decisions, safe shared MCP/host config and an
 application lockfile remain visible. For Git, factory source remains visible too.

@@ -7,6 +7,7 @@ from pydantic import TypeAdapter
 
 from factory.processes.records import ProcessRepository, ProcessRun
 from factory.review.protocol.shapes import ReviewReportRef
+from factory.review.rule_package import pinned_policy
 from factory.runtime.workflow_core import graph_identity, require
 
 REFERENCE = TypeAdapter[ReviewReportRef](ReviewReportRef)
@@ -34,6 +35,7 @@ def read_report(repo: ProcessRepository, root: Path, reference: ReviewReportRef)
     ref = REFERENCE.validate_python(reference)
     run = repo.get(root, ref["review_id"])
     require(run.process == "code-review", "Report ID belongs to another process")
+    pinned_policy(run)
     actual, result = versioned_report(run, ref["version"])
     require(actual == ref, "Code Review report does not match its accepted reference")
     return result

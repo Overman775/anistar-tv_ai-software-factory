@@ -1,0 +1,270 @@
+"""Project-local, release-pinned Open Code Review executable."""
+
+import hashlib
+import os
+import platform
+import shutil
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
+from http.client import HTTPException
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Annotated, Literal
+from urllib.request import urlopen
+
+from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
+
+RELEASES = "https://github.com/alibaba/open-code-review/releases/download"
+
+
+class OcrError(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class OcrRelease(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    version: Annotated[str, StringConstraints(pattern=r"^v[0-9]+\.[0-9]+\.[0-9]+$")]
+    commit: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
+    schema_version: Annotated[str, StringConstraints(pattern=r"^1$")]
+    assets: dict[str, Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]]
+
+
+@dataclass(frozen=True)
+class OcrInstallation:
+    path: Path
+    platform: str
+    sha256: str
+    version: str
+    commit: str
+    schema_version: str
+
+    @property
+    def url(self) -> str:
+        extension = self.path.suffix
+        return f"{RELEASES}/{self.version}/opencodereview-{self.platform}{extension}"
+
+
+def expected_ocr(project_root: Path) -> OcrInstallation:
+    try:
+        manifest = Path(__file__).with_name("ocr-release.json").read_bytes()
+        release = OcrRelease.model_validate_json(manifest)
+    except OSError, ValidationError:
+        raise OcrError(
+            "ocr_manifest", "The factory OCR release manifest is unreadable or invalid."
+        ) from None
+
+    system, machine = platform.system().lower(), platform.machine().lower()
+    architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
+    host = f"{system}-{architecture}"
+    if host not in release.assets:
+        raise OcrError("ocr_platform", f"OCR {release.version} has no pinned asset for {host}.")
+
+    directory = project_root.resolve()
+    for part in (".factory", ".ocr", "bin"):
+        directory /= part
+        if directory.is_symlink() or directory.is_junction():
+            raise OcrError("ocr_path", f"OCR requires a project-local directory at {directory}.")
+        if directory.exists() and not directory.is_dir():
+            raise OcrError("ocr_path", f"OCR directory path is occupied at {directory}.")
+
+    filename = "ocr.exe" if system == "windows" else "ocr"
+    return OcrInstallation(
+        directory / filename,
+        host,
+        release.assets[host],
+        release.version,
+        release.commit,
+        release.schema_version,
+    )
+
+
+def verify_binary(installation: OcrInstallation, path: Path) -> None:
+    if path.is_symlink() or path.is_junction():
+        raise OcrError("ocr_path", f"OCR requires a regular executable at {path}.")
+    if not path.exists():
+        raise OcrError("ocr_missing", f"OCR {installation.version} is missing at {path}.")
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise OcrError("ocr_executable", f"OCR is not a regular executable at {path}.")
+    try:
+        with path.open("rb") as executable:
+            actual = hashlib.file_digest(executable, "sha256").hexdigest()
+    except OSError:
+        raise OcrError(
+            "ocr_executable", f"The OCR executable could not be read at {path}."
+        ) from None
+    if actual != installation.sha256:
+        raise OcrError(
+            "ocr_hash",
+            f"OCR {installation.version} requires SHA-256 {installation.sha256}; found {actual}.",
+        )
+
+
+def resolve_ocr(project_root: Path) -> OcrInstallation:
+    """Resolve the executable used by Review without running or installing OCR."""
+    installation = expected_ocr(project_root)
+    verify_binary(installation, installation.path)
+    return installation
+
+
+def isolated_environment(home: Path) -> dict[str, str]:
+    """Use disposable settings for OCR and Git, retaining only executable discovery."""
+    path = os.pathsep.join(entry for entry in os.get_exec_path() if os.path.isabs(entry))
+    environment = {
+        "PATH": path,
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "XDG_CONFIG_HOME": str(home),
+        "XDG_CACHE_HOME": str(home),
+        "XDG_DATA_HOME": str(home),
+        "APPDATA": str(home),
+        "LOCALAPPDATA": str(home),
+        "TMPDIR": str(home),
+        "TMP": str(home),
+        "TEMP": str(home),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+    if os.name == "nt":
+        environment["NoDefaultCurrentDirectoryInExePath"] = "1"
+        environment.update(
+            (key, os.environ[key]) for key in ("SystemRoot", "SystemDrive") if key in os.environ
+        )
+    return environment
+
+
+def git_executable(path: str) -> str:
+    """Find Git in absolute PATH entries without consulting the current directory."""
+    filename = "git.exe" if os.name == "nt" else "git"
+    for directory in path.split(os.pathsep):
+        candidate = Path(directory) / filename
+        if candidate.is_absolute() and candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    raise OcrError(
+        "ocr_git", "Git is required in an absolute PATH directory to verify OCR readiness."
+    )
+
+
+def _probe_command(
+    arguments: list[str], root: Path, environment: dict[str, str], operation: str
+) -> str:
+    try:
+        result = subprocess.run(
+            arguments,
+            cwd=root,
+            env=environment,
+            check=True,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=15,
+        )
+    except OSError, subprocess.SubprocessError, UnicodeError:
+        raise OcrError("ocr_probe", f"OCR readiness failed during {operation}.") from None
+    return result.stdout
+
+
+class _ProbeGroup(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    files: list[str]
+    rule: str
+    source: str
+
+
+class _ProbeResponse(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    schema_version: str
+    groups: list[_ProbeGroup]
+
+
+def _verify_response(output: str, schema_version: str) -> None:
+    try:
+        probe = _ProbeResponse.model_validate_json(output)
+    except ValidationError:
+        raise OcrError("ocr_schema", "OCR delegate returned invalid readiness JSON.") from None
+    if (
+        probe.schema_version != schema_version
+        or len(probe.groups) != 1
+        or probe.groups[0].files != ["README.md"]
+        or probe.groups[0].source != "system"
+        or not probe.groups[0].rule.strip()
+    ):
+        raise OcrError(
+            "ocr_schema",
+            "OCR delegate readiness requires the pinned schema and a system rule for README.md.",
+        )
+
+
+def _probe(installation: OcrInstallation, executable: Path) -> None:
+    with TemporaryDirectory(prefix="factory-ocr-probe-") as temp:
+        fixture = Path(temp)
+        home, repo = fixture / "home", fixture / "repo"
+        home.mkdir()
+        repo.mkdir()
+        environment = isolated_environment(home)
+        git = git_executable(environment["PATH"])
+        _probe_command([git, "init", "--quiet", "--template="], repo, environment, "Git init")
+        (repo / "README.md").write_text("# OCR readiness\n", encoding="utf-8")
+        version = _probe_command([str(executable), "version"], repo, environment, "ocr version")
+        host = installation.platform.replace("-", "/")
+        expected = f"open-code-review {installation.version} ({installation.commit[:7]}) {host}"
+        if version.splitlines()[:1] != [expected]:
+            raise OcrError("ocr_version", f"OCR readiness expected {expected}.")
+        output = _probe_command(
+            [str(executable), "delegate", "rule", "--format", "json", "--", "README.md"],
+            repo,
+            environment,
+            "ocr delegate rule",
+        )
+        _verify_response(output, installation.schema_version)
+
+
+def diagnose_ocr(project_root: Path) -> OcrInstallation:
+    installation = resolve_ocr(project_root)
+    _probe(installation, installation.path)
+    return installation
+
+
+def _download(url: str, destination: Path) -> None:
+    try:
+        with urlopen(url, timeout=30) as response, destination.open("xb") as output:
+            shutil.copyfileobj(response, output)
+    except OSError, HTTPException:
+        raise OcrError(
+            "ocr_download", f"Could not download the pinned OCR asset at {url}."
+        ) from None
+
+
+def pending_action(installation: OcrInstallation) -> Literal["download", "reuse"]:
+    try:
+        verify_binary(installation, installation.path)
+    except OcrError as error:
+        if error.code in {"ocr_missing", "ocr_hash", "ocr_executable"}:
+            return "download"
+        raise
+    return "reuse"
+
+
+def install_ocr(
+    project_root: Path, *, download: Callable[[str, Path], None] = _download
+) -> tuple[OcrInstallation, Literal["installed", "reused"]]:
+    installation = expected_ocr(project_root)
+    if pending_action(installation) == "reuse":
+        _probe(installation, installation.path)
+        return installation, "reused"
+
+    destination = installation.path
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent, prefix=".ocr-stage-") as temp:
+        candidate = Path(temp) / destination.name
+        download(installation.url, candidate)
+        candidate.chmod(0o755)
+        verify_binary(installation, candidate)
+        _probe(installation, candidate)
+        candidate.replace(destination)
+    return installation, "installed"

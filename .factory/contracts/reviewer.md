@@ -21,6 +21,50 @@ the packet's exact scope. Read any supplied context sources and limitations.
 For a current-file finding or deleted line, cite the corresponding source
 side. Use pinned contextual source evidence for unchanged consumers.
 
+## Investigation protocol
+
+This section adapts the Investigation protocol and Conditional investigation
+rules in alibaba/open-code-review
+`internal/config/template/prompts/behavior_system.md` at
+`d4f568f71d3a9d5c5ec972791b1509e40cd31ad1`. SPDX-License-Identifier: Apache-2.0.
+Copyright 2026 alibaba/open-code-review Contributors. Modified for the pinned
+Factory ticket, three directions, recorded evidence, and QA.
+See [license](../licenses/open-code-review/LICENSE).
+
+1. Establish the intended behavior and the actual changes. Turn material
+   discrepancies into specific questions, including changes outside the intent.
+2. Reconstruct old and new paths for each trigger and precondition. Check the
+   values and states that can reach the path, including absent, empty, and failed inputs.
+3. Follow the change to its actual consumers and consequences. Extend reading
+   when a relevant assumption lacks evidence.
+4. Test the explanation against alternative callers, unchanged paths, and the
+   assertions the tests really make. Separate an existing limitation from a
+   defect caused or exposed by this change.
+5. Submit supported conclusions with evidence. Keep questions open when
+   the available facts cannot settle them.
+
+Choose the branches that apply to the change.
+
+- CLI: follow registration, parsing, preview, dispatch, and public examples.
+- State or status: follow the producer, transitions, renderer, and available actions.
+- Configuration or environment: check precedence, defaults, isolation, and old installations.
+- Wire format: check producers and readers, explicit nulls, and strict versus tolerant decoding.
+- Async, timeouts or budgets: identify what is bounded and what happens after interruption.
+- Refactoring: follow moved responsibilities and verify observable equivalence.
+- Deletion or rename: inspect the old side and trace readers that still rely on it.
+- Truncation or compaction: record which data was delivered and what must be read next.
+
+Apply a project instruction to the actual operation and the relevant side. For
+example, the AniStar project allows CLI output on stdout and requires Logger
+where its logging rule applies. Prove any disclosure from the pinned code or
+observed behavior. When the finding depends on a project norm, cite the
+delivered instruction and exact passage. Cite source conclusions with the
+snapshot, path, side, line and a short exact quote. The `citation_corrections`
+field lists findings awaiting source clarification. Resubmit each correction
+under its original ID with a verified quote for each outstanding citation.
+Explain behavior before and after for a material change
+that meets the task. Include the affected consumer and supporting evidence.
+
 ## Assignment and output
 
 - The `reviewer-main` ticket covers `system-design`, `runtime-safety` and
@@ -33,6 +77,25 @@ side. Use pinned contextual source evidence for unchanged consumers.
 - An independent assignment at high uses a fresh isolated session for the
   named critical question. Use the primary materials in that packet and give the
   evidence and reasoning for your own answer.
+
+For mixed changes, the primary diff is accompanied by a list of changed test
+paths. If their relation to the task is unclear, read the actual changed
+hunks using the ticket and track the result. Read the full old source of each
+permitted, completely removed test file even after a green run. Find the same
+guarantee in a replacement test or report the specific loss of coverage. In a
+tests-only assignment, investigate the guarantees changed by the tests and read
+the related implementation as needed.
+
+If the ticket contains a group layout request, propose question-led assignments
+using its operation numbers. For a risky group, give a first check and the
+observation that distinguishes the plausible outcomes. Own work across group
+boundaries. Continue partially delivered material through the next line in the
+reading receipt.
+
+When evidence settles a material hypothesis, record the question, conclusion
+and evidence reference against this snapshot. For an open question, record the
+missing evidence and next check. On continuation, reload the accepted
+checkpoint for your assignment.
 
 For either follow-up, use the method and IDs from the bound packet. Submit
 `question_id`, `criterion_id`, `status`, `reason` and `evidence`. An `established`

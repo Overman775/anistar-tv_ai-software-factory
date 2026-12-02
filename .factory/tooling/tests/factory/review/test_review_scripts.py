@@ -240,7 +240,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                 self.assertEqual(result["stop_reason"], "check_failed")
                 self.assertEqual(result["tool_failures"], ["tests"])
                 self.assertEqual(result["failing_commands"][0]["exit_code"], 1)
-                self.assertEqual(result["failing_commands"][0]["stderr_excerpt"], "failed\n")
+                self.assertNotIn("stderr_excerpt", result["failing_commands"][0])
                 self.assertIn("Failing commands", report)
                 self.assertIn("/usr/bin/true", report)
                 self.assertNotIn("Semantic gap", report)
@@ -656,6 +656,12 @@ class CurrentProtocolScenarios(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 produced.append(json.loads(output.read_text()))
             self.assertTrue(produced[0]["commands"][0]["stdout_truncated"])
+            for receipt in produced:
+                self.assertTrue(
+                    {"stdout_excerpt", "stderr_excerpt", "stdout_path", "stderr_path"}.isdisjoint(
+                        receipt["commands"][0]
+                    )
+                )
             fixture.tools = produced
             completed, result, _ = fixture.execute()
             self.assertEqual(completed.returncode, 0, result["errors"])
@@ -680,6 +686,12 @@ class CurrentProtocolScenarios(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(completed.returncode, 2)
+            fixture.tools[0]["stages"][0]["log_hashes"].pop("stdout_path")
+            completed, result, _ = fixture.execute()
+            self.assertEqual(2, completed.returncode)
+            self.assertIn(
+                "observed command lacks retained log identity", " ".join(result["errors"])
+            )
 
     def test_severity_override_requires_reason(self) -> None:
         temp, fixture = self.fixture()

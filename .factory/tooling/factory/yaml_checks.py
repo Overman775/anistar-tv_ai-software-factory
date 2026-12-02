@@ -12,6 +12,8 @@ import yaml
 from factory import file_reader
 from factory.paths import FACTORY_ROOT
 from factory.project.profile_io import load_profile, parse_yaml
+from factory.review.path_policy import disk_reader, load_filters
+from factory.review.rule_selection import load_map
 from factory.runtime.workflow_config import load_config
 from factory.runtime.workflow_core import Invalid
 
@@ -32,7 +34,16 @@ def copy_bundle(source: Path, target: Path) -> None:
         ".coverage*",
         "htmlcov",
     )
-    for name in ("roles", "contracts", "gates", "graphs", "workflow", "adapters", "tooling"):
+    for name in (
+        "roles",
+        "contracts",
+        "gates",
+        "graphs",
+        "workflow",
+        "adapters",
+        "tooling",
+        "review-rules",
+    ):
         shutil.copytree(source / name, target / name, ignore=ignored, symlinks=True)
     # Exercise the distributed structure without copying real user or lesson data.
     for rel in ("USER.md", "lessons/factory/.gitkeep", "lessons/project/.gitkeep"):
@@ -55,7 +66,7 @@ def copy_bundle(source: Path, target: Path) -> None:
 def source_files(agents: Path = FACTORY_ROOT) -> list[Path]:
     if agents.is_symlink() or (agents / "skills").is_symlink():
         raise ValueError(f"symlink YAML discovery root: {agents}")
-    roots = [agents / name for name in ("tooling", "project", "gates", "graphs")]
+    roots = [agents / name for name in ("tooling", "project", "gates", "graphs", "review-rules")]
     roots += sorted((agents / "skills").glob("factory-*"))
     candidates = [file for file in agents.glob("*") if file.suffix in {".yaml", ".yml"}]
     for root in roots:
@@ -120,6 +131,10 @@ def _check_files(files: list[Path], agents: Path) -> int:
                     orchestrator_graph(load(file.parent, file.stem))
                 else:
                     load(file.parent, file.stem)
+            elif file.stem in {"review-rules", "review-rules.example"}:
+                load_map(disk_reader(file.parent), file.name)
+            elif file.stem in {"review-filters", "review-filters.example"}:
+                load_filters(disk_reader(file.parent), file.name, required=True)
             elif "id" in data or file.stem in {"project", "project.example"}:
                 load_profile(file)
                 # Provenance also includes opaque rule files and executable inputs.

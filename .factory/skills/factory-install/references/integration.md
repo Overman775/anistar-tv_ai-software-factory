@@ -137,6 +137,32 @@ remains blocked for that capability even if the factory installation succeeded.
 Project-specific SDK/server prerequisites belong to project setup; report the
 dependency rather than silently expanding factory installation into app setup.
 
+## Open Code Review
+
+After Python setup, use the launcher in the selected project to prepare OCR for
+Code Review. It requires Git and works before a project profile is configured.
+
+```sh
+.factory/tooling/bin/cli ocr install --dry-run --json
+.factory/tooling/bin/cli ocr install --json
+```
+
+On Windows use `.\.factory\tooling\bin\cli.cmd` with the same arguments. The launcher
+determines the destination from its installed location. The
+[factory manifest](../../../tooling/factory/ocr-release.json) pins the official
+asset per platform. The executable is `.factory/.ocr/bin/ocr` on macOS/Linux and
+`.factory/.ocr/bin/ocr.exe` on Windows. The command downloads the exact release
+asset into a temporary directory next to the destination, verifies its hash and
+readiness, then replaces the destination atomically. A verified matching executable
+is reused offline. A failed install blocks Code Review readiness and retains
+the previous executable.
+
+Review invokes the absolute verified local path. Factory Install owns its
+creation and repair. Keep the binary out of Git and Graphify using
+[exclusions](exclusions.md). Include the installed
+[upstream license](../../../licenses/open-code-review/LICENSE) with the
+distributed factory adaptations.
+
 ## ACP
 
 Read [the selected adapter](../../../adapters/acpx.md) and the upstream instructions

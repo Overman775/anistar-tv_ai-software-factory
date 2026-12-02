@@ -513,6 +513,7 @@ class LocalReviewTests(unittest.TestCase):
                 packet = review("packet", *worker)
                 self.assertEqual(packet["candidate_files"], manual["candidate_files"])
                 self.assertEqual(packet["check_receipts"]["full"], receipt)
+                self.assertIn("review_rules", packet)
                 self.assertEqual(packet["context"]["requirements"][0]["text"], requirement)
                 write_json(output, lens_results(packet, fixture.deleted_path))
                 review("submit", *worker, "--input", str(output), "--request", "submit-main")

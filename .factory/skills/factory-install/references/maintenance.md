@@ -25,28 +25,23 @@ host discovery after skill wiring, selected transport after adapter/client chang
 corpus checks after ignore changes. Newly excluded components are not silently
 reinstalled. Report actual versions, remaining blockers and restart requirements.
 
-## Legacy layout migration
+For Code Review, run `cli ocr diagnose --json` to check the selected project's
+local executable. Use `cli ocr install --json` to repair it or apply a pin from
+the accepted new factory bundle. Inspect the exact version, platform hash
+and schema in [the release manifest](../../../tooling/factory/ocr-release.json).
+An unavailable release, wrong hash or readiness failure aborts before replacing
+an existing binary. Record that blocker for the new release. Update the release
+pin separately from rules and project configuration.
 
-Identify the installed version and baseline before touching `.agents/`. Finish or
-cancel active workflows, archive them and run that version’s clean operation before
-migration. Verify archive JSON
-and referenced evidence are readable. Compare baseline, local copy and candidate;
-show additions, replacements, moves, deletions and conflicts. Preserve modified
-files, project profile and runtime values, MCP and permissions, gates and decisions.
-Unknown ownership or occupied targets are conflicts, never overwrite them. Show
-configuration changes separately. Remove old files only when their ownership and
-unchanged content are established.
+## Cutover for Review and Implement
 
-Before mutation create a dated backup outside the destination paths containing every
-affected file and symlink and record original paths and hashes. Move `.ai-pipeline`
-to `.factory/memory` without changing archived bytes or run IDs; never create an
-old-root symlink. Preserve referenced evidence and resolve archived relative
-`.ai-pipeline/` references using `factory.runtime.memory.resolve_evidence(workspace, path)`
-when viewing them; do not rewrite archives or hashes. If a reference cannot be resolved, report
-the missing evidence. Reject an existing destination or active run until resolved.
-Keep the backup until verification completes. On interruption, stop writers, restore
-all affected paths and links from that backup, verify hashes, then retry the inventory
-and comparison. A repeated install recognizes `.factory/` and preserves memory.
+Stop the factory before replacing the bundle. Start Review and Implement with
+fresh SQLite stores in the target installation. The first new run creates the
+current layout. Run `cli ocr diagnose --json` and verify a new run on each
+entry. Keep the project configuration and owner files at their established
+paths.
+
+## Project settings and lessons
 
 Before activating updated tooling, check existing worker groups against
 [`factory.example.yaml`](../../../factory.example.yaml). Models reference a
@@ -57,4 +52,7 @@ the authorized scope and preserve profile IDs, model aliases and permissions.
 Merge missing Teacher profile and model entries from the example. Verify
 `cli lessons teacher-launch` in the installed checkout.
 
-Seed `.factory/memory/USER.md` empty only when missing. Preserve existing owner text and both lesson scopes on reinstall. Install factory-lessons for each enabled host. When migrating, replace the two previous factory-owned capture/refresh aliases and remove their obsolete factory skill directories after preserving local changes. The SQLite cache, Teacher queue and each run archive belong to the local checkout.
+Seed `.factory/memory/USER.md` empty only when missing. Preserve existing owner
+text and both lesson scopes on reinstall. Install factory-lessons for each
+enabled host. The SQLite cache, Teacher queue and each run archive belong to
+the local checkout.

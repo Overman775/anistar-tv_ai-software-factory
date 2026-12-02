@@ -13,8 +13,10 @@ from factory.processes import routing
 from factory.processes.records import Attempt, ProcessRun
 from factory.review import decisions, reviewer_jobs
 from factory.review.command_plan import scenario_is_covered, stages_for
+from factory.review.materials import CandidateMaterial
 from factory.review.protocol.contracts import valid_scope_path
 from factory.review.protocol.evidence import validate_tool_results
+from factory.review.receipt_view import mutation_attempt
 from factory.runtime.workflow_core import digest, graph_identity, require
 
 from .contracts import (
@@ -369,6 +371,12 @@ def prepare(run: ProcessRun, manifest: dict[str, Any], value: object) -> dict[st
     evaluated = {}
     protected = _protected_paths(Path(run.subject["workspace"]), manifest, checks)
     scenarios = sorted(proposal.scenarios, key=lambda item: RISK_ORDER.index(item.risk))
+    if "rules_policy" in run.subject:
+        material = CandidateMaterial(run, Path(run.subject["workspace"]))
+        require(
+            all(material.permits(path, "new") for scenario in scenarios for path in scenario.paths),
+            "Mutation scenario uses a path outside permitted Review material",
+        )
     for scenario in scenarios:
         _check_scenario(manifest, scenario, protected)
         submission = proposal.decisions[scenario.id]
@@ -555,7 +563,7 @@ def _scenario_status(state: dict[str, Any], key: str) -> dict[str, Any]:
         "outcome": outcome,
         "reason": reason,
         "attempt_ids": ids,
-        "attempts": state["attempts"].get(key, []),
+        "attempts": [mutation_attempt(item) for item in state["attempts"].get(key, [])],
         "patch": state["patches"].get(key),
         "conclusion": state["conclusions"].get(key),
     }
@@ -918,7 +926,7 @@ def record(run: ProcessRun, manifest: dict[str, Any], value: object) -> dict[str
         )
         attempt.update(status=data.action, reason=data.reason)
     run.state.facts[KEY] = state
-    return {**status(run, manifest), "attempt": deepcopy(attempt)}
+    return {**status(run, manifest), "attempt": mutation_attempt(attempt)}
 
 
 def execute(

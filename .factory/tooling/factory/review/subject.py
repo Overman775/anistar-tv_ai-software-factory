@@ -10,17 +10,21 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from factory import file_reader
+from factory.git_environment import checkout_environment
 from factory.graphs.definition import load
-from factory.project.profile_io import parse_yaml
+from factory.project.profile_io import filter_review_snapshot, parse_yaml
 from factory.project.profile_rules import relative
 from factory.project.project import review_snapshot
-from factory.review import local_snapshot
+from factory.review import local_snapshot, revision_selection, rule_package, selection
 from factory.review.command_plan import command_inputs
+from factory.review.path_policy import PathPolicy, load_policy
 from factory.review.protocol.artifact_io import Document, load_object
 from factory.review.protocol.contracts import validate_manifest
 from factory.review.protocol.diff import load_diff_context
 from factory.review.protocol.plan import prepare
 from factory.review.protocol.shapes import LocalSnapshot
+from factory.review.review_policy import configured_project, factory_reader, git_reader
+from factory.runtime.contracts import ReviewGrouping
 from factory.runtime.workflow_core import require
 
 _PYTHON_PROJECT_ENTRY = """\
@@ -49,6 +53,7 @@ def feature_policy_path(revision: str, supplied: str) -> str | None:
     configuration = subprocess.run(
         ["git", "show", revision + ":./.factory/factory.yaml"],
         check=False,
+        env=checkout_environment(),
         capture_output=True,
     )
     if configuration.returncode == 0:
@@ -60,7 +65,10 @@ def feature_policy_path(revision: str, supplied: str) -> str | None:
             path
             for path in dict.fromkeys((".factory/project/project.yaml", supplied))
             if subprocess.run(
-                ["git", "cat-file", "-e", f"{revision}:./{path}"], check=False, capture_output=True
+                ["git", "cat-file", "-e", f"{revision}:./{path}"],
+                check=False,
+                env=checkout_environment(),
+                capture_output=True,
             ).returncode
             == 0
         ),
@@ -72,15 +80,32 @@ def accepted_revision(manifest: dict[str, Any], factory_root: Path) -> str | Non
     root = Path.cwd().resolve()
     pinned = manifest["project_policy"]
     profile = Path(pinned["profile_root"]) / pinned["manifest"]
+
+    def capture_policy(at: str, path: str) -> Any:
+        if "selection" not in manifest:
+            return review_snapshot(root, at, path)
+        access = load_policy(factory_reader(root, factory_root, at), git_reader(root, at), path)
+        blocked = set(selection.paths(manifest["selection"], role="excluded"))
+        return review_snapshot(
+            root,
+            at,
+            path,
+            permits=lambda name: name not in blocked and access.classify(name).role != "excluded",
+        )
+
     if manifest["mode"] in {"branch", "pr", "local"}:
         revision = str(manifest["base_sha"])
-        policy = review_snapshot(root, revision, profile.as_posix())
+        policy = capture_policy(revision, profile.as_posix())
         require(
             policy == manifest["project_policy"], "Review policy differs from accepted Git revision"
         )
     else:
         head = subprocess.run(
-            ["git", "rev-parse", "--verify", "HEAD"], check=False, capture_output=True, text=True
+            ["git", "rev-parse", "--verify", "HEAD"],
+            check=False,
+            env=checkout_environment(),
+            capture_output=True,
+            text=True,
         )
         if head.returncode:
             return None
@@ -88,7 +113,7 @@ def accepted_revision(manifest: dict[str, Any], factory_root: Path) -> str | Non
         require(revision == manifest["head_sha"], "Feature review requires the current Git head")
         if feature_profile := feature_policy_path(revision, profile.as_posix()):
             require(
-                review_snapshot(root, revision, feature_profile) == pinned,
+                capture_policy(revision, feature_profile) == pinned,
                 "Feature review policy differs from accepted Git revision",
             )
     if factory_root.resolve().is_relative_to(root):
@@ -103,13 +128,16 @@ def accepted_revision(manifest: dict[str, Any], factory_root: Path) -> str | Non
         )
         changed = (
             subprocess.check_output(
-                ["git", "diff", "--relative", "--name-only", "-z", revision, "--", ".factory/"]
+                ["git", "diff", "--relative", "--name-only", "-z", revision, "--", ".factory/"],
+                env=checkout_environment(),
             )
             .decode()
             .split("\0")
         )
         tracked = set(
-            subprocess.check_output(["git", "ls-files", "-z", "--", ".factory"])
+            subprocess.check_output(
+                ["git", "ls-files", "-z", "--", ".factory"], env=checkout_environment()
+            )
             .decode()
             .split("\0")
         )
@@ -160,7 +188,9 @@ def command_arguments(revision: str | None, argv: list[str], cwd: str) -> Iterat
         yield argv
         return
     prefix = (
-        subprocess.check_output(["git", "rev-parse", "--show-prefix"], text=True)
+        subprocess.check_output(
+            ["git", "rev-parse", "--show-prefix"], text=True, env=checkout_environment()
+        )
         .strip()
         .rstrip("/")
     )
@@ -171,6 +201,7 @@ def command_arguments(revision: str | None, argv: list[str], cwd: str) -> Iterat
         subprocess.run(
             ["git", "archive", "--format=tar", "--output", str(archive), tree],
             check=True,
+            env=checkout_environment(),
             capture_output=True,
         )
         installed = directory / "accepted"
@@ -202,9 +233,17 @@ def command_arguments(revision: str | None, argv: list[str], cwd: str) -> Iterat
 
 
 def capture(
-    request: Document, factory_root: Path, *, candidate: LocalSnapshot | None = None
+    request: Document,
+    factory_root: Path,
+    *,
+    candidate: LocalSnapshot | None = None,
+    grouping: ReviewGrouping | None = None,
 ) -> dict[str, Any]:
-    from factory.runtime.workflow_config import default_profile
+    from factory.runtime.workflow_config import (
+        default_profile,
+        factory_without_grouping,
+        review_grouping,
+    )
 
     raw = load_object(request)
     checkout = str(Path.cwd().resolve())
@@ -212,45 +251,41 @@ def capture(
         raw.get("candidate_checkout", checkout) == checkout, "Open the captured candidate checkout"
     )
     raw = {**raw, "candidate_checkout": checkout}
+    comparison_base = None
+    feature_identity = None
     if raw.get("mode") == "local":
-        raw = local_request(raw, candidate)
+        raw = local_request(raw, candidate, factory_root)
+    elif raw.get("mode") in {"pr", "branch"}:
+        raw, comparison_base = revision_selection.comparison(raw, Path(checkout), factory_root)
+    elif raw.get("mode") == "feature":
+        raw, feature_identity = revision_selection.feature(raw, Path(checkout), factory_root)
     manifest = prepare(raw, default_profile(factory_root / "factory.yaml", "reviewer"))
     errors = validate_manifest(manifest)
     _, diff_errors = load_diff_context(manifest)
     if errors or diff_errors:
         raise ValueError("; ".join(errors + diff_errors))
     if manifest["mode"] in {"pr", "branch"}:
-        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        head = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True, env=checkout_environment()
+        ).strip()
         dirty = subprocess.check_output(
-            ["git", "status", "--porcelain", "--untracked-files=no"], text=True
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            text=True,
+            env=checkout_environment(),
         )
         if head != manifest["head_sha"] or dirty:
             raise ValueError(
                 "review needs clean checkout at pinned head; preserve user work and use a separate checkout"
             )
-    if manifest["mode"] in {"pr", "branch"}:
-        actual = subprocess.check_output(
-            [
-                "git",
-                "diff",
-                "--no-ext-diff",
-                "--no-color",
-                manifest["base_sha"] + "..." + manifest["head_sha"],
-            ]
-        )
-        if actual != file_reader.read_bytes(Path(manifest["diff_file"])):
-            raise ValueError(
-                "diff differs from reviewed Git comparison; capture canonical git diff"
-            )
-    for p, value in manifest["source_evidence"].items():
-        if (
-            not Path(p).is_file()
-            or file_reader.read_text(Path(p), encoding="utf-8") != value["content"]
-        ):
-            raise ValueError("source evidence does not match reviewed checkout")
+    pinned_sources = {}
+    for path, value in manifest["source_evidence"].items():
+        blob = local_snapshot.current_blob(Path(checkout), path)
+        if blob is None or blob.content != value["content"].encode("utf-8"):
+            raise ValueError("Source evidence does not match the pinned file object")
+        pinned_sources[path] = blob.identity()
     revision = accepted_revision(manifest, factory_root)
-    paths = list(manifest["source_evidence"])
-    if manifest["mode"] != "local":
+    paths: list[str] = []
+    if manifest["mode"] != "local" and "selection" not in manifest:
         paths.extend(manifest["scope_files"])
     for c in manifest["checks"]:
         for p in command_inputs(manifest, c["id"]):
@@ -289,18 +324,59 @@ def capture(
     paths.append(str(Path(__file__).resolve()))
     if manifest.get("diff_file"):
         paths.append(manifest["diff_file"])
-    captured = {
+    captured: dict[str, Any] = {
         "manifest": manifest,
         "files": hashes(paths),
         "workspace": str(Path.cwd().resolve()),
         "tool_revision": revision,
+        "source_evidence_identity": pinned_sources,
+        **({"comparison_base": comparison_base} if comparison_base else {}),
+        **({"feature_identity": feature_identity} if feature_identity else {}),
     }
+    if "selection" in manifest:
+        profile = manifest["project_policy"]
+        path = (PurePosixPath(profile["profile_root"]) / profile["manifest"]).as_posix()
+        if revision is not None or manifest["mode"] == "feature":
+            captured["factory_config"] = str(factory_root / "factory.yaml")
+            captured["factory_without_grouping"] = factory_without_grouping(
+                factory_root / "factory.yaml"
+            )
+            captured["review_grouping"] = grouping or review_grouping(factory_root / "factory.yaml")
+            captured["rules_policy"] = rule_package.accepted(
+                Path(checkout),
+                factory_root,
+                revision,
+                path,
+                has_scope=bool(manifest["scope_files"]),
+                grouping=captured["review_grouping"],
+            )
     if manifest["mode"] == "local":
         fresh(captured)
     return captured
 
 
-def local_request(raw: dict[str, Any], candidate: LocalSnapshot | None) -> dict[str, Any]:
+def capture_local(
+    root: Path,
+    factory_root: Path,
+    *,
+    base: str | None,
+    scope: list[str] | None,
+    profile: str | None,
+) -> tuple[LocalSnapshot, str]:
+    head, revision = local_snapshot.accepted_base(root, base)
+    factory = factory_reader(root, factory_root, revision)
+    active_profile = profile or configured_project(factory)
+    access = load_policy(factory, git_reader(root, revision), active_profile)
+    return local_snapshot.capture_filtered(
+        root, head=head, base=revision, scope=scope, policy=access
+    ), active_profile
+
+
+def local_request(
+    raw: dict[str, Any],
+    candidate: LocalSnapshot | None,
+    factory_root: Path,
+) -> dict[str, Any]:
     base, scope = raw.get("base_sha"), raw.get("scope_files")
     require(base is None or isinstance(base, str), "Local review base_sha must be text")
     require(
@@ -308,13 +384,35 @@ def local_request(raw: dict[str, Any], candidate: LocalSnapshot | None) -> dict[
         "Local review scope_files must be a list of paths",
     )
     root = Path.cwd()
-    local = local_snapshot.capture(root, base=base, scope=scope)
+    request = dict(raw)
+    profile = request.pop("project_profile", None)
+    require(
+        profile is None or isinstance(profile, str), "Local Review project_profile must be a path"
+    )
+    local, profile_path = capture_local(root, factory_root, base=base, scope=scope, profile=profile)
     if candidate is not None:
         require(candidate == local, "Implement candidate differs from the local Review snapshot")
-    request = dict(raw)
-    profile = request.pop("project_profile", ".factory/project/project.yaml")
-    require(isinstance(profile, str), "Local Review project_profile must be a path")
-    policy = review_snapshot(root, local["base_sha"], profile)
+    rows = local["selection"]
+    access = load_policy(
+        factory_reader(root, factory_root, local["base_sha"]),
+        git_reader(root, local["base_sha"]),
+        profile_path,
+    )
+    blocked = set(selection.paths(rows, role="excluded"))
+
+    def permits(path: str) -> bool:
+        return path not in blocked and access.classify(path).role != "excluded"
+
+    policy = review_snapshot(root, local["base_sha"], profile_path, permits=permits)
+    if "project_policy" in raw:
+        raw = {**raw, "project_policy": filter_review_snapshot(raw["project_policy"], permits)}
+    sources = raw.get("source_evidence", {})
+    require(isinstance(sources, dict), "Local Review source evidence must be a map")
+    source_evidence = {
+        path: item
+        for path, item in sources.items()
+        if path not in blocked and access.classify(path).role != "excluded"
+    }
     for key, value in {
         "head_sha": local["head_sha"],
         "snapshot_id": local["id"],
@@ -325,23 +423,37 @@ def local_request(raw: dict[str, Any], candidate: LocalSnapshot | None) -> dict[
     }.items():
         if key in raw:
             require(raw[key] == value, f"Local review {key} differs from the captured input")
-    return {
+    result = {
         **request,
         "base_sha": local["base_sha"],
         "head_sha": local["head_sha"],
-        "scope_files": sorted(local["files"]),
+        "scope_files": selection.visible_paths(rows),
         "snapshot_id": local["id"],
         "local_snapshot": local,
         "diff_sha256": local["diff_sha256"],
         "project_policy": policy,
-        "source_evidence": {**unchanged_sources(local), **raw.get("source_evidence", {})},
+        "selection": rows,
+        "source_evidence": {**unchanged_sources(local, access, blocked), **source_evidence},
     }
+    if error := local.get("selection_error"):
+        result["selection_error"] = error
+    return result
 
 
-def unchanged_sources(local: LocalSnapshot) -> dict[str, dict[str, str]]:
+def unchanged_sources(
+    local: LocalSnapshot,
+    policy: PathPolicy,
+    blocked: set[str],
+) -> dict[str, dict[str, str]]:
     result = {}
     for path, recorded in local["observed"].items():
-        if path in local["files"] or recorded is None or recorded["mode"] == "120000":
+        if (
+            path in local["files"]
+            or recorded is None
+            or recorded["mode"] == "120000"
+            or path in blocked
+            or policy.classify(path).role == "excluded"
+        ):
             continue
         content = file_reader.read_bytes(Path(path))
         require(
@@ -357,6 +469,12 @@ def unchanged_sources(local: LocalSnapshot) -> dict[str, dict[str, str]]:
 
 
 def fresh(subject: dict[str, Any]) -> dict[str, Any]:
+    from factory.runtime.workflow_config import (
+        factory_without_grouping,
+        matches_factory_grouping_source,
+        validate_review_grouping_source,
+    )
+
     manifest = subject["manifest"]
     if Path.cwd().resolve() != Path(subject["workspace"]):
         raise ValueError("Open the reviewed workspace")
@@ -364,15 +482,43 @@ def fresh(subject: dict[str, Any]) -> dict[str, Any]:
         manifest["local_snapshot"], Path.cwd()
     ):
         raise ValueError("review local snapshot drift; start a new run")
-    if hashes(subject["files"]) != subject["files"]:
-        raise ValueError("review source drift; start a new run")
+    if any(
+        local_snapshot.working_identity(Path.cwd(), path) != identity
+        for path, identity in subject.get("source_evidence_identity", {}).items()
+    ):
+        raise ValueError("Pinned source evidence changed. Start a new Review.")
+    grouping_source = (
+        validate_review_grouping_source(subject["factory_without_grouping"])
+        if "factory_without_grouping" in subject
+        else None
+    )
+    expected_hashes = subject["files"]
+    actual_hashes = hashes(expected_hashes)
+    changed = {path for path in expected_hashes if actual_hashes[path] != expected_hashes[path]}
+    if changed:
+        if (
+            changed != {subject.get("factory_config")}
+            or grouping_source is None
+            or not matches_factory_grouping_source(
+                grouping_source, factory_without_grouping(Path(subject["factory_config"]))
+            )
+        ):
+            raise ValueError("review source drift; start a new run")
     if manifest["mode"] in {"pr", "branch"}:
-        if subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() != manifest[
-            "head_sha"
-        ] or subprocess.check_output(
-            ["git", "status", "--porcelain", "--untracked-files=no"], text=True
+        if subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], text=True, env=checkout_environment()
+        ).strip() != manifest["head_sha"] or subprocess.check_output(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            text=True,
+            env=checkout_environment(),
         ):
             raise ValueError("review HEAD or checkout changed; new intake required")
+    if expected := subject.get("feature_identity"):
+        if any(
+            local_snapshot.working_identity(Path.cwd(), path) != identity
+            for path, identity in expected.items()
+        ):
+            raise ValueError("Feature source drift; new intake required")
     errors = validate_manifest(manifest)
     if errors:
         raise ValueError("; ".join(errors))

@@ -13,6 +13,8 @@ from uuid import uuid4
 from factory.cli_output import emit_json
 from factory.database.provider import current_database
 from factory.dependency_graph import compile_dependencies
+from factory.gates.catalog import core_result
+from factory.gates.gate_contract import digest, evidence
 from factory.paths import FACTORY_ROOT
 from factory.processes import engine
 from factory.processes.records import ProcessRun
@@ -22,19 +24,33 @@ from factory.review import (
     cycle_runtime,
     decisions,
     followup_checks,
+    group_actions,
+    grouping,
+    grouping_owner,
     mutations,
     prior_findings,
+    report_behavior,
+    rule_package,
+    selection,
     subject,
 )
+from factory.review.materials import CandidateMaterial
 from factory.review.protocol.artifact_io import load_object
-from factory.review.protocol.diff import load_diff_context
+from factory.review.protocol.contracts import wire_identity
+from factory.review.protocol.diff import load_diff_context, patch_text
 from factory.review.protocol.evidence import validate_tool_results
 from factory.review.protocol.lenses import validate_lens
 from factory.review.protocol.shapes import LocalSnapshot, ReviewReportRef
+from factory.review.receipt_view import (
+    mutation_attempt,
+    receipt_history,
+    receipt_map,
+    receipt_metadata,
+)
 from factory.review.render_review_report import render_report_text
 from factory.review.report_versions import REFERENCE, read_report, versioned_report
 from factory.review.validate_review_protocol import validate_protocol
-from factory.runtime.contracts import ReviewMode
+from factory.runtime.contracts import ReviewGrouping, ReviewMode
 from factory.runtime.workflow_config import default_profile, review_mode
 from factory.runtime.workflow_core import graph_identity, lock, require
 
@@ -49,7 +65,9 @@ def identifier(name: str | Path) -> str:
 
 
 def record(name: str | Path) -> ProcessRun:
-    return current_database().processes.get(Path.cwd(), identifier(name))
+    run = current_database().processes.get(Path.cwd(), identifier(name))
+    rule_package.pinned_policy(run)
+    return run
 
 
 def initialize(
@@ -72,6 +90,7 @@ def initialize_request(
     mode: ReviewMode | None = None,
     depth: ReviewMode | None = None,
     preferred_author: dict[str, str] | None = None,
+    grouping_limits: ReviewGrouping | None = None,
     previous_report: ReviewReportRef | None = None,
 ) -> dict[str, Any]:
     root = Path.cwd()
@@ -81,7 +100,7 @@ def initialize_request(
         {"input": raw, "owner_depth": depth, "previous_report": previous_report}
     )
     if repo.exists(root, run_id):
-        run = repo.get(root, run_id)
+        run = record(run_id)
         require(
             run.subject["request_hash"] == request_hash,
             "Review intake already binds a different subject",
@@ -92,7 +111,9 @@ def initialize_request(
     else:
         require(run_id != str(name), "Unknown review ID; use a new intake name")
         intake = {**raw, "review_id": run_id}
-        captured = subject.capture(intake, FACTORY_ROOT, candidate=candidate)
+        captured = subject.capture(
+            intake, FACTORY_ROOT, candidate=candidate, grouping=grouping_limits
+        )
         captured["request_hash"] = request_hash
         captured["review_mode"] = mode or review_mode(FACTORY_ROOT / "factory.yaml")
         captured["review_depth"] = depth or "auto"
@@ -112,15 +133,18 @@ def initialize_request(
         if previous_report is not None:
             prior = read_report(repo, root, previous_report)
             require(
-                prior["snapshot_id"] != captured["manifest"]["snapshot_id"],
+                prior["snapshot_id"] != captured["manifest"]["snapshot_id"]
+                or prior.get("rules_policy_id") != captured.get("rules_policy", {}).get("id"),
                 "Use follow-up on the same Review for an unchanged snapshot",
             )
-            captured["previous_review"] = {
-                **prior_review_work(previous_report, prior),
-                **prior_findings.prior_reading(
-                    repo, root, previous_report, prior, captured["manifest"]
-                ),
-            }
+            work = prior_review_work(previous_report, prior)
+            work["mutation_rechecks"] = prior_findings.restrict_mutations(
+                captured, work["mutation_rechecks"]
+            )
+            reading = prior_findings.prior_reading(repo, root, previous_report, prior, captured)
+            if any(item.get("withheld") for item in work["mutation_rechecks"].values()):
+                reading.update(prior_reference_visible=False, last_read=None, recheck_diff=None)
+            captured["previous_review"] = {**work, **reading}
         run = engine.start(
             root,
             "code-review",
@@ -151,15 +175,24 @@ def apply_previous_work(
     previous: dict[str, Any],
     mutation: dict[str, Any],
     resolutions: object,
+    run: ProcessRun,
 ) -> dict[str, Any]:
     current = mutation["scenarios"]
     required = {
         key: work
         for key, work in previous["mutation_rechecks"].items()
-        if key not in current or not mutation_recheck_passed(work["scenario"], current[key])
+        if work.get("withheld")
+        or key not in current
+        or not mutation_recheck_passed(work["scenario"], current[key])
     }
     open_findings, recorded = prior_findings.resolved_findings(
-        manifest, report["check_receipts"], previous, resolutions
+        manifest,
+        cycle_runtime.receipts(run),
+        previous,
+        resolutions,
+        read_source=CandidateMaterial(run, Path.cwd()).text
+        if "rules_policy" in run.subject
+        else None,
     )
     value = {
         **report,
@@ -167,6 +200,7 @@ def apply_previous_work(
         "open_prior_findings": open_findings,
         "finding_resolutions": recorded,
         "required_mutation_rechecks": required,
+        "recheck_summary": prior_findings.comparison(report, previous, open_findings, recorded),
     }
     if open_findings and report["code_verdict"] in {None, "APPROVE"}:
         value = cycle_runtime.incomplete_result(
@@ -201,13 +235,146 @@ def mutation_recheck_passed(original: dict[str, Any], result: dict[str, Any]) ->
     )
 
 
+def prepare_rule_stage(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
+    require(
+        cycle_runtime.checks_green(run, manifest),
+        "Mandatory command receipts must pass before rule selection",
+    )
+    if "rule_package" in run.state.facts:
+        return rule_stage_result(run)
+    package = rule_package.prepare(run, Path.cwd(), manifest)
+    if package["status"] == "READY" and manifest["scope_files"]:
+        grouping.prepare(
+            run,
+            [
+                {
+                    key: row[key]
+                    for key in ("id", "role", "kind", "old", "new", "additions", "deletions")
+                }
+                for row in manifest["selection"]
+            ],
+            run.subject["review_grouping"],
+            manifest["snapshot_id"],
+            diff=patch_text(manifest),
+        )
+        if previous := run.subject.get("previous_review"):
+            prior = current_database().processes.get(Path.cwd(), previous["reference"]["review_id"])
+            same_policy = (
+                prior.subject.get("rules_policy", {}).get("id") == run.subject["rules_policy"]["id"]
+            )
+            earlier = prior.subject["manifest"].get("local_snapshot", {}).get("files", {})
+            later = manifest.get("local_snapshot", {}).get("files", {})
+            equivalent = {
+                row["id"]
+                for row in manifest["selection"]
+                if row["role"] != "excluded"
+                and all(
+                    path is None
+                    or (path in earlier and path in later and earlier[path] == later[path])
+                    for path in (row["old"], row["new"])
+                )
+            }
+            grouping.recheck_layout(
+                run, prior, same_policy=same_policy, equivalent_operations=equivalent
+            )
+        return {"status": "READY", "calls": package["calls"]}
+    checks = cycle_runtime.receipts(run)
+    value: dict[str, Any] = {
+        **wire_identity(manifest),
+        "rules_policy_id": run.subject["rules_policy"]["id"],
+        "findings": [],
+        "file_coverage": {},
+        "check_receipts": receipt_map(checks),
+        "tool_statuses": {key: item["status"] for key, item in checks.items()},
+        "selection_summary": selection.counts(manifest["selection"]),
+        "excluded_operations": [row for row in manifest["selection"] if row["role"] == "excluded"],
+    }
+    if package["status"] == "READY":
+        value.update(
+            pipeline_status="COMPLETE",
+            code_verdict="APPROVE",
+            semantic_gap=None,
+            completed_stage="empty_scope",
+            decision_route=decisions.decision_route(run),
+            blocking_finding_ids=[],
+            gate_result=core_result(
+                "code-review.complete",
+                run.run_id,
+                manifest["project_policy"]["sha256"],
+                digest(value),
+                [
+                    evidence(
+                        "review-protocol",
+                        "PASS",
+                        "No permitted Review operations",
+                        [manifest["snapshot_id"]],
+                    )
+                ],
+            ),
+        )
+    else:
+        value["rules_error"] = package["reason"]
+        value = cycle_runtime.incomplete_result(value, manifest, package["reason"])
+    if previous := run.subject.get("previous_review"):
+        value = apply_previous_work(value, manifest, previous, {"scenarios": {}}, [], run)
+    publications = run.state.facts.setdefault("final", [])
+    if not publications or publications[-1]["result"] != value:
+        publications.append({"qa": None, "result": value})
+    if value["pipeline_status"] == "COMPLETE":
+        run.state.terminal = "completed"
+        run.state.phase = "archived"
+    return {
+        "status": value["pipeline_status"],
+        "report_ref": versioned_report(run)[0],
+        **({"reason": package["reason"]} if "reason" in package else {}),
+    }
+
+
+def rule_stage_result(run: ProcessRun) -> dict[str, Any]:
+    if run.subject["manifest"]["scope_files"]:
+        return {"status": "READY"}
+    reference, report = versioned_report(run)
+    return {"status": report["pipeline_status"], "report_ref": reference}
+
+
+def ensure_rule_stage(saved: ProcessRun) -> dict[str, Any]:
+    if saved.state.terminal:
+        return {"status": "COMPLETE", "report_ref": versioned_report(saved)[0]}
+    if "rule_package" in saved.state.facts:
+        return rule_stage_result(saved)
+
+    def apply(current: ProcessRun, _: engine.Offer) -> dict[str, Any]:
+        return prepare_rule_stage(current, subject.fresh(current.subject))
+
+    return engine.change(
+        Path.cwd(), "code-review", saved.run_id, uuid4().hex, "prepare-rules", {}, apply
+    )
+
+
+def group_state(run: ProcessRun) -> dict[str, Any]:
+    saved = grouping.get(run)
+    if saved is None:
+        return {}
+    result: dict[str, Any] = {"owner_questions": grouping_owner.status(run, saved["checkpoints"])}
+    if progress := grouping.status(run):
+        if (
+            progress["completed"] == progress["total"]
+            and not grouping.closure_errors(run)
+            and run.state.facts.get("reports")
+            and not run.state.terminal
+        ):
+            progress["text"] += ". Идёт проверка QA"
+        result["group_progress"] = progress
+    return result
+
+
 def inspect(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
     facts = run.state.facts
     checks = facts.get("checks", {})
     _, counts, errors, _ = validate_tool_results(
         [bucket[-1] for bucket in checks.values()], manifest
     )
-    diff, issues = load_diff_context(manifest)
+    diff, issues = load_diff_context(manifest, read_source=CandidateMaterial(run, Path.cwd()).text)
     registry = {a["id"]: a["criteria"] for a in manifest["assignments"]}
     reviewers = {}
     for direction in registry:
@@ -231,7 +398,14 @@ def inspect(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
             ]
         )
     else:
-        commands.extend(cycle_runtime.pending_commands(run, manifest, ["review", "run"]))
+        if (
+            "rules_policy" in run.subject
+            and "rule_package" not in facts
+            and cycle_runtime.checks_green(run, manifest)
+        ):
+            commands.append(["review", "run", "prepare-rules", "--run", run.run_id])
+        elif manifest["scope_files"]:
+            commands.extend(cycle_runtime.pending_commands(run, manifest, ["review", "run"]))
         for check in manifest["checks"]:
             key = check["id"]
             history = checks.get(key, [])
@@ -320,6 +494,20 @@ def inspect(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
         ),
         "decision_route": decisions.decision_route(run),
         "questions": cycle_runtime.plan_questions(run, manifest),
+        **group_state(run),
+        **(
+            {
+                "selection_summary": selection.counts(manifest["selection"]),
+                "rule_status": "READY"
+                if facts.get("rule_package")
+                else "INCOMPLETE"
+                if facts.get("rule_error")
+                else "PENDING",
+                "rule_error": facts.get("rule_error"),
+            }
+            if "selection" in manifest
+            else {}
+        ),
         **({"mutation": mutations.status(run, manifest)} if mutations.active(run) else {}),
         **(
             {"snapshot_id": local["id"], "candidate_files": local["files"]}
@@ -342,11 +530,12 @@ def check(name: str, key: str, request: str) -> dict[str, Any]:
     root = Path.cwd()
     run_id = identifier(name)
     with lock(check_lock(root, run_id, key)):
-        run = current_database().processes.get(root, run_id)
+        run = record(run_id)
         with command_execution.project_checks(
             root, run.subject["manifest"], key, request
         ) as marker:
-            return execute_check(root, run_id, key, request, marker=marker)
+            checked = execute_check(root, run_id, key, request, marker=marker)
+            return receipt_metadata(checked)
 
 
 def execute_check(
@@ -506,6 +695,8 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
             "init",
             "status",
             "history",
+            "explain",
+            "rule-text",
             "diagram",
             "assignment",
             "bind",
@@ -521,6 +712,7 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
             "submit",
             "finish",
             "decision-packet",
+            "prepare-rules",
             "decision-submit",
             "raise-depth",
             "reintake",
@@ -534,8 +726,11 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
             "mutation-reconcile",
             "clean",
             "report",
+            *group_actions.ACTIONS,
         ],
     )
+    parser.add_argument("--path", help="Candidate path to explain from a saved Review")
+    parser.add_argument("--text-sha256", help="Rule text digest from a published finding")
     parser.add_argument("--workspace", type=Path, help="Workspace for opening a published report")
     parser.add_argument("--run", required=True, help="Stable intake name or returned process ID")
     parser.add_argument(
@@ -560,12 +755,24 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
         type=Path,
         help="JSON reference to the exact report before candidate repair",
     )
+    group_actions.add_arguments(parser)
     return parser
 
 
 def review_mutation(
     current: ProcessRun, manifest: dict[str, Any], args: argparse.Namespace, value: dict[str, Any]
 ) -> dict[str, Any]:
+    if args.action in group_actions.ACTIONS:
+        material = CandidateMaterial(current, Path.cwd())
+        return group_actions.apply(
+            current,
+            manifest,
+            args,
+            value,
+            source=material.text,
+            targets=material.targets,
+            diff=patch_text(manifest),
+        )
     if args.action == "decision-submit":
         require(
             cycle_runtime.checks_green(current, manifest),
@@ -641,15 +848,81 @@ def run_mutation_command(run: ProcessRun, args: argparse.Namespace) -> dict[str,
     )
 
 
+def explain_path(run: ProcessRun, path: str, side: str) -> dict[str, Any]:
+    manifest = run.subject["manifest"]
+    rows = [row for row in manifest.get("selection", []) if row[side] == path]
+    require(rows, "Path and side are not part of this Review")
+    package = run.state.facts.get("rule_package")
+    result = []
+    for row in rows:
+        item = {
+            "id": row["id"],
+            "kind": row["kind"],
+            "role": row["role"],
+            "reason": row["reason"],
+            "filters": row[side + "_access"],
+        }
+        if row["role"] != "excluded":
+            item["instructions"] = (
+                [
+                    {**entry, "text": package["texts"][entry["text_sha256"]]}
+                    for entry in package["matches"]
+                    if (entry["path"], entry["side"]) == (path, side)
+                ]
+                if package
+                else "Instructions have not been selected"
+            )
+        result.append(item)
+    return {
+        "snapshot_id": manifest["snapshot_id"],
+        "path": path,
+        "side": side,
+        "operations": result,
+    }
+
+
+def public_history(saved: ProcessRun, events: list[dict[str, Any]]) -> dict[str, Any]:
+    subject = dict(saved.subject)
+    if (previous := subject.get("previous_review")) and not previous.get("prior_reference_visible"):
+        subject["previous_review"] = {
+            key: item for key, item in previous.items() if key != "reference"
+        }
+    state = saved.state.model_dump()
+    facts = state["facts"]
+    if "checks" in facts:
+        facts["checks"] = receipt_history(facts["checks"])
+    for field in ("check_reconciliations", "followup_receipts"):
+        if field in facts:
+            facts[field] = receipt_map(facts[field])
+    if mutation := facts.get(mutations.KEY):
+        mutation["attempts"] = {
+            key: [mutation_attempt(item) for item in attempts]
+            for key, attempts in mutation["attempts"].items()
+        }
+    return {
+        "run_id": saved.run_id,
+        "subject": subject,
+        "state": state,
+        "events": [
+            {**event, "result": receipt_metadata(event["result"])}
+            if event["event"] in {"check", "reconcile-check", "followup-check"}
+            else event
+            for event in events
+        ],
+    }
+
+
 def read_run(saved: ProcessRun, args: argparse.Namespace) -> dict[str, Any] | None:
     repo = current_database().processes
+    if args.action == "explain":
+        require(args.path and args.side, "Supply the path and side of the Review operation")
+        return explain_path(saved, args.path, args.side)
+    if args.action == "rule-text":
+        require(args.path and args.side and args.text_sha256, "Supply a saved rule citation")
+        require("rules_policy" in saved.subject, "No pinned rule package is available")
+        return report_behavior.saved_rule(saved, args.path, args.side, args.text_sha256)
     if args.action == "history":
-        return {
-            "run_id": saved.run_id,
-            "subject": saved.subject,
-            "state": saved.state.model_dump(),
-            "events": repo.history(Path.cwd(), saved.run_id),
-        }
+        return public_history(saved, repo.history(Path.cwd(), saved.run_id))
     if args.action == "diagram":
         graph = engine.program(saved.process, tuple(sorted(saved.definitions.items())))
         return {"run_id": saved.run_id, "mermaid": graph.render(direction="LR")}
@@ -686,6 +959,8 @@ def read_run(saved: ProcessRun, args: argparse.Namespace) -> dict[str, Any] | No
             "Mandatory command receipts must pass before Decision intake",
         )
         return decisions.decision_packet(saved, manifest)
+    if args.action == "group-packet":
+        return group_actions.read_packet(saved, args, saved.state.facts["rule_package"])
     if args.action == "packet":
         worker = engine.active(saved, args.id, args.dispatch)
         require(
@@ -697,12 +972,97 @@ def read_run(saved: ProcessRun, args: argparse.Namespace) -> dict[str, Any] | No
     return None
 
 
+def before_dispatch(run: ProcessRun, action: str) -> dict[str, Any] | None:
+    if action == "prepare-rules":
+        return ensure_rule_stage(run)
+    if action in {"decision-packet", "decision-submit", "assignment"}:
+        prepared = ensure_rule_stage(run)
+        if prepared["status"] != "READY":
+            return prepared
+    return None
+
+
+def refresh_after_dispatch_preparation(run: ProcessRun, action: str) -> ProcessRun:
+    if action in {"decision-packet", "decision-submit", "assignment"}:
+        return record(run.run_id)
+    return run
+
+
+def publish_qa(
+    current: ProcessRun,
+    manifest: dict[str, Any],
+    args: argparse.Namespace,
+    value: dict[str, Any],
+) -> dict[str, Any]:
+    require(select(current, "verification").action == "finish", "Final review gate is unavailable")
+    require(args.input, "Supply QA evidence")
+    facts = current.state.facts
+    require(
+        not (facts.get("executing") or facts.get("followup_executing")),
+        "Reconcile outstanding checks before QA",
+    )
+    result, _exit_code = validate_protocol(
+        argparse.Namespace(
+            manifest=manifest,
+            qa_output=value,
+            lens_output=[b[-1] for b in facts.get("reports", {}).values()],
+            tool_result=[b[-1] for b in facts.get("checks", {}).values()],
+            read_source=CandidateMaterial(current, Path.cwd()).text
+            if "rules_policy" in current.subject
+            else None,
+        )
+    )
+    subject.fresh(current.subject)
+    published = cycle_runtime.enrich_result(current, manifest, dict(result))
+    if pinned := current.subject.get("rules_policy"):
+        if published["pipeline_status"] == "COMPLETE":
+            errors = report_behavior.enrich(current, manifest, published, value)
+            if errors:
+                published = cycle_runtime.incomplete_result(published, manifest, "; ".join(errors))
+        published["rules_policy_id"] = pinned["id"]
+        published["completed_stage"] = (
+            "reading" if published["pipeline_status"] == "COMPLETE" else "reading_incomplete"
+        )
+    mutation_report = mutations.status(current, manifest)
+    if mutation_report["batch"] is not None:
+        published["mutation"] = mutation_report
+        if mutation_report["active"] or mutation_report["open"]:
+            published = cycle_runtime.incomplete_result(
+                published, manifest, "Mutation testing still has an open scenario"
+            )
+        elif mutation_report["defects"] and published["pipeline_status"] == "COMPLETE":
+            if published["code_verdict"] == "APPROVE":
+                published["code_verdict"] = "NEEDS_WORK"
+            published["next_action"] = "repair_candidate"
+            blockers = set(published.get("blocking_finding_ids", []))
+            blockers.update(
+                mutation_report["scenarios"][key]["scenario"]["finding_id"]
+                for key in mutation_report["defects"]
+            )
+            published["blocking_finding_ids"] = sorted(blockers)
+    resolutions = value.get("finding_resolutions", [])
+    if previous_work := current.subject.get("previous_review"):
+        published = apply_previous_work(
+            published, manifest, previous_work, mutation_report, resolutions, current
+        )
+    else:
+        require(not resolutions, "No previous Review findings to resolve")
+    facts.setdefault("final", []).append({"qa": value, "result": published})
+    if published["pipeline_status"] == "COMPLETE":
+        current.state.terminal = "completed"
+        current.state.phase = "archived"
+    reference = versioned_report(current)[0]
+    return {**published, "report_ref": reference}
+
+
 def operate(args: argparse.Namespace) -> dict[str, Any]:
     name = args.run
     require(not args.actor or args.action == "cancel", "Actor applies only to cancellation")
     if args.dispatch and args.action in {
         "assignment",
         "history",
+        "explain",
+        "rule-text",
         "report",
         "check",
         "diagnose-check",
@@ -713,6 +1073,7 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
         "clean",
         "diagram",
         "decision-packet",
+        "prepare-rules",
         "decision-submit",
         "raise-depth",
         "reintake",
@@ -734,6 +1095,10 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
         )
         return initialize(args.input, name, depth=args.depth, previous_report=previous)
     saved = record(name)
+    stage = before_dispatch(saved, args.action)
+    if stage is not None:
+        return stage
+    saved = refresh_after_dispatch_preparation(saved, args.action)
     if (read := read_run(saved, args)) is not None:
         return read
     request = args.request or uuid4().hex
@@ -775,57 +1140,10 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
         )
         if args.action != "finish":
             return review_mutation(current, manifest, args, value)
-        require(
-            select(current, "verification").action == "finish", "Final review gate is unavailable"
-        )
-        require(args.input, "Supply QA evidence")
-        facts = current.state.facts
-        require(
-            not (facts.get("executing") or facts.get("followup_executing")),
-            "Reconcile outstanding checks before QA",
-        )
-        result, _exit_code = validate_protocol(
-            argparse.Namespace(
-                manifest=manifest,
-                qa_output=value,
-                lens_output=[b[-1] for b in facts.get("reports", {}).values()],
-                tool_result=[b[-1] for b in facts.get("checks", {}).values()],
-            )
-        )
-        subject.fresh(current.subject)
-        published = cycle_runtime.enrich_result(current, manifest, dict(result))
-        mutation_report = mutations.status(current, manifest)
-        if mutation_report["batch"] is not None:
-            published["mutation"] = mutation_report
-            if mutation_report["active"] or mutation_report["open"]:
-                published = cycle_runtime.incomplete_result(
-                    published, manifest, "Mutation testing still has an open scenario"
-                )
-            elif mutation_report["defects"] and published["pipeline_status"] == "COMPLETE":
-                if published["code_verdict"] == "APPROVE":
-                    published["code_verdict"] = "NEEDS_WORK"
-                published["next_action"] = "repair_candidate"
-                blockers = set(published.get("blocking_finding_ids", []))
-                blockers.update(
-                    mutation_report["scenarios"][key]["scenario"]["finding_id"]
-                    for key in mutation_report["defects"]
-                )
-                published["blocking_finding_ids"] = sorted(blockers)
-        resolutions = value.get("finding_resolutions", [])
-        if previous_work := current.subject.get("previous_review"):
-            published = apply_previous_work(
-                published, manifest, previous_work, mutation_report, resolutions
-            )
-        else:
-            require(not resolutions, "No previous Review findings to resolve")
-        facts.setdefault("final", []).append({"qa": value, "result": published})
-        if published["pipeline_status"] == "COMPLETE":
-            current.state.terminal = "completed"
-            current.state.phase = "archived"
-        reference = versioned_report(current)[0]
-        return {**published, "report_ref": reference}
+        return publish_qa(current, manifest, args, value)
 
     inputs = {
+        **group_actions.inputs(args),
         "id": args.id,
         "dispatch": args.dispatch,
         "handle": args.handle,
@@ -846,8 +1164,10 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
                 stopped=args.evidence,
                 revision=saved.subject["tool_revision"],
             )
-            return engine.change(
-                Path.cwd(), "code-review", saved.run_id, request, args.action, inputs, apply
+            return receipt_metadata(
+                engine.change(
+                    Path.cwd(), "code-review", saved.run_id, request, args.action, inputs, apply
+                )
             )
     result = engine.change(
         Path.cwd(), "code-review", saved.run_id, request, args.action, inputs, apply

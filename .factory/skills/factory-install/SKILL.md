@@ -35,7 +35,9 @@ for supported local methods; do not silently fall back to global installation.
    Existing user authorization applies. Ask only for missing choices or changes
    beyond that authorization; a timeout is not consent.
 3. Follow [integration](references/integration.md) to place the owned bundle,
-   prepare its interpreter and configure discovery. Preserve user/project/runtime
+   prepare its interpreter and configure discovery. For Code Review, install
+   [the project-local OCR dependency](references/integration.md#open-code-review).
+   Preserve user/project/runtime
    settings and unrelated skills. Install only selected dependencies. Use upstream
    instructions for the selected OS/version; their optional steps do not expand scope.
    Context7 MCP is required independently of the project; preserve an existing working

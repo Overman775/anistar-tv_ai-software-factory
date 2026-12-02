@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 from factory.environment import settings
+from factory.git_environment import checkout_environment
 from factory.runtime.workflow_core import Invalid, require
 
 if TYPE_CHECKING:
@@ -26,9 +27,7 @@ class WorkspaceSelection(TypedDict):
 
 
 def _git(root: Path, *args: str) -> str:
-    env = dict(settings())
-    for name in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
-        env.pop(name, None)
+    env = {key: value for key, value in settings().items() if not key.startswith("GIT_")}
     env["GIT_OPTIONAL_LOCKS"] = "0"
     result = subprocess.run(
         ["git", "-C", str(root), *args], capture_output=True, text=True, env=env, check=False
@@ -82,6 +81,7 @@ def controlling_checkout(root: Path) -> Path:
     result = subprocess.run(
         ["git", "--no-optional-locks", "worktree", "list", "--porcelain", "-z"],
         cwd=root,
+        env=checkout_environment(),
         check=False,
         capture_output=True,
     )

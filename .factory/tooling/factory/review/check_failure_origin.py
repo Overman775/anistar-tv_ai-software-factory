@@ -16,6 +16,7 @@ from typing import Any, Literal
 from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import TypedDict
 
+from factory.git_environment import checkout_environment
 from factory.review import command_execution, local_snapshot
 from factory.review.check_receipt_contract import CheckSelection, CheckStageResult
 from factory.review.command_plan import (
@@ -188,7 +189,10 @@ def _unavailable_reason(
 
 def _git(root: Path, *args: str) -> bytes:
     return subprocess.check_output(
-        ["git", "--no-optional-locks", *args], cwd=root, stderr=subprocess.PIPE
+        ["git", "--no-optional-locks", *args],
+        cwd=root,
+        stderr=subprocess.PIPE,
+        env=checkout_environment(),
     )
 
 

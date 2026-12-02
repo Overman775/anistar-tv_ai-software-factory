@@ -15,6 +15,7 @@ from typing import Any, Literal
 from pydantic import TypeAdapter, ValidationError
 
 from factory import file_reader
+from factory.git_environment import checkout_environment
 from factory.review import local_snapshot, subject
 from factory.review.check_receipt_contract import CheckSelection, CheckStageResult, ReportedStage
 from factory.review.command_plan import (
@@ -102,7 +103,10 @@ def _candidate_inputs(root: Path, manifest: Mapping[str, Any]) -> dict[str, str]
 
         def git(*args: str) -> str:
             return subprocess.check_output(
-                ["git", "--no-optional-locks", *args], cwd=root, text=True
+                ["git", "--no-optional-locks", *args],
+                cwd=root,
+                text=True,
+                env=checkout_environment(),
             ).strip()
 
         require(
@@ -110,10 +114,35 @@ def _candidate_inputs(root: Path, manifest: Mapping[str, Any]) -> dict[str, str]
             and not git("status", "--porcelain", "--untracked-files=no"),
             "Review command checkout drifted",
         )
-    scope = snapshot(root, manifest["scope_files"])
+        paths = manifest["scope_files"]
+        links = local_snapshot.git_link_identities(root, manifest["head_sha"], paths)
+        scope = {}
+        for path in paths:
+            current = local_snapshot.working_identity(root, path)
+            if pinned := links.get(path):
+                # Git can materialize a link as a regular file containing the literal target.
+                require(
+                    current is not None and current["sha256"] == pinned["sha256"],
+                    f"Pinned Review link differs from checkout: {path}",
+                )
+                scope[path] = graph_identity(pinned)
+            else:
+                require(
+                    current is None or current["mode"] != "120000",
+                    f"Unexpected Review link: {path}",
+                )
+                scope[path] = graph_identity(current) if current else "DELETED"
+        return scope
     if manifest["mode"] == "feature":
+        scope = {
+            path: identity["sha256"]
+            if (identity := local_snapshot.working_identity(root, path))
+            else "DELETED"
+            for path in manifest["scope_files"]
+        }
         require(scope == manifest["source_sha256"], "Review command feature inputs drifted")
-    return scope
+        return scope
+    return snapshot(root, manifest["scope_files"])
 
 
 def _sample_selection(

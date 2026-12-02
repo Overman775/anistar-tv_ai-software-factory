@@ -349,6 +349,12 @@ class MutationTests(TestCase):
         self.assertEqual(s1_receipt["mutant"][0]["activation"]["observed"], "200")
         evidence = self.record("result", result=s1_receipt)
         self.assertEqual(evidence["scenarios"]["S1"]["outcome"], "survived")
+        published = evidence["scenarios"]["S1"]["attempts"][0]["result"]
+        self.assertEqual(
+            s1_receipt["baseline"][0]["stdout_sha256"], published["baseline"][0]["stdout_sha256"]
+        )
+        self.assertNotIn("stdout_excerpt", published["baseline"][0])
+        self.assertNotIn("stderr_excerpt", published["mutant"][0])
 
         second = self.claim("S2")
         earlier_delivery = self.process.model_copy(deep=True)
@@ -356,7 +362,10 @@ class MutationTests(TestCase):
         missing = self.record("missing", scenario_id="S2", attempt_id=second, reason="No receipt")
         self.assertEqual(missing["scenarios"]["S2"]["reason"], "No receipt")
         self.assertEqual(self.offer(), Offer("mutation-reconcile"))
-        self.assertEqual(missing["scenarios"]["S1"]["attempts"][0]["result"], s1_receipt)
+        self.assertEqual(missing["scenarios"]["S1"]["attempts"][0]["result"], published)
+        self.assertEqual(
+            self.process.state.facts[mutations.KEY]["attempts"]["S1"][0]["result"], s1_receipt
+        )
         self.process = ProcessRun.model_validate_json(self.process.model_dump_json())
         with self.assertRaisesRegex(ValueError, "Reconcile the original"):
             self.claim("S2", "too-early")

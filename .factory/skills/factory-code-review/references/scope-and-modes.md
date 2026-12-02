@@ -8,33 +8,32 @@ compare against an accepted commit. The default is the current `HEAD`. Supply
 `scope_files` to limit capture to exact repository-relative paths. Omit it to
 discover changed paths in the checkout. At least one change must be present.
 
-Intake reads the base and the current working bytes. It captures the patch and
-the old and new sides, with file modes and SHA-256 hashes for present sides.
-An absent side marks an addition or deletion. Capture uses Git read operations
-and temporary files. A change to candidate bytes can change `snapshot_id` even
-under the same `HEAD`. Restart on snapshot drift.
+Intake identifies both sides of each operation before narrowing the requested
+scope. Candidate identity includes file modes and content identifiers. The
+patch and line evidence contain the sides admitted by the accepted policy.
+An absent side marks an addition or deletion. A change to an excluded file can
+still change `snapshot_id` under the same `HEAD`. Restart on snapshot drift.
 
 ## Branch
 
-Resolve verified base and immutable head, persist exact three-dot diff:
-
-```bash
-git rev-parse {VERIFIED_BASE_REF}
-git rev-parse HEAD
-git diff {BASE_SHA}...{HEAD_SHA}
-```
+Resolve the full verified base and immutable head. Keep the checkout at that
+head and make the Git objects available locally. Review uses the merge base of
+those commits, classifies both sides of each operation and prepares its patch
+from the permitted operations. Supply `scope_files` only to narrow the review.
 
 ## PR
 
-Use authoritative GitHub PR metadata/diff. Persist immutable base/head SHA,
-complete diff, and exact changed paths. Truncated/collapsed diff is `NOT_RUN`.
+Resolve both commits from authoritative GitHub PR metadata and verify the
+pinned head after reading the PR. Make the Git objects available locally for
+the same comparison used in Branch mode. If local objects cannot establish
+the comparison, keep Review incomplete.
 
 ## Feature
 
-Resolve requested path to sorted nonempty current files. Feature mode has no
-branch diff and uses current-source evidence. Include intended untracked files
-in explicit feature scope and hash their current bytes. Use local mode to review
-additions, deletions and edits as a patch. Preserve user work during intake.
+Supply an explicit, nonempty list of current files, including intended
+untracked files. Feature uses full permitted source files. Binary files count
+as one operation and contribute zero lines. Use Local mode when the review
+needs old and new sides of changes. Preserve user work during intake.
 
 ## Manifest
 
@@ -52,9 +51,9 @@ additions, deletions and edits as a patch. Preserve user work during intake.
 }
 ```
 
-Every mode has a `snapshot_id`. Local mode uses the ID of the captured checkout,
-base, head, changed sides and patch. For other modes, identity binds the
-checkout, mode, revisions, scope and applicable patch or source hashes.
+Every mode has a `snapshot_id`. Local mode binds the captured checkout, base,
+head and changed sides. Other modes bind the checkout, mode, revisions, scope
+and applicable comparison or source identities.
 Use the repository's full lowercase commit IDs, 40 hex digits for SHA-1 or
 64 for SHA-256.
 
@@ -62,18 +61,17 @@ Use the repository's full lowercase commit IDs, 40 hex digits for SHA-1 or
 planned checks and contextual evidence. The canonical field lists live in the
 [review protocol](../../../tooling/factory/review/protocol/contracts.py).
 
-Branch/PR supply `diff_file` and its `diff_sha256`. The diff contains one unique
-`diff --git` section per scoped path.
-Preserve full extended headers, including `old mode`/`new mode` and
-`rename from`/`rename to`; metadata-only sections are reviewable. Scope uses
-section destination paths, including renamed destinations. Operation evidence
-matches both exact mode values or old/new names from that authoritative section;
-a scoped filename alone proves no operation. Changed-line and binary evidence
-retain their separate rules. Incomplete/inconsistent operation pairs invalidate
-the diff. A rename may also have a mode change or text hunks.
-Feature requires `base_sha`, `diff_file`, `diff_sha256` null and exact
-`source_sha256` keys/current bytes for every scoped file. Source drift makes
-pipeline incomplete and invalidates feature evidence.
+Review computes `diff_sha256` from the Branch or PR patch it prepares from
+pinned Git objects. Submit the immutable Git revisions and accepted policy.
+The resulting patch preserves extended headers for permitted operations,
+including old and new modes and rename paths. Cite both exact values for
+operation evidence. Text and binary evidence keep their own contracts.
+An ambiguous addition and deletion across secret scope keeps the affected
+material withheld and the run incomplete.
+
+Feature uses `base_sha: null` and records content hashes for the permitted
+current files. Source drift keeps the run incomplete and invalidates feature
+evidence.
 
 ## Execution
 
@@ -81,12 +79,17 @@ Use [the run contract](run-contract.md) to prepare exact commands and assignment
 PR description is required context, not proof. Capture it even when empty; associate
 it with head_sha and read linked source tasks using project instructions.
 
-## Large Scope
+## Scope and Grouping
 
-- Zero files: stop.
-- Above 400 changed lines: recommend split.
-- Above 800 changed lines: recommend decomposition unless user accepts.
-- Feature above 50 files or 3000 lines: ask continue/narrow.
+If a classified candidate has no permitted operations, follow the empty-scope
+outcome in the [run contract](run-contract.md). An empty input scope is invalid.
+
+The accepted `review.grouping` in `factory.yaml` sets the limits for every mode.
+The defaults are 3,000 lines and 10 files. Crossing either limit calls for a
+group proposal on the main Reviewer ticket. Count only the main assignment in
+a mixed change. Count test operations and their lines in a test-only change.
+Feature counts the lines in the current permitted text. Resume with the
+thresholds accepted by that run.
 
 ## Accepted project policy
 

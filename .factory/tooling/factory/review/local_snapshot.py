@@ -1,17 +1,22 @@
 """Read-only Git capture of the base and actual working-tree bytes of a local change."""
 
 import base64
+import hashlib
 import os
 import re
 import stat
 import subprocess
 import tempfile
+from collections import defaultdict
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import cast
 
 from factory import file_reader
+from factory.git_environment import checkout_environment
+from factory.review import selection
+from factory.review.path_policy import PathPolicy
 from factory.review.protocol.contracts import valid_scope_path
 from factory.review.protocol.shapes import (
     LocalFile,
@@ -19,7 +24,9 @@ from factory.review.protocol.shapes import (
     LocalFileSides,
     LocalSnapshot,
     LocalSnapshotBasis,
+    SelectedOperation,
 )
+from factory.review.review_policy import git as _git
 from factory.runtime.workflow_core import graph_identity, require
 
 _HEADER = re.compile(
@@ -45,12 +52,6 @@ class Blob:
             path.chmod(0o755 if self.mode == "100755" else 0o644)
 
 
-def _git(root: Path, *args: str) -> bytes:
-    return subprocess.check_output(
-        ["git", "--no-optional-locks", "--literal-pathspecs", *args], cwd=root
-    )
-
-
 def _paths(raw: bytes) -> set[str]:
     return set(raw.decode("utf-8").rstrip("\0").split("\0")) - {""}
 
@@ -74,7 +75,24 @@ def _base_tree(root: Path, base: str, scope: list[str]) -> dict[str, tuple[Local
     return entries
 
 
-def _current(root: Path, name: str) -> Blob | None:
+def git_blob(root: Path, revision: str, path: str) -> Blob:
+    entry = _base_tree(root, revision, [path]).get(path)
+    require(entry is not None, f"Missing pinned Git side: {path}")
+    assert entry is not None
+    return Blob(entry[0], _git(root, "cat-file", "blob", entry[1]))
+
+
+def git_link_identities(root: Path, revision: str, paths: list[str]) -> dict[str, LocalFile]:
+    if not paths:
+        return {}
+    return {
+        path: _base_identity(root, entry)
+        for path, entry in _base_tree(root, revision, paths).items()
+        if entry[0] == "120000"
+    }
+
+
+def current_blob(root: Path, name: str) -> Blob | None:
     path = root / name
     if any(parent.is_symlink() for parent in path.parents if parent.is_relative_to(root)):
         return None
@@ -137,6 +155,7 @@ def _patch(folder: Path) -> bytes:
             "new",
         ],
         cwd=folder,
+        env=checkout_environment(),
         capture_output=True,
         check=False,
     )
@@ -166,7 +185,7 @@ def capture(root: Path, *, base: str | None, scope: list[str] | None) -> LocalSn
         for path in paths:
             entry = entries.get(path)
             old = Blob(entry[0], _git(root, "cat-file", "blob", entry[1])) if entry else None
-            new = _current(root, path)
+            new = current_blob(root, path)
             observed[path] = new.identity() if new else None
             if old == new:
                 continue
@@ -191,13 +210,212 @@ def capture(root: Path, *, base: str | None, scope: list[str] | None) -> LocalSn
         "files": files,
         "diff_sha256": sha256(diff).hexdigest(),
     }
-    return {
-        **payload,
-        "id": graph_identity(payload),
-        "diff_base64": base64.b64encode(diff).decode("ascii"),
-        "observed": observed,
-        "entire_checkout": scope is None,
+    result = cast(LocalSnapshot, dict(payload))
+    result.update(
+        {
+            "id": graph_identity(payload),
+            "diff_base64": base64.b64encode(diff).decode("ascii"),
+            "observed": observed,
+            "entire_checkout": scope is None,
+        }
+    )
+    return result
+
+
+def accepted_base(root: Path, base: str | None) -> tuple[str, str]:
+    head = _git(root, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
+    revision = (
+        _git(root, "rev-parse", "--verify", "--end-of-options", f"{base or head}^{{commit}}")
+        .decode()
+        .strip()
+    )
+    return head, revision
+
+
+def working_identity(root: Path, name: str) -> LocalFile | None:
+    path = root / name
+    if any(parent.is_symlink() for parent in path.parents if parent.is_relative_to(root)):
+        return None
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError, NotADirectoryError:
+        return None
+    if stat.S_ISDIR(mode):
+        return None
+    if stat.S_ISLNK(mode):
+        return Blob("120000", os.fsencode(os.readlink(path))).identity()
+    require(stat.S_ISREG(mode), f"Unsupported working-tree file type: {name}")
+    with path.open("rb") as source:
+        return {
+            "mode": "100755" if mode & stat.S_IXUSR else "100644",
+            "sha256": hashlib.file_digest(source, "sha256").hexdigest(),
+        }
+
+
+def _base_identity(root: Path, entry: tuple[LocalFileMode, str]) -> LocalFile:
+    mode, oid = entry
+    env = checkout_environment()
+    with subprocess.Popen(
+        ["git", "cat-file", "blob", oid], cwd=root, env=env, stdout=subprocess.PIPE
+    ) as process:
+        source = process.stdout
+        assert source is not None
+        checksum = sha256()
+        for chunk in iter(lambda: source.read(128 * 1024), b""):
+            checksum.update(chunk)
+        digest = checksum.hexdigest()
+        require(process.wait() == 0, "Unable to fingerprint an old Git object")
+    return {"mode": mode, "sha256": digest}
+
+
+def git_renames(root: Path, base: str, head: str | None = None) -> dict[str, str]:
+    records = iter(
+        _git(
+            root,
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--find-renames",
+            "--name-status",
+            "-z",
+            base,
+            *([head] if head else []),
+            "--",
+            ".",
+        )
+        .decode("utf-8")
+        .rstrip("\0")
+        .split("\0")
+    )
+    result = {}
+    for status in records:
+        if not status:
+            continue
+        path = next(records)
+        if status.startswith("R"):
+            result[path] = next(records)
+    return result
+
+
+def _classify_changes(
+    policy: PathPolicy,
+    files: dict[str, LocalFileSides],
+    renames: dict[str, str],
+    requested: set[str] | None,
+) -> tuple[list[SelectedOperation], str | None]:
+    pairs = {
+        before: after
+        for before, after in renames.items()
+        if before in files
+        and after in files
+        and files[before]["new"] is None
+        and files[after]["old"] is None
     }
+    added: dict[tuple[str, str], list[str]] = defaultdict(list)
+    deleted: dict[tuple[str, str], list[str]] = defaultdict(list)
+    destinations = set(pairs.values())
+    for path, sides in files.items():
+        old, new = sides["old"], sides["new"]
+        if old is None and new is not None and path not in destinations:
+            added[new["mode"], new["sha256"]].append(path)
+        if new is None and old is not None and path not in pairs:
+            deleted[old["mode"], old["sha256"]].append(path)
+    for identity, names in deleted.items():
+        candidates = added.get(identity, [])
+        if len(names) == len(candidates) == 1:
+            pairs[names[0]] = candidates[0]
+    destinations = set(pairs.values())
+    rows = []
+    for path, sides in files.items():
+        if path in destinations:
+            continue
+        if path in pairs:
+            row = selection.operation(policy, "rename", path, pairs[path])
+        elif sides["old"] is None:
+            row = selection.operation(policy, "add", None, path)
+        elif sides["new"] is None:
+            row = selection.operation(policy, "delete", path, None)
+        else:
+            row = selection.operation(policy, "modify", path, path)
+        rows.append(row)
+    uncertain = selection.uncertain_operations(rows)
+    if requested is not None:
+        rows = [row for row in rows if {row["old"], row["new"]} & requested]
+    return rows, selection.hold_uncertain(rows, uncertain)
+
+
+def capture_filtered(
+    root: Path, *, head: str, base: str, scope: list[str] | None, policy: PathPolicy
+) -> LocalSnapshot:
+    from factory.review.protocol.diff import parse_diff
+
+    changed = _scope(root, base)
+    asked = set(scope) if scope is not None else None
+    paths = sorted(changed | (asked or set()))
+    require(paths, "Local review needs a changed file")
+    require(all(valid_scope_path(path) and path != "." for path in paths), "Invalid local scope")
+    entries = _base_tree(root, base, paths)
+    files: dict[str, LocalFileSides] = {}
+    observed = {}
+    for path in paths:
+        old = _base_identity(root, entries[path]) if path in entries else None
+        new = working_identity(root, path)
+        observed[path] = new
+        if old != new:
+            files[path] = {"old": old, "new": new}
+    rows, error = _classify_changes(policy, files, git_renames(root, base), asked)
+    names = set(selection.paths(rows))
+    visible = selection.visible_paths(rows)
+    require(rows, "Local review found no change in the requested scope")
+    with tempfile.TemporaryDirectory(prefix="factory-local-review-") as temporary:
+        folder = Path(temporary)
+        (folder / "old").mkdir()
+        (folder / "new").mkdir()
+        for path in visible:
+            if entry := entries.get(path):
+                old_blob = Blob(entry[0], _git(root, "cat-file", "blob", entry[1]))
+                require(
+                    old_blob.identity() == files[path]["old"], "Base file changed during capture"
+                )
+                old_blob.write(folder / "old" / path)
+            if new_blob := current_blob(root, path):
+                require(new_blob.identity() == files[path]["new"], "File changed during capture")
+                new_blob.write(folder / "new" / path)
+        diff = _patch(folder) if visible else b""
+    selection.record_counts(rows, parse_diff(diff.decode("utf-8", errors="replace")))
+    # Exact renames are a file operation even when the staging patch uses separate paths.
+    for row in rows:
+        if row["kind"] == "rename" and row["role"] != "excluded":
+            before, after = row["old"], row["new"]
+            assert before is not None and after is not None
+            if files[before]["old"] == files[after]["new"]:
+                row["additions"] = row["deletions"] = 0
+    payload: LocalSnapshotBasis = {
+        "workspace": str(root.resolve()),
+        "base_sha": base,
+        "head_sha": head,
+        "files": {path: files[path] for path in sorted(names)},
+        "diff_sha256": sha256(diff).hexdigest(),
+    }
+    identity = {key: value for key, value in payload.items() if key != "diff_sha256"}
+    result = cast(LocalSnapshot, dict(payload))
+    result.update(
+        {
+            "id": graph_identity(identity),
+            "diff_base64": base64.b64encode(diff).decode("ascii"),
+            "observed": {
+                path: value
+                for path, value in observed.items()
+                if asked is None or path in names | asked
+            },
+            "entire_checkout": scope is None,
+            "selection": rows,
+        }
+    )
+    if error:
+        result["selection_error"] = error
+    require(matches_checkout(result, root), "Candidate changed during local capture")
+    return result
 
 
 def matches_checkout(snapshot: LocalSnapshot, root: Path) -> bool:
@@ -211,7 +429,6 @@ def matches_checkout(snapshot: LocalSnapshot, root: Path) -> bool:
     if snapshot["entire_checkout"] and _scope(root, snapshot["base_sha"]) - observed.keys():
         return False
     for name, expected in observed.items():
-        current = _current(root, name)
-        if (current.identity() if current else None) != expected:
+        if working_identity(root, name) != expected:
             return False
     return True

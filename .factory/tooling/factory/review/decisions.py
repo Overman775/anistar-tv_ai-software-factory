@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 from copy import deepcopy
 from pathlib import Path
 from typing import Annotated, Any, Literal, NotRequired, cast
@@ -10,14 +9,16 @@ from typing import Annotated, Any, Literal, NotRequired, cast
 from pydantic import ConfigDict, Field, TypeAdapter, with_config
 from typing_extensions import TypedDict
 
-from factory import file_reader
 from factory.decisions.decision_contract import ChoiceDefinition, DecisionResult, validate_answer
 from factory.processes.records import ProcessRun
 from factory.project.contracts import Nonblank
+from factory.review import selection
+from factory.review.materials import CandidateMaterial
 from factory.review.protocol.contracts import wire_identity
-from factory.review.protocol.diff import load_diff_context
+from factory.review.protocol.diff import load_diff_context, patch_text
 from factory.review.protocol.evidence import validate_evidence, validate_tool_results
 from factory.review.protocol.shapes import Evidence, EvidenceList
+from factory.review.receipt_view import receipt_history
 from factory.runtime.workflow_core import require
 
 type DecisionId = Literal["review-product-impact", "review-verification-scope"]
@@ -222,26 +223,32 @@ def require_manifest(run: ProcessRun, manifest: dict[str, Any]) -> None:
 def review_materials(manifest: dict[str, Any]) -> dict[str, Any]:
     """Project only pinned primary materials, shared by intake and Reviewer jobs."""
     local = manifest.get("local_snapshot")
-    diff_file = manifest.get("diff_file")
+    rows = manifest.get("selection", [])
+    main = selection.paths(rows, role="main") if rows else []
+    main_paths = set(main) if main else None
+    policy = manifest["project_policy"]
     return {
         **wire_identity(manifest),
         "target": manifest["target"],
         "scope": manifest["scope_files"],
         "context": manifest["context"],
-        "project_policy": manifest["project_policy"],
+        "project_policy": {
+            "source": policy["source"],
+            "sha256": policy["sha256"],
+            "profile_id": policy["profile"]["id"],
+        },
         "source_evidence": manifest["source_evidence"],
         **(
-            {
-                "candidate_files": local["files"],
-                "diff": base64.b64decode(local["diff_base64"], validate=True).decode(
-                    "utf-8", errors="replace"
-                ),
-            }
+            {"candidate_files": {name: local["files"][name] for name in manifest["scope_files"]}}
             if local is not None
-            else {"diff": file_reader.read_text(Path(diff_file), encoding="utf-8")}
-            if diff_file
             else {}
         ),
+        **(
+            {"diff": patch_text(manifest, only=main_paths)}
+            if local is not None or manifest.get("diff_file") or "diff_base64" in manifest
+            else {}
+        ),
+        **({"test_context": [row for row in rows if row["role"] == "test"]} if main_paths else {}),
     }
 
 
@@ -252,11 +259,16 @@ def decision_packet(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]
     return deepcopy(
         {
             **review_materials(manifest),
+            "coordinator_rules": CandidateMaterial(
+                run, Path(run.subject["workspace"])
+            ).worker_rules(None, audience="coordinator")
+            if "rules_policy" in run.subject
+            else [],
             "definitions": list(history["definitions"].values()),
             "pending": [key for key in history["definitions"] if key not in current["accepted"]],
             "route": _route(run, history),
             "reintake": current["reintake"],
-            "check_receipts": run.state.facts.get("checks", {}),
+            "check_receipts": receipt_history(run.state.facts.get("checks", {})),
         }
     )
 
@@ -335,7 +347,8 @@ def criterion_ids(manifest: dict[str, Any]) -> set[str]:
 
 
 def check_evidence(run: ProcessRun, manifest: dict[str, Any], evidence: list[Evidence]) -> None:
-    diff, diff_errors = load_diff_context(manifest)
+    reader = CandidateMaterial(run, Path.cwd()).text if "rules_policy" in run.subject else None
+    diff, diff_errors = load_diff_context(manifest, read_source=reader)
     require(not diff_errors, "; ".join(diff_errors))
     tools = {reference["tool_id"] for reference in evidence if reference["kind"] == "tool"}
     counts: dict[str, int] = {}

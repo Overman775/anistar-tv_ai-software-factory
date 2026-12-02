@@ -5,14 +5,17 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
+from collections.abc import Callable
+from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from factory import file_reader
 from factory.review.protocol.contracts import (
     feature_source_errors,
     valid_scope_path,
 )
+from factory.review.source_lines import source_lines
 
 
 def decode_git_path(value: str) -> str:
@@ -144,7 +147,8 @@ def parse_diff(diff: str) -> dict[str, Any]:
     old_line: int | None = None
     new_line: int | None = None
     section_added = section_deleted = False
-    for line in diff.splitlines():
+    for physical in source_lines(diff):
+        line = physical.removesuffix("\r")
         if line.startswith("diff --git "):
             finish_section()
             # Git leaves spaces unquoted in file headers. Extended rename headers
@@ -193,7 +197,38 @@ def parse_diff(diff: str) -> dict[str, Any]:
     }
 
 
-def load_diff_context(manifest: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+def patch_bytes(manifest: dict[str, Any]) -> bytes:
+    if local := manifest.get("local_snapshot"):
+        return base64.b64decode(local["diff_base64"], validate=True)
+    if "diff_base64" in manifest:
+        return base64.b64decode(manifest["diff_base64"], validate=True)
+    if file := manifest.get("diff_file"):
+        return file_reader.read_bytes(Path(file))
+    return b""
+
+
+def patch_text(manifest: dict[str, Any], *, only: set[str] | None = None) -> str:
+    text = patch_bytes(manifest).decode("utf-8", errors="replace")
+    if only is None:
+        return text
+    result = []
+    append = False
+    for line in StringIO(text):
+        if line.startswith("diff --git "):
+            old, new = _read_header(line.rstrip("\r\n"))
+            append = old in only or new in only
+        if append:
+            result.append(line)
+    return "".join(result)
+
+
+type SourceReader = Callable[[str, Literal["old", "new"]], str]
+
+
+def load_diff_context(
+    manifest: dict[str, Any], *, read_source: SourceReader | None = None
+) -> tuple[dict[str, Any], list[str]]:
+    reader = {"read_source": read_source} if read_source is not None else {}
     if manifest.get("mode") == "feature":
         return {
             "paths": manifest.get("scope_files", []),
@@ -201,22 +236,29 @@ def load_diff_context(manifest: dict[str, Any]) -> tuple[dict[str, Any], list[st
             "old": set(),
             "binary": set(),
             "feature_sources_valid": not feature_source_errors(manifest),
+            **reader,
         }, []
     try:
         local = manifest.get("local_snapshot")
-        diff_bytes = (
-            base64.b64decode(local["diff_base64"], validate=True)
-            if local is not None
-            else file_reader.read_bytes(Path(manifest["diff_file"]))
-        )
+        diff_bytes = patch_bytes(manifest)
         errors = []
         if hashlib.sha256(diff_bytes).hexdigest() != manifest.get("diff_sha256"):
             errors.append("diff: sha256 mismatch")
-        context = parse_diff(diff_bytes.decode("utf-8", errors="replace" if local else "strict"))
-        if context["paths"] != manifest.get("scope_files"):
+        context = parse_diff(
+            diff_bytes.decode(
+                "utf-8", errors="replace" if local or "selection" in manifest else "strict"
+            )
+        )
+        rows = manifest.get("selection")
+        if rows is None:
+            consistent = context["paths"] == manifest.get("scope_files")
+        else:
+            required = {row["new"] or row["old"] for row in rows if row["role"] != "excluded"}
+            consistent = required <= set(context["paths"]) <= set(manifest["scope_files"])
+        if not consistent:
             errors.append("diff: paths do not equal manifest scope")
         if errors:
             return {"paths": [], "new": set(), "old": set(), "binary": set()}, errors
-        return context, errors
+        return {**context, **reader}, errors
     except (KeyError, OSError, UnicodeError, ValueError) as exc:
         return {"paths": [], "new": set(), "old": set(), "binary": set()}, [f"diff: {exc}"]

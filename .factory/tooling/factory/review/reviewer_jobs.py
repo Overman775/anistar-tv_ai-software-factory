@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from copy import deepcopy
+from pathlib import Path
 from typing import Any, Literal, NotRequired, cast
 
 from pydantic import ConfigDict, TypeAdapter, with_config
@@ -12,7 +13,7 @@ from typing_extensions import TypedDict
 from factory.processes.records import Attempt, ProcessRun
 from factory.project.contracts import Nonblank
 from factory.project.review_definition import DIRECTIONS
-from factory.review import command_execution, followup_checks
+from factory.review import command_execution, followup_checks, grouping, grouping_owner
 from factory.review.command_plan import scenario_is_covered, stages_for
 from factory.review.decisions import (
     Method,
@@ -22,9 +23,11 @@ from factory.review.decisions import (
     require_manifest,
     review_materials,
 )
+from factory.review.materials import CandidateMaterial
 from factory.review.protocol.evidence import validate_tool_results
 from factory.review.protocol.plan import questions
 from factory.review.protocol.shapes import Evidence
+from factory.review.receipt_view import receipt_map
 from factory.runtime.workflow_core import require
 
 type Followup = Literal["targeted", "tester", "independent"]
@@ -109,11 +112,22 @@ def _receipts(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
 
 def _reader_input(run: ProcessRun, manifest: dict[str, Any], attempt: Attempt) -> dict[str, Any]:
     require_manifest(run, manifest)
+    worker_rules = (
+        CandidateMaterial(run, Path(run.subject["workspace"])).worker_rules()
+        if "rules_policy" in run.subject
+        else []
+    )
     return {
         **review_materials(manifest),
         "dispatch": attempt.dispatch,
-        "check_receipts": _receipts(run, manifest),
+        "check_receipts": receipt_map(_receipts(run, manifest)),
         "profile": manifest["assignments"][0]["profile"],
+        **({"worker_rules": worker_rules} if worker_rules else {}),
+        **(
+            {"review_rules": run.state.facts["rule_package"]}
+            if "rule_package" in run.state.facts
+            else {}
+        ),
     }
 
 
@@ -122,15 +136,28 @@ def main_packet(run: ProcessRun, manifest: dict[str, Any], attempt: Attempt) -> 
     route = decision_route(run)
     verification = route["verification"]
     method = cast(Method, verification["value"]) if verification else None
+    materials = _reader_input(run, manifest, attempt)
+    if reading := grouping.reading_catalog(run):
+        materials["reading"] = reading
+        materials["owner_responses"] = grouping_owner.continuation(run)
+    if layout := grouping.proposal_packet(run):
+        materials.pop("diff", None)
+        materials["grouping"] = layout
     return deepcopy(
         {
-            **_reader_input(run, manifest, attempt),
+            **materials,
             "job": "main",
+            "citation_corrections": {
+                lens: sorted(findings)
+                for lens, findings in run.state.facts.get("citation_corrections", {}).items()
+            },
             "directions": {lens: questions(manifest, lens) for lens in DIRECTIONS},
             "route": route,
             **(
                 {
-                    "previous_review": previous["reference"],
+                    "previous_review": previous["reference"]
+                    if previous.get("prior_reference_visible")
+                    else None,
                     "last_read": previous["last_read"],
                     "previous_findings": previous["open_prior_findings"],
                     "recheck_diff": previous["recheck_diff"],

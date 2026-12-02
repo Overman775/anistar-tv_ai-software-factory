@@ -6,11 +6,14 @@ from pathlib import Path
 from typing import Any
 
 from factory.database.provider import current_database
-from factory.project.profile_io import fingerprint
-from factory.review import review_run
+from factory.git_environment import checkout_environment
+from factory.processes.records import ProcessRun
+from factory.review import cycle_runtime, review_run, rule_package, selection
 from factory.review.command_plan import stages_for
+from factory.review.protocol.evidence import validate_tool_results
 from factory.review.protocol.plan import review_checks
 from factory.review.protocol.shapes import LocalSnapshot, ReviewContext
+from factory.review.render_review_report import render_report_text
 from factory.review.report_versions import versioned_report
 from factory.runtime import verifier
 from factory.runtime.contracts import (
@@ -22,6 +25,7 @@ from factory.runtime.contracts import (
     State,
     agent_key,
 )
+from factory.runtime.workflow_config import effective_review_grouping
 from factory.runtime.workflow_core import graph_identity, require
 from factory.tasks.contracts import Task
 
@@ -40,13 +44,19 @@ def settings(root: Path, config: Config) -> FinalReview | None:
         result = subprocess.run(
             ["git", "--no-optional-locks", "rev-parse", "--verify", "HEAD^{commit}"],
             cwd=root,
+            env=checkout_environment(),
             check=False,
             capture_output=True,
             text=True,
         )
         require(result.returncode == 0, "Final Code Review requires an accepted Git baseline")
         base = result.stdout.strip()
-    return {"base_sha": base, "launch": launch, "mode": mode}
+    return {
+        "base_sha": base,
+        "launch": launch,
+        "mode": mode,
+        "grouping": effective_review_grouping(config),
+    }
 
 
 def configure_verifier(graph: Graph, config: Config) -> None:
@@ -258,6 +268,89 @@ def preferred_mutation_author(
     return None
 
 
+def require_manual_publication(
+    run: ProcessRun,
+    report: dict[str, Any],
+    manifest: dict[str, Any],
+    mode: str,
+) -> None:
+    status = report["pipeline_status"]
+    stage = report.get("completed_stage")
+    pinned = run.subject.get("rules_policy")
+    if pinned:
+        require(
+            report.get("rules_policy_id") == pinned["id"], "Review report uses another rule policy"
+        )
+        if stage == "empty_scope":
+            rows = manifest.get("selection", [])
+            require(
+                status == "COMPLETE"
+                and bool(rows)
+                and not manifest["scope_files"]
+                and not manifest.get("selection_error")
+                and all(row["role"] == "excluded" for row in rows)
+                and report["selection_summary"] == selection.counts(rows)
+                and not report.get("open_prior_findings")
+                and not report.get("required_mutation_rechecks")
+                and not run.state.facts["rule_package"]["calls"]
+                and cycle_runtime.checks_green(run, manifest),
+                "Review report does not prove a completely classified empty scope",
+            )
+            return
+        if stage == "checks_failed":
+            receipt = cycle_runtime.receipts(run).get(str(report.get("blocked_check") or ""))
+            require(
+                status == "INCOMPLETE"
+                and bool(manifest["scope_files"])
+                and receipt is not None
+                and receipt["status"] in {"FAIL", "BLOCKED"}
+                and receipt["snapshot_id"] == report["snapshot_id"]
+                and report.get("check_receipts", {}).get(receipt["tool_id"], {}).get("attempt_id")
+                == receipt["attempt_id"]
+                and "rule_package" not in run.state.facts,
+                "Review check stop needs the current failed receipt before reading",
+            )
+            assert receipt is not None
+            _, _, errors, _ = validate_tool_results([receipt], manifest)
+            require(
+                not errors
+                or receipt["status"] == "BLOCKED"
+                and report["stop_reason"] == "execution_unknown",
+                "Review check receipt is invalid",
+            )
+            return
+        if status == "COMPLETE":
+            require(
+                stage == "reading" and cycle_runtime.checks_green(run, manifest),
+                "Review report needs current green receipts and completed reading",
+            )
+    if status == "COMPLETE":
+        levels = {"auto": 0, "low": 1, "medium": 2, "high": 3}
+        depth = report.get("decision_route", {}).get("depth")
+        require(
+            depth in levels and levels[depth] >= levels[mode],
+            "Manual Review depth is below the Implement floor",
+        )
+
+
+def public_binding(root: Path, binding: ReviewBinding) -> ReviewBinding:
+    previous = binding.get("previous_report")
+    if previous is None:
+        return binding
+    value = binding.copy()
+    run_id = binding.get("review_id")
+    if run_id is not None:
+        try:
+            current = current_database().processes.get(root, run_id)
+        except ValueError, KeyError, OSError:
+            current = None
+        if current is not None and (prior := current.subject.get("previous_review")):
+            if prior.get("prior_reference_visible") and prior.get("reference") == previous:
+                return value
+    value.pop("previous_report", None)
+    return value
+
+
 def sync(
     root: Path,
     state: State,
@@ -288,16 +381,23 @@ def sync(
                 binding["key"],
                 candidate=candidate,
                 mode=state["final_review"]["mode"],
+                grouping_limits=state["final_review"].get("grouping"),
                 preferred_author=preferred_mutation_author(state, node, candidate),
                 previous_report=binding.get("previous_report"),
             )
             run = repo.get(root, opened["run_id"])
+        saved_policy = rule_package.pinned_policy(run)
         manifest = run.subject["manifest"]
         policy = manifest["project_policy"]
+        accepted = state["config"]["_project"]
+        accepted_root = Path(accepted["path"]).parent
         require(
             (Path(policy["profile_root"]) / policy["manifest"]).as_posix() == raw["project_profile"]
-            and fingerprint({"data": policy["profile"], "files": policy["files"]})
-            == state["config"]["_project"]["hash"],
+            and policy["profile"] == accepted["data"]
+            and all(
+                accepted["files"].get(str(accepted_root / path)) == digest
+                for path, digest in policy["files"].items()
+            ),
             "Review project policy differs from the accepted Implement policy",
         )
         require(
@@ -317,18 +417,41 @@ def sync(
             )
             require_manual_context(manifest, raw)
             require_manual_plan(manifest, raw)
+            if "review_id" not in binding:
+                expected = rule_package.accepted(
+                    root,
+                    Path(state["config"]["_path"]).parent,
+                    candidate["base_sha"],
+                    raw["project_profile"],
+                    has_scope=bool(selection.visible_paths(candidate.get("selection", []))),
+                    grouping=effective_review_grouping(state["config"]),
+                )
+                require(
+                    saved_policy["id"] == expected["id"]
+                    and run.subject["review_grouping"]
+                    == effective_review_grouping(state["config"]),
+                    "Manual Review rules, filters or grouping differ from the accepted Implement policy",
+                )
         new: ReviewBinding = {**binding, "review_id": run.run_id}
+        publication: dict[str, Any] | None = None
         if run.state.facts.get("final"):
             reference, report = versioned_report(run)
-            if launch == "manual" and report["pipeline_status"] == "COMPLETE":
-                levels = {"auto": 0, "low": 1, "medium": 2, "high": 3}
-                depth = report["decision_route"]["depth"]
-                floor = state["final_review"]["mode"]
-                require(
-                    depth in levels and levels[depth] >= levels[floor],
-                    "Manual Review depth is below the Implement floor",
-                )
+            if launch == "manual":
+                require_manual_publication(run, report, manifest, state["final_review"]["mode"])
             prior = new.get("report")
             if prior is None or reference["version"] > prior["version"]:
                 new["report"] = reference
-        return {"run_id": run.run_id, **review_run.inspect(run, manifest)}, new
+            publication = {
+                "reference": reference,
+                "markdown": render_report_text(report, reference),
+                **{
+                    key: report[key]
+                    for key in ("rule_warnings", "behavior_effects", "recheck_summary")
+                    if key in report
+                },
+            }
+        return {
+            "run_id": run.run_id,
+            **review_run.inspect(run, manifest),
+            "publication": publication,
+        }, new

@@ -121,6 +121,18 @@ with the verified implementation.
 - Launcher setup and local checks — [interpreter setup](../factory-install/references/integration.md#interpreter) and [target checks](references/python.md#target-checks).
 - Role responsibilities and acceptance evidence — [agent contracts](../../contracts/README.md) and [verification rules](../../gates/common/verification-rules.md).
 
+For Review rules, edit `review-rules.yaml` and adjacent `instructions/` beside
+the accepted project profile. See the [project example](../../project/review-rules.example.yaml)
+and [Review implementation contract](../factory-code-review/references/run-contract.md).
+Use `cli review rules check --path lib/payments/refund.dart` to inspect working
+edits to the project map. When changing the adapter, check one to three calls per
+batch, path and side coverage, source and schema failures, text deduplication, and
+reuse across groups. Filter access before assigning test roles. Exercise mixed
+and test-only diffs. Exercise factory defaults without a project file, then
+check the application-specific additions. For OCR updates, apply only the
+reviewed source delta and preserve project settings. The AniStar Lab variant
+keeps the versions and provenance in `specs/ocr.md`.
+
 In Lab, start at the selected variant root, beside `src/`. Use `specs/domain-map.md`
 to find who owns a decision and `specs/domain-glossary.md` for assignment and
 evidence terms. Read `specs/workflow-graphs.md` for transitions and `specs/tooling.md`

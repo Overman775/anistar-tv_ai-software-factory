@@ -12,6 +12,7 @@ import tempfile
 import unittest
 from contextlib import chdir
 from copy import deepcopy
+from io import StringIO
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -29,6 +30,59 @@ MAIN = "reviewer-main"
 
 
 class ReviewRunTests(unittest.TestCase):
+    def test_deleted_test_text_reading_follows_the_accepted_role(self) -> None:
+        from factory.review import group_reading, grouping, test_context
+        from factory.review.grouping_records import Operation
+        from factory.review.source_lines import source_lines
+        from tests.factory.review.test_grouping import LIMITS, feature, run_at
+
+        run = run_at("deleted-test-roles")
+        operations: list[Operation] = [feature("lib/payment.dart", 5)]
+        texts = {
+            "test/receipt.hxx": "checkOneReceipt();\nverifyAmount();\n",
+            "support/refund.scenario": "verify refund amount\n",
+            "test/test_refund.py": "def test_amount():\n    amount = 27\n\f\n    assert amount == 27\n",
+            "test/goldens/receipt.png": "\0",
+        }
+        for path, text in texts.items():
+            operations.append(
+                {
+                    "id": path,
+                    "role": "test",
+                    "kind": "delete",
+                    "old": path,
+                    "new": None,
+                    "additions": 0,
+                    "deletions": 0 if text == "\0" else len(source_lines(text)),
+                }
+            )
+        diff = "".join(
+            f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ /dev/null\n"
+            f"@@ -1,{len(source_lines(text))} +0,0 @@\n"
+            + "".join("-" + line for line in StringIO(text))
+            for path, text in texts.items()
+            if text != "\0"
+        )
+        grouping.prepare(run, operations, LIMITS, run.run_id, diff=diff)
+        with patch.object(test_context, "CandidateMaterial") as material:
+            material.return_value.text.side_effect = lambda path, side: texts[path]
+            self.assertEqual(
+                test_context.reading_errors(run, {}),
+                [
+                    f"Read the entire deleted test source on the old side: {path}"
+                    for path in list(texts)[:3]
+                ],
+            )
+            for index in (2, 3, 4):
+                group_reading.read_file(
+                    run, "main", index, "old", read_source=material.return_value.text
+                )
+            self.assertEqual(test_context.reading_errors(run, {}), [])
+            from factory.review.protocol.evidence import quote_matches
+
+            self.assertTrue(quote_matches(texts["test/test_refund.py"], 4, "assert amount == 27"))
+            self.assertFalse(quote_matches(texts["test/test_refund.py"], 5, "assert amount == 27"))
+
     def test_status_does_not_create_uninitialized_run(self) -> None:
         f = self.fixture()
         request, run = f.root / "request.json", f.root / "run"
@@ -62,24 +116,39 @@ class ReviewRunTests(unittest.TestCase):
             f = ProtocolFixture(root, mode=mode)
             bundle = root / ".factory"
             shutil.copytree(fixture, bundle)
+            from tests.ocr_fixture import provision
+
+            provision(root)
             project = bundle / "project/project.yaml"
             project.write_text(
                 """id: accepted
 documents:
   author-guide: {path: author-guide.md}
   review-guide: {path: review-guide.md}
+  concealed-guide: {path: closed-guide.md}
+  coordinator-guide: {path: coordinator-guide.md}
 rules:
+  coordinator:
+    - id: intake-guide
+      for: {processes: [code-review], stages: [review]}
+      documents: [coordinator-guide]
   worker:
     - id: author-guide
       for: {processes: [code-review], stages: [work]}
       documents: [author-guide]
     - id: review-guide
       for: {processes: [code-review], stages: [review]}
-      documents: [review-guide]
+      documents: [review-guide, concealed-guide]
 """,
                 encoding="utf-8",
             )
             (root / "AGENTS.md").write_text("Accepted policy.", encoding="utf-8")
+            (project.parent / "review-filters.yaml").write_text(
+                'secret_patterns: ["closed-guide.md"]\n'
+            )
+            (root / "closed-guide.md").write_text("Private synthetic review fixture marker.")
+            (root / "coordinator-guide.md").write_text("Fixture reserved for Review intake.")
+            link = root / "lib/reference.txt"
 
             def git(*args: str) -> bytes:
                 return subprocess.check_output(["git", "-C", str(root), *args])
@@ -89,11 +158,15 @@ rules:
                     "add",
                     "--",
                     ".factory/project/project.yaml",
+                    ".factory/project/review-filters.yaml",
                     ".factory/graphs/code-review.yaml",
                     "AGENTS.md",
                     "review-check.py",
                     "review-guide.md",
+                    "closed-guide.md",
+                    "coordinator-guide.md",
                     f.path,
+                    *([link.relative_to(root).as_posix()] if os.name != "nt" else []),
                 )
                 git(
                     "-c",
@@ -111,6 +184,8 @@ rules:
             git("init", "-q", "--object-format=sha256")
             (root / f.path).parent.mkdir()
             (root / f.path).write_text("int value = 0;\n", encoding="utf-8")
+            if os.name != "nt":
+                link.symlink_to("ordinary-baseline.txt")
             guide = root / "review-guide.md"
             guide.write_text("Review reference from baseline.", encoding="utf-8")
             tool = root / "review-check.py"
@@ -121,7 +196,10 @@ rules:
             )
             base = commit("baseline")
             pinned = review_snapshot(root, base)
-            self.assertEqual({"AGENTS.md", "review-guide.md"}, pinned["documents"].keys())
+            self.assertEqual(
+                {"AGENTS.md", "review-guide.md", "closed-guide.md", "coordinator-guide.md"},
+                pinned["documents"].keys(),
+            )
 
             git("rm", "--", "review-guide.md")
             git(
@@ -144,11 +222,13 @@ rules:
             )
             project.write_text("broken: [", encoding="utf-8")
             (root / f.path).write_text("int value = 1;\n", encoding="utf-8")
+            if os.name != "nt":
+                link.unlink()
+                link.symlink_to("ordinary-candidate.txt")
             tool.write_text("print('candidate tool')\n")
             head = commit("change under review")
-            diff = git("diff", "--no-ext-diff", "--no-color", base + "..." + head)
-            diff_path = Path(f.manifest["diff_file"])
-            diff_path.write_bytes(diff)
+            del f.manifest["diff_file"]
+            del f.manifest["diff_sha256"]
             f.manifest.update(
                 base_sha=base,
                 head_sha=head,
@@ -158,8 +238,8 @@ rules:
                     ".factory/project/project.yaml",
                     f.path,
                     "review-check.py",
+                    *([link.relative_to(root).as_posix()] if os.name != "nt" else []),
                 ],
-                diff_sha256=hashlib.sha256(diff).hexdigest(),
             )
             if mode == "pr":
                 f.manifest["context"]["pr"]["head_sha"] = head
@@ -178,10 +258,45 @@ rules:
             request, run = root / "request.json", root / "run"
             write_json(request, f.manifest)
 
+            neighbor = root / "unrelated checkout"
+            neighbor.mkdir()
+            subprocess.run(["git", "init", "-q", str(neighbor)], check=True)
+            (neighbor / "notes.md").write_text("Unrelated baseline.\n")
+            subprocess.run(["git", "-C", str(neighbor), "add", "notes.md"], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(neighbor),
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "unrelated",
+                ],
+                check=True,
+            )
+            (neighbor / "notes.md").write_text("Unrelated unstaged change.\n")
+            neighbor_before = (neighbor / ".git/index").read_bytes()
+            environment = dict(
+                os.environ,
+                GIT_DIR=str(neighbor / ".git"),
+                GIT_WORK_TREE=str(neighbor),
+                GIT_INDEX_FILE=str(neighbor / ".git/index"),
+                GIT_CONFIG_COUNT="1",
+                GIT_CONFIG_KEY_0="core.fileMode",
+                GIT_CONFIG_VALUE_0="false",
+            )
+
             def launch(*args: str | Path) -> subprocess.CompletedProcess[str]:
                 return subprocess.run(
                     [*CLI, *map(str, args)],
                     cwd=root,
+                    env=environment,
                     capture_output=True,
                     text=True,
                     check=False,
@@ -216,20 +331,11 @@ rules:
                 self.assertIn("clean checkout at pinned head", dirty.stderr)
             finally:
                 candidate_path.write_bytes(candidate)
-            wrong_path = root / "incorrect.diff"
-            wrong_patch = diff.replace(b"+int value = 1;", b"+int value = 2;")
-            self.assertNotEqual(diff, wrong_patch)
-            wrong_path.write_bytes(wrong_patch)
-            wrong = deepcopy(f.manifest)
-            wrong.pop("snapshot_id")
-            wrong.update(
-                diff_file=str(wrong_path), diff_sha256=hashlib.sha256(wrong_patch).hexdigest()
-            )
-            wrong_request = root / "incorrect-request.json"
-            write_json(wrong_request, prepare(wrong))
-            rejected = launch(*runner, "init", "--input", wrong_request, "--run", "wrong-diff")
+            patch_request = root / "patch-request.json"
+            write_json(patch_request, {**f.manifest, "diff_file": "provided.diff"})
+            rejected = launch(*runner, "init", "--input", patch_request, "--run", "supplied-patch")
             self.assertNotEqual(0, rejected.returncode)
-            self.assertIn("diff differs from reviewed Git comparison", rejected.stderr)
+            self.assertIn("Review prepares the comparison patch", rejected.stderr)
             cli(runner, "init", "--input", request, "--run", run)
             outcome = cli(
                 runner,
@@ -242,7 +348,16 @@ rules:
                 "accepted-tool-check",
             )
             self.assertEqual("PASS", outcome["status"])
-            self.assertIn("accepted tool int value = 1;", outcome["commands"][0]["stdout_excerpt"])
+            self.assertNotIn("stdout_excerpt", outcome["commands"][0])
+            self.assertNotIn("stdout_path", outcome["commands"][0])
+            from factory.database.provider import current_database
+            from factory.review.review_run import identifier
+
+            stored = current_database().processes.get(root, identifier(run))
+            self.assertIn(
+                "accepted tool int value = 1;",
+                stored.state.facts["checks"]["accepted-tool"][-1]["commands"][0]["stdout_excerpt"],
+            )
             view = cli(runner, "diagram", "--run", run)
             self.assertNotIn("broken-candidate-graph", view["mermaid"])
             self.assertIn("code-review/command", view["mermaid"])
@@ -251,13 +366,26 @@ rules:
                 return cli(runner, name, "--run", run, *args)
 
             output = root / "review-output.json"
+            decision = action("decision-packet")
+            self.assertIn("Fixture reserved for Review intake.", json.dumps(decision))
+            self.assertNotIn("Private synthetic review fixture marker.", json.dumps(decision))
             assess(action, output)
             assignment = action("assignment", "--id", MAIN, "--request", "main-ticket")
+            self.assertNotIn("Fixture reserved for Review intake.", json.dumps(assignment))
+            self.assertNotIn("Private synthetic review fixture marker.", json.dumps(assignment))
+            self.assertNotIn(
+                "Private synthetic review fixture marker.", json.dumps(action("history"))
+            )
+            self.assertEqual(neighbor_before, (neighbor / ".git/index").read_bytes())
             self.assertEqual((base, head), (assignment["base_sha"], assignment["head_sha"]))
             self.assertEqual(64, len(assignment["head_sha"]))
             self.assertEqual(
                 "Review reference from baseline.",
-                assignment["project_policy"]["documents"]["review-guide.md"]["content"],
+                next(
+                    row["content"]
+                    for row in assignment["worker_rules"]
+                    if row["source"] == "review-guide.md"
+                ),
             )
             worker = ("--id", MAIN, "--dispatch", assignment["dispatch"], "--handle", "main-worker")
             action("bind", *worker)
@@ -282,6 +410,36 @@ rules:
         self.assertNotEqual(0, result.returncode)
         self.assertIn("Unknown review ID", result.stderr)
         self.assertFalse((f.root / ".factory/memory/code-review.sqlite3").exists())
+
+    def test_records_without_a_pinned_policy_are_not_adopted(self) -> None:
+        from factory.database.provider import current_database
+        from factory.processes.records import ProcessRun, ProcessState
+
+        f = self.fixture()
+        prior_id = "code-review-" + "a" * 28
+        current_database().processes.create(
+            f.root,
+            ProcessRun(
+                run_id=prior_id,
+                process="code-review",
+                subject={},
+                definitions={},
+                handlers={},
+                state=ProcessState(phase="intake"),
+                revision=0,
+            ),
+        )
+        request = f.root / "request.json"
+        write_json(request, f.manifest)
+        for action, args in (("status", ()), ("report", ()), ("init", ("--input", request))):
+            with self.subTest(action=action):
+                attempt = self.call(f, action, "--run", prior_id, *args)
+                self.assertNotEqual(attempt.returncode, 0)
+                self.assertIn(
+                    "Review has no accepted rule policy. Start a new run.", attempt.stderr
+                )
+        fresh = self.action(f, "fresh-policy-run", "init", "--input", str(request))
+        self.assertNotEqual(prior_id, fresh["run_id"])
 
     def test_interrupted_check_retains_its_reservation_and_prevents_second_execution(self) -> None:
         f = self.fixture()
@@ -489,6 +647,42 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
             with self.assertRaisesRegex(ValueError, "source drift"):
                 subject.fresh(saved.subject)
 
+    def test_standalone_resume_requires_current_grouping_pin_shape(self) -> None:
+        from factory.review import review_run, subject
+        from factory.runtime.workflow_config import factory_without_grouping
+        from tests.fixture_bundle import ROOT as fixture
+
+        f = self.fixture()
+        request, run = f.root / "request.json", f.root / "run"
+        write_json(request, f.manifest)
+        with chdir(f.root):
+            review_run.initialize(request, run)
+            saved = review_run.record(run).subject
+            config_file = f.root / "factory-for-resume.yaml"
+            raw = (fixture / "factory.yaml").read_bytes()
+            self.assertNotIn(b"\nreview:", raw)
+            self.assertTrue(raw.endswith(b"\n"))
+            config_file.write_bytes(raw)
+            pin = factory_without_grouping(config_file)
+            # Bind the captured fixture to an isolated copy of the factory source.
+            saved.update(factory_config=str(config_file), factory_without_grouping=pin)
+            saved["files"].update(subject.hashes([str(config_file)]))
+            expected = subject.fresh(saved)
+            config_file.write_bytes(
+                raw
+                + b"review:\n  grouping:\n    max_changed_lines: 5000\n    max_files_per_group: 15\n"
+            )
+            self.assertEqual(subject.fresh(saved), expected)
+
+            retired = {**saved, "factory_without_grouping": pin["values"]}
+            for content in (config_file.read_bytes(), raw):
+                config_file.write_bytes(content)
+                with self.subTest(changed=content != raw):
+                    with self.assertRaisesRegex(
+                        ValueError, "Invalid accepted Review grouping source"
+                    ):
+                        subject.fresh(retired)
+
     def test_three_directions_cover_intent_under_acceptance(self) -> None:
         f = self.fixture()
         names = {a["name"]: a["criteria"] for a in f.manifest["assignments"]}
@@ -529,7 +723,12 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
         packet = self.action(f, run, "assignment", "--id", MAIN)
         self.assertEqual(f.manifest["target"], packet["target"])
         self.assertEqual(f.manifest["context"], packet["context"])
-        self.assertEqual(content, packet["project_policy"]["documents"]["AGENTS.md"]["content"])
+        self.assertEqual(
+            content,
+            next(row["content"] for row in packet["worker_rules"] if row["source"] == "AGENTS.md"),
+        )
+        self.assertNotIn("documents", packet["project_policy"])
+        self.assertNotIn("contents", packet["project_policy"])
         self.assertEqual(set(f.registry), set(packet["directions"]))
 
     def test_main_packet_keeps_each_project_question_in_its_direction(self) -> None:
@@ -608,7 +807,7 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
             with self.subTest(profiles=names, default=default):
                 f = self.fixture()
                 bundle = f.root / ".factory"
-                shutil.copytree(fixture, bundle)
+                shutil.copytree(fixture, bundle, dirs_exist_ok=True)
                 config_path = bundle / "factory.yaml"
                 settings = yaml.safe_load(config_path.read_text(encoding="utf-8"))
                 group = settings["agent_workers"]["reviewer"]
@@ -958,6 +1157,130 @@ gates:
         _, result, _ = f.execute()
         self.assertEqual("INCOMPLETE", result["pipeline_status"])
         self.assertEqual(1, len(result["findings"]))
+
+    def test_feature_evidence_uses_the_pinned_link_object(self) -> None:
+        from factory.review.protocol.diff import load_diff_context
+        from factory.review.protocol.evidence import validate_evidence
+
+        f = self.fixture()
+        path = f.root / f.path
+        sample = path.parent / "fixture-text.md"
+        sample.write_text("first line\nsecond line\n")
+        path.unlink()
+        path.symlink_to(sample.name)
+        f.manifest["source_sha256"] = {f.path: hashlib.sha256(sample.name.encode()).hexdigest()}
+        with chdir(f.root):
+            diff, errors = load_diff_context(f.manifest)
+            self.assertEqual(errors, [])
+            self.assertTrue(diff["feature_sources_valid"])
+            for item in (
+                {"kind": "source", "path": f.path, "side": "new", "line": 2},
+                {"kind": "source", "path": f.path, "side": "new", "line": 1, "quote": "first line"},
+                {"kind": "binary", "path": f.path},
+            ):
+                self.assertFalse(validate_evidence(item, f.manifest, diff, {})[0])
+            self.assertTrue(
+                validate_evidence(
+                    {
+                        "kind": "source",
+                        "path": f.path,
+                        "side": "new",
+                        "line": 1,
+                        "quote": sample.name,
+                    },
+                    f.manifest,
+                    diff,
+                    {},
+                )[0]
+            )
+
+    def test_quote_retry_keeps_the_original_id_and_cited_coverage(self) -> None:
+        f = self.fixture()
+        citation = {
+            "kind": "source",
+            "path": f.path,
+            "side": "new",
+            "line": 2,
+            "quote": "int value = 1;",
+        }
+        f.add_finding(severity="high", evidence=citation)
+        f.lenses[1]["findings"][0]["evidence"].append({**citation, "kind": "inspection"})
+        request, run = f.root / "request.json", "quote-retry"
+        write_json(request, f.manifest)
+        self.action(f, run, "init", "--input", str(request))
+        self.ready(f, run)
+        first, _ = self.submit_main(f, run, f.lenses)
+        self.assertEqual("INCOMPLETE", first["status"])
+        self.assertIn("RUN-1", str(first["errors"]))
+        omitted = deepcopy(f.lenses)
+        omitted[1]["findings"] = []
+        for gate in omitted[1]["gates"]:
+            gate["status"] = "PASS"
+        retried, _ = self.submit_main(f, run, omitted)
+        self.assertEqual("INCOMPLETE", retried["status"])
+        self.assertIn("RUN-1", str(retried["errors"]))
+        run = "quote-stripped"
+        self.action(f, run, "init", "--input", str(request))
+        self.ready(f, run)
+        first, _ = self.submit_main(f, run, f.lenses)
+        self.assertEqual("INCOMPLETE", first["status"])
+        stripped = deepcopy(f.lenses)
+        finding = stripped[1]["findings"][0]
+        finding["line"] = 1
+        for item in finding["evidence"]:
+            item["line"] = 1
+        del finding["evidence"][0]["quote"]
+        retried, _ = self.submit_main(f, run, stripped)
+        self.assertEqual("INCOMPLETE", retried["status"])
+        self.assertIn("Clarify the citation for finding RUN-1", str(retried["errors"]))
+        run = "quote-corrected"
+        self.action(f, run, "init", "--input", str(request))
+        self.ready(f, run)
+        first, _ = self.submit_main(f, run, f.lenses)
+        self.assertEqual("INCOMPLETE", first["status"])
+        corrected = deepcopy(f.lenses)
+        finding = corrected[1]["findings"][0]
+        finding["line"] = 1
+        for item in finding["evidence"]:
+            item["line"] = 1
+        published, _ = self.submit_main(f, run, corrected)
+        self.assertEqual([], published["errors"])
+        status = self.action(f, run, "status")
+        self.assertEqual("COMPLETE", status["reviewers"]["runtime-safety"]["status"])
+        qa = f.root / "qa-quote.json"
+        manifest = self.history(f, run)["subject"]["manifest"]
+        write_json(qa, {**identity(manifest), "code_verdict": "NEEDS_WORK"})
+        result = self.action(f, run, "finish", "--input", str(qa))
+        self.assertEqual(["RUN-1"], [item["finding_id"] for item in result["findings"]])
+        self.assertEqual("cited", result["file_coverage"][f.path][0]["status"])
+
+    def test_public_receipts_preserve_source_and_check_mapping_keys(self) -> None:
+        f = self.fixture(path="raw_log")
+        f.manifest["additional_checks"][0]["id"] = "log_path"
+        f.rebind()
+        request, run = f.root / "intake.json", "named-source-and-command"
+        write_json(request, f.manifest)
+        self.action(f, run, "init", "--input", str(request))
+        self.ready(f, run)
+        status = self.action(f, run, "status")
+        self.assertEqual("PASS", status["checks"]["log_path"])
+        history = self.history(f, run)
+        record = history["state"]["facts"]["checks"]["log_path"][-1]
+        self.assertNotIn("stdout_path", record["commands"][0])
+        self.assertNotIn("stdout_excerpt", record["commands"][0])
+        event = next(
+            item
+            for item in history["events"]
+            if item["event"] == "check" and item["result"]["tool_id"] == "log_path"
+        )
+        self.assertEqual(record, event["result"])
+        self.assertIn("raw_log", history["subject"]["manifest"]["source_sha256"])
+        self.submit_main(f, run, f.lenses)
+        qa = f.root / "qa.json"
+        write_json(qa, {**f.qa, **identity(history["subject"]["manifest"])})
+        result = self.action(f, run, "finish", "--input", str(qa))
+        self.assertEqual("COMPLETE", result["pipeline_status"])
+        self.assertIn("raw_log", result["file_coverage"])
 
     def test_retry_cannot_erase_valid_findings_from_incomplete_attempt(self) -> None:
         f = self.fixture()

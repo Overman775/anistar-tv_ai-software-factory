@@ -165,6 +165,7 @@ class YamlTests(unittest.TestCase):
             "workflow",
             "adapters",
             "tooling",
+            "review-rules",
         ):
             (self.agents / name).mkdir(exist_ok=True)
         for name in (

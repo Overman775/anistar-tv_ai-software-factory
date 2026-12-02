@@ -35,6 +35,9 @@ implement:
 review:
   # auto lets the Review graph choose depth. low, medium and high set a minimum.
   mode: auto
+  grouping:
+    max_changed_lines: 3000
+    max_files_per_group: 10
 
 # Profiles for Retro and the outer selection Judge.
 self_improvement:

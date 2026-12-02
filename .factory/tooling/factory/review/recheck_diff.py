@@ -5,17 +5,19 @@ import ntpath
 import os
 import subprocess
 import tempfile
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 from pydantic import TypeAdapter
 
-from factory.review import local_snapshot
+from factory.review import local_snapshot, selection
 from factory.review.local_snapshot import Blob
 from factory.review.protocol.contracts import valid_scope_path
 from factory.review.protocol.diff import parse_diff
 from factory.review.protocol.shapes import LocalFile, LocalFileSides, LocalSnapshot
+from factory.review.review_policy import git
 from factory.runtime.workflow_core import graph_identity, require
 
 _SNAPSHOT = TypeAdapter[LocalSnapshot](LocalSnapshot)
@@ -47,6 +49,38 @@ def _write(tree: Path, name: str, blob: Blob | None) -> None:
         f"Conflicting scratch path: {name}",
     )
     blob.write(path)
+
+
+def permitted_snapshot(
+    snapshot: LocalSnapshot, permits: Callable[[str], bool]
+) -> LocalSnapshot | None:
+    if "selection" not in snapshot:
+        return None
+    visible = set(selection.visible_paths(snapshot["selection"]))
+    if not visible or not all(permits(path) for path in visible):
+        return None
+    basis = {
+        "workspace": snapshot["workspace"],
+        "base_sha": snapshot["base_sha"],
+        "head_sha": snapshot["head_sha"],
+        "diff_sha256": snapshot["diff_sha256"],
+        "files": {
+            name: identity for name, identity in snapshot["files"].items() if name in visible
+        },
+    }
+    return _SNAPSHOT.validate_python(
+        {
+            **basis,
+            "id": graph_identity(basis),
+            "diff_base64": snapshot["diff_base64"],
+            "observed": {
+                name: identity
+                for name, identity in snapshot["observed"].items()
+                if permits(name) and (name in visible or name not in snapshot["files"])
+            },
+            "entire_checkout": snapshot["entire_checkout"],
+        }
+    )
 
 
 def _checked_patch(snapshot: LocalSnapshot) -> bytes:
@@ -101,10 +135,11 @@ def _replay(
         require(_identity(original) == sides["old"], f"Local base bytes differ: {name}")
         _write(old, name, original)
         _write(new, name, original)
-    _apply(folder, raw)
+    if raw:
+        _apply(folder, raw)
     # A canonical round trip rejects undeclared patch effects and partial replay.
     require(local_snapshot._patch(folder) == raw, "Local patch replay differs")
-    files = {name: local_snapshot._current(new, name) for name in snapshot["files"]}
+    files = {name: local_snapshot.current_blob(new, name) for name in snapshot["files"]}
     require(
         all(
             _identity(files.get(name, base.get(name))) == identity
@@ -135,15 +170,13 @@ def candidate_delta(
         )
         previous_raw, current_raw = _checked_patch(previous), _checked_patch(current)
         require(
-            local_snapshot._git(root, "rev-parse", "--verify", f"{base_sha}^{{commit}}")
-            .decode()
-            .strip()
+            git(root, "rev-parse", "--verify", f"{base_sha}^{{commit}}").decode().strip()
             == base_sha,
             "Accepted local base is unavailable",
         )
         paths = sorted(previous["observed"].keys() | current["observed"].keys())
         base = {
-            name: Blob(mode, local_snapshot._git(root, "cat-file", "blob", oid))
+            name: Blob(mode, git(root, "cat-file", "blob", oid))
             for name, (mode, oid) in local_snapshot._base_tree(root, base_sha, paths).items()
         }
         files: dict[str, LocalFileSides] = {}

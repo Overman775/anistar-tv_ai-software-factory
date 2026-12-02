@@ -19,7 +19,7 @@ from factory.paths import FACTORY_ROOT as FACTORY_ROOT
 from factory.project.profile_io import check_frozen
 from factory.project.profile_rules import boundary_gates as boundary_gates
 from factory.project.profile_rules import project_checks as project_checks
-from factory.review import local_snapshot
+from factory.review import subject
 from factory.runtime import final_review, teacher, verifier, workflow_query
 from factory.runtime.commands import evidence as check_evidence
 from factory.runtime.commands.evidence import check_generated, check_receipts
@@ -617,7 +617,13 @@ class Ledger(RunJournal):
                 existing = None
             if existing is not None:
                 verifier.ensure_review_binding_available(self.root, existing)
-            candidate = local_snapshot.capture(self.root, base=cycle["base_sha"], scope=scope)
+            candidate, _ = subject.capture_local(
+                self.root,
+                Path(state["config"]["_path"]).parent,
+                base=cycle["base_sha"],
+                scope=scope,
+                profile=final_review.request(state, node)["project_profile"],
+            )
             require(
                 not (questions or completed)
                 or existing is not None
@@ -636,7 +642,11 @@ class Ledger(RunJournal):
             if previous is not None:
                 binding["previous_report"] = previous
             if dry_run:
-                return {"node": node_id, "launch": cycle["launch"], **binding}
+                return {
+                    "node": node_id,
+                    "launch": cycle["launch"],
+                    **final_review.public_binding(self.root, binding),
+                }
             if existing is None:
                 state.setdefault("review_bindings", {})[node_id] = binding
                 self.save(state, "review_reserved", node=node_id, request_id=binding["key"])
@@ -660,7 +670,11 @@ class Ledger(RunJournal):
                     )
                 )
                 if not reopens:
-                    return {**status, "binding": binding, "latest_report": after}
+                    return {
+                        **status,
+                        "binding": final_review.public_binding(self.root, binding),
+                        "latest_report": after,
+                    }
             if updated != binding:
                 state["review_bindings"][node_id] = updated
                 previous_nodes = {}
@@ -679,7 +693,7 @@ class Ledger(RunJournal):
                 )
             return {
                 **status,
-                "binding": updated,
+                "binding": final_review.public_binding(self.root, updated),
                 "review_outcome": outcome,
             }
 

@@ -26,7 +26,12 @@ from factory.runtime.packets.content import (
 )
 from factory.runtime.packets.delivery import PacketDelivery
 from factory.runtime.workflow import Ledger
-from factory.runtime.workflow_config import load_config
+from factory.runtime.workflow_config import (
+    effective_review_grouping,
+    load_config,
+    review_grouping,
+    verify_runtime_file,
+)
 from factory.runtime.workflow_core import Invalid
 from tests import CLI
 from tests.factory.runtime import workflow_fixture
@@ -379,6 +384,153 @@ class FilePacketTests(unittest.TestCase):
             f.ledger.read_packet("write-label", self.meta(b), 1)
         config_file.write_text(original)
         f.ledger.read_packet("write-label", self.meta(b), 1)
+
+    def test_threshold_value_edits_preserve_the_pinned_config(self) -> None:
+        for flow in (False, True):
+            with self.subTest(flow=flow):
+                self.check_threshold_drift(flow)
+
+    def check_threshold_drift(self, flow: bool) -> None:
+        f = workflow_fixture.WorkflowFixture(self.addCleanup)
+        old = {"max_changed_lines": 3000, "max_files_per_group": 10}
+        config_file = f.config_file(
+            lambda config: config.update(review={"mode": "auto", "grouping": old})
+        )
+        raw = "# Настройки фабрики\n" + config_file.read_text(encoding="utf-8")
+        if flow:
+            block = (
+                "review:\n  grouping:\n    max_changed_lines: 3000\n"
+                "    max_files_per_group: 10\n  mode: auto\n"
+            )
+            self.assertIn(block, raw)
+            raw = raw.replace(
+                block,
+                "review: {grouping: {max_changed_lines: 3000, max_files_per_group: 10}, "
+                "mode: auto}\n",
+            )
+        config_file.write_text(raw, encoding="utf-8")
+        f.config = load_config(config_file)
+        f.init()
+        f.claim("write-label")
+        self.bind(f)
+        packet = self.meta(f.ledger.prepare_packet("write-label"))
+        updated = raw.replace("max_changed_lines: 3000", "max_changed_lines: 2900").replace(
+            "max_files_per_group: 10", "max_files_per_group: 9"
+        )
+        config_file.write_text(updated, encoding="utf-8")
+        f.ledger.read_packet("write-label", packet, 1)
+        self.assertEqual(effective_review_grouping(f.ledger.read()["config"]), old)
+        self.assertEqual(
+            review_grouping(config_file),
+            {
+                "max_changed_lines": 2900,
+                "max_files_per_group": 9,
+            },
+        )
+        for changed in (
+            updated.replace("# Настройки фабрики", "# Другой комментарий"),
+            updated.replace("mode: auto", "mode: high"),
+        ):
+            config_file.write_text(changed, encoding="utf-8")
+            with self.assertRaisesRegex(Invalid, "drift"):
+                f.ledger.read_packet("write-label", packet, 1)
+        for invalid in ("0", '"2900"', "true"):
+            config_file.write_text(
+                updated.replace("max_changed_lines: 2900", f"max_changed_lines: {invalid}"),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(Invalid, "Invalid factory configuration"):
+                f.ledger.read_packet("write-label", packet, 1)
+
+    def test_grouping_section_addition_and_removal_keep_pinned_thresholds(self) -> None:
+        layouts = {
+            "block": (
+                "review:\n  mode: auto\n  # Adjacent review setting note.\n",
+                "review:\n  grouping:\n    # Grouping-only comment.\n"
+                "    max_changed_lines: 2900\n    max_files_per_group: 9\n"
+                "  mode: auto\n  # Adjacent review setting note.\n",
+            ),
+            "flow": (
+                "review: {mode: auto}  # Adjacent review setting note.\n",
+                "review: {mode: auto, grouping: {max_changed_lines: 2900, max_files_per_group: 9}}"
+                "  # Adjacent review setting note.\n",
+            ),
+            "absent-review": (
+                "",
+                "review:\n  grouping:\n    max_changed_lines: 2900\n    max_files_per_group: 9\n",
+            ),
+            "empty-flow-review": (
+                "review: {}\n",
+                "review: {grouping: {max_changed_lines: 2900, max_files_per_group: 9}}\n",
+            ),
+        }
+        for syntax, (absent, present) in layouts.items():
+            for add in (True, False):
+                with self.subTest(syntax=syntax, add=add):
+                    self.check_grouping_presence_transition(absent, present, add)
+
+    def check_grouping_presence_transition(self, absent: str, present: str, add: bool) -> None:
+        f = workflow_fixture.WorkflowFixture(self.addCleanup)
+        config_file = f.config_file(lambda config: config.pop("review", None))
+        base = "# Frozen factory settings.\n" + config_file.read_text(encoding="utf-8")
+        before, after = (absent, present) if add else (present, absent)
+        config_file.write_text(base + before, encoding="utf-8")
+        f.config = load_config(config_file)
+        pinned = effective_review_grouping(f.config)
+        f.init()
+        f.claim("write-label")
+        self.bind(f)
+        packet = self.meta(f.ledger.prepare_packet("write-label"))
+        config_file.write_text(base + after, encoding="utf-8")
+        f.ledger.read_packet("write-label", packet, 1)
+        self.assertEqual(effective_review_grouping(f.ledger.read()["config"]), pinned)
+        self.assertEqual(
+            review_grouping(config_file),
+            {"max_changed_lines": 2900, "max_files_per_group": 9}
+            if add
+            else {"max_changed_lines": 3000, "max_files_per_group": 10},
+        )
+        drift = (base + after).replace("# Frozen factory settings.", "# Changed outside grouping.")
+        config_file.write_text(drift, encoding="utf-8")
+        with self.assertRaisesRegex(Invalid, "drift"):
+            f.ledger.read_packet("write-label", packet, 1)
+
+    def test_saved_config_rejects_scalar_grouping_fingerprint(self) -> None:
+        state = self.f.ledger.read()
+        config = state["config"]
+        source = config["_review_config_without_grouping"]
+        overwrite(
+            self.f.ledger,
+            {**state, "config": {**config, "_review_config_without_grouping": source["values"]}},
+        )
+        with self.assertRaisesRegex(Invalid, "_review_config_without_grouping"):
+            self.f.ledger.read()
+
+    def test_aliased_threshold_cannot_change_another_setting(self) -> None:
+        f = workflow_fixture.WorkflowFixture(self.addCleanup)
+        config_file = f.config_file(
+            lambda config: config.update(
+                review={"grouping": {"max_changed_lines": 3000, "max_files_per_group": 10}}
+            )
+        )
+        raw = config_file.read_text(encoding="utf-8")
+        native = "native:\n  max_parallel_agents: 3\n"
+        self.assertIn(native, raw)
+        aliased = (
+            raw.replace(native, "").replace(
+                "max_files_per_group: 10", "max_files_per_group: &review_limit 10"
+            )
+            + "native:\n  max_parallel_agents: *review_limit\n"
+        )
+        config_file.write_text(aliased, encoding="utf-8")
+        accepted = load_config(config_file)
+        self.assertEqual(accepted["native"]["max_parallel_agents"], 10)
+        config_file.write_text(
+            aliased.replace("&review_limit 10", "&review_limit 9"), encoding="utf-8"
+        )
+        path = str(config_file.resolve())
+        with self.assertRaisesRegex(Invalid, "drift"):
+            verify_runtime_file(accepted, path, accepted["_files"][path])
 
     def test_cleanup_removes_only_owned_packet_after_saved_history(self) -> None:
         b = self.prepare()

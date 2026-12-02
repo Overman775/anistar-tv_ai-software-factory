@@ -120,6 +120,35 @@ class LocalFileSides(TypedDict):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
+class FilterMatch(TypedDict):
+    layer: Literal["factory", "project"]
+    list_name: str
+    pattern: str
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class SideSelection(TypedDict):
+    role: Literal["main", "test", "excluded"]
+    reason: str
+    matches: list[FilterMatch]
+    secret: bool
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class SelectedOperation(TypedDict):
+    id: str
+    kind: Literal["add", "delete", "modify", "rename", "feature"]
+    role: Literal["main", "test", "excluded"]
+    old: str | None
+    new: str | None
+    old_access: SideSelection | None
+    new_access: SideSelection | None
+    reason: str
+    additions: int
+    deletions: int
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
 class LocalSnapshotBasis(TypedDict):
     workspace: Nonblank
     base_sha: GitHash
@@ -131,7 +160,9 @@ class LocalSnapshotBasis(TypedDict):
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class LocalSnapshot(LocalSnapshotBasis):
     id: Hash
-    diff_base64: Nonblank
+    diff_base64: str
+    selection: NotRequired[list[SelectedOperation]]
+    selection_error: NotRequired[Nonblank]
     observed: dict[str, LocalFile | None]
     entire_checkout: bool
 
@@ -148,7 +179,11 @@ class ReviewReportRef(TypedDict):
 class Manifest(Identity):
     target: Nonblank
     candidate_checkout: NotRequired[Nonblank]
-    scope_files: Annotated[list[Nonblank], Field(min_length=1)]
+    scope_files: list[Nonblank]
+    selection: NotRequired[list[SelectedOperation]]
+    selection_error: NotRequired[Nonblank]
+    diff_base64: NotRequired[str]
+    candidate_sha256: NotRequired[Hash]
     diff_file: NotRequired[Nonblank | None]
     diff_sha256: NotRequired[Hash | None]
     source_sha256: NotRequired[dict[str, Hash] | None]
@@ -172,6 +207,7 @@ class SourceEvidence(TypedDict):
     path: Nonblank
     line: Positive
     side: Literal["new", "old"]
+    quote: NotRequired[Nonblank]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -179,6 +215,8 @@ class Inspection(TypedDict):
     kind: Literal["inspection"]
     path: Nonblank
     line: Positive
+    side: NotRequired[Literal["new", "old"]]
+    quote: NotRequired[Nonblank]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -231,6 +269,24 @@ EvidenceList = Annotated[list[Evidence], Field(min_length=1)]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
+class RuleReference(TypedDict):
+    path: Nonblank
+    side: Literal["old", "new"]
+    layer: Literal["ocr", "factory", "project", "worker"]
+    source: Nonblank
+    text_sha256: Hash
+    line: Positive
+    quote: Nonblank
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class BehaviorEffect(TypedDict):
+    description: Nonblank
+    requirement_id: Nonblank
+    evidence: EvidenceList
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
 class Finding(TypedDict):
     finding_id: Nonblank
     gate_id: NotRequired[Nonblank | None]
@@ -244,6 +300,7 @@ class Finding(TypedDict):
     confidence: Literal["high", "medium", "low"]
     evidence: Annotated[list[object], Field(min_length=1)]
     investigation: NotRequired[Nonblank]
+    rule_reference: NotRequired[RuleReference]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -301,18 +358,23 @@ class QA(Identity):
     severity_overrides: NotRequired[list[object]]
     manual_merges: NotRequired[list[object]]
     finding_resolutions: NotRequired[list[FindingResolution]]
+    effects: NotRequired[list[BehaviorEffect]]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
-class CommandResult(ReviewCommand):
+class CommandSummary(ReviewCommand):
     exit_code: int | None
     error: NotRequired[Nonblank | None]
-    stdout_path: NotRequired[Nonblank]
-    stderr_path: NotRequired[Nonblank]
-    stdout_excerpt: str
-    stderr_excerpt: str
     stdout_truncated: bool
     stderr_truncated: bool
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class CommandResult(CommandSummary):
+    stdout_path: NotRequired[Nonblank]
+    stderr_path: NotRequired[Nonblank]
+    stdout_excerpt: NotRequired[str]
+    stderr_excerpt: NotRequired[str]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -355,7 +417,7 @@ class DismissedFinding(TypedDict):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
-class FailingCommand(CommandResult):
+class FailingCommand(CommandSummary):
     tool_id: Nonblank
     command_index: Index
 

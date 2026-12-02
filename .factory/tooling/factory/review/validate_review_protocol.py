@@ -39,6 +39,7 @@ from factory.review.protocol.qa import (
     apply_qa,
 )
 from factory.review.protocol.shapes import NormalizedFinding, ProtocolResult
+from factory.review.receipt_view import command_metadata
 from factory.review.render_review_report import render_report
 
 PROTOCOL_RESULT = TypeAdapter[ProtocolResult](ProtocolResult)
@@ -70,7 +71,9 @@ def _collect_failing_commands(
             continue
         for index, command in enumerate(commands):
             if isinstance(command, dict) and command.get("exit_code") != 0:
-                failing_commands.append({"tool_id": tool_id, "command_index": index, **command})
+                failing_commands.append(
+                    {"tool_id": tool_id, "command_index": index, **command_metadata(command)}
+                )
 
 
 def validator_sources(package: Path) -> dict[str, str]:
@@ -79,6 +82,13 @@ def validator_sources(package: Path) -> dict[str, str]:
         path.relative_to(package).as_posix(): file_reader.read_text(path, encoding="utf-8")
         for path in package.rglob("*.py")
     }
+
+
+def source_context(
+    manifest: dict[str, Any],
+    reader: Any,
+) -> tuple[dict[str, Any], list[str]]:
+    return load_diff_context(manifest, read_source=reader)
 
 
 def validate_protocol(args: argparse.Namespace) -> tuple[ProtocolResult, int]:
@@ -97,7 +107,7 @@ def validate_protocol(args: argparse.Namespace) -> tuple[ProtocolResult, int]:
         errors.append(str(exc))
     if manifest:
         errors.extend(validate_manifest(manifest))
-    diff, diff_errors = load_diff_context(manifest)
+    diff, diff_errors = source_context(manifest, getattr(args, "read_source", None))
     errors.extend(diff_errors)
     tools, tool_commands, tool_errors, tool_failures = validate_tool_results(
         args.tool_result, manifest

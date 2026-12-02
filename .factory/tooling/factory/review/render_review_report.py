@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -57,7 +58,31 @@ def evidence_label(evidence: dict[str, Any]) -> str:
     return f"binary:{evidence.get('path')}"
 
 
-def render_finding(finding: dict[str, Any]) -> list[str]:
+def rule_lookup(publication: ReviewReportRef, rule: Mapping[str, Any]) -> str:
+    command = shlex.join(
+        [
+            ".factory/tooling/bin/cli",
+            "review",
+            "run",
+            "rule-text",
+            "--run",
+            publication["review_id"],
+            "--path",
+            rule["path"],
+            "--side",
+            rule["side"],
+            "--text-sha256",
+            rule["text_sha256"],
+        ]
+    )
+    ticks = "`" * (1 + max((len(run) for run in re.findall(r"`+", command)), default=0))
+    return f"{ticks} {command} {ticks}"
+
+
+def render_finding(
+    finding: dict[str, Any],
+    publication: ReviewReportRef | None = None,
+) -> list[str]:
     file_location = (
         "file operation"
         if any(item.get("kind") == "file_operation" for item in finding["evidence"])
@@ -85,6 +110,13 @@ def render_finding(finding: dict[str, Any]) -> list[str]:
         f"source `{escape_markdown(found_by)}` · "
         f"source IDs `{escape_markdown(source_ids)}`",
     ]
+    if reference := finding.get("rule_reference"):
+        lines.append(
+            f"<br>**Project rule:** `{escape_markdown(reference['source'])}:{reference['line']}` "
+            f"(`{escape_markdown(reference['text_sha256'])}`)"
+        )
+        if publication is not None:
+            lines.append(f"<br>**Open saved rule** · {rule_lookup(publication, reference)}")
     if finding.get("qa_severity_reason"):
         lines.append(f"<br>**QA severity:** {escape_markdown(finding['qa_severity_reason'])}")
     if finding.get("qa_merge_reason"):
@@ -103,6 +135,46 @@ def publication_details(
         )
     if code_verdict:
         lines.append(f"- {verdict_icon} **Code verdict:** `{escape_markdown(code_verdict)}`")
+    return lines
+
+
+def render_rule_warnings(
+    result: Mapping[str, Any],
+    publication: ReviewReportRef | None,
+) -> list[str]:
+    lines = []
+    for warning in result.get("rule_warnings", []):
+        title = (
+            f"- ⚠️ **Warning: invalid rule reference**. {escape_markdown(warning['finding_id'])}."
+        )
+        if path := warning.get("path"):
+            title += f" Path `{escape_markdown(path)}` on the {warning['side']} side."
+        if source := warning.get("source"):
+            title += f" Saved instruction `{escape_markdown(source)}`."
+            if publication is not None and warning.get("saved_text"):
+                title += f" Open saved rule · {rule_lookup(publication, warning)}"
+        lines.append(title)
+    return lines
+
+
+def render_behavior(result: Mapping[str, Any]) -> list[str]:
+    lines = []
+    if effects := result.get("behavior_effects"):
+        lines.extend(["### Confirmed behavior changes", ""])
+        for effect in effects:
+            locations = ", ".join(evidence_label(item) for item in effect["evidence"])
+            lines.append(
+                f"- {escape_markdown(effect['description'])} · `{escape_markdown(locations)}`"
+            )
+        lines.append("")
+    if summary := result.get("recheck_summary"):
+        lines.extend(["### Follow-up review", ""])
+        for state, ids in summary.items():
+            if ids:
+                lines.append(
+                    f"- **{state.title()}** · " + ", ".join(escape_markdown(key) for key in ids)
+                )
+        lines.append("")
     return lines
 
 
@@ -133,6 +205,7 @@ def render_report_text(result: Mapping[str, Any], reference: ReviewReportRef | N
         f"- {pipeline_icon} **Protocol:** `{escape_markdown(pipeline_status)}`",
         f"- 🆔 **Review ID:** `{escape_markdown(result.get('review_id'))}`",
         *publication_details(reference, code_verdict, verdict_icon),
+        *render_rule_warnings(result, reference),
         f"- 📍 **Mode:** `{escape_markdown(result.get('mode'))}`",
         f"- 🧪 **Tools:** {tool_summary or 'no data'}",
         "",
@@ -178,6 +251,7 @@ def render_report_text(result: Mapping[str, Any], reference: ReviewReportRef | N
             ]
         )
 
+    lines.extend(render_behavior(result))
     findings = result.get("findings", [])
     for severity in ("critical", "high", "medium"):
         lines.extend([f"### {SEVERITY_ICONS[severity]} {severity.title()}", ""])
@@ -186,7 +260,7 @@ def render_report_text(result: Mapping[str, Any], reference: ReviewReportRef | N
             lines.extend(["None", ""])
             continue
         for finding in items:
-            lines.extend(render_finding(finding))
+            lines.extend(render_finding(finding, reference))
             lines.append("")
 
     lines.extend(["<details>", "<summary>🧰 Review internals</summary>", ""])
@@ -224,7 +298,7 @@ def render_report_text(result: Mapping[str, Any], reference: ReviewReportRef | N
         for decision in dismissed:
             original = decision["finding"]
             lines.append(f"**Original severity:** `{escape_markdown(original['severity'])}`<br>")
-            lines.extend(render_finding(original))
+            lines.extend(render_finding(original, reference))
             evidence = ", ".join(evidence_label(item) for item in decision["evidence"])
             lines.extend(
                 [
@@ -248,10 +322,8 @@ def render_report_text(result: Mapping[str, Any], reference: ReviewReportRef | N
                     f"argv=`{escape_markdown(argv)}` "
                     f"cwd=`{escape_markdown(command.get('cwd'))}` "
                     f"exit=`{escape_markdown(command.get('exit_code'))}`",
-                    f"  stdout=`{escape_markdown(command.get('stdout_excerpt'))}` "
-                    f"truncated=`{escape_markdown(command.get('stdout_truncated'))}`",
-                    f"  stderr=`{escape_markdown(command.get('stderr_excerpt'))}` "
-                    f"truncated=`{escape_markdown(command.get('stderr_truncated'))}`",
+                    f"  stdout truncated=`{escape_markdown(command.get('stdout_truncated'))}`",
+                    f"  stderr truncated=`{escape_markdown(command.get('stderr_truncated'))}`",
                 ]
             )
     else:
@@ -294,8 +366,9 @@ def render_mutation_findings(result: Mapping[str, Any]) -> list[str]:
             f"Scenario `{escape_markdown(key)}`. {escape_markdown(row.get('reason') or row['outcome'])}."
         )
     for key, work in result.get("required_mutation_rechecks", {}).items():
+        finding = work.get("finding_id") if work.get("withheld") else work["scenario"]["finding_id"]
         lines.append(
-            f"- **Open recheck `{escape_markdown(key)}`.** Finding `{escape_markdown(work['scenario']['finding_id'])}` needs current evidence."
+            f"- **Open recheck `{escape_markdown(key)}`.** Finding `{escape_markdown(finding)}` needs current evidence."
         )
     return lines
 

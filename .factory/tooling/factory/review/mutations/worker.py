@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from hashlib import file_digest
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -21,6 +22,7 @@ from factory.processes.records import ProcessRun
 from factory.review import local_snapshot, subject
 from factory.review.command_execution import _sample_selection, command_environment
 from factory.review.command_plan import requires_selection, selection_error
+from factory.review.materials import CandidateMaterial
 from factory.review.protocol.contracts import valid_scope_path
 from factory.review.protocol.shapes import LocalSnapshot
 from factory.review.run_tool_checks import run_command
@@ -146,14 +148,23 @@ def _allowed_copy(root: Path, name: str) -> Path:
 
 def _identity(root: Path, paths: list[str]) -> dict[str, Any]:
     return {
-        name: blob.identity() if (blob := local_snapshot._current(root, name)) else None
+        name: blob.identity() if (blob := local_snapshot.current_blob(root, name)) else None
         for name in paths
     }
 
 
-def _copy(root: Path, manifest: dict[str, Any], destination: Path) -> tuple[list[str], str]:
+def _copy(
+    root: Path,
+    manifest: dict[str, Any],
+    destination: Path,
+    *,
+    permit: Callable[[str], bool] | None = None,
+) -> tuple[list[str], str]:
+    def selected() -> list[str]:
+        return [path for path in _files(root, manifest) if permit is None or permit(path)]
+
     _candidate(manifest, root)
-    paths = _files(root, manifest)
+    paths = selected()
     destination.mkdir()
     for name in paths:
         source = _allowed_copy(root, name)
@@ -161,11 +172,11 @@ def _copy(root: Path, manifest: dict[str, Any], destination: Path) -> tuple[list
             not source.is_dir() or source.is_symlink(),
             "Mutation candidate includes a Git submodule",
         )
-        if blob := local_snapshot._current(root, name):
+        if blob := local_snapshot.current_blob(root, name):
             blob.write(destination / name)
     copied = _identity(destination, paths)
     require(
-        copied == _identity(root, paths) and paths == _files(root, manifest),
+        copied == _identity(root, paths) and paths == selected(),
         "Mutation candidate changed while copying the exact checked workspace",
     )
     _candidate(manifest, root)
@@ -394,6 +405,13 @@ def _lane(
             raise ValueError("Mutant command failed outside the registered target assertion")
 
 
+def author_access(run: ProcessRun, root: Path) -> Callable[[str], bool] | None:
+    if "rules_policy" not in run.subject:
+        return None
+    material = CandidateMaterial(run, root)
+    return lambda path: material.permits(path, "new")
+
+
 def _run(
     run: ProcessRun,
     manifest: dict[str, Any],
@@ -419,7 +437,15 @@ def _run(
         }
         author = journal.parent / "author.json"
         if author.is_file():
-            known.add(read_json(author)["base_content"])
+            accepted = read_json(author)["base_content"]
+            if permits := author_access(run, root):
+                shown = [path for path in paths if permits(path)]
+                require(
+                    accepted == graph_identity(_identity(workspace / "baseline", shown)),
+                    "Permitted candidate evidence changed after the mutation author received it",
+                )
+            else:
+                known.add(accepted)
         require(
             not known or known == {base_content},
             "Physical candidate changed since another mutation execution",
@@ -616,7 +642,9 @@ def author_copy(run: ProcessRun, manifest: dict[str, Any], root: Path) -> dict[s
             return {**packet, "path": path, "base_content": saved["base_content"]}
         folder = Path(tempfile.mkdtemp(prefix=_PREFIX, dir=_temporary_root(root)))
         try:
-            _, content = _copy(root, manifest, folder / "candidate")
+            _, content = _copy(
+                root, manifest, folder / "candidate", permit=author_access(run, root)
+            )
             saved = {"path": str(folder / "candidate"), "base_content": content}
             atomic_json(journal, saved)
         except BaseException:

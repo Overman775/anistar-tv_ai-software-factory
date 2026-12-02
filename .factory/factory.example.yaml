@@ -43,6 +43,10 @@ review:
   # Applies to standalone and embedded Review. auto lets the graph choose depth.
   # low, medium and high set a minimum.
   mode: auto
+  grouping:
+    # Group when the primary Review scope exceeds either limit.
+    max_changed_lines: 3000
+    max_files_per_group: 10
 
 # Both Retro routes use retro. Only self-improvement launches the selection Judge.
 # To change either assignment, define a named profile under the corresponding

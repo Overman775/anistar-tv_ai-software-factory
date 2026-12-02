@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import patch
 
+from tests.ocr_fixture import provision
+
 
 @dataclass(frozen=True)
 class ExpectedFile:
@@ -68,6 +70,7 @@ class ReviewCycleFixture:
             self.added_path: ExpectedFile(None, b"return history\n"),
         }
         self.write_candidate()
+        provision(self.root)
 
     @property
     def scope(self) -> list[str]:
@@ -134,6 +137,9 @@ if (
     or command == ["branch", "--show-current"]
     or command == ["worktree", "list", "--porcelain", "-z"]
     or command == ["--version"]
+    or command == ["init", "--quiet", "--template="]
+       and os.path.basename(os.getcwd()) == "repo"
+       and os.path.basename(os.path.dirname(os.getcwd())).startswith("factory-ocr-rule-")
 ):
     os.execv(git, [git, *args])
 sys.exit("fixture forbids Git command: " + repr(command))

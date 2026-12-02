@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from factory.runtime import teacher, verifier
+from factory.runtime import final_review, teacher, verifier
 from factory.runtime.agent_commands import command_shell, factory_command
 from factory.runtime.contracts import Dispatch, ReviewBinding, State
 from factory.runtime.history import report_history
@@ -410,7 +410,10 @@ def next_actions(
         **({"review_questions": review_questions} if review_questions else {}),
         **(
             {
-                "review_bindings": bound_reviews,
+                "review_bindings": {
+                    node: final_review.public_binding(ledger.root, binding)
+                    for node, binding in bound_reviews.items()
+                },
                 "review_outcomes": review_outcomes(ledger.root, bound_reviews),
             }
             if bound_reviews

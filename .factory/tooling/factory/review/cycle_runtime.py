@@ -1,18 +1,31 @@
 """Transitions for the current Review protocol and its covered assignments."""
 
 import argparse
+from collections import Counter, defaultdict
+from pathlib import Path
 from typing import Any, cast
 
 from factory.gates.catalog import core_result
 from factory.gates.gate_contract import digest, evidence
 from factory.processes import engine
 from factory.processes.records import Attempt, ProcessRun
-from factory.review import decisions, file_coverage, prior_findings, reviewer_jobs
-from factory.review.protocol.contracts import wire_identity
+from factory.review import (
+    decisions,
+    file_coverage,
+    group_actions,
+    grouping,
+    grouping_owner,
+    prior_findings,
+    reviewer_jobs,
+    test_context,
+)
+from factory.review.materials import CandidateMaterial
+from factory.review.protocol.contracts import identity_errors, wire_identity
 from factory.review.protocol.diff import load_diff_context
 from factory.review.protocol.evidence import validate_tool_results
 from factory.review.protocol.lenses import validate_lens
-from factory.runtime.workflow_core import Invalid, require
+from factory.review.receipt_view import receipt_map
+from factory.runtime.workflow_core import Invalid, graph_identity, require
 
 
 def receipts(run: ProcessRun) -> dict[str, Any]:
@@ -100,6 +113,8 @@ def _offered(run: ProcessRun, manifest: dict[str, Any], node: str) -> engine.Off
             "Review needs an accepted verification Decision",
         )
         return engine.Offer(node, "reviewer")
+    if group_offer := group_actions.offered(run, node):
+        return group_offer
     for plan in plan_questions(run, manifest):
         if plan["assignment"] == node:
             return engine.Offer(node, "tester" if plan["action"] == "tester" else "reviewer")
@@ -128,6 +143,8 @@ def packet(run: ProcessRun, manifest: dict[str, Any], worker: Attempt) -> dict[s
                 "investigate": decisions.decision_packet(run, manifest).get("reintake"),
             }
         return result
+    if worker.node.startswith(group_actions.PREFIX):
+        return group_actions.packet(run, worker, run.state.facts["rule_package"])
     question = _question(run, worker.node)
     main = _main(run)
     require(main is not None, "The main Reviewer attempt is unavailable")
@@ -141,10 +158,15 @@ def packet(run: ProcessRun, manifest: dict[str, Any], worker: Attempt) -> dict[s
     command = (question.get("test_subject") or {}).get("followup_check_id")
     return {
         **decisions.review_materials(manifest),
+        "worker_rules": CandidateMaterial(run, Path(run.subject["workspace"])).worker_rules(
+            "tester"
+        )
+        if "rules_policy" in run.subject
+        else [],
         "dispatch": worker.dispatch,
         "job": "tester",
         "question": question,
-        "check_receipts": receipts(run),
+        "check_receipts": receipt_map(receipts(run)),
         **(
             {
                 "followup_command": [
@@ -169,7 +191,7 @@ def packet(run: ProcessRun, manifest: dict[str, Any], worker: Attempt) -> dict[s
 
 def _submit_main(run: ProcessRun, manifest: dict[str, Any], value: dict[str, Any]) -> list[str]:
     require(
-        set(value) == {"reports"} and isinstance(value.get("reports"), list),
+        set(value) <= {"reports", "test_context"} and isinstance(value.get("reports"), list),
         "Submit the required direction results together on the main ticket",
     )
     registry = {item["id"]: item["criteria"] for item in manifest["assignments"]}
@@ -178,21 +200,65 @@ def _submit_main(run: ProcessRun, manifest: dict[str, Any], value: dict[str, Any
         indexed.keys() == registry.keys() and len(indexed) == len(value["reports"]),
         "Missing or duplicate main Review direction",
     )
-    diff, errors = load_diff_context(manifest)
+    reader = CandidateMaterial(run, Path.cwd()).text if "rules_policy" in run.subject else None
+    diff, errors = load_diff_context(manifest, read_source=reader)
     _, counts, tool_errors, _ = validate_tool_results(list(receipts(run).values()), manifest)
-    issues = [*errors, *tool_errors]
+    issues = [
+        *errors,
+        *tool_errors,
+        *test_context.reading_errors(run, value.get("test_context", {})),
+    ]
     findings = []
+    corrections = run.state.facts.setdefault("citation_corrections", {})
     for lens, item in indexed.items():
         history = run.state.facts.setdefault("reports", {}).setdefault(lens, [])
-        item = retain_findings(item, history, manifest, diff, counts, registry)
+        pending: dict[str, dict[str, int]] = corrections.get(lens, {})
+        item = retain_findings(item, history, manifest, diff, counts, registry, pending)
         _, confirmed, invalid, _ = validate_lens(item, manifest, diff, counts, registry)
         issues.extend(invalid)
+        verified = {row["finding_id"]: quote_counts(row["evidence"]) for row in confirmed}
+        if invalid and not identity_errors(item, manifest, f"lens {lens}"):
+            for row in item["findings"] if isinstance(item.get("findings"), list) else []:
+                if (
+                    isinstance(row, dict)
+                    and isinstance(key := row.get("finding_id"), str)
+                    and key.strip()
+                    and key not in verified
+                    and (quotes := quote_counts(row.get("evidence")))
+                ):
+                    pending[key] = dict(Counter(pending.get(key, {})) | quotes)
+        pending = {
+            key: quotes
+            for key, quotes in pending.items()
+            if Counter(quotes) - verified.get(key, Counter())
+        }
+        if pending:
+            corrections[lens] = pending
+            issues.extend(
+                f"Clarify the citation for finding {key} in {lens}" for key in sorted(pending)
+            )
+        else:
+            corrections.pop(lens, None)
         findings.extend(confirmed)
         history.append(item)
     if not issues:
         run.state.facts["cycle_findings"] = findings
         run.state.facts["main_basis"] = _basis(run)
     return issues
+
+
+def quote_counts(evidence: object) -> Counter[str]:
+    if not isinstance(evidence, list):
+        return Counter()
+    identities: dict[str, set[str]] = defaultdict(set)
+    for item in evidence:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        if kind in ("source", "inspection") and "quote" in item:
+            identity = graph_identity([item.get("path"), item.get("side", "new"), item.get("line")])
+            identities[kind].add(identity)
+    return Counter({kind: len(items) for kind, items in identities.items()})
 
 
 def retain_findings(
@@ -202,6 +268,7 @@ def retain_findings(
     diff: dict[str, Any],
     counts: dict[str, int],
     registry: dict[str, list[str]],
+    pending: dict[str, dict[str, int]],
 ) -> dict[str, Any]:
     submitted = item.get("findings")
     if not isinstance(submitted, list) or not history:
@@ -218,6 +285,8 @@ def retain_findings(
         gate.get("gate_id"): gate for gate in history[-1].get("gates", []) if isinstance(gate, dict)
     }
     for finding in confirmed:
+        if finding["finding_id"] in pending:
+            continue
         original = {
             key: value for key, value in finding.items() if key not in {"found_by", "source_ids"}
         }
@@ -305,12 +374,16 @@ def worker_action(
         "Submit through the bound live ticket",
     )
     if worker.node == reviewer_jobs.MAIN:
+        require(not grouping.closure_errors(run), "; ".join(grouping.closure_errors(run)))
         require(
             any(note.get("main_route") == _basis(run) for note in worker.evidence),
             "Reviewer ticket predates the current Review Decision",
         )
         errors = _submit_main(run, manifest, value)
     else:
+        require(
+            not worker.node.startswith(group_actions.PREFIX), "Use group-submit for grouped Review"
+        )
         question = _question(run, worker.node)
         require(
             question["id"] not in run.state.facts.get("followup_executing", {}),
@@ -338,6 +411,7 @@ def pending_commands(
         if route["verification"] is not None and _current_main(run) is None
         else []
     )
+    jobs.extend(group_actions.node(key) for key in grouping.pending(run))
     jobs.extend(plan["assignment"] for plan in plan_questions(run, manifest) if plan["assignment"])
     for node in jobs:
         attempts = run.state.attempts.get(node, [])
@@ -390,6 +464,12 @@ def pending_commands(
     return commands
 
 
+def open_owner_criteria(run: ProcessRun) -> list[dict[str, str]]:
+    if saved := grouping.get(run):
+        return grouping_owner.blocking(run, saved["checkpoints"])
+    return []
+
+
 def enrich_result(
     run: ProcessRun, manifest: dict[str, Any], result: dict[str, Any]
 ) -> dict[str, Any]:
@@ -407,6 +487,8 @@ def enrich_result(
         and _current_main(run)
         and not unresolved
         and not working
+        and not grouping.closure_errors(run)
+        and not open_owner_criteria(run)
     ):
         result = incomplete_result(
             result, manifest, "An assigned Review question or check remains open"
@@ -423,17 +505,22 @@ def enrich_result(
     return {
         **result,
         "decision_route": route,
-        "open_criteria": sorted(set(unresolved)),
-        "file_coverage": file_coverage.summarize(
-            manifest, run.state.facts.get("reports", {}), result["findings"]
+        "open_criteria": sorted(
+            set(unresolved) | {item["criterion_id"] for item in open_owner_criteria(run)}
         ),
-        "followup_check_receipts": run.state.facts.get("followup_receipts", {}),
+        "file_coverage": file_coverage.summarize(
+            manifest,
+            run.state.facts.get("reports", {}),
+            result["findings"],
+            read_source=CandidateMaterial(run, Path.cwd()).text,
+        ),
+        "followup_check_receipts": receipt_map(run.state.facts.get("followup_receipts", {})),
         "question_answers": [
             {"question": plan["question"], "answer": plan["answer"]}
             for plan in plans
             if "answer" in plan
         ],
-        "check_receipts": receipts(run),
+        "check_receipts": receipt_map(receipts(run)),
     }
 
 
@@ -485,8 +572,16 @@ def publish_check_stop(
         "stop_reason": stop,
         "next_action": origin["next_action"] if origin else action,
         "blocked_check": value["tool_id"],
+        **(
+            {
+                "rules_policy_id": run.subject["rules_policy"]["id"],
+                "completed_stage": "checks_failed",
+            }
+            if "rules_policy" in run.subject
+            else {}
+        ),
         "tool_statuses": {key: item["status"] for key, item in found.items()},
-        "check_receipts": found,
+        "check_receipts": receipt_map(found),
         "file_coverage": file_coverage.summarize(manifest, {}, []),
         "findings": [],
     }

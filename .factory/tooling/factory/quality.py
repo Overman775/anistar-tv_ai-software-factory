@@ -104,6 +104,7 @@ def source_digest() -> str:
         parts = file.relative_to(FACTORY_ROOT).parts
         if {
             ".venv",
+            ".ocr",
             ".python",
             ".venv.setup.lock",
             "__pycache__",

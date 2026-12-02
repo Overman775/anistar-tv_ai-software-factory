@@ -181,3 +181,147 @@ class ReviewRecheckTests(unittest.TestCase):
             )
             self.assertEqual(accepted["open_prior_findings"], {})
             self.assertEqual(check.runs(), ["full", "full", "full"])
+
+
+class ProtectedFollowupTests(unittest.TestCase):
+    def test_previous_rule_citation_respects_current_instruction_access(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from factory.processes.records import ProcessRun, ProcessState
+        from factory.review.prior_findings import prior_reading
+        from factory.review.protocol.shapes import ReviewReportRef
+        from factory.review.review_run import public_history
+
+        path = "lib/example.dart"
+        rule = "docs/archive-guide.md"
+        scopes = {
+            "scope_files": [path],
+            "context": {"requirements": []},
+            "target": "Review receipt",
+        }
+        root = Path.cwd()
+        before = SimpleNamespace(
+            subject={
+                "manifest": scopes,
+                "workspace": str(root.resolve()),
+                "rules_policy": {"id": "policy"},
+            }
+        )
+        repository = Mock()
+        repository.get.return_value = before
+        report = {
+            "pipeline_status": "COMPLETE",
+            "findings": [
+                {
+                    "finding_id": "R-1",
+                    "severity": "high",
+                    "path": path,
+                    "evidence": [],
+                    "rule_reference": {
+                        "layer": "worker",
+                        "path": path,
+                        "source": rule,
+                        "quote": "Archived rule sample text",
+                    },
+                }
+            ],
+        }
+        previous: ReviewReportRef = {
+            "review_id": "prior",
+            "version": 1,
+            "snapshot_id": "a" * 64,
+            "sha256": "b" * 64,
+        }
+        for blocked, project in (
+            ([], {"secret_patterns": [rule]}),
+            ([{"role": "excluded", "old": None, "new": rule}], {}),
+        ):
+            with self.subTest(blocked=blocked):
+                current = {
+                    "manifest": {**scopes, "selection": blocked},
+                    "rules_policy": {"id": "policy", "access": {"factory": {}, "project": project}},
+                }
+                carried = prior_reading(repository, root, previous, report, current)
+                self.assertFalse(carried["prior_reference_visible"])
+                self.assertIsNone(carried["last_read"])
+                self.assertTrue(carried["open_prior_findings"]["R-1"]["withheld"])
+                self.assertNotIn("Archived rule sample text", str(carried))
+                run = ProcessRun(
+                    run_id="current",
+                    process="code-review",
+                    subject={**current, "previous_review": {"reference": previous, **carried}},
+                    definitions={},
+                    handlers={},
+                    state=ProcessState(phase="intake"),
+                    revision=0,
+                )
+                self.assertNotIn("reference", public_history(run, [])["subject"]["previous_review"])
+                self.assertEqual(previous, run.subject["previous_review"]["reference"])
+
+    def test_partly_restricted_review_evidence_keeps_only_an_opaque_obligation(self) -> None:
+        from factory.review.prior_findings import restrict_mutations
+
+        def section(path: str, text: str) -> str:
+            return (
+                f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+                "@@ -1 +1 @@\n-original\n" + f"+{text}\n"
+            )
+
+        inert_evidence = {
+            "scenario": {"finding_id": "S-1", "paths": ["notes/allowed.md"], "note": "sample note"},
+            "patch": {
+                "paths": ["notes/allowed.md", "archive/other.md"],
+                "diff": section("notes/allowed.md", "ordinary note")
+                + section("archive/other.md", "withheld evidence marker"),
+            },
+        }
+        common: dict[str, Any] = {"selection": []}
+        restricted = {
+            "manifest": common,
+            "rules_policy": {
+                "access": {"factory": {}, "project": {"secret_patterns": ["archive/**"]}}
+            },
+        }
+        permitted = {"manifest": common, "rules_policy": {"access": {"factory": {}, "project": {}}}}
+        self.assertEqual(
+            {"R-1": {"withheld": True, "finding_id": "S-1"}},
+            restrict_mutations(restricted, {"R-1": inert_evidence}),
+        )
+        self.assertEqual(
+            {"R-1": inert_evidence}, restrict_mutations(permitted, {"R-1": inert_evidence})
+        )
+
+    def test_public_implement_binding_omits_unproven_or_restricted_prior_reference(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from factory.review.protocol.shapes import ReviewReportRef
+        from factory.runtime.contracts import ReviewBinding
+        from factory.runtime.final_review import public_binding
+
+        reference: ReviewReportRef = {
+            "review_id": "archived-review",
+            "version": 1,
+            "snapshot_id": "a" * 64,
+            "sha256": "b" * 64,
+        }
+        pending: ReviewBinding = {
+            "key": "request",
+            "snapshot_id": "c" * 64,
+            "obligations": "d" * 64,
+            "previous_report": reference,
+        }
+        self.assertNotIn("previous_report", public_binding(Path.cwd(), pending))
+        bound: ReviewBinding = {**pending, "review_id": "current-review"}
+        for visible in (True, False, None):
+            prior: dict[str, Any] = {"reference": reference}
+            if visible is not None:
+                prior["prior_reference_visible"] = visible
+            current = SimpleNamespace(subject={"previous_review": prior})
+            with patch("factory.runtime.final_review.current_database") as database:
+                database.return_value.processes.get.return_value = current
+                self.assertEqual(
+                    visible is True, "previous_report" in public_binding(Path.cwd(), bound)
+                )
+            self.assertIn("previous_report", bound)

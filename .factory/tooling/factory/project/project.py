@@ -7,10 +7,13 @@ import argparse
 import json
 import re
 import subprocess
-from pathlib import Path
+from collections.abc import Callable
+from pathlib import Path, PurePosixPath
 
 from factory import file_reader
+from factory.git_environment import checkout_environment
 from factory.logging_config import diagnostic_operation
+from factory.paths import FACTORY_ROOT
 from factory.project.contracts import (
     AcceptedDocument,
     Snapshot,
@@ -48,15 +51,23 @@ def configured_profile(config: str | Path) -> Path:
 
 
 def review_snapshot(
-    workspace: str | Path, revision: str, profile_path: str | Path = ".factory/project/project.yaml"
+    workspace: str | Path,
+    revision: str,
+    profile_path: str | Path = ".factory/project/project.yaml",
+    *,
+    permits: Callable[[str], bool] | None = None,
 ) -> Snapshot:
     """Read accepted Git policy bytes, never a candidate working-tree override."""
-    relative(profile_path)
+    env = checkout_environment()
+    profile_path = relative(
+        profile_path.as_posix() if isinstance(profile_path, Path) else profile_path
+    )
     workspace = Path(workspace).absolute()
     git_root = Path(
         subprocess.run(
             ["git", "-C", str(workspace), "rev-parse", "--show-toplevel"],
             check=True,
+            env=env,
             capture_output=True,
             text=True,
         ).stdout.removesuffix("\n")
@@ -64,6 +75,7 @@ def review_snapshot(
     object_format = subprocess.run(
         ["git", "-C", str(git_root), "rev-parse", "--show-object-format=storage"],
         check=True,
+        env=env,
         capture_output=True,
         text=True,
     ).stdout.strip()
@@ -78,6 +90,7 @@ def review_snapshot(
     object_type = subprocess.run(
         ["git", "-C", str(git_root), "cat-file", "-t", revision],
         check=True,
+        env=env,
         capture_output=True,
         text=True,
     ).stdout.strip()
@@ -107,6 +120,7 @@ def review_snapshot(
             mode = subprocess.run(
                 ["git", "-C", str(git_root), "ls-tree", revision, "--", ":(literal)" + part],
                 check=True,
+                env=env,
                 capture_output=True,
             ).stdout
             require(
@@ -116,6 +130,7 @@ def review_snapshot(
         return subprocess.run(
             ["git", "-C", str(git_root), "show", f"{revision}:{rel}"],
             check=True,
+            env=env,
             capture_output=True,
         ).stdout
 
@@ -123,11 +138,17 @@ def review_snapshot(
     # trusted policy into a temporary bundle, preserving relative provenance.
     import tempfile
 
+    prefix = PurePosixPath(profile_path).parent
+    if permits is not None:
+        require(permits(profile_path), "Review policy excludes its accepted project manifest")
     profile_raw = read(workspace / profile_path)
     definition_bytes = {}
 
     def read_definition(rel: str) -> bytes:
-        definition_bytes[rel] = read(workspace / Path(profile_path).parent / rel)
+        path = (prefix / rel).as_posix()
+        if permits is not None:
+            require(permits(path), f"Review policy excludes an accepted definition: {path}")
+        definition_bytes[rel] = read(workspace / path)
         return definition_bytes[rel]
 
     data, definition_paths = compose_profile(profile_raw, read_definition)
@@ -144,20 +165,25 @@ def review_snapshot(
             ":(literal)" + (workspace_prefix / user_path).as_posix(),
         ],
         check=True,
+        env=env,
         capture_output=True,
     )
     if user_entry.stdout:
         project_paths.add(user_path)
-    for audience, role in [("worker", "reviewer"), ("coordinator", None)]:
+    for audience, role in [("worker", "reviewer"), ("worker", "tester"), ("coordinator", None)]:
         for rule in select_rules(
             data, process="code-review", audience=audience, role=role, stage="review", scope=None
         ):
             if "file" not in rule:
                 project_paths.update(document_paths(data, rule))
     documents: dict[str, AcceptedDocument] = {}
+    withheld = set()
     for rel in sorted(project_paths):
-        raw = read(workspace / rel)
-        documents[rel] = dict(content=raw.decode("utf-8"), sha256=sha(raw))
+        if permits is not None and not permits(rel):
+            withheld.add(rel)
+        else:
+            raw = read(workspace / rel)
+            documents[rel] = dict(content=raw.decode("utf-8"), sha256=sha(raw))
     with tempfile.TemporaryDirectory(prefix="factory-policy-") as tmp:
         root = Path(tmp)
         target = root / profile_path
@@ -166,16 +192,23 @@ def review_snapshot(
         local_paths = definition_paths + local_policy_files(
             data, Path(profile_path).parent.as_posix()
         )
+        omitted = set()
         for rel in local_paths:
+            path = (prefix / rel).as_posix()
+            if permits is not None and not permits(path):
+                withheld.add(path)
+                omitted.add(rel)
+                continue
             dest = target.parent / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(
-                definition_bytes[rel]
-                if rel in definition_bytes
-                else read(workspace / Path(profile_path).parent / rel)
+                definition_bytes[rel] if rel in definition_bytes else read(workspace / path)
             )
         return snapshot(
-            load_profile(target, workspace_root=root), source="git:" + revision, documents=documents
+            load_profile(target, workspace_root=root, omit_local_files=omitted),
+            source="git:" + revision,
+            documents=documents,
+            withheld_materials=withheld,
         )
 
 
@@ -213,7 +246,26 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     try:
         with diagnostic_operation(args.workspace, "project." + args.action):
             if args.action == "review-policy":
-                result = review_snapshot(args.workspace, args.revision, args.profile_path)
+                from factory.review.path_policy import load_policy
+                from factory.review.review_policy import factory_reader, git_reader
+
+                workspace = Path(args.workspace).resolve()
+                revision = args.revision.lower()
+                require(
+                    re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision) is not None,
+                    "full baseline commit SHA required",
+                )
+                access = load_policy(
+                    factory_reader(workspace, FACTORY_ROOT, revision),
+                    git_reader(workspace, revision),
+                    args.profile_path,
+                )
+                result = review_snapshot(
+                    workspace,
+                    revision,
+                    args.profile_path,
+                    permits=lambda path: access.classify(path).role != "excluded",
+                )
             elif args.action == "context" and args.process == "code-review":
                 require(
                     args.policy_snapshot,

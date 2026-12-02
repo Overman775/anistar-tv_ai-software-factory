@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Iterator
 from copy import deepcopy
 from pathlib import Path
@@ -18,6 +19,7 @@ from factory.context import context
 from factory.graphs.definition import load as load_definitions
 from factory.project.contracts import Policy, Selection
 from factory.project.profile_io import (
+    fingerprint,
     load_profile,
     parse_yaml,
     safe_path,
@@ -39,6 +41,8 @@ from factory.runtime.contracts import (
     Profile,
     ProfileChoice,
     ProfileEnforcement,
+    ReviewGrouping,
+    ReviewGroupingSource,
     Settings,
     State,
     agent_key,
@@ -86,6 +90,7 @@ class FactoryConfig(Settings):
 
 FACTORY_CONFIG = TypeAdapter[FactoryConfig](FactoryConfig)
 RUNTIME_CONFIG = TypeAdapter[Config](Config)
+REVIEW_GROUPING_SOURCE = TypeAdapter(ReviewGroupingSource)
 
 
 def instruction_pin(config: Config) -> str:
@@ -233,6 +238,200 @@ def review_mode(path: Path) -> Literal["auto", "low", "medium", "high"]:
     return settings.get("review", {}).get("mode", "auto")
 
 
+def effective_review_grouping(settings: Settings) -> ReviewGrouping:
+    defaults: ReviewGrouping = {"max_changed_lines": 3000, "max_files_per_group": 10}
+    return settings.get("review", {}).get("grouping", defaults)
+
+
+def review_grouping(path: Path) -> ReviewGrouping:
+    """Resolve the effective Review thresholds for a new run."""
+    settings, _ = _read_settings(path)
+    return effective_review_grouping(settings)
+
+
+def _direct_yaml_entry(
+    node: yaml.Node | None, key: str
+) -> tuple[yaml.ScalarNode, yaml.Node] | None:
+    if isinstance(node, yaml.MappingNode):
+        for field, value in node.value:
+            if (
+                isinstance(field, yaml.ScalarNode)
+                and field.value == key
+                and isinstance(value, yaml.Node)
+                and field.end_mark is not None
+                and value.start_mark is not None
+                and field.end_mark.index <= value.start_mark.index
+            ):
+                return field, value
+    return None
+
+
+def _threshold_spans(source: str, node: yaml.MappingNode) -> list[tuple[int, int]]:
+    spans = []
+    for name in ("max_changed_lines", "max_files_per_group"):
+        entry = _direct_yaml_entry(node, name)
+        value = entry[1] if entry else None
+        if not (
+            isinstance(value, yaml.ScalarNode)
+            and value.tag == "tag:yaml.org,2002:int"
+            and value.start_mark is not None
+            and value.end_mark is not None
+        ):
+            return []
+        start, end = value.start_mark.index, value.end_mark.index
+        if source[start:end] != value.value:
+            return []
+        spans.append((start, end))
+    return sorted(spans)
+
+
+def _block_entry_span(source: str, start: int, end: int) -> tuple[int, int] | None:
+    line_start = source.rfind("\n", 0, start) + 1
+    following = source.find("\n", end)
+    line_end = len(source) if following < 0 else following + 1
+    prefix = source[line_start:start]
+    if prefix.strip() or source[end:line_end].strip():
+        return None
+    # YAML permits dedented comments between children of a block mapping.
+    # Keep such comments outside the optional section's removal window.
+    for line in source[line_start:line_end].splitlines():
+        content = line.lstrip()
+        if content.startswith("#") and len(line) - len(content) <= len(prefix):
+            return None
+    return line_start, line_end
+
+
+def _flow_entry_span(
+    source: str, parent: yaml.MappingNode, key: yaml.ScalarNode, start: int, end: int
+) -> tuple[int, int] | None:
+    index = next(i for i, (field, _value) in enumerate(parent.value) if field is key)
+    if index + 1 < len(parent.value):
+        following = parent.value[index + 1][0].start_mark
+        if following is not None and re.fullmatch(r"\s*,\s*", source[end : following.index]):
+            return start, following.index
+        return None
+    if index:
+        previous = parent.value[index - 1][1].end_mark
+        if previous is not None and re.fullmatch(r"\s*,\s*", source[previous.index : start]):
+            return previous.index, end
+        return None
+    return start, end
+
+
+def _without_entry(
+    source: str, parent: yaml.MappingNode, key: yaml.ScalarNode, end: int
+) -> bytes | None:
+    if key.start_mark is None:
+        return None
+    start = key.start_mark.index
+    span = (
+        _flow_entry_span(source, parent, key, start, end)
+        if parent.flow_style
+        else _block_entry_span(source, start, end)
+    )
+    if span is None:
+        return None
+    return (source[: span[0]] + source[span[1] :]).encode("utf-8")
+
+
+def _omit_review_wrapper(
+    source: str, review: yaml.MappingNode, key: yaml.ScalarNode, child: yaml.ScalarNode, end: int
+) -> int | None:
+    if len(review.value) != 1 or key.end_mark is None or child.start_mark is None:
+        return None
+    opening = source[key.end_mark.index : child.start_mark.index]
+    if not review.flow_style:
+        return end if re.fullmatch(r":\s*", opening) else None
+    if (
+        review.end_mark is not None
+        and re.fullmatch(r":\s*\{\s*", opening)
+        and re.fullmatch(r"\s*\}", source[end : review.end_mark.index])
+    ):
+        return review.end_mark.index
+    return None
+
+
+def _grouping_projections(raw: bytes) -> tuple[bytes, list[bytes]]:
+    """Mask integer values and project removal of this one optional YAML entry."""
+    try:
+        source = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw, []
+    document = yaml.compose(source, Loader=yaml.SafeLoader)
+    review_entry = _direct_yaml_entry(document, "review")
+    if review_entry is None or not isinstance(document, yaml.MappingNode):
+        return raw, []
+    review_key, review = review_entry
+    grouping_entry = _direct_yaml_entry(review, "grouping")
+    if grouping_entry is None or not isinstance(review, yaml.MappingNode):
+        return raw, []
+    grouping_key, grouping = grouping_entry
+    if not isinstance(grouping, yaml.MappingNode) or not (
+        spans := _threshold_spans(source, grouping)
+    ):
+        return raw, []
+    end = grouping.end_mark.index if grouping.flow_style and grouping.end_mark else spans[-1][1]
+    projections = []
+    if without := _without_entry(source, review, grouping_key, end):
+        projections.append(without)
+    wrapper_end = _omit_review_wrapper(source, review, review_key, grouping_key, end)
+    if wrapper_end is not None and (
+        without := _without_entry(source, document, review_key, wrapper_end)
+    ):
+        projections.append(without)
+
+    # A NUL cannot appear literally in valid YAML.
+    masked = source
+    for start, stop in reversed(spans):
+        masked = masked[:start] + "\0" + masked[stop:]
+    return masked.encode("utf-8"), projections
+
+
+def review_config_fingerprint(settings: FactoryConfig, raw: bytes) -> ReviewGroupingSource:
+    data = dict(settings)
+    review = dict(settings.get("review", {}))
+    without_section: list[bytes] = []
+    if review.pop("grouping", None) is not None:
+        raw, without_section = _grouping_projections(raw)
+    if review:
+        data["review"] = review
+    else:
+        data.pop("review", None)
+    # Parsed settings also detect value changes propagated through YAML aliases.
+    return {
+        "values": fingerprint([digest(raw), data]),
+        "without_section": [
+            fingerprint([digest(candidate), data]) for candidate in without_section
+        ],
+    }
+
+
+def factory_without_grouping(path: Path) -> ReviewGroupingSource:
+    settings, raw = _read_settings(path)
+    return review_config_fingerprint(settings, raw)
+
+
+def validate_review_grouping_source(value: object) -> ReviewGroupingSource:
+    try:
+        return REVIEW_GROUPING_SOURCE.validate_python(value)
+    except ValidationError as exc:
+        raise Invalid(
+            validation_message(
+                "Invalid accepted Review grouping source", exc, REVIEW_GROUPING_SOURCE
+            )
+        ) from None
+
+
+def matches_factory_grouping_source(
+    accepted: ReviewGroupingSource, current: ReviewGroupingSource
+) -> bool:
+    return (
+        accepted["values"] == current["values"]
+        or accepted["values"] in current["without_section"]
+        or current["values"] in accepted["without_section"]
+    )
+
+
 def improvement_profile(config: Config, purpose: Literal["retro", "selection_judge"]) -> str:
     """Select the parent-process worker; the child Implement owns its own defaults."""
     role = "judge" if purpose == "selection_judge" else "retro"
@@ -303,6 +502,7 @@ def load_config(path: str | Path, *, policy: Policy | None = None) -> Config:
         "_defaults": runtime_defaults,
         "_project": policy,
         "_path": str(path),
+        "_review_config_without_grouping": review_config_fingerprint(settings, raw),
         "_documents": {},
         "_files": files,
         "_limits": limits,
@@ -478,6 +678,19 @@ def _is_utf8(raw: bytes) -> bool:
     return True
 
 
+def verify_runtime_file(config: Config, path: str, expected: str) -> None:
+    file = Path(path)
+    require(file.is_file(), "Executable configuration/tooling drift; reconcile explicitly")
+    if digest(file_reader.read_bytes(file)) != expected:
+        original = config.get("_review_config_without_grouping")
+        require(
+            path == config["_path"]
+            and original is not None
+            and matches_factory_grouping_source(original, factory_without_grouping(file)),
+            "Executable configuration/tooling drift; reconcile explicitly",
+        )
+
+
 def check_config(state: State) -> None:
     config = state["config"]
     documents = document_paths(config)
@@ -493,10 +706,7 @@ def check_config(state: State) -> None:
             require(path in config["_documents"], "Missing accepted document in graph state")
             acceptance_guard(context.accepted_bytes, config, Path(path))
         else:
-            require(
-                Path(path).is_file() and digest(file_reader.read_bytes(Path(path))) == expected,
-                "Executable configuration/tooling drift; reconcile explicitly",
-            )
+            verify_runtime_file(config, path, expected)
     for path in config.get("_project_documents", {}):
         require(path in config["_documents"], "Missing accepted project document in graph state")
         acceptance_guard(context.accepted_bytes, config, Path(path))

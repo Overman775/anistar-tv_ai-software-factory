@@ -114,6 +114,7 @@ generated_plugin_registrant.dart
 /.factory/diagnostics/
 /.factory/.venv/
 /.factory/.acpx/
+/.factory/.ocr/
 /.factory/.venv.setup.lock
 /.factory/**/__pycache__/
 /.factory/**/*.pyc

@@ -12,6 +12,15 @@ machine-readable command discovery from the prepared environment. Separately
 check the selected bundle's file inventory, references, executable permissions
 and host discovery.
 
+For Code Review, run `cli ocr diagnose --json` with the installed launcher. Exit 0
+reports the path, platform, version, commit, executable SHA-256 and Delegate schema.
+The probe checks `ocr version` and `ocr delegate rule --format json -- README.md`
+in a disposable Git repository with isolated settings and no model credentials.
+It leaves project files untouched. Verify the local path and hash against the
+[factory manifest](../../../tooling/factory/ocr-release.json). Check the actual
+Git and selected Graphify exclusions for `.factory/.ocr/`. Report a failing
+probe as a blocker for Code Review.
+
 If an actual project profile exists, additionally validate actual configuration.
 For a scope-limited configuration edit, load the candidate without CLI journal writes:
 

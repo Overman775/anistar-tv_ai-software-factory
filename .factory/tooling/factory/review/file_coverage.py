@@ -3,7 +3,7 @@
 from collections import defaultdict
 from typing import Any
 
-from factory.review.protocol.diff import load_diff_context
+from factory.review.protocol.diff import SourceReader, load_diff_context
 from factory.review.protocol.evidence import validate_evidence
 
 
@@ -11,8 +11,10 @@ def summarize(
     manifest: dict[str, Any],
     directions: dict[str, list[dict[str, Any]]],
     findings: list[dict[str, Any]],
+    *,
+    read_source: SourceReader | None = None,
 ) -> dict[str, Any]:
-    diff, issues = load_diff_context(manifest)
+    diff, issues = load_diff_context(manifest, read_source=read_source)
     cited: dict[str, set[str]] = defaultdict(set)
     groups = (direction[-1].get("gates") for direction in directions.values() if direction)
     gates = [

@@ -174,8 +174,16 @@ class ReviewerJobTests(TestCase):
         self.assertEqual({"static", "tests", "deps"}, set(packet["check_receipts"]))
         nightly = packet["check_receipts"]["tests"]
         self.assertEqual(4, nightly["stages"][0]["selection"]["completed"])
-        self.assertIn("selected: [0, 2, 3]", nightly["commands"][0]["stdout_excerpt"])
-        self.assertIn("expected (R-04): [2]", nightly["commands"][0]["stdout_excerpt"])
+        self.assertNotIn("stdout_excerpt", nightly["commands"][0])
+        self.assertNotIn("stdout_path", nightly["commands"][0])
+        self.assertIn(
+            "selected: [0, 2, 3]",
+            run.state.facts["checks"]["tests"][-1]["commands"][0]["stdout_excerpt"],
+        )
+        self.assertIn(
+            "expected (R-04): [2]",
+            run.state.facts["checks"]["tests"][-1]["commands"][0]["stdout_excerpt"],
+        )
         question = self.question("direct")
         question["test_subject"] = RETENTION_SUBJECT
         answer = {

@@ -361,8 +361,21 @@ class ImplementSettings(TypedDict, total=False):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
+class ReviewGrouping(TypedDict):
+    max_changed_lines: Positive
+    max_files_per_group: Positive
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class ReviewGroupingSource(TypedDict):
+    values: Nonblank
+    without_section: list[Nonblank]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
 class ReviewSettings(TypedDict, total=False):
     mode: ReviewMode
+    grouping: ReviewGrouping
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -370,6 +383,7 @@ class FinalReview(TypedDict):
     base_sha: Nonblank | None
     launch: ReviewLaunch
     mode: ReviewMode
+    grouping: NotRequired[ReviewGrouping]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -405,6 +419,7 @@ class Config(Settings):
     profiles: dict[Alias, Profile]
     routing: Routing
     _path: str
+    _review_config_without_grouping: NotRequired[ReviewGroupingSource]
     _files: dict[str, str]
     _limits: dict[str, int]
     _roles: dict[str, list[str]]

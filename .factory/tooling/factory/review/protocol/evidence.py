@@ -3,18 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
-from factory import file_reader
 from factory.review.command_plan import receipt_errors
 from factory.review.protocol.artifact_io import Document, load_object
 from factory.review.protocol.contracts import (
+    feature_bytes,
     identity_errors,
 )
-from factory.review.protocol.shapes import CommandResult, CompletedTool, Evidence, ToolResult
+from factory.review.protocol.shapes import (
+    CommandResult,
+    CompletedTool,
+    Evidence,
+    Inspection,
+    SourceEvidence,
+    ToolResult,
+)
+from factory.review.source_lines import source_lines
 from factory.validation import validation_message
 
 EVIDENCE = TypeAdapter[Evidence](Evidence)
@@ -43,24 +50,61 @@ def command_outcome(
     ), invalid
 
 
+def _source_text(
+    path: str, side: Literal["old", "new"], manifest: dict[str, Any], diff: dict[str, Any]
+) -> str:
+    if read := diff.get("read_source"):
+        return str(read(path, side))
+    if side == "new" and path in manifest.get("source_evidence", {}):
+        return str(manifest["source_evidence"][path]["content"])
+    if side != "new" or manifest.get("mode") != "feature":
+        raise ValueError("Source citation requires an available authorized pinned file")
+    raw = feature_bytes(manifest, path)
+    try:
+        return "\0" if b"\x00" in raw else raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return "\0"
+
+
 def _validate_binary_evidence(
     path: str, manifest: dict[str, Any], diff: dict[str, Any]
 ) -> tuple[bool, str]:
     if manifest.get("mode") == "feature":
         try:
-            content = file_reader.read_bytes(Path(path))
-            is_binary = b"\x00" in content
-            if not is_binary:
-                content.decode("utf-8")
-        except UnicodeDecodeError:
-            is_binary = True
-        except OSError:
+            is_binary = _source_text(path, "new", manifest, diff) == "\0"
+        except OSError, ValueError:
             is_binary = False
         if not is_binary:
             return False, "feature binary evidence does not resolve to binary content"
     if manifest.get("mode") != "feature" and path not in diff["binary"]:
         return False, "binary evidence has no matching diff section"
     return True, ""
+
+
+def quote_matches(text: str, line: int, quote: str) -> bool:
+    rows = [row.removesuffix("\r") for row in source_lines(text)]
+    expected = [row.removesuffix("\r") for row in source_lines(quote)]
+    actual = rows[line - 1 : line - 1 + len(expected)]
+    return (
+        bool(expected) and len(actual) == len(expected) and "\n".join(expected) in "\n".join(actual)
+    )
+
+
+def _quote_evidence(
+    evidence: SourceEvidence | Inspection, manifest: dict[str, Any], diff: dict[str, Any]
+) -> tuple[bool, str]:
+    path, side = evidence["path"], evidence.get("side", "new")
+    quote = evidence.get("quote")
+    assert quote is not None
+    try:
+        text = _source_text(path, side, manifest, diff)
+    except OSError, ValueError:
+        return False, "source citation requires an available authorized pinned file"
+    return (
+        (True, "")
+        if quote_matches(text, evidence["line"], quote)
+        else (False, "source citation does not match the quoted line range on the pinned side")
+    )
 
 
 def validate_evidence(
@@ -77,10 +121,12 @@ def validate_evidence(
         known = {r["id"] for r in manifest.get("context", {}).get("requirements", [])}
         requirement_id = evidence.get("requirement_id")
         return (True, "") if requirement_id in known else (False, "unknown requirement evidence")
+    if evidence["kind"] in {"source", "inspection"} and "quote" in evidence:
+        return _quote_evidence(evidence, manifest, diff)
     if evidence["kind"] == "inspection":
         path = evidence["path"]
         record = manifest.get("source_evidence", {}).get(path)
-        if record is None or evidence["line"] > len(record["content"].splitlines()):
+        if record is None or evidence["line"] > len(source_lines(record["content"])):
             return False, "inspection outside pinned source evidence"
         return True, ""
     if evidence["kind"] == "tool":
@@ -105,11 +151,11 @@ def validate_evidence(
     line, side = evidence["line"], evidence["side"]
     if manifest.get("mode") == "feature":
         try:
-            source = Path(path)
-            line_count = len(file_reader.read_text(source, encoding="utf-8").splitlines())
-        except OSError, UnicodeError:
+            text = _source_text(path, side, manifest, diff)
+            line_count = len(source_lines(text)) if text != "\0" else 0
+        except OSError, ValueError:
             line_count = 0
-        if side != "new" or not source.is_file() or line > line_count:
+        if side != "new" or line > line_count:
             return False, "feature source evidence does not resolve"
     elif (path, line) not in diff[side]:
         return False, "source evidence does not resolve to changed diff line"

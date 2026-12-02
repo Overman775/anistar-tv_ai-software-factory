@@ -40,6 +40,11 @@ def selected_commands(
 ) -> tuple[list[dict[str, Any]], dict[str, Applicability]]:
     checks: list[dict[str, Any]] = []
     decisions = validate_answers(profile.get("decisions", []), manifest.get("policy_decisions", {}))
+    scope = manifest["scope_files"]
+    if rows := manifest.get("selection"):
+        from factory.review.selection import paths
+
+        scope = paths(rows)
     applicability: dict[str, Applicability] = {}
     for gate in profile.get("gates", []):
         own_gate = "code-review.complete" in gate["at"]
@@ -49,9 +54,7 @@ def selected_commands(
         for item in gate.get("checks", []):
             if item["kind"] == "observation" or (not own_gate and item["level"] != "final"):
                 continue
-            if not matches(
-                item.get("for", {}), process="code-review", scope=manifest["scope_files"]
-            ):
+            if not matches(item.get("for", {}), process="code-review", scope=scope):
                 continue
             if decision := item.get("decision"):
                 answer = decisions.get(decision)
@@ -275,11 +278,7 @@ def _audit_stage(
             return "failed stage contradicts its command"
     elif not stage["reason"]:
         return "blocked stage lacks its reason"
-    if status in {"PASS", "FAIL"} and (
-        set(stage["log_hashes"]) != {"stdout_path", "stderr_path"}
-        or not command.get("stdout_path")
-        or not command.get("stderr_path")
-    ):
+    if status in {"PASS", "FAIL"} and set(stage["log_hashes"]) != {"stdout_path", "stderr_path"}:
         return "observed command lacks retained log identity"
     observed = stage["observations"]
     if expected_ids := reported_ids(spec):

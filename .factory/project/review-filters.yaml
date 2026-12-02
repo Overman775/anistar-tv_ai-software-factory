@@ -1,0 +1,15 @@
+# AniStar TV additions. Keep shared Flutter and secret patterns in the factory map.
+test_patterns: []
+include_patterns:
+  - ".factory/.env.example"
+exclude_patterns:
+  - "build/**"
+  - "android/build/**"
+  - "coverage/**"
+  - "test/**/failures/**"
+secret_patterns:
+  - "env/prod.json"
+  - "env/*.local.json"
+  - "**/.session-password"
+  - ".private/**"
+  - "**/key.properties"

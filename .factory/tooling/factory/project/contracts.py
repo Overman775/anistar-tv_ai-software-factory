@@ -139,6 +139,7 @@ class Snapshot(TypedDict):
     files: Annotated[dict[str, Hash], Field(min_length=1)]
     contents: dict[str, str]
     documents: dict[str, AcceptedDocument]
+    withheld_materials: NotRequired[list[str]]
     sha256: Hash
 
 

@@ -9,6 +9,7 @@ from factory.processes import engine
 from factory.processes.records import ProcessRun
 from factory.review import command_execution, subject
 from factory.review.command_plan import command_inputs
+from factory.review.receipt_view import receipt_metadata
 from factory.runtime.workflow_core import graph_identity, lock, relative, require
 
 
@@ -34,7 +35,8 @@ def execute(
         manifest, question, check = assigned_check(run, node, dispatch, handle)
         question_id = question["id"]
         if receipt := run.state.facts.get("followup_receipts", {}).get(question_id):
-            return command_execution.validate_receipt(manifest, check, namespace, receipt)
+            validated = command_execution.validate_receipt(manifest, check, namespace, receipt)
+            return receipt_metadata(validated)
         worker = engine.active(run, node, dispatch)
         pending = run.state.facts.get("followup_executing", {}).get(question_id)
         if pending is not None:
@@ -96,7 +98,7 @@ def execute(
             current.state.facts.setdefault("followup_receipts", {})[question_id] = value
             return value
 
-        return engine.change(
+        result = engine.change(
             root,
             "code-review",
             run.run_id,
@@ -105,6 +107,7 @@ def execute(
             {"node": node, "check": check},
             publish,
         )
+        return receipt_metadata(result)
 
 
 def assigned_check(
