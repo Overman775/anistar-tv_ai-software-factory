@@ -9,10 +9,11 @@ is the configured OpenCode entry point. None is a replacement for workflow polic
 
 Syntax is based on acpx v0.21.0 at
 `c0b9dfdfad12ed4fc000b8ef2efc4b5644f1c3dc` ([CLI](https://github.com/openclaw/acpx/blob/c0b9dfdfad12ed4fc000b8ef2efc4b5644f1c3dc/docs/CLI.md)).
-Pin/install a compatible client and bridge in the consumer, authenticate the
-backend, and inspect `acpx --version`/help and actual capabilities. Executables
-are not bundled or automatically downloaded. No subscription limits are inferred
-from the configured slot limit.
+Install the pinned ACPX client with `cli integrations install acpx`. It uses
+`.factory/integrations/acpx/installed/node_modules/.bin/acpx` (`acpx.cmd` on
+Windows). Backend installation, setup and authentication are separate project
+operations. Check backend capabilities before dispatch. The configured slot
+limit represents factory capacity.
 
 ## Setup and preflight
 

@@ -1,0 +1,4 @@
+source:
+  repository: https://github.com/alibaba/open-code-review
+  version: v1.14.4
+  commit: d4f568f71d3a9d5c5ec972791b1509e40cd31ad1

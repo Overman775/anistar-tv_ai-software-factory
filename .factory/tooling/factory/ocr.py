@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from http.client import HTTPException
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated, Literal
+from typing import Annotated
 from urllib.request import urlopen
 
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
@@ -27,7 +27,9 @@ class OcrError(ValueError):
 class OcrRelease(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    version: Annotated[str, StringConstraints(pattern=r"^v[0-9]+\.[0-9]+\.[0-9]+$")]
+    version: Annotated[
+        str, StringConstraints(pattern=r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$")
+    ]
     commit: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
     schema_version: Annotated[str, StringConstraints(pattern=r"^1$")]
     assets: dict[str, Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]]
@@ -48,28 +50,38 @@ class OcrInstallation:
         return f"{RELEASES}/{self.version}/opencodereview-{self.platform}{extension}"
 
 
-def expected_ocr(project_root: Path) -> OcrInstallation:
+def read_release(manifest: Path) -> OcrRelease:
     try:
-        manifest = Path(__file__).with_name("ocr-release.json").read_bytes()
-        release = OcrRelease.model_validate_json(manifest)
+        if manifest.is_symlink() or manifest.is_junction():
+            raise OSError("release manifest must be a regular file")
+        return OcrRelease.model_validate_json(manifest.read_bytes())
     except OSError, ValidationError:
         raise OcrError(
-            "ocr_manifest", "The factory OCR release manifest is unreadable or invalid."
+            "ocr_manifest", f"The OCR release manifest is unreadable or invalid at {manifest}."
         ) from None
 
-    system, machine = platform.system().lower(), platform.machine().lower()
-    architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
-    host = f"{system}-{architecture}"
-    if host not in release.assets:
-        raise OcrError("ocr_platform", f"OCR {release.version} has no pinned asset for {host}.")
 
+def pinned_release_path(project_root: Path) -> Path:
+    return project_root / ".factory/tooling/factory/ocr-release.json"
+
+
+def installed_directory(project_root: Path) -> Path:
     directory = project_root.resolve()
-    for part in (".factory", ".ocr", "bin"):
+    for part in (".factory", "integrations", "ocr", "installed"):
         directory /= part
         if directory.is_symlink() or directory.is_junction():
             raise OcrError("ocr_path", f"OCR requires a project-local directory at {directory}.")
         if directory.exists() and not directory.is_dir():
             raise OcrError("ocr_path", f"OCR directory path is occupied at {directory}.")
+    return directory
+
+
+def installation_for(directory: Path, release: OcrRelease) -> OcrInstallation:
+    system, machine = platform.system().lower(), platform.machine().lower()
+    architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
+    host = f"{system}-{architecture}"
+    if host not in release.assets:
+        raise OcrError("ocr_platform", f"OCR {release.version} has no pinned asset for {host}.")
 
     filename = "ocr.exe" if system == "windows" else "ocr"
     return OcrInstallation(
@@ -105,7 +117,13 @@ def verify_binary(installation: OcrInstallation, path: Path) -> None:
 
 def resolve_ocr(project_root: Path) -> OcrInstallation:
     """Resolve the executable used by Review without running or installing OCR."""
-    installation = expected_ocr(project_root)
+    directory = installed_directory(project_root)
+    if not directory.exists():
+        raise OcrError(
+            "ocr_missing",
+            f"OCR is not installed on this machine at {directory}. Run integrations install ocr.",
+        )
+    installation = installation_for(directory, read_release(directory / "release.json"))
     verify_binary(installation, installation.path)
     return installation
 
@@ -162,8 +180,12 @@ def _probe_command(
             encoding="utf-8",
             timeout=15,
         )
-    except OSError, subprocess.SubprocessError, UnicodeError:
-        raise OcrError("ocr_probe", f"OCR readiness failed during {operation}.") from None
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or error.stdout or "").strip()[:1000]
+        cause = detail or f"exit {error.returncode}"
+        raise OcrError("ocr_probe", f"OCR readiness failed during {operation}: {cause}") from None
+    except (OSError, subprocess.SubprocessError, UnicodeError) as error:
+        raise OcrError("ocr_probe", f"OCR readiness failed during {operation}: {error}") from None
     return result.stdout
 
 
@@ -224,8 +246,9 @@ def _probe(installation: OcrInstallation, executable: Path) -> None:
         _verify_response(output, installation.schema_version)
 
 
-def diagnose_ocr(project_root: Path) -> OcrInstallation:
-    installation = resolve_ocr(project_root)
+def check_release(directory: Path) -> OcrInstallation:
+    installation = installation_for(directory, read_release(directory / "release.json"))
+    verify_binary(installation, installation.path)
     _probe(installation, installation.path)
     return installation
 
@@ -240,31 +263,13 @@ def _download(url: str, destination: Path) -> None:
         ) from None
 
 
-def pending_action(installation: OcrInstallation) -> Literal["download", "reuse"]:
-    try:
-        verify_binary(installation, installation.path)
-    except OcrError as error:
-        if error.code in {"ocr_missing", "ocr_hash", "ocr_executable"}:
-            return "download"
-        raise
-    return "reuse"
-
-
-def install_ocr(
-    project_root: Path, *, download: Callable[[str, Path], None] = _download
-) -> tuple[OcrInstallation, Literal["installed", "reused"]]:
-    installation = expected_ocr(project_root)
-    if pending_action(installation) == "reuse":
-        _probe(installation, installation.path)
-        return installation, "reused"
-
-    destination = installation.path
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=destination.parent, prefix=".ocr-stage-") as temp:
-        candidate = Path(temp) / destination.name
-        download(installation.url, candidate)
-        candidate.chmod(0o755)
-        verify_binary(installation, candidate)
-        _probe(installation, candidate)
-        candidate.replace(destination)
-    return installation, "installed"
+def stage_release(
+    release: OcrRelease, directory: Path, *, download: Callable[[str, Path], None] = _download
+) -> OcrInstallation:
+    installation = installation_for(directory, release)
+    download(installation.url, installation.path)
+    installation.path.chmod(0o755)
+    verify_binary(installation, installation.path)
+    _probe(installation, installation.path)
+    (directory / "release.json").write_text(release.model_dump_json(), encoding="utf-8")
+    return installation

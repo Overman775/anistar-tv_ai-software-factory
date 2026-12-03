@@ -12,6 +12,7 @@ from factory.paths import FACTORY_ROOT
 SUITES = (
     "adapters",
     "context",
+    "integrations",
     "decisions",
     "diagnostics",
     "gates",

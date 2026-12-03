@@ -1376,6 +1376,34 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         with self.assertRaises(Invalid):
             run_operation(self.ledger, "write-label", "create", run=self.transport)
 
+    def test_acpx_show_failure_preserves_terminal_json_rpc_reason(self) -> None:
+        self.fake_acp()
+        install_connection(self.config, self.root, "zcode")
+        self.init()
+        self.claim("write-label")
+        rpc = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {
+                    "code": -32603,
+                    "message": 'No named session "fixture-missing"',
+                    "data": {"acpxCode": "RUNTIME", "origin": "cli"},
+                },
+            }
+        )
+
+        def transport(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(argv[-3:-1], ["sessions", "show"])
+            return subprocess.run(
+                [sys.executable, "-c", f"print({rpc!r}); raise SystemExit(1)"], text=True, **kwargs
+            )
+
+        result = run_operation(self.ledger, "write-label", "show", run=transport)
+        self.assertEqual(result["exit_code"], 1)
+        self.assertEqual(result["tool"], "ACPX")
+        self.assertEqual(result["reason"], 'No named session "fixture-missing"')
+
     def test_argv_preserves_shell_metacharacters_as_one_argument(self) -> None:
         self.fake_acp()
         s = self.init()

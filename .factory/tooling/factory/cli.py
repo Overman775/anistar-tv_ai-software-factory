@@ -35,6 +35,7 @@ from factory.decompose import generate_task_graph, source_lock
 from factory.diagnostics.records import error_code
 from factory.gates import catalog
 from factory.github import fetch_note, fetch_recent_notes
+from factory.integrations import cli as integrations_cli
 from factory.planning import validate_plan
 from factory.processes import cli as process_cli
 from factory.processes import improvement_run, retro_run
@@ -106,6 +107,17 @@ def routes() -> tuple[Command | Group, ...]:
                 command(
                     "diagnose", ocr_cli.build_diagnose_parser, partial(ocr_cli.run, install=False)
                 ),
+            ),
+        ),
+        Group(
+            "integrations",
+            tuple(
+                command(
+                    mode,
+                    partial(integrations_cli.build_parser, mode=mode),
+                    partial(integrations_cli.run, mode=mode),
+                )
+                for mode in integrations_cli.MODES
             ),
         ),
         Group("tooling", (parser_command("check", quality.build_parser, quality.run),)),

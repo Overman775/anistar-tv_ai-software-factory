@@ -202,7 +202,7 @@ native:
 
 # Each ACP connection has its own worker pool.
 acpx:
-  command: .acpx/node_modules/.bin/acpx
+  command: integrations/acpx/installed/node_modules/.bin/acpx
   connections:
     zcode:
       command: zcode-acp

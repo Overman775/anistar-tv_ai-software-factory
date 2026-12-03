@@ -17,10 +17,9 @@ external capabilities. Do not prepare the application's SDKs, packages, builds,
 generated files or domain-specific MCP servers. A target directory may be an
 application checkout without making its stack an installation dependency.
 Directory membership alone does not make another skill part of the factory.
-Install into the selected project directory: factory dependencies, Graphify and MCP
-configuration are project-local, never global/user-wide. A target directory is
-required even before application code or a project profile exists. See integration
-for supported local methods; do not silently fall back to global installation.
+Install into the selected project directory, even before application code or a
+project profile exists. Keep managed integrations and MCP registration project-local.
+Check system prerequisites such as ripgrep in the actual agent environment.
 
 ## Procedure
 
@@ -34,28 +33,43 @@ for supported local methods; do not silently fall back to global installation.
    Show exact missing/incompatible components, versions, destinations and changes.
    Existing user authorization applies. Ask only for missing choices or changes
    beyond that authorization; a timeout is not consent.
-3. Follow [integration](references/integration.md) to place the owned bundle,
-   prepare its interpreter and configure discovery. For Code Review, install
-   [the project-local OCR dependency](references/integration.md#open-code-review).
-   Preserve user/project/runtime
-   settings and unrelated skills. Install only selected dependencies. Use upstream
-   instructions for the selected OS/version; their optional steps do not expand scope.
-   Context7 MCP is required independently of the project; preserve an existing working
-   connection or configure it through the official instructions. Other MCP servers
-   are optional and may be selected later. Later requests may configure only MCP through
-   [MCP integration](references/integration.md#mcp), without reinstalling the bundle.
-4. Apply [exclusions](references/exclusions.md) before any graph build. Keep factory
-   and project settings indexable while excluding factory implementation and local
-   artifacts. Graph construction and hooks require inclusion in the authorized scope.
-5. Run [verification](references/verification.md) within the authorized write scope;
-   configuration-reading CLI commands may write diagnostic journals. For a bounded
+3. For install, follow [integration](references/integration.md) to place the owned
+   bundle, prepare its interpreter and configure discovery as needed. Pass only the
+   selected integration IDs to `cli integrations install ID...`. Code Review uses
+   `ocr`, an ACP route uses `acpx`, and project indexing uses `graphify`. Preserve
+   user settings and unrelated skills. Review any referenced
+   [installation hooks](references/integration.md#installation-hooks) as trusted
+   project code before a rebuild. Use [maintenance](references/maintenance.md)
+   for update, repair and diagnose. If diagnosis finds Python setup missing, keep
+   the inspection read-only and report the prerequisite.
+4. For authorized changes, apply [exclusions](references/exclusions.md) before any
+   graph build. Keep factory and project settings indexable while excluding factory
+   implementation and local artifacts. Graph construction and changes to repository
+   hooks require their own authorization.
+5. Check the required project-local Context7 connection. Configure connections only
+   when requested by the selected capabilities and authorized. An MCP-only request uses
+   [MCP integration](references/integration.md#mcp) in the existing installation.
+   Run [verification](references/verification.md) within the authorized write scope.
+   Configuration-reading CLI commands may write diagnostic journals. For a bounded
    configuration edit use read-only loaders or an external actual-candidate copy,
    never delete existing diagnostics to hide side effects. Include command discovery
    from the agent session. Report installed, configured,
    verified and blocked capabilities separately; do not claim live checks from fixtures.
 
-For updates or repair also read [maintenance](references/maintenance.md).
-Diagnosis performs read-only inspection. Avoid version or doctor commands that
-silently install missing tools.
+## Attach a skill from Git
+
+- “Attach this skill from its repository for Codex and Claude Code.” Set
+  `skill.visible: true` and verify both host discovery links.
+- “Attach this skill as an internal dependency for factory-pr.” Set
+  `skill.visible: false` and verify the caller can open the canonical installed
+  skill and its references.
+
+For either request, identify the repository, exact commit, skill directory and
+integration ID. Resolve the requested revision before downloading. Prepare or read
+[the card](references/dependencies.md#git-skill-card), then run
+`cli integrations install ID`. Report the installed `SKILL.md` path, verified
+revision and state of each host link. Follow [skill discovery](references/integration.md#skill-discovery)
+and [verification](references/verification.md#external-skills).
+
 Report actual versions, changes, checks and remaining user actions in chat. No automatic
 commit, push, publication, project setup, global system upgrade or migration to current.

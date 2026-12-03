@@ -254,8 +254,8 @@ native:
 
 # Actual acpx CLI settings; backend processes run separately.
 acpx:
-  # Installed client command. Helper does not install packages.
-  command: acpx
+  # Project-local client installed by factory-install.
+  command: integrations/acpx/installed/node_modules/.bin/acpx
   # One connection shares a pool across all assigned profiles.
   connections:
     zcode:

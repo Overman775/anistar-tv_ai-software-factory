@@ -10,6 +10,7 @@ from pathlib import Path
 import yaml
 
 from factory import file_reader
+from factory.integrations.contracts import load_card
 from factory.paths import FACTORY_ROOT
 from factory.project.profile_io import load_profile, parse_yaml
 from factory.review.path_policy import disk_reader, load_filters
@@ -69,6 +70,7 @@ def source_files(agents: Path = FACTORY_ROOT) -> list[Path]:
     roots = [agents / name for name in ("tooling", "project", "gates", "graphs", "review-rules")]
     roots += sorted((agents / "skills").glob("factory-*"))
     candidates = [file for file in agents.glob("*") if file.suffix in {".yaml", ".yml"}]
+    candidates.extend(agents.glob("integrations/*/integration.yaml"))
     for root in roots:
         if root.is_symlink():
             raise ValueError(f"symlink YAML discovery root: {root}")
@@ -135,6 +137,8 @@ def _check_files(files: list[Path], agents: Path) -> int:
                 load_map(disk_reader(file.parent), file.name)
             elif file.stem in {"review-filters", "review-filters.example"}:
                 load_filters(disk_reader(file.parent), file.name, required=True)
+            elif file.name == "integration.yaml" and file.parent.parent == agents / "integrations":
+                load_card(file)
             elif "id" in data or file.stem in {"project", "project.example"}:
                 load_profile(file)
                 # Provenance also includes opaque rule files and executable inputs.

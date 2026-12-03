@@ -1,0 +1,11 @@
+source:
+  package: graphifyy
+  version: 0.9.125
+  repository: https://github.com/Graphify-Labs/graphify
+  commit: 9d5aaf128f36a4b58fdff617434b3fb114dbbd19
+skill:
+  path: skills/graphify
+  visible: true
+hooks:
+  install: hooks/install.py
+  postinstall: hooks/bind_skill.py

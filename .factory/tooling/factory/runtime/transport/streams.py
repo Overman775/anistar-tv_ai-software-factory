@@ -1,10 +1,37 @@
 """Track writable ACPX output handles across adapter and child process lifetimes."""
 
+import json
 import sys
 from pathlib import Path
 from typing import IO
 
 from factory.runtime.workflow_core import Invalid
+
+_ERROR_TAIL_BYTES = 64 * 1024
+
+
+def failure_reason(stdout: Path, stderr: Path, exit_code: int) -> str:
+    """Read the terminal JSON-RPC error or the transport's own error output."""
+    try:
+        with stdout.open("rb") as stream:
+            size = stream.seek(0, 2)
+            stream.seek(max(0, size - _ERROR_TAIL_BYTES))
+            lines = stream.read(_ERROR_TAIL_BYTES).splitlines()
+        for line in reversed(lines):
+            try:
+                response = json.loads(line)
+            except ValueError, RecursionError:
+                continue
+            if isinstance(response, dict) and response.get("jsonrpc") == "2.0" and "id" in response:
+                error = response.get("error")
+                if isinstance(error, dict) and isinstance(message := error.get("message"), str):
+                    return message[:1024]
+        with stderr.open(encoding="utf-8", errors="replace") as stream:
+            if detail := stream.read(1024).strip():
+                return detail
+    except OSError as exc:
+        return f"ACPX exited with code {exit_code}. Cannot read captured transport output: {exc}."
+    return f"ACPX exited with code {exit_code}. See the captured transport output."
 
 
 def protect_writer(stream: IO[str]) -> None:

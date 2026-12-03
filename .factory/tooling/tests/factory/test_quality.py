@@ -95,14 +95,35 @@ class QualityFailureTests(unittest.TestCase):
         original = {
             p for root in roots for p in root.rglob("*.py") if not excluded.intersection(p.parts)
         }
-        self.assertEqual(original, set(quality.source_files()))
+        integration_root = FACTORY_ROOT / "integrations"
+        checked = set(quality.source_files())
+        self.assertEqual(
+            original, {file for file in checked if not file.is_relative_to(integration_root)}
+        )
+        self.assertIn(integration_root / "graphify/hooks/install.py", checked)
+        self.assertIn(integration_root / "graphify/hooks/bind_skill.py", checked)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            with patch.object(quality, "TOOLS", root), patch.object(quality, "FACTORY_ROOT", root):
+            tools = root / "tooling"
+            tools.mkdir()
+            with patch.object(quality, "TOOLS", tools), patch.object(quality, "FACTORY_ROOT", root):
                 self.assertEqual([], quality.source_files())
-                added = root / "new.py"
+                added = tools / "new.py"
                 added.touch()
                 self.assertEqual([added], quality.source_files())
+                hook = root / "integrations/sample/.scripts/postinstall.py"
+                hook.parent.mkdir(parents=True)
+                hook.touch()
+                for local in (
+                    "installed",
+                    ".backup-test",
+                    ".transaction-test",
+                    ".maintenance.lock",
+                ):
+                    installed = root / "integrations/sample" / local / "vendor.py"
+                    installed.parent.mkdir()
+                    installed.touch()
+                self.assertEqual({added, hook}, set(quality.source_files()))
 
     def test_single_discovery_validates_and_runs_all_tests_once(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

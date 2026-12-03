@@ -201,7 +201,9 @@ def _execute(argv: list[str], repo: Path, env: dict[str, str]) -> bytes:
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ValueError(f"OCR rule context command failed: {exc}") from None
     if process.returncode:
-        raise ValueError(f"OCR rule context command failed (exit {process.returncode})")
+        reason = (process.stderr or process.stdout).decode("utf-8", errors="replace").strip()
+        detail = f": {reason[:1000]}" if reason else ""
+        raise ValueError(f"OCR rule context command failed (exit {process.returncode}){detail}")
     return process.stdout
 
 

@@ -7,6 +7,7 @@ from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from factory.integrations.acpx import CLIENT_COMMAND, CLIENT_DIRECTORY, client_path
 from factory.runtime.contracts import Config, Dispatch, LedgerEvent, State
 from factory.runtime.observability.usage import (
     Basis,
@@ -170,7 +171,9 @@ def _session_command(
         if acpx is None or alias not in acpx["connections"]:
             return None
         command = acpx["command"]
-        if "/" in command or "\\" in command:
+        if command == CLIENT_COMMAND:
+            command = str(client_path(Path(config["_path"]).parent / CLIENT_DIRECTORY))
+        elif "/" in command or "\\" in command:
             executable = Path(command).expanduser()
             command = str(
                 executable

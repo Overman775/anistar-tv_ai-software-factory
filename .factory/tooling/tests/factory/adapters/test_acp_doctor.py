@@ -16,6 +16,8 @@ from unittest.mock import patch
 from factory.adapters import acpx_adapter
 from factory.adapters.acpx_adapter import DoctorConfig, doctor, executable
 from factory.cli import main as cli_main
+from factory.integrations.acpx import CLIENT_COMMAND, CLIENT_DIRECTORY, client_path
+from factory.runtime.workflow_core import Invalid
 
 _TOOLS = Path(__file__).resolve().parents[3] / "bin"
 
@@ -109,6 +111,21 @@ class DoctorTests(unittest.TestCase):
             self.assertIsNone(result["connections"]["missing"])
             self.assertEqual(set(result["errors"]), {"missing"})
             self.assertEqual(result["live_handshake"], "NOT_RUN")
+
+    def test_project_client_ignores_path_and_reports_missing_install(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="factory ACPX ") as directory:
+            root = Path(directory).resolve()
+            global_client = client_path(root / "outside")
+            global_client.parent.mkdir(parents=True)
+            shutil.copy2(sys.executable, global_client)
+            factory = root / "project" / ".factory"
+            client = client_path(factory / CLIENT_DIRECTORY)
+            with patch.dict(os.environ, {"PATH": str(global_client.parent)}):
+                with self.assertRaisesRegex(Invalid, "Run integrations install acpx"):
+                    executable(CLIENT_COMMAND, factory)
+                client.parent.mkdir(parents=True)
+                shutil.copy2(sys.executable, client)
+                self.assertEqual(executable(CLIENT_COMMAND, factory), str(client))
 
 
 if __name__ == "__main__":

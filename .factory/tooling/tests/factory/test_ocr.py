@@ -1,15 +1,17 @@
-"""Contract tests for the project-local Open Code Review dependency."""
+"""Validate OCR staging, working identity and probe boundaries."""
 
 import hashlib
 import os
 import tempfile
 import unittest
 from contextlib import chdir
-from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
 from factory import ocr
+from factory.integrations.contracts import load_card
+from factory.integrations.ocr import BACKEND, REPOSITORY
+from factory.integrations.service import Component, replace
 
 
 class OcrInstallationTests(unittest.TestCase):
@@ -19,85 +21,160 @@ class OcrInstallationTests(unittest.TestCase):
         self.project = Path(temporary.name).resolve()
         self.binary = b"the pinned OCR test asset"
         digest = hashlib.sha256(self.binary).hexdigest()
-        with (
-            patch("factory.ocr.platform.system", return_value="Linux"),
-            patch("factory.ocr.platform.machine", return_value="x86_64"),
-        ):
-            self.installation = replace(ocr.expected_ocr(self.project), sha256=digest)
+        self.release = ocr.OcrRelease(
+            version="v1.14.4", commit="1" * 40, schema_version="1", assets={"linux-amd64": digest}
+        )
+        self.component = Component(self.project, "ocr", BACKEND)
+        self.component.directory.mkdir(parents=True)
+        manifest = ocr.pinned_release_path(self.project)
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(self.release.model_dump_json(), encoding="utf-8")
+        self.component.card_path.write_text(
+            f"source:\n  repository: {REPOSITORY}\n  version: {self.release.version}\n  commit: '{self.release.commit}'\n",
+            encoding="utf-8",
+        )
+        platform = patch("factory.ocr.platform.system", return_value="Linux")
+        machine = patch("factory.ocr.platform.machine", return_value="x86_64")
+        self.addCleanup(platform.stop)
+        self.addCleanup(machine.stop)
+        platform.start()
+        machine.start()
+        self.installation = ocr.installation_for(self.component.installed, self.release)
 
     def download(self, url: str, path: Path) -> None:
         self.assertEqual(url, self.installation.url)
-        self.assertEqual(path.parent.parent, self.installation.path.parent)
+        self.assertNotEqual(path, self.installation.path)
         path.write_bytes(self.binary)
 
     def test_download_is_staged_then_compatible_binary_is_reused_offline(self) -> None:
+        card = load_card(self.component.card_path)
         with (
-            patch("factory.ocr.expected_ocr", return_value=self.installation),
+            patch(
+                "factory.ocr.stage_release",
+                side_effect=lambda release, path: stage(release, path, download=self.download),
+            ),
             patch("factory.ocr._probe") as probe,
         ):
-            result, status = ocr.install_ocr(self.project, download=self.download)
-            checked = probe.call_args.args[1]
-            self.assertNotEqual(checked, result.path)
-            self.assertFalse(checked.exists())
-            self.assertEqual(status, "installed")
-            self.assertEqual(result.path.read_bytes(), self.binary)
-
-            def no_download(_url: str, _path: Path) -> None:
-                self.fail("Matching installed binary should be reused offline")
-
-            installed_stat = result.path.stat()
-            result, status = ocr.install_ocr(self.project, download=no_download)
-            self.assertEqual(status, "reused")
-            probe.assert_called_with(self.installation, result.path)
-            self.assertEqual(result.path.stat().st_ino, installed_stat.st_ino)
-            self.assertEqual(result.path.stat().st_mtime_ns, installed_stat.st_mtime_ns)
+            result = replace(self.component, card, card, "install", None)
+            self.assertEqual(result["status"], "installed")
+            self.assertEqual(probe.call_count, 2)
+            self.assertFalse(probe.call_args_list[0].args[1].exists())
+            self.assertEqual(self.installation.path.read_bytes(), self.binary)
+        with patch("factory.ocr.stage_release") as no_download, patch("factory.ocr._probe"):
+            installed_stat = self.installation.path.stat()
+            result = replace(self.component, card, card, "install", None)
+            self.assertEqual(result["status"], "reused")
+            no_download.assert_not_called()
+            self.assertEqual(self.installation.path.stat().st_ino, installed_stat.st_ino)
 
     def test_hash_and_probe_failures_preserve_existing_binary(self) -> None:
-        destination = self.installation.path
-        destination.parent.mkdir(parents=True)
-        previous = b"working previous release"
-        destination.write_bytes(previous)
-        destination.chmod(0o755)
-
-        unpublished = replace(self.installation, sha256="0" * 64)
+        card = load_card(self.component.card_path)
         with (
-            patch("factory.ocr.expected_ocr", return_value=unpublished),
-            patch("factory.ocr._probe") as probe,
-            self.assertRaises(ocr.OcrError) as raised,
+            patch(
+                "factory.ocr.stage_release",
+                side_effect=lambda release, path: stage(release, path, download=self.download),
+            ),
+            patch("factory.ocr._probe"),
         ):
-            ocr.install_ocr(self.project, download=self.download)
-        self.assertEqual(raised.exception.code, "ocr_hash")
-        probe.assert_not_called()
-        self.assertEqual(destination.read_bytes(), previous)
+            self.assertEqual(
+                replace(self.component, card, card, "install", None)["status"], "installed"
+            )
+        original = self.installation.path.read_bytes()
+
+        def bad_download(_url: str, target: Path) -> None:
+            target.write_bytes(b"incorrect")
 
         with (
-            patch("factory.ocr.expected_ocr", return_value=self.installation),
-            patch("factory.ocr._probe", side_effect=ocr.OcrError("ocr_schema", "wrong schema")),
-            self.assertRaises(ocr.OcrError) as raised,
-        ):
-            ocr.install_ocr(self.project, download=self.download)
-        self.assertEqual(raised.exception.code, "ocr_schema")
-        self.assertEqual(destination.read_bytes(), previous)
-        self.assertEqual(list(destination.parent.iterdir()), [destination])
-
-    def test_missing_and_tampered_binary_are_rejected_without_probing(self) -> None:
-        with (
-            patch("factory.ocr.expected_ocr", return_value=self.installation),
+            patch(
+                "factory.ocr.stage_release",
+                side_effect=lambda release, path: stage(release, path, download=bad_download),
+            ),
             patch("factory.ocr._probe") as probe,
         ):
-            with self.assertRaises(ocr.OcrError) as missing:
-                ocr.diagnose_ocr(self.project)
-            self.assertEqual(missing.exception.code, "ocr_missing")
-            self.assertFalse(self.installation.path.parent.exists())
+            result = replace(self.component, card, card, "repair", None)
+            self.assertEqual(result["code"], "ocr_hash")
+            self.assertEqual(probe.call_count, 2)
+            self.assertEqual(probe.call_args.args[1], self.installation.path)
+            self.assertEqual(result["rollback"]["status"], "ready")
+            self.assertEqual(self.installation.path.read_bytes(), original)
 
-            path = self.installation.path
-            path.parent.mkdir(parents=True)
-            path.write_bytes(b"incorrect local binary")
-            path.chmod(0o755)
-            with self.assertRaises(ocr.OcrError) as tampered:
-                ocr.diagnose_ocr(self.project)
-            self.assertEqual(tampered.exception.code, "ocr_hash")
-            probe.assert_not_called()
+        with (
+            patch(
+                "factory.ocr.stage_release",
+                side_effect=lambda release, path: stage(release, path, download=self.download),
+            ),
+            patch(
+                "factory.ocr._probe",
+                side_effect=[None, ocr.OcrError("ocr_schema", "wrong schema"), None],
+            ),
+        ):
+            result = replace(self.component, card, card, "repair", None)
+            self.assertEqual(result["code"], "ocr_schema")
+            self.assertEqual(self.installation.path.read_bytes(), original)
+
+    def test_postinstall_cannot_replace_approved_release_metadata(self) -> None:
+        pin = self.component.card_path
+        card = load_card(pin)
+        manifest = ocr.pinned_release_path(self.project)
+        with (
+            patch(
+                "factory.ocr.stage_release",
+                side_effect=lambda release, path: stage(release, path, download=self.download),
+            ),
+            patch("factory.ocr._probe"),
+        ):
+            self.assertEqual(
+                replace(self.component, card, card, "install", None)["status"], "installed"
+            )
+            release = self.component.installed / "release.json"
+            original = release.read_bytes()
+            script = self.component.directory / "post.py"
+            script.write_text(
+                "import json, os\n"
+                "from pathlib import Path\n"
+                "path = Path(os.environ['FACTORY_STAGE_DIR']) / 'release.json'\n"
+                "data = json.loads(path.read_text(encoding='utf-8'))\n"
+                "data['assets']['darwin-arm64'] = '1' * 64\n"
+                "path.write_text(json.dumps(data), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            with pin.open("a", encoding="utf-8") as file:
+                file.write("hooks: {postinstall: post.py}\n")
+            before = pin.read_bytes(), manifest.read_bytes()
+            requested = load_card(pin)
+            result = replace(self.component, requested, requested, "install", None)
+        self.assertEqual(result["code"], "integration_hook_protected_file")
+        self.assertEqual(result["rollback"]["status"], "ready")
+        self.assertEqual(release.read_bytes(), original)
+        self.assertEqual((pin.read_bytes(), manifest.read_bytes()), before)
+        self.assertEqual(self.installation.path.read_bytes(), self.binary)
+
+    def test_runtime_uses_actual_release_after_card_move_and_rejects_binary_damage(self) -> None:
+        card = load_card(self.component.card_path)
+        with (
+            patch(
+                "factory.ocr.stage_release",
+                side_effect=lambda release, path: stage(release, path, download=self.download),
+            ),
+            patch("factory.ocr._probe"),
+        ):
+            self.assertEqual(
+                replace(self.component, card, card, "install", None)["status"], "installed"
+            )
+        self.component.card_path.write_text(
+            self.component.card_path.read_text(encoding="utf-8").replace("v1.14.4", "v1.14.5"),
+            encoding="utf-8",
+        )
+        self.assertEqual(ocr.resolve_ocr(self.project), self.installation)
+        path = self.installation.path
+        path.write_bytes(b"incorrect local binary")
+        with self.assertRaises(ocr.OcrError) as tampered:
+            ocr.resolve_ocr(self.project)
+        self.assertEqual(tampered.exception.code, "ocr_hash")
+        path.unlink()
+        with self.assertRaises(ocr.OcrError) as missing:
+            ocr.resolve_ocr(self.project)
+        self.assertEqual(missing.exception.code, "ocr_missing")
 
     def test_no_download_for_unsupported_platform(self) -> None:
         with (
@@ -105,9 +182,9 @@ class OcrInstallationTests(unittest.TestCase):
             patch("factory.ocr.platform.machine", return_value="riscv64"),
             self.assertRaises(ocr.OcrError) as raised,
         ):
-            ocr.install_ocr(self.project, download=self.download)
+            ocr.stage_release(self.release, self.project, download=self.download)
         self.assertEqual(raised.exception.code, "ocr_platform")
-        self.assertFalse((self.project / ".factory").exists())
+        self.assertFalse((self.project / "ocr").exists())
 
     def test_probe_requires_exact_release_and_a_system_rule_for_the_requested_file(self) -> None:
         version = f"open-code-review {self.installation.version} ({self.installation.commit[:7]}) linux/amd64"
@@ -172,3 +249,6 @@ class OcrInstallationTests(unittest.TestCase):
 
         with chdir(self.project):
             self.assertEqual(ocr.git_executable(f".{os.pathsep}{trusted}"), str(expected))
+
+
+stage = ocr.stage_release

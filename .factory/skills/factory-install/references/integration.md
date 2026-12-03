@@ -4,21 +4,18 @@
 
 Identify owned files from the selected source bundle and its documentation/version.
 Install its roles, contracts, gates, workflow, own tools and factory skills with
-required references/scripts/licenses. Do not copy all of `.factory/` blindly:
-project settings, other skills, caches and credentials have different owners.
-A Lab variant supplies files from `src/`, not its `meta/`, specs or experiments.
-No global multi-project installation or automatic package updater is implemented.
+required references/scripts/licenses and selected integration cards. Copy the
+tracked ignore rules and hook scripts with the cards. Preserve existing project
+settings, other skills, caches and credentials. Take the bundle files for a Lab
+variant from `src/`. Prepare local copies in the target using its launcher.
 
 ## Project-local scope
 
 Require a selected project root, which may be empty before the application is
-formed. Use each tool's documented project installation mode from that root.
-The vendor determines its project files, package/environment locations and host
-registration. Do not invent a common installation directory or relocate vendor
-files under `.factory/`. Install Graphify and its skill for this project; register
-MCP in the host's supported project configuration. Do not invent installer flags.
-Keep factory dependencies separate from application dependencies where the documented
-method supports this; do not rewrite the vendor's layout to enforce our own.
+formed. Integration cards live in `.factory/integrations/ID/integration.yaml`.
+The launcher prepares the pinned copy in `.factory/integrations/ID/installed/`
+and verifies it before use. Supply only the IDs selected for this project.
+Register MCP in the host's supported project configuration.
 
 Do not run global/user-wide package installs, register global MCP servers, or edit
 user-wide host settings and shell PATH profiles. Existing host applications and base
@@ -26,10 +23,9 @@ interpreters may be used without changing them; this does not replace project-lo
 packages/configuration. If a required runtime or supported local method is absent,
 report that prerequisite/blocker instead of silently installing globally.
 
-Use project launch paths and the host's documented project configuration. Preserve
-other projects and global settings. An existing global connection/tool alone does
-not satisfy local setup. Do not delete it; configure a project-specific instance or
-binding using supported precedence, without duplicate registrations in this project.
+Use the installed launcher for the selected project and its exact integration
+paths. Preserve other projects and global settings. Configure connections using
+the host's documented project scope and avoid duplicate registrations.
 If the host cannot scope a required connection to this project, report it blocked.
 If the host disables project configuration until the user trusts the directory,
 explain the supported trust step and wait for the user to complete it in the host.
@@ -58,6 +54,35 @@ supported, use one canonical skill copy and host discovery links; preserve exist
 Merge a necessary project entrypoint into existing instructions; never replace an
 existing AGENTS.md or user host configuration. Explain a required host reload.
 
+## Installation hooks
+
+Each [hook card](dependencies.md#hook-card) references trusted project code.
+Review the scripts alongside the source pin before rebuilding. Factory Python
+runs them from a separate temporary working directory. The scripts retain the
+process's filesystem permissions. Follow these write boundaries in the scripts:
+
+| Variable | What the hook receives |
+| --- | --- |
+| `FACTORY_WORK_DIR` | Working directory for preparation files. It is also the script's current working directory. |
+| `FACTORY_STAGE_DIR` | Candidate installation directory. Build and modify the candidate here. |
+| `FACTORY_INSTALL_DIR` | Final path of the managed installation. Treat it as read-only during preparation. |
+| `FACTORY_SOURCE_VERSION` and `FACTORY_SOURCE_COMMIT` | Exact target version and commit when present on the selected source. An update uses the approved target even when the card still pins an older revision. |
+
+1. `preinstall` prepares inputs in the working directory and leaves the candidate
+   directory empty.
+2. Build the candidate once. The adapter normally performs the build. For a
+   supported `hooks.install` override, the adapter validates the target card and
+   delegates the build to the hook. The adapter owns source discovery and
+   readiness checks.
+3. `postinstall` receives the built candidate before inventory, local edit
+   comparison and receipt creation. The launcher owns activation and writes to
+   cards, manifests and project discovery links.
+
+Keep temporary paths and installation-process variables out of the running tool
+and skill. A failed hook reports the component, phase and error. See
+[maintenance](maintenance.md#hook-changes-and-confirmation) for reuse, approval
+and repair.
+
 ## Interpreter
 
 Inventory Python first. If 3.14 is absent, follow the official [Python installation
@@ -83,8 +108,8 @@ the hash-locked dependencies in `tooling/requirements.txt`. Exclude the venv and
 `.factory/.venv.setup.lock` from Git and indexing. Run setup again after a
 requirements change. Stop active runs and preserve any misplaced data before
 recreating an incompatible or relocated venv.
-This standard Python environment does not change vendor project-install layouts.
-Do not add factory packages to application manifests or install them globally.
+This setup prepares the factory interpreter. Install OCR, ACPX, Graphify and
+external skills separately using `cli integrations install`.
 
 Run factory commands from the project root. In instructions, the shorthand `cli`
 means `.factory/tooling/bin/cli` on macOS/Linux or `.\.factory\tooling\bin\cli.cmd`
@@ -139,59 +164,71 @@ dependency rather than silently expanding factory installation into app setup.
 
 ## Open Code Review
 
-After Python setup, use the launcher in the selected project to prepare OCR for
-Code Review. It requires Git and works before a project profile is configured.
+Select `ocr` for manual Code Review and Review from Implement. OCR requires Git
+and can be installed before a project profile is configured.
 
 ```sh
-.factory/tooling/bin/cli ocr install --dry-run --json
-.factory/tooling/bin/cli ocr install --json
+.factory/tooling/bin/cli integrations install ocr --dry-run --json
+.factory/tooling/bin/cli integrations install ocr --json
 ```
 
-On Windows use `.\.factory\tooling\bin\cli.cmd` with the same arguments. The launcher
-determines the destination from its installed location. The
-[factory manifest](../../../tooling/factory/ocr-release.json) pins the official
-asset per platform. The executable is `.factory/.ocr/bin/ocr` on macOS/Linux and
-`.factory/.ocr/bin/ocr.exe` on Windows. The command downloads the exact release
-asset into a temporary directory next to the destination, verifies its hash and
-readiness, then replaces the destination atomically. A verified matching executable
-is reused offline. A failed install blocks Code Review readiness and retains
-the previous executable.
-
-Review invokes the absolute verified local path. Factory Install owns its
-creation and repair. Keep the binary out of Git and Graphify using
-[exclusions](exclusions.md). Include the installed
-[upstream license](../../../licenses/open-code-review/LICENSE) with the
-distributed factory adaptations.
+The card pins the release tag and commit. The
+[release manifest](../../../tooling/factory/ocr-release.json) supplies the platform
+hashes. Changes to the staged `release.json` during postinstall fail preparation.
+The launcher verifies the binary hash and Delegate rule output before committing
+the installation. Review resolves `.factory/integrations/ocr/installed/ocr`
+(`ocr.exe` on Windows) relative to the selected project. A repeat install reuses
+a matching verified copy. For distribution, include the
+[upstream license](../../../licenses/open-code-review/LICENSE).
 
 ## ACP
 
-Read [the selected adapter](../../../adapters/acpx.md) and the upstream instructions
-linked in [dependencies](dependencies.md). Install only the client and bridge for
-the selected connection. The executable name does not necessarily name a package.
-Use the selected config and the verified interpreter from the target root:
+Select `acpx` for the ACP protocol client and check the Node and package manager
+prerequisites. The [adapter](../../../adapters/acpx.md) uses the project executable
+at `.factory/integrations/acpx/installed/node_modules/.bin/acpx` (`acpx.cmd` on
+Windows).
 
 ```sh
-.factory/tooling/bin/cli acpx --config .factory/factory.yaml doctor --connection CONNECTION
-.factory/tooling/bin/cli acpx --config .factory/factory.yaml setup CONNECTION
+.factory/tooling/bin/cli integrations install acpx --json
+.factory/tooling/bin/cli integrations diagnose acpx --json
 ```
 
-Replace CONNECTION with the actual selected alias; setup is a mutation, not diagnosis.
-It preserves other registry entries and rejects conflicts. These commands require a
-valid factory/project config; if it is pending, report ACP configuration as pending.
-Doctor returns JSON with `errors`; exit 1 means at least one checked executable is
-unavailable, exit 0 requires no errors. Without `--connection` it checks every
-configured route; installation checks only selected routes plus the shared client.
-Always inspect `errors`, including with older helpers that returned exit 0 on errors.
-Doctor checks executable availability only, not MCP, authentication or a model call.
-Keep authorization in provider/host
-storage, not YAML, Git or chat. Do not change model, permission mode or tariff to
-make a check pass. Do not install all clients named in example configurations.
+Installation checks the local ACPX executable and its pinned version. The owner
+provides OpenCode, ZCode or another executor, its connection and provider login.
+Keep `.acpxrc.json`, existing executor configuration and authorization under
+their current ownership. During migration review `acpx.command` in
+`factory.yaml` before approving any conflicting replacement. Keep the previous
+installation available while the launcher verifies the new copy.
 
-Use native host capability discovery for native readiness; an unavailable optional
-ACP route does not invalidate working native routes. Live sessions are checked only
-within authorization, in a disposable workspace without application code. Verify
-model, response and continuation separately, close only the created test session,
-and inspect unknown outcomes before retrying. Live probes require explicit authorization.
+## Graphify
+
+Select `graphify` to prepare the project CLI, Python environment and skill.
+The card pins the `graphifyy` package version and the Git revision of its skill.
+Check for `uv` on PATH. Inspect existing patches, repository hooks and corpus
+settings before changing its setup.
+
+```sh
+.factory/tooling/bin/cli integrations install graphify --json
+.factory/tooling/bin/cli integrations diagnose graphify --json
+```
+
+The install hook prepares the pinned Python environment and uses its project-local
+Graphify launcher to run `install --project --platform agents` in the temporary
+workspace. For this route the card's `skill.path: skills/graphify` selects the
+generated agents skill. The adapter validates this path, the official repository
+URL and the reviewed version and commit before preparation or reuse. The install
+hook obtains the skill and references from the pinned wheel. The postinstall
+hook checks those files against the reviewed upstream catalog and binds them to
+the project-local CLI and Python. Diagnose rejects an unsupported card even if
+an existing receipt records the same values.
+
+Under `.factory/integrations/graphify/installed/`, the skill is `skill/SKILL.md`,
+the launcher is `bin/graphify`, and Python is `venv/bin/python`. On Windows the
+launcher is `bin/graphify.cmd` and Python is `venv/Scripts/python.exe`. With
+the skill visible, both host discovery links point to `installed/skill/`.
+The runtime binding resolves paths from the discovered skill. Verify the
+resolved launcher and Python from the consuming host. Apply
+[exclusions](exclusions.md) before indexing.
 
 ## Skill discovery
 
@@ -206,3 +243,29 @@ Test opening a skill, its linked contract and a script from each selected host.
 If Markdown resolution follows the visible link rather than the real skill path,
 open the canonical `.factory/skills/NAME/...` path explicitly. Scripts resolve
 their own real path before deriving roots.
+
+For an external skill, use the ID from its
+[card](dependencies.md#git-skill-card):
+
+```sh
+.factory/tooling/bin/cli integrations install fixture-guide --json
+```
+
+The launcher copies the selected directory at the pinned commit. The installed
+copy is `.factory/integrations/fixture-guide/installed/SKILL.md`. Relative
+references and scripts retain their paths under `installed/`.
+
+With `skill.visible: true`, `.agents/skills/fixture-guide` and
+`.claude/skills/fixture-guide` link to that same installed skill directory.
+Confirm discovery in both Codex and Claude Code after any needed reload. With
+`skill.visible: false`, the caller opens the canonical installed path directly.
+For an internal dependency requested for `factory-pr`, use this instruction in
+the project's PR instructions consumed by that skill:
+
+> When preparing the PR description, read
+> `.factory/integrations/fixture-guide/installed/SKILL.md` and follow its linked
+> `references/version.md` relative to that file.
+
+Keep existing user folders and links for occupied discovery names and report
+the exact conflicting paths. See [maintenance](maintenance.md#skill-visibility)
+for changing visibility on the same revision.

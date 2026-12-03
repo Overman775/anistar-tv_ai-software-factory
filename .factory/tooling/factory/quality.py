@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
@@ -17,6 +18,7 @@ from typing import Literal, NotRequired, TypedDict
 from factory import file_reader
 from factory.cli_output import emit_json
 from factory.environment import settings
+from factory.integrations.contracts import component_local_entry
 from factory.paths import FACTORY_ROOT, TOOLS
 
 OFFLINE = ("lint", "format", "types", "imports", "yaml-lint", "yaml-contracts", "tests")
@@ -51,6 +53,21 @@ class StageResult:
     diagnostics: list[str]
 
 
+def integration_sources() -> Iterator[Path]:
+    for component in (FACTORY_ROOT / "integrations").glob("*"):
+        if component.is_symlink() or component.is_junction() or not component.is_dir():
+            continue
+        for directory, subdirs, files in component.walk():
+            if directory == component:
+                subdirs[:] = [name for name in subdirs if not component_local_entry(name)]
+            subdirs[:] = [name for name in subdirs if not (directory / name).is_junction()]
+            yield from (
+                directory / name
+                for name in files
+                if name.endswith(".py") and not (directory / name).is_symlink()
+            )
+
+
 def source_files() -> list[Path]:
     """Enumerate owned files explicitly, including hidden paths and unexecuted code."""
     roots = [
@@ -61,11 +78,12 @@ def source_files() -> list[Path]:
     ]
     roots += sorted((FACTORY_ROOT / "skills").glob("factory-*/scripts"))
     roots += sorted((FACTORY_ROOT / "skills").glob("factory-*/tests"))
+    python_sources = {p for root in roots for p in root.rglob("*.py")}
+    python_sources.update(integration_sources())
     return sorted(
         {
             p
-            for root in roots
-            for p in root.rglob("*.py")
+            for p in python_sources
             if not {
                 ".venv",
                 ".python",
@@ -90,7 +108,10 @@ def source_digest() -> str:
             and not (directory == FACTORY_ROOT and name == "diagnostics")
         ]
         parts = directory.relative_to(FACTORY_ROOT).parts
-        if parts == ("memory",):
+        if len(parts) == 2 and parts[0] == "integrations":
+            dirs[:] = [name for name in dirs if not component_local_entry(name)]
+            names = [name for name in names if not component_local_entry(name)]
+        elif parts == ("memory",):
             dirs[:] = [d for d in dirs if d == "lessons"]
             names = [n for n in names if n == "USER.md"]
         elif parts == ("memory", "lessons"):

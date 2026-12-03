@@ -6,7 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
 
-from factory.ocr import OcrError, expected_ocr, resolve_ocr
+from factory.ocr import OcrError, resolve_ocr
 from factory.processes.records import ProcessRun
 from factory.project.profile_io import fingerprint
 from factory.review import local_snapshot
@@ -18,7 +18,7 @@ from factory.runtime.workflow_core import require
 
 
 def _identity(root: Path) -> dict[str, str]:
-    binary = expected_ocr(root)
+    binary = resolve_ocr(root)
     return {
         "platform": binary.platform,
         "version": binary.version,

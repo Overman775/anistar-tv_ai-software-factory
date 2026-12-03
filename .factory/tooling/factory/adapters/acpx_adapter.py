@@ -20,6 +20,8 @@ from uuid import uuid4
 from factory.cli_output import emit_error
 from factory.diagnostics.events import event
 from factory.diagnostics.records import error_code
+from factory.integrations.acpx import CLIENT_COMMAND, CLIENT_DIRECTORY, client_executable
+from factory.integrations.contracts import IntegrationError
 from factory.logging_config import finish, initialize
 from factory.paths import FACTORY_ROOT
 from factory.runtime.contracts import (
@@ -72,6 +74,11 @@ class TransportRunner(Protocol):
 
 
 def executable(command: str, config_dir: str | Path) -> str:
+    if command == CLIENT_COMMAND:
+        try:
+            return str(client_executable(Path(config_dir).absolute() / CLIENT_DIRECTORY))
+        except IntegrationError as exc:
+            raise Invalid(str(exc)) from None
     if "/" in command or "\\" in command:
         p = Path(command).expanduser()
         p = p if p.is_absolute() else Path(config_dir) / p
@@ -146,8 +153,11 @@ def build_command(
         not effort or profile["harness"] == "opencode",
         "ACP effort needs a confirmed backend-specific mapping; not silently ignored",
     )
+    command = c["acpx"]["command"]
+    if command == CLIENT_COMMAND:
+        command = executable(command, Path(c["_path"]).parent)
     base = [
-        c["acpx"]["command"],
+        command,
         "--cwd",
         state["workspace"],
         "--format",
@@ -185,6 +195,11 @@ def prepare_prompt(ledger: Ledger, node_id: str) -> dict[str, Any]:
             ledger.root, s, n, v, packets=ledger.packets, history=ledger.history
         )
         p = ledger.root / meta["path"]
+        commands = {
+            "create": build_command(s, node_id, "create"),
+            "show": build_command(s, node_id, "show"),
+            "prompt_argv": build_command(s, node_id, "prompt", p),
+        }
         ledger.save_artifacts(
             s,
             "prompt_prepared",
@@ -206,9 +221,7 @@ def prepare_prompt(ledger: Ledger, node_id: str) -> dict[str, Any]:
             "prompt": str(p),
             "session": session,
             "dispatch_id": v["dispatch_id"],
-            "create": build_command(s, node_id, "create"),
-            "show": build_command(s, node_id, "show"),
-            "prompt_argv": build_command(s, node_id, "prompt", p),
+            **commands,
         }
 
 
@@ -251,13 +264,13 @@ def _prepare_operation(
             "Node not dispatched",
         )
         config_dir = Path(s["config"]["_path"]).parent
+        executable_path = executable(s["config"]["acpx"]["command"], config_dir)
         registry = read_json(ledger.root / ".acpxrc.json")
         expected_argv = [executable(conn["command"], config_dir), *conn.get("args", [])]
         require(
             registry.get("agents", {}).get(profile["connection"]) == {"argv": expected_argv},
             "ACP registry drift; run setup/reconcile",
         )
-        executable_path = executable(s["config"]["acpx"]["command"], config_dir)
         prompt_path = None
         if operation == "create":
             require(v["status"] == "reserved", "Create requires reservation")
@@ -406,6 +419,14 @@ def _reconcile_operation(
         "stdout_ref": out.relative_to(ledger.root).as_posix(),
         "stderr_ref": err.relative_to(ledger.root).as_posix(),
         **({"session": session} if current else {"stale": True}),
+        **(
+            {
+                "tool": "ACPX",
+                "reason": transport_streams.failure_reason(out, err, result.returncode),
+            }
+            if result.returncode
+            else {}
+        ),
         "gate": "NOT_EVALUATED",
     }
 
@@ -524,6 +545,9 @@ def run(args: argparse.Namespace, p: argparse.ArgumentParser) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if args.action in {"setup", "doctor"}:
             event("operation_completed")
+        if args.action == "run" and (exit_code := result["exit_code"]):
+            failed = True
+            return int(exit_code if exit_code > 0 else 128 - exit_code)
         return 0
     except BaseException as exc:
         failed = True

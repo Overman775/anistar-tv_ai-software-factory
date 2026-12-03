@@ -149,3 +149,7 @@ generated_plugin_registrant.dart
 /.claude/skills/factory-project-init/
 /.claude/skills/factory-project-visualize/
 # END Factory Install
+# Factory integration copies and Graphify skill links
+/.factory/integrations/*/installed/
+/.agents/skills/graphify
+/.claude/skills/graphify

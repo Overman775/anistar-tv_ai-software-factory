@@ -72,6 +72,9 @@ class CLIHelpTests(unittest.TestCase):
             {
                 ("acpx", "setup"),
                 ("checks", "run"),
+                ("integrations", "install"),
+                ("integrations", "repair"),
+                ("integrations", "update"),
                 ("ocr", "install"),
                 ("workflow", "claim"),
                 ("workflow", "review-sync"),
@@ -99,6 +102,23 @@ class CLIHelpTests(unittest.TestCase):
                 for example in row["examples"]:
                     with self.subTest(example=example):
                         parser.parse_args(self.example_args(example))
+
+    def test_legacy_ocr_diagnose_rejects_hook_drift(self) -> None:
+        response = {
+            "id": "ocr",
+            "status": "hook_mismatch",
+            "code": "integration_hook_mismatch",
+            "reason": "ocr installed hooks differ from its current project scripts.",
+        }
+        stdout = StringIO()
+        with (
+            patch("factory.ocr_cli.component_result", return_value=response),
+            redirect_stdout(stdout),
+        ):
+            self.assertEqual(main(["ocr", "diagnose", "--json"]), 1)
+        payload = json.loads(stdout.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"]["code"], response["code"])
 
     def test_duplicate_and_missing_help_declarations_name_the_command(self) -> None:
         declaration = ("setup", help_details(("setup",)))
