@@ -3,6 +3,7 @@
 import hashlib
 import os
 import platform
+import re
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -234,9 +235,15 @@ def _probe(installation: OcrInstallation, executable: Path) -> None:
         (repo / "README.md").write_text("# OCR readiness\n", encoding="utf-8")
         version = _probe_command([str(executable), "version"], repo, environment, "ocr version")
         host = installation.platform.replace("-", "/")
-        expected = f"open-code-review {installation.version} ({installation.commit[:7]}) {host}"
-        if version.splitlines()[:1] != [expected]:
-            raise OcrError("ocr_version", f"OCR readiness expected {expected}.")
+        reported = re.fullmatch(
+            rf"open-code-review {re.escape(installation.version)} \(([0-9a-f]{{7,40}})\) {re.escape(host)}",
+            next(iter(version.splitlines()), ""),
+        )
+        if reported is None or not installation.commit.startswith(reported[1]):
+            raise OcrError(
+                "ocr_version",
+                f"OCR readiness expected {installation.version}@{installation.commit} for {host}.",
+            )
         output = _probe_command(
             [str(executable), "delegate", "rule", "--format", "json", "--", "README.md"],
             repo,

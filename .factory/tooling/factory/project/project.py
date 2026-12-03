@@ -57,7 +57,11 @@ def review_snapshot(
     *,
     permits: Callable[[str], bool] | None = None,
 ) -> Snapshot:
-    """Read accepted Git policy bytes, never a candidate working-tree override."""
+    """Read the accepted project revision and its explicitly bound factory installation."""
+    from factory.isolated_runs.binding import overlay_path, uses_factory_overlay
+    from factory.review.path_policy import disk_reader
+    from factory.review.review_policy import verify_overlay
+
     env = checkout_environment()
     profile_path = relative(
         profile_path.as_posix() if isinstance(profile_path, Path) else profile_path
@@ -106,8 +110,18 @@ def review_snapshot(
     require(anchor is not None, "workspace is outside the Git root")
     assert anchor is not None
     workspace_prefix = workspace.relative_to(anchor)
+    overlay = uses_factory_overlay(workspace)
+    if overlay:
+        verify_overlay(workspace)
+    installed = disk_reader(workspace)
 
     def read(file: Path) -> bytes:
+        selected = file.relative_to(workspace).as_posix()
+        if overlay and overlay_path(selected):
+            material = installed(selected)
+            require(material is not None, f"Missing accepted installation policy: {selected}")
+            assert material is not None
+            return material
         parts: list[str] = []
         # Check traversed components before normalizing .., including workspace aliases.
         for component in (*workspace_prefix.parts, *file.relative_to(workspace).parts):
@@ -168,7 +182,7 @@ def review_snapshot(
         env=env,
         capture_output=True,
     )
-    if user_entry.stdout:
+    if user_entry.stdout or overlay and installed(user_path) is not None:
         project_paths.add(user_path)
     for audience, role in [("worker", "reviewer"), ("worker", "tester"), ("coordinator", None)]:
         for rule in select_rules(
@@ -247,7 +261,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
         with diagnostic_operation(args.workspace, "project." + args.action):
             if args.action == "review-policy":
                 from factory.review.path_policy import load_policy
-                from factory.review.review_policy import factory_reader, git_reader
+                from factory.review.review_policy import factory_reader, project_reader
 
                 workspace = Path(args.workspace).resolve()
                 revision = args.revision.lower()
@@ -257,7 +271,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                 )
                 access = load_policy(
                     factory_reader(workspace, FACTORY_ROOT, revision),
-                    git_reader(workspace, revision),
+                    project_reader(workspace, revision),
                     args.profile_path,
                 )
                 result = review_snapshot(

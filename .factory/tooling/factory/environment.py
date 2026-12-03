@@ -10,6 +10,8 @@ from pathlib import Path
 from factory import file_reader
 from factory.paths import TOOLS
 
+ISOLATED_CONTROL = "FACTORY_ISOLATED_CONTROL"
+
 _environment: ContextVar[Mapping[str, str] | None] = ContextVar("factory_environment", default=None)
 
 

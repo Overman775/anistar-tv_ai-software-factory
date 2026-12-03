@@ -11,7 +11,7 @@ from factory.processes.records import ProcessRun
 from factory.project.profile_io import fingerprint
 from factory.review import local_snapshot
 from factory.review.path_policy import PathPolicy, Patterns, disk_reader, load_policy
-from factory.review.review_policy import factory_reader, git_reader, map_locations
+from factory.review.review_policy import factory_reader, map_locations, project_reader
 from factory.review.rule_selection import Entry, FileSide, Layer, RuleMap, load_map, resolve
 from factory.runtime.contracts import ReviewGrouping
 from factory.runtime.workflow_core import require
@@ -39,7 +39,7 @@ def accepted(
     factory = (
         factory_reader(root, factory_root, revision) if revision else disk_reader(factory_root)
     )
-    project = git_reader(root, revision) if revision else disk_reader(root)
+    project = project_reader(root, revision) if revision else disk_reader(root)
     access = load_policy(factory, project, profile)
     factory_map, project_map = map_locations(profile)
 

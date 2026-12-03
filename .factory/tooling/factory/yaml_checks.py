@@ -131,6 +131,10 @@ def _check_files(files: list[Path], agents: Path) -> int:
 
                 if file.stem == "implement":
                     orchestrator_graph(load(file.parent, file.stem))
+                elif file.stem == "isolated-run":
+                    from factory.isolated_runs.contracts import graph
+
+                    graph(file.read_text(encoding="utf-8"))
                 else:
                     load(file.parent, file.stem)
             elif file.stem in {"review-rules", "review-rules.example"}:

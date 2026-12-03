@@ -62,6 +62,9 @@ class RunJournal:
     def locked(self, *, wait: bool = False) -> AbstractContextManager[None]:
         return lock(relative(self.root, ".factory/memory/state/workflow.lock"), wait=wait)
 
+    def worker_pool_available(self, pool: str, profile_limit: int) -> bool:
+        return self.runs.worker_pool_available(self.root, pool, profile_limit)
+
     def read(self) -> State:
         self.diagnostic_state = None
         self.diagnostic_attempt = None

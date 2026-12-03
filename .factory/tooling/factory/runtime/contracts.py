@@ -309,8 +309,17 @@ class RetryBudgets(TypedDict):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
+class ContainerExecution(TypedDict):
+    image: Nonblank
+    credential_env: NotRequired[list[Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]*$")]]]
+    codex_auth_file_env: NotRequired[Annotated[str, Field(pattern=r"^[A-Z_][A-Z0-9_]*$")]]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
 class ExecutionPolicy(TypedDict):
     workspace: NotRequired[Literal["shared", "worktree", "container"]]
+    max_parallel_runs: NotRequired[Positive]
+    container: NotRequired[ContainerExecution]
     retry_budgets: RetryBudgets
     on_budget_exhausted: Literal["human"]
 
@@ -985,6 +994,13 @@ class State(TypedDict):
     report_hashes: NotRequired[dict[str, str]]
     report_index: NotRequired[dict[str, ReportRef]]
     pause_reason: NotRequired[str]
+    isolated_accepted_sha: NotRequired[str]
+    isolated_failure: NotRequired[str]
+    isolated_failure_authority: NotRequired[str]
+    isolated_failure_authorizations: NotRequired[list[str]]
+    isolated_question: NotRequired[dict[str, str]]
+    isolated_answers: NotRequired[dict[str, str]]
+    isolated_workers: NotRequired[bool]
     processed_results: NotRequired[list[str]]
 
 

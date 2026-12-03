@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,16 @@ from factory.adapters.acpx_adapter import (
     prepare_prompt,
     run_operation,
 )
-from factory.database.sqlite import sqlite_history_repository, sqlite_run_repository, workflow_db
+from factory.database.sqlite import (
+    review_db,
+    sqlite_history_repository,
+    sqlite_run_repository,
+    workflow_db,
+)
+from factory.database.sqlite.isolated_run_history import publish
+from factory.isolated_runs.binding import CONTROL, Binding
+from factory.isolated_runs.contracts import Answer
+from factory.isolated_runs.receiver import _answer, _result, ask, backup, observe
 from factory.runtime import teacher
 from factory.runtime.contracts import FindingRecord
 from factory.runtime.history import report_history
@@ -28,7 +38,7 @@ from factory.runtime.run_repository import ArchiveReference
 from factory.runtime.scheduling.run_sessions import RunSessions
 from factory.runtime.workflow import Ledger
 from factory.runtime.workflow_config import load_config
-from factory.runtime.workflow_core import Invalid, digest, read_json, snapshot
+from factory.runtime.workflow_core import Invalid, atomic_json, digest, read_json, snapshot
 from factory.runtime.workflow_graph import diagram, validate_graph
 from factory.runtime.workflow_sources import lock_source
 from tests import CLI
@@ -42,6 +52,86 @@ _TOOLS = Path(__file__).resolve().parents[3] / "bin"
 class WorkflowTests(unittest.TestCase, WorkflowFixture):
     def setUp(self) -> None:
         WorkflowFixture.__init__(self, self.addCleanup)
+
+    def test_isolated_worker_failure_remains_active_until_owner_authorizes_final_failure(
+        self,
+    ) -> None:
+        state = self.init()
+        self.start("write-label")
+        self.ledger.finish("write-label", self.report("write-label", "FAIL"))
+        failed_check = self.ledger.read()
+        self.assertEqual(failed_check["status"], "active")
+        self.assertEqual(failed_check["nodes"]["write-label"]["status"], "blocked")
+        self.assertIsNone(_result(failed_check))
+        directory = self.root / ".factory/memory/test-isolated-receiver"
+        binding = Binding(
+            run_id=state["run_id"],
+            workspace=str(self.ledger.root),
+            config_path=".factory/factory.yaml",
+            task="Controlled failure",
+            mode="worktree",
+        )
+        atomic_json(directory / "start.json", binding.model_dump(mode="json"))
+        self.assertEqual(observe(directory).unresolved_nodes, ["write-label"])
+        with patch.dict(os.environ, {CONTROL: str(directory)}):
+            with self.assertRaisesRegex(Invalid, "recorded owner answer"):
+                self.ledger.archive("failed", "Unrecoverable fixture failure")
+            question = ask(self.root, "Close with the observed failure?", final_failure=True)
+            reply = Answer(
+                question=question.id, text="Yes, record the failure.", authorize_failure=True
+            )
+            self.assertTrue(_answer(directory, binding, reply))
+            self.ledger.archive("failed", "Unrecoverable fixture failure", authority=question.id)
+        archive = self.ledger.history.archived_state(self.root, state["run_id"])
+        result = _result(archive)
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(result.outcome, "failed")
+        self.assertEqual(archive["isolated_failure_authority"], question.id)
+
+    def test_isolated_archive_import_preserves_teacher_event_identity(self) -> None:
+        run_id = self.init()["run_id"]
+        self.complete()
+        directory = self.root / ".factory/memory/test-isolated-receiver"
+        binding = Binding(
+            run_id=run_id,
+            workspace=str(self.ledger.root),
+            config_path=".factory/factory.yaml",
+            task="Publish the accepted Teacher evidence",
+            mode="container",
+            source_branch="develop",
+        )
+        atomic_json(directory / "start.json", binding.model_dump(mode="json"))
+        with (
+            patch.dict(os.environ, {CONTROL: str(directory)}),
+            patch("factory.runtime.workflow.accepted_commit", return_value="a" * 40),
+        ):
+            with review_db.database(self.root, create=True):
+                pass
+            self.ledger.archive("completed", "Accepted")
+        original_key = self.ledger.read()["final_teacher_event"]
+        self.ledger.clean()
+        self.assertFalse(has_current(self.ledger))
+        backup(directory)
+        self.assertTrue((directory / "review.sqlite3").is_file())
+        host = self.root / "controller"
+        host.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "develop", str(host)], check=True)
+        for _ in range(2):
+            publish(host.resolve(), directory.resolve() / "journal.sqlite3", run_id, "develop")
+        state = Ledger(host).history.archived_state(host.resolve(), run_id)
+        key = state["final_teacher_event"]
+        self.assertEqual(key, original_key)
+        self.assertEqual([key], teacher.pending(host))
+        event = teacher.read_event(host, key)
+        self.assertEqual((run_id, "refs/heads/develop"), (event.incident, event.checkout))
+        report = next(
+            ref for ref in state["report_index"].values() if ref["node_id"] == "verify-label"
+        )
+        self.assertEqual(
+            report_history.read(host, report)["report"],
+            report_history.read(self.root, report)["report"],
+        )
 
     def test_cli_diagram_renders_graph_and_status_identifies_current_dispatch(self) -> None:
         self.init()
@@ -1293,6 +1383,61 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.assertEqual(self.ledger.read()["nodes"]["write-label"]["status"], "running")
         with self.assertRaisesRegex(Invalid, "already submitted"):
             run_operation(self.ledger, "write-label", "prompt", run=self.transport)
+        seen = self.ledger.read()["events"]
+        replay = run_operation(
+            self.ledger,
+            "write-label",
+            "prompt",
+            run=self.transport,
+            expected_dispatch=result["dispatch_id"],
+        )
+        self.assertEqual(replay, {**result, "replayed": True})
+        self.assertEqual(self.ledger.read()["events"], seen)
+
+    def test_confirmed_acp_non_delivery_allows_same_dispatch_to_send(self) -> None:
+        self.fake_acp()
+        install_connection(self.config, self.root, "zcode")
+        self.init()
+        self.claim("write-label")
+        prepared = prepare_prompt(self.ledger, "write-label")
+        run_operation(self.ledger, "write-label", "create", run=self.transport)
+        self.ledger.bind(
+            "write-label",
+            prepared["session"],
+            self.config["models"]["glm-5-3"]["id"] or "fixture-default",
+        )
+        dispatch = prepared["dispatch_id"]
+        deliveries = 0
+
+        def unavailable(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 1)
+
+        def deliver(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal deliveries
+            deliveries += 1
+            return subprocess.CompletedProcess(argv, 0)
+
+        rejected = run_operation(
+            self.ledger, "write-label", "prompt", run=unavailable, expected_dispatch=dispatch
+        )
+        self.assertEqual(rejected["exit_code"], 1)
+        with self.assertRaisesRegex(Invalid, "uncertain turn|Confirm session"):
+            run_operation(
+                self.ledger, "write-label", "prompt", run=deliver, expected_dispatch=dispatch
+            )
+        self.assertEqual(deliveries, 0)
+        self.ledger.resolve(
+            "write-label",
+            "not-received",
+            "Fixture receiver confirms no prompt was accepted",
+            expected_dispatch=dispatch,
+        )
+        accepted = run_operation(
+            self.ledger, "write-label", "prompt", run=deliver, expected_dispatch=dispatch
+        )
+        self.assertEqual(accepted["exit_code"], 0)
+        self.assertEqual(deliveries, 1)
+        self.assertEqual(accepted["dispatch_id"], dispatch)
 
     def run_opencode_prompt_with_effort(
         self, set_exit_code: int

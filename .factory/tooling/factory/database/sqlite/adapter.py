@@ -102,7 +102,7 @@ class SQLiteDatabaseBackend:
         from factory.database.sqlite.layout import layout_present, read_snapshot
         from factory.database.sqlite.workflow_schema import REVIEW_SCHEMA, SCHEMA
         from factory.runtime.workflow_core import relative
-        from factory.runtime.workspace import controlling_checkout
+        from factory.runtime.workspace import runtime_checkout
 
         state = factory_root / "memory/workflow.sqlite3"
 
@@ -118,7 +118,7 @@ class SQLiteDatabaseBackend:
         try:
             if state.is_file() and read_snapshot(state.resolve(), active, 5):
                 return True
-            review = relative(controlling_checkout(factory_root.parent), review_db.DATABASE)
+            review = relative(runtime_checkout(factory_root.parent), review_db.DATABASE)
 
             def active_review(db: sqlite3.Connection) -> bool:
                 return (

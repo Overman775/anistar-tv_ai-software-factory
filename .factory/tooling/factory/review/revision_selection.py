@@ -14,7 +14,7 @@ from factory.review.path_policy import PathPolicy, disk_reader, load_policy
 from factory.review.protocol.contracts import valid_scope_path
 from factory.review.protocol.diff import parse_diff
 from factory.review.protocol.shapes import LocalFile, SelectedOperation
-from factory.review.review_policy import factory_reader, git, git_reader
+from factory.review.review_policy import factory_reader, git, project_reader
 from factory.review.source_lines import source_lines
 from factory.runtime.workflow_core import require
 
@@ -29,7 +29,7 @@ def _policy(
     factory = (
         factory_reader(root, factory_root, revision) if revision else disk_reader(factory_root)
     )
-    project = git_reader(root, revision) if revision else disk_reader(root)
+    project = project_reader(root, revision) if revision else disk_reader(root)
     return load_policy(factory, project, path), path
 
 

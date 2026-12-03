@@ -17,30 +17,22 @@ commands. On native Windows use `.\.factory\tooling\bin\cli.cmd`. The shorthand
 
 ## Workspace selection
 
-For a new Implement run, the coordinator calls this before taking a config
-snapshot, preparing the graph or starting any worker:
+For shared or already managed Implement, the coordinator calls this before
+taking a config snapshot, preparing the graph or starting any worker:
 
 ```bash
 .factory/tooling/bin/cli workflow prepare-workspace
 ```
 
 `execution.workspace: shared` uses the current checkout and is the default when
-omitted. `worktree` creates a sibling Git worktree on a new
-`worktree/factory-...` branch at the current commit. It requires committed factory
-settings and task inputs, with no tracked changes or nonignored untracked files.
-It does not copy ignored files or install anything. Use the returned directory
-and config for every Implement participant and command, applying regular
-[factory setup](../skills/factory-install/references/integration.md#interpreter) and the selected adapter setup
-there as necessary. If a nondefault config was selected, keep passing the returned
-config path. Initialize project dependencies there according to project rules.
+omitted. Submit Docker and worktree requests through [isolated runs](#isolated-runs)
+from the controlling checkout. A worktree request creates a sibling checkout
+on a run-specific branch after the host allocates a slot.
 
-`container` is reserved and blocks before intake. There is no fallback to another
-mode. The setting applies to the whole Implement run, including mixed ACP and
-native assignments; other processes use their own checkout rules.
-
-To resume, reopen the existing run's worktree. Repeating preparation from that
-worktree returns it. The original checkout does not receive edits automatically.
-Keep the worktree and branch for review and delivery; do not merge, remove or
+In an isolated workspace the command returns the existing run's checkout and
+configuration. All Implement participants use those paths. Stop or inspect an
+isolated run with its ID from the controlling checkout. Keep its worktree and
+branch for review and delivery; do not merge, remove or
 discard them as a side effect of the run. A worktree separates working files and
 index; Git data are shared and process access is governed by the actual host.
 
@@ -654,3 +646,39 @@ Use `expand-scope TASK PATH... --reason REASON` for additional verification
 inputs under the same approved outcome. It keeps old reports and counters,
 invalidates affected verification/acceptance, and updates final integration scope.
 Old reports remain available for diagnosis. Correction requires current evidence.
+## Isolated runs
+
+From the controlling Git checkout, choose an execution mode in the factory YAML
+or pass `--mode container` or `--mode worktree`. Select the coordinator model
+with `orchestrator.model`. For Docker set `execution.container.image` to a
+ready local image or registry reference with Git, Python 3.14 and the tools for
+the selected profiles. Install the pinned OCR integration when the profile
+uses automatic Code Review. Set `execution.max_parallel_runs` to a positive integer
+to share more than one slot between containers and worktrees. The default is one.
+The controlling YAML selected when the project first submits an isolated run
+also sets the native and ACP worker limits for shared runs in that checkout.
+Use `execution.container.credential_env` for the variable names required by
+the selected connection. For a Codex sign-in file, set
+`execution.container.codex_auth_file_env` to the name of a variable pointing
+to the private file on the host. Docker mounts that file read-only.
+
+For a fresh installation stop the previous factory and start with new workflow
+SQLite stores. Keep the project configuration and user settings.
+
+```sh
+.factory/tooling/bin/cli runs submit --key owner-42 --task 'Update the example' --json
+.factory/tooling/bin/cli runs list --json
+.factory/tooling/bin/cli runs status RUN --json
+.factory/tooling/bin/cli runs answer RUN QUESTION 'Continue with option A' --json
+.factory/tooling/bin/cli runs branch RUN feature/example --json
+```
+
+Use the original key and inputs after a lost response. Use `--after RUN` to
+take the named predecessor's accepted result as the base. Read the ready stage
+and reason from status. Use `runs recover` to wake the host after an interruption
+and `runs stop RUN REASON` to close a named run. A finished result stays
+available by run ID. The archive includes the Implement journal and, if a
+Code Review ran, its journal with registered check evidence. Use `runs pr`
+only on an explicit publication request.
+To request delivery as part of submission, add `--branch NAME` or `--pr`
+with optional `--base BRANCH` and `--remote NAME`.

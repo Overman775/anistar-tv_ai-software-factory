@@ -11,6 +11,7 @@ from pydantic_graph import Graph, GraphBuilder, StepContext
 
 from factory.dependency_graph import run_program
 from factory.diagnostics.events import event
+from factory.isolated_runs.binding import control_directory, read_binding
 from factory.runtime import teacher
 from factory.runtime.contracts import State
 from factory.runtime.knowledge.teacher_models import TeacherJob
@@ -30,6 +31,9 @@ class Control:
     state: State
     reason: str
     probe: telemetry.SessionProbe | None = None
+    accepted_sha: str | None = None
+    failure: str | None = None
+    failure_authority: str | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +68,12 @@ async def terminal_gate(ctx: StepContext) -> Control:
     c = cast(Control, ctx.inputs)
     require(c.reason, "Final summary required")
     require(not c.ledger.active_commands(c.state), "Unresolved project commands")
+    if c.failure is not None:
+        require(
+            c.failure_authority is not None
+            and c.failure_authority in c.state.get("isolated_failure_authorizations", []),
+            "Final failure requires a recorded owner answer authorizing closure",
+        )
     return c
 
 
@@ -113,6 +123,8 @@ async def completion_gate(ctx: StepContext) -> Finalizing:
                 }
             )
     c.state["status"] = "completed"
+    if c.accepted_sha is not None:
+        c.state["isolated_accepted_sha"] = c.accepted_sha
     return prepared
 
 
@@ -120,6 +132,12 @@ async def schedule_teacher(ctx: StepContext) -> Archive:
     prepared = cast(Finalizing, ctx.inputs)
     c = prepared.command
     review = teacher.run_review_event(c.state)
+    if c.accepted_sha is not None:
+        control = control_directory()
+        require(control is not None, "Isolated Teacher event requires the run binding")
+        assert control is not None
+        source_branch = read_binding(control).source_branch
+        review.checkout = f"refs/heads/{source_branch}" if source_branch is not None else None
     c.state["final_teacher_event"] = review.key()
     return Archive(prepared, review)
 
@@ -144,6 +162,10 @@ async def cancel(ctx: StepContext) -> Archive:
             if isinstance(outcome, Hold) and outcome.required == "resolve_graph"
         }
     prepared.command.state["status"] = "cancelled"
+    if command.failure is not None:
+        assert command.failure_authority is not None
+        state["isolated_failure"] = command.failure
+        state["isolated_failure_authority"] = command.failure_authority
     return Archive(prepared)
 
 
@@ -204,7 +226,14 @@ def set_paused(ledger: Ledger, reason: str | None) -> None:
 
 
 def archive(
-    ledger: Ledger, outcome: str, summary: str, probe: telemetry.SessionProbe | None
+    ledger: Ledger,
+    outcome: str,
+    summary: str,
+    probe: telemetry.SessionProbe | None,
+    *,
+    accepted_sha: str | None = None,
+    failure: str | None = None,
+    failure_authority: str | None = None,
 ) -> str:
     if outcome not in ("completed", "cancelled"):
         raise Invalid("Only terminal runs can be archived")
@@ -215,5 +244,8 @@ def archive(
             ledger.read(),
             summary,
             probe,
+            accepted_sha,
+            failure,
+            failure_authority,
         )
         return cast(str, run_program(lifecycle_graph(), inputs=command))

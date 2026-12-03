@@ -15,6 +15,7 @@ from factory.decisions.decision_contract import (
 )
 from factory.graphs.definition import load as load_definitions
 from factory.graphs.definition import parse
+from factory.isolated_runs.binding import mutation, request_worker
 from factory.paths import FACTORY_ROOT as FACTORY_ROOT
 from factory.project.profile_io import check_frozen
 from factory.project.profile_rules import boundary_gates as boundary_gates
@@ -75,7 +76,7 @@ from factory.runtime.transitions.revisions import (
 from factory.runtime.transitions.revisions import (
     validate_assignment_change as validate_assignment_change,
 )
-from factory.runtime.transport.evidence import pending_transports
+from factory.runtime.transport.evidence import accepted_prompt, pending_transports
 from factory.runtime.workflow_config import (
     check_capabilities as check_capabilities,
 )
@@ -100,7 +101,7 @@ from factory.runtime.workflow_graph import (
 from factory.runtime.workflow_graph import overlaps as overlaps
 from factory.runtime.workflow_graph import validate_graph as validate_graph
 from factory.runtime.workflow_sources import lock_source as lock_source
-from factory.runtime.workspace import check_workspace, checkout_ref
+from factory.runtime.workspace import accepted_commit, check_workspace, checkout_ref
 from factory.tasks.contracts import Task as Task
 from factory.validation import validation_message
 
@@ -143,7 +144,7 @@ class Ledger(RunJournal):
         for node in graph["nodes"]:
             for p in node.get("owns", []):
                 relative(self.root, p)
-        with self.locked():
+        with mutation(self.root, config=config["_path"]) as run_id, self.locked():
             require(
                 not self.runs.has_current(self.root),
                 "Existing run: resume or archive/clean it first",
@@ -173,7 +174,7 @@ class Ledger(RunJournal):
                     ),
                 ),
                 "lesson_run_checkout": checkout_ref(self.root),
-                "run_id": "run-" + uuid.uuid4().hex[:12],
+                "run_id": run_id or "run-" + uuid.uuid4().hex[:12],
                 "revision": 1,
                 "status": "active",
                 "workspace": str(self.root),
@@ -187,6 +188,8 @@ class Ledger(RunJournal):
             }
             if cycle is not None:
                 state["final_review"] = cycle
+            if run_id is not None:
+                state["isolated_workers"] = True
             check_config(state)
             self.save(state, "created")
             input_graph["sources"] = parse_graph(locked_graph)["sources"]
@@ -252,7 +255,10 @@ class Ledger(RunJournal):
     def claim(
         self, node_id: str, *, ticket: str | None = None, dry_run: bool = False
     ) -> dict[str, object]:
-        with nullcontext() if dry_run else self.locked(wait=True):
+        with (
+            nullcontext() if dry_run else mutation(self.root),
+            nullcontext() if dry_run else self.locked(wait=True),
+        ):
             s = self.read()
             require(s["status"] == "active", "Run is not active")
             check_config(s)
@@ -298,6 +304,8 @@ class Ledger(RunJournal):
                     "planned_status": "reserved",
                     "ticket": expected,
                 }
+            if s.get("isolated_workers"):
+                request_worker(s["run_id"], expected, p)
             current.update(
                 {
                     "status": advance(current, "claim"),
@@ -345,7 +353,7 @@ class Ledger(RunJournal):
     def bind(
         self, node_id: str, handle: str, model: str, *, expected_dispatch: str | None = None
     ) -> None:
-        with self.locked():
+        with mutation(self.root), self.locked():
             s = self.read()
             n = next(n for n in s["graph"]["nodes"] if n["id"] == node_id)
             v = s["nodes"][node_id]
@@ -452,10 +460,38 @@ class Ledger(RunJournal):
             s = self.read()
             v = s["nodes"][node_id]
             dispatch.check_identity(v, expected_dispatch)
+            recorded_status = status
+            if status == "not-received":
+                require(expected_dispatch, "Confirm non-delivery against the exact dispatch ID")
+                assert expected_dispatch is not None
+                require(
+                    v["status"] == "unknown" and v.get("handle") and v.get("prompt_submitted"),
+                    "Need an unknown ACP prompt with its bound session",
+                )
+                require(
+                    accepted_prompt(s, expected_dispatch) is None,
+                    "ACP already returned a receipt for this prompt",
+                )
+                require(
+                    not pending_transports(
+                        self.root, s, dispatch_id=expected_dispatch, mutating_only=True
+                    ),
+                    "ACP transport still needs reconciliation",
+                )
+                v["prompt_submitted"] = False
+                status = "running"
             if status in {"blocked", "reserved"} and "dispatch_id" in v:
                 pending_transports(self.root, s, dispatch_id=v["dispatch_id"], mutating_only=True)
             dispatch.reconcile(v, status, evidence)
-            self.save(s, "reconciled", node=node_id, status=status, evidence=evidence)
+            details = {"dispatch_id": expected_dispatch} if expected_dispatch else {}
+            self.save(
+                s,
+                "reconciled",
+                node=node_id,
+                status=recorded_status,
+                evidence=evidence,
+                **details,
+            )
 
     def replace_session(
         self, agent_id: str, reason: str, terminal_evidence: str, handoff: str | dict[str, str]
@@ -731,7 +767,7 @@ class Ledger(RunJournal):
             return verifier.owner_records(self.root, state, node)
 
     def accept(self, node_id: str) -> None:
-        with self.locked():
+        with mutation(self.root), self.locked():
             s = self.read()
             check_config(s)
             nodes = validate_graph(s["graph"], s["config"], self.root)
@@ -832,8 +868,26 @@ class Ledger(RunJournal):
         summary: str,
         *,
         probe: telemetry.SessionProbe | None = None,
+        authority: str | None = None,
     ) -> str:
-        return lifecycle_graph.archive(self, outcome, summary, probe)
+        with mutation(self.root) as run_id:
+            if run_id is None:
+                require(authority is None, "Failure authority applies to a managed Implement run")
+                return lifecycle_graph.archive(self, outcome, summary, probe)
+            require(outcome in {"completed", "failed"}, "Use runs stop to cancel this run")
+            require(
+                authority is None or outcome == "failed",
+                "Failure authority requires failed outcome",
+            )
+            return lifecycle_graph.archive(
+                self,
+                "cancelled" if outcome == "failed" else outcome,
+                summary,
+                probe,
+                accepted_sha=accepted_commit(self.root) if outcome == "completed" else None,
+                failure=summary if outcome == "failed" else None,
+                failure_authority=authority,
+            )
 
     def clean(self) -> None:
         with self.locked():

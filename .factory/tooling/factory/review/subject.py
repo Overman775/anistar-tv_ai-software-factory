@@ -12,6 +12,7 @@ from typing import Any
 from factory import file_reader
 from factory.git_environment import checkout_environment
 from factory.graphs.definition import load
+from factory.isolated_runs.binding import overlay_path, uses_factory_overlay
 from factory.project.profile_io import filter_review_snapshot, parse_yaml
 from factory.project.profile_rules import relative
 from factory.project.project import review_snapshot
@@ -23,7 +24,7 @@ from factory.review.protocol.contracts import validate_manifest
 from factory.review.protocol.diff import load_diff_context
 from factory.review.protocol.plan import prepare
 from factory.review.protocol.shapes import LocalSnapshot
-from factory.review.review_policy import configured_project, factory_reader, git_reader
+from factory.review.review_policy import configured_project, factory_reader, project_reader
 from factory.runtime.contracts import ReviewGrouping
 from factory.runtime.workflow_core import require
 
@@ -84,7 +85,7 @@ def accepted_revision(manifest: dict[str, Any], factory_root: Path) -> str | Non
     def capture_policy(at: str, path: str) -> Any:
         if "selection" not in manifest:
             return review_snapshot(root, at, path)
-        access = load_policy(factory_reader(root, factory_root, at), git_reader(root, at), path)
+        access = load_policy(factory_reader(root, factory_root, at), project_reader(root, at), path)
         blocked = set(selection.paths(manifest["selection"], role="excluded"))
         return review_snapshot(
             root,
@@ -176,6 +177,7 @@ def command_arguments(revision: str | None, argv: list[str], cwd: str) -> Iterat
                 scripts.append(index)
                 break
     paths = {}
+    overlay = uses_factory_overlay(root)
     for index in scripts:
         file = (directory / argv[index]).absolute()
         require(
@@ -183,7 +185,9 @@ def command_arguments(revision: str | None, argv: list[str], cwd: str) -> Iterat
             "Check program escapes the reviewed workspace",
         )
         if file.is_relative_to(root):
-            paths[index] = file.relative_to(root)
+            relative_path = file.relative_to(root)
+            if not overlay or not overlay_path(relative_path.as_posix()):
+                paths[index] = relative_path
     if not paths:
         yield argv
         return
@@ -366,7 +370,7 @@ def capture_local(
     head, revision = local_snapshot.accepted_base(root, base)
     factory = factory_reader(root, factory_root, revision)
     active_profile = profile or configured_project(factory)
-    access = load_policy(factory, git_reader(root, revision), active_profile)
+    access = load_policy(factory, project_reader(root, revision), active_profile)
     return local_snapshot.capture_filtered(
         root, head=head, base=revision, scope=scope, policy=access
     ), active_profile
@@ -395,7 +399,7 @@ def local_request(
     rows = local["selection"]
     access = load_policy(
         factory_reader(root, factory_root, local["base_sha"]),
-        git_reader(root, local["base_sha"]),
+        project_reader(root, local["base_sha"]),
         profile_path,
     )
     blocked = set(selection.paths(rows, role="excluded"))

@@ -22,6 +22,7 @@ from factory.diagnostics.events import event
 from factory.diagnostics.records import error_code
 from factory.integrations.acpx import CLIENT_COMMAND, CLIENT_DIRECTORY, client_executable
 from factory.integrations.contracts import IntegrationError
+from factory.isolated_runs.binding import mutation
 from factory.logging_config import finish, initialize
 from factory.paths import FACTORY_ROOT
 from factory.runtime.contracts import (
@@ -38,6 +39,7 @@ from factory.runtime.packets.content import freeze_packet, materialize_packet, r
 from factory.runtime.scheduling.attempt_graph import advance
 from factory.runtime.scheduling.run_sessions import RunSessions
 from factory.runtime.transport import streams as transport_streams
+from factory.runtime.transport.evidence import accepted_prompt
 from factory.runtime.workflow import Ledger
 from factory.runtime.workflow_config import (
     check_capabilities,
@@ -239,26 +241,53 @@ class TransportAttempt:
     err: Path
 
 
+def _prompt_receipt(
+    ledger: Ledger, state: State, node_id: str, dispatch: str
+) -> dict[str, Any] | None:
+    record = accepted_prompt(state, dispatch)
+    if record is None:
+        return None
+    require(record.get("node") == node_id, "ACP prompt receipt belongs to a different node")
+    session = state["nodes"][node_id].get("handle")
+    require(session, "ACP prompt receipt has no bound session")
+    stdout, stderr = record["stdout"], record["stderr"]
+    return {
+        "exit_code": 0,
+        "stdout": str(relative(ledger.root, stdout)),
+        "stderr": str(relative(ledger.root, stderr)),
+        "run_id": state["run_id"],
+        "dispatch_id": dispatch,
+        "stdout_ref": stdout,
+        "stderr_ref": stderr,
+        "session": session,
+        "gate": "NOT_EVALUATED",
+        "replayed": True,
+    }
+
+
 def _prepare_operation(
     ledger: Ledger,
     node_id: str,
     operation: str,
     lifetime: ExitStack,
     requested_dispatch: str | None,
-) -> TransportAttempt:
+) -> TransportAttempt | dict[str, Any]:
     with ledger.locked():
         s = ledger.read()
-        if operation in {"create", "prompt"}:
-            check_config(s)
-        n, profile, conn, session = assignment(s, node_id)
-        if operation in {"create", "prompt"}:
-            _check_dispatch_workspace(ledger, s, conn)
         v = s["nodes"][node_id]
         expected_run, expected_dispatch = s["run_id"], v["dispatch_id"]
         require(
             requested_dispatch is None or requested_dispatch == expected_dispatch,
             "Stale ACP operation",
         )
+        if operation == "prompt" and requested_dispatch and v.get("prompt_submitted"):
+            if receipt := _prompt_receipt(ledger, s, node_id, expected_dispatch):
+                return receipt
+        if operation in {"create", "prompt"}:
+            check_config(s)
+        n, profile, conn, session = assignment(s, node_id)
+        if operation in {"create", "prompt"}:
+            _check_dispatch_workspace(ledger, s, conn)
         require(
             v["status"] in {"reserved", "running", "unknown", "done", "blocked"},
             "Node not dispatched",
@@ -314,6 +343,7 @@ def _prepare_operation(
             "transport_requested",
             node=node_id,
             operation=operation,
+            session=session,
             dispatch_id=expected_dispatch,
             argv=argv,
             stdout=out.relative_to(ledger.root).as_posix(),
@@ -397,6 +427,7 @@ def _record_outcome(ledger: Ledger, transport: TransportAttempt, exit_code: int 
             node=node,
             dispatch_id=transport.expected_dispatch,
             operation=operation,
+            session=transport.session,
             **({"exit_code": exit_code} if exit_code is not None else {}),
             **({"status": "stale"} if not current else {}),
             **streams,
@@ -441,7 +472,10 @@ def run_operation(
 ) -> dict[str, Any]:
     # Journal before transport, then reconcile only the same dispatch.
     with ExitStack() as lifetime:
-        attempt = _prepare_operation(ledger, node_id, operation, lifetime, expected_dispatch)
+        with mutation(ledger.root) if operation in {"create", "prompt"} else nullcontext():
+            attempt = _prepare_operation(ledger, node_id, operation, lifetime, expected_dispatch)
+        if isinstance(attempt, dict):
+            return attempt
         result = _execute_operation(ledger, attempt, subprocess.run if run is None else run)
         return _reconcile_operation(ledger, attempt, result)
 

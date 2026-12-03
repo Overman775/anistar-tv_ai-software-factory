@@ -190,6 +190,12 @@ class OcrInstallationTests(unittest.TestCase):
         version = f"open-code-review {self.installation.version} ({self.installation.commit[:7]}) linux/amd64"
         malformed = (
             ("version", "open-code-review v99.0.0", "{}", "ocr_version"),
+            (
+                "commit",
+                f"open-code-review {self.installation.version} ({'0' * 8}) linux/amd64",
+                "{}",
+                "ocr_version",
+            ),
             ("schema", version, '{"schema_version":"2","groups":[]}', "ocr_schema"),
             (
                 "path",
@@ -221,6 +227,20 @@ class OcrInstallationTests(unittest.TestCase):
             ):
                 ocr._probe(self.installation, self.installation.path)
             self.assertEqual(raised.exception.code, expected_failure)
+
+    def test_probe_accepts_the_pinned_eight_character_commit(self) -> None:
+        version = (
+            f"open-code-review {self.installation.version} "
+            f"({self.installation.commit[:8]}) linux/amd64"
+        )
+        rules = (
+            '{"schema_version":"1","groups":[{"files":["README.md"],"source":"system","rule":"x"}]}'
+        )
+        with (
+            patch("factory.ocr.git_executable", return_value="git"),
+            patch("factory.ocr._probe_command", side_effect=["", version, rules]),
+        ):
+            ocr._probe(self.installation, self.installation.path)
 
     def test_probe_environment_drops_ambient_git_ocr_and_model_configuration(self) -> None:
         with patch.dict(

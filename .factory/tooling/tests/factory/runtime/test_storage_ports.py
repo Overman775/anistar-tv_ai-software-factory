@@ -44,6 +44,7 @@ class DatabaseAndInputPortTests(unittest.TestCase):
             saved.append(deepcopy(state))
 
         runs.has_current.side_effect = lambda root: bool(saved)
+        runs.worker_pool_available.return_value = True
         runs.get_current.side_effect = lambda root: deepcopy(saved[-1])
         runs.create_run.side_effect = write
         runs.save_progress.side_effect = write

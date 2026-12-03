@@ -47,6 +47,7 @@ class GateEvidence(Protocol):
     root: Path
 
     def active_commands(self, state: State) -> dict[str, ExecutionReceipt]: ...
+    def worker_pool_available(self, pool: str, profile_limit: int) -> bool: ...
     def check_sources(self, state: State, task: Task) -> None: ...
     def check_current_verification(
         self, state: State, node: Node, report: Report, stale_message: str
@@ -283,7 +284,14 @@ def authorize_assignment(cp: Checkpoint, candidate: Candidate) -> Eligible | Hol
         cp.evidence.check_sources(state, state["graph"]["tasks"][node["task"]])
         acceptance_guard(escalation.guard, state, node["task"], profile, key)
         resource_pool = pool(state["config"], profile)
-        check_contention(state, cp.nodes, node, resource_pool, has_active_commands=cp.commands)
+        if not state.get("isolated_workers"):
+            require(
+                cp.evidence.worker_pool_available(
+                    resource_pool, state["config"]["_limits"][resource_pool]
+                ),
+                "QUEUED_CAPACITY",
+            )
+        check_contention(state, cp.nodes, node, has_active_commands=cp.commands)
         session = state["sessions"].get(agent_key(node))
         return Eligible(
             key,

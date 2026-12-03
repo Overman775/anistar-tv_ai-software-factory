@@ -1,0 +1,56 @@
+id: isolated-run
+entry: queued
+nodes:
+  queued:
+    decision: queue
+    routes:
+      - {outcome: admitted, target: prepare}
+      - {outcome: cancelled, target: finalize}
+  prepare:
+    decision: preparation
+    routes:
+      - {outcome: ready, target: start}
+      - {outcome: failed, target: archive}
+      - {outcome: stop, target: stopping}
+  start:
+    decision: startup
+    routes:
+      - {outcome: started, target: observe}
+      - {outcome: failed, target: archive}
+      - {outcome: stop, target: stopping}
+  observe:
+    decision: observation
+    limit: 1
+    routes:
+      - {outcome: question, target: waiting}
+      - {outcome: reconcile, target: reconcile}
+      - {outcome: terminal, target: archive}
+      - {outcome: stop, target: stopping}
+  waiting:
+    decision: owner
+    routes:
+      - {outcome: answered, target: observe}
+      - {outcome: reconcile, target: reconcile}
+      - {outcome: terminal, target: archive}
+      - {outcome: stop, target: stopping}
+  reconcile:
+    decision: reconciliation
+    routes:
+      - {outcome: active, target: observe}
+      - {outcome: terminal, target: archive}
+      - {outcome: stop, target: stopping}
+  stopping:
+    decision: stop
+    routes:
+      - {outcome: settled, target: archive}
+  archive:
+    decision: archive
+    routes:
+      - {outcome: docker, target: cleanup}
+      - {outcome: retained, target: finalize}
+  cleanup:
+    decision: cleanup
+    routes:
+      - {outcome: removed, target: finalize}
+  finalize:
+    operation: record-outcome

@@ -16,15 +16,17 @@ router: workflow/router.md
 # Coordinator instructions for launching, waiting and accepting results.
 orchestration: workflow/orchestration.md
 
-# Reserved for a future separate coordinator. Skills use the current session.
+# A detached coordinator needs a concrete model. Skills use the current session.
 # orchestrator:
 #   model: sol
 
 # Shared task retry budgets; changing the worker does not reset the counter.
 execution:
-  # shared uses the current checkout; worktree creates a separate Git checkout.
-  # container is reserved and blocks runs until a runtime is implemented.
+  # shared uses the current checkout. runs submit manages worktree and container.
   workspace: worktree
+  # max_parallel_runs: 1
+  # container:
+  #   image: project-factory-image
   retry_budgets:
     static: 2
     tests: 2

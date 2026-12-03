@@ -36,6 +36,7 @@ from factory.diagnostics.records import error_code
 from factory.gates import catalog
 from factory.github import fetch_note, fetch_recent_notes
 from factory.integrations import cli as integrations_cli
+from factory.isolated_runs import cli as isolated_runs
 from factory.planning import validate_plan
 from factory.processes import cli as process_cli
 from factory.processes import improvement_run, retro_run
@@ -85,6 +86,7 @@ def parser_command(name: str, configure: Configure, run: ParserHandler) -> Comma
 def routes() -> tuple[Command | Group, ...]:
     return (
         parser_command("workflow", workflow_cli.build_parser, workflow_cli.run),
+        command("runs", isolated_runs.build_parser, isolated_runs.execute),
         parser_command("checks", partial(workflow_cli.build_parser, checks=True), workflow_cli.run),
         parser_command("lessons", lessons.command_parser, lessons.run),
         command("retro", retro.build_parser, retro.run),

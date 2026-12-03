@@ -442,6 +442,26 @@ def improvement_profile(config: Config, purpose: Literal["retro", "selection_jud
     return name
 
 
+def worker_limits(settings: Settings) -> dict[str, int]:
+    limits = {"native": settings["native"]["max_parallel_agents"]}
+    endpoints = set()
+    if "acpx" in settings:
+        for name, conn in settings["acpx"]["connections"].items():
+            endpoint = (conn["command"], *conn.get("args", []))
+            require(
+                endpoint not in endpoints,
+                "Duplicate backend alias; use one shared connection pool",
+            )
+            endpoints.add(endpoint)
+            limits[f"acpx:{name}"] = conn["max_parallel_agents"]
+    return limits
+
+
+def load_worker_limits(path: Path) -> dict[str, int]:
+    settings, _ = _read_settings(path)
+    return worker_limits(settings)
+
+
 def load_config(path: str | Path, *, policy: Policy | None = None) -> Config:
     path = Path(path).resolve()
     settings, raw = _read_settings(path)
@@ -461,17 +481,7 @@ def load_config(path: str | Path, *, policy: Policy | None = None) -> Config:
     require(
         relative(path.parent, settings["orchestration"]).is_file(), "Missing orchestration policy"
     )
-    limits = {"native": settings["native"]["max_parallel_agents"]}
-    endpoints = set()
-    if "acpx" in settings:
-        for name, conn in settings["acpx"]["connections"].items():
-            endpoint = (conn["command"], *conn.get("args", []))
-            require(
-                endpoint not in endpoints,
-                "Duplicate backend alias; use one shared connection pool",
-            )
-            endpoints.add(endpoint)
-            limits[f"acpx:{name}"] = conn["max_parallel_agents"]
+    limits = worker_limits(settings)
 
     files.update(policy["files"])
     adapters = settings["adapters"]

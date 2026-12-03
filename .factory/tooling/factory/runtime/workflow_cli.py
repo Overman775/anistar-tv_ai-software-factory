@@ -304,7 +304,7 @@ def build_parser(
     u.add_argument("reason")
     rec = command("resolve", _dispatch_completion)
     rec.add_argument("node")
-    rec.add_argument("status")
+    rec.add_argument("status", choices=("reserved", "running", "blocked", "not-received"))
     rec.add_argument("evidence")
     r = command("retry", _dispatch_completion)
     r.add_argument("node")
@@ -327,6 +327,9 @@ def build_parser(
     a = command("archive", _dispatch_completion)
     a.add_argument("outcome")
     a.add_argument("summary")
+    a.add_argument(
+        "--authority", help="Recorded owner question ID authorizing a managed run failure"
+    )
     command("clean", _dispatch_completion)
     return p
 
@@ -675,7 +678,7 @@ def _dispatch_completion(args: argparse.Namespace, ledger: Ledger) -> tuple[bool
     elif args.action == "record-retro":
         ledger.record_retro(args.run_id, args.incident, args.source, args.observation)
     elif args.action == "archive":
-        result = ledger.archive(args.outcome, args.summary)
+        result = ledger.archive(args.outcome, args.summary, authority=args.authority)
     else:
         ledger.clean()
         result = None

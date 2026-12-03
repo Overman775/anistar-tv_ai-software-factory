@@ -8,6 +8,7 @@ from factory.cli_metadata.lessons import LESSONS_HELP
 from factory.cli_metadata.model import Details
 from factory.cli_metadata.operations import OPERATIONS_HELP
 from factory.cli_metadata.retro import RETRO_HELP
+from factory.cli_metadata.runs import RUNS_HELP
 from factory.cli_metadata.workflow import WORKFLOW_HELP
 from factory.cli_output import CLI_ERROR_GUIDANCE, LAUNCHER
 
@@ -231,7 +232,9 @@ def collect_command_help(*declarations: tuple[str, Details]) -> dict[str, Detail
     return commands
 
 
-COMMAND_HELP = collect_command_help(*OPERATIONS_HELP, *WORKFLOW_HELP, *LESSONS_HELP, *RETRO_HELP)
+COMMAND_HELP = collect_command_help(
+    *OPERATIONS_HELP, *WORKFLOW_HELP, *LESSONS_HELP, *RETRO_HELP, *RUNS_HELP
+)
 
 
 def help_details(path: tuple[str, ...]) -> Details:

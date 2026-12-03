@@ -8,7 +8,7 @@ from pathlib import Path
 from factory.database.sqlite.layout import check_layout, preflight_recovery
 from factory.database.sqlite.workflow_schema import REVIEW_SCHEMA
 from factory.runtime.workflow_core import Invalid, relative, require
-from factory.runtime.workspace import controlling_checkout as control_root
+from factory.runtime.workspace import runtime_checkout
 
 DATABASE = ".factory/memory/code-review.sqlite3"
 
@@ -17,7 +17,7 @@ DATABASE = ".factory/memory/code-review.sqlite3"
 def database(
     root: Path, *, create: bool = False, write: bool = False
 ) -> Iterator[sqlite3.Connection]:
-    root = control_root(root)
+    root = runtime_checkout(root)
     path = relative(root, DATABASE).absolute()
     for suffix in ("-wal", "-shm", "-journal"):
         relative(root, DATABASE + suffix)

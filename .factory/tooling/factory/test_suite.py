@@ -19,6 +19,7 @@ SUITES = (
     "project",
     "../infrastructure/python_runtime",
     "runtime",
+    "isolated_runs",
     "planning",
     "decompose",
     "review",

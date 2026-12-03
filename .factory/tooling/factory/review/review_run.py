@@ -15,6 +15,7 @@ from factory.database.provider import current_database
 from factory.dependency_graph import compile_dependencies
 from factory.gates.catalog import core_result
 from factory.gates.gate_contract import digest, evidence
+from factory.isolated_runs.binding import control_directory, mutation, read_binding, request_worker
 from factory.paths import FACTORY_ROOT
 from factory.processes import engine
 from factory.processes.records import ProcessRun
@@ -51,7 +52,7 @@ from factory.review.render_review_report import render_report_text
 from factory.review.report_versions import REFERENCE, read_report, versioned_report
 from factory.review.validate_review_protocol import validate_protocol
 from factory.runtime.contracts import ReviewGrouping, ReviewMode
-from factory.runtime.workflow_config import default_profile, review_mode
+from factory.runtime.workflow_config import default_profile, load_config, pool, review_mode
 from factory.runtime.workflow_core import graph_identity, lock, require
 
 
@@ -68,6 +69,20 @@ def record(name: str | Path) -> ProcessRun:
     run = current_database().processes.get(Path.cwd(), identifier(name))
     rule_package.pinned_policy(run)
     return run
+
+
+def review_worker_slot(run: ProcessRun, node: str, parent: str, dispatch: str | None) -> None:
+    control = control_directory()
+    assert control is not None
+    binding = read_binding(control)
+    attempt = run.state.attempts[node][-1]
+    if dispatch is not None:
+        require(dispatch == attempt.dispatch, "Stale Review worker ticket")
+    config = load_config(Path(binding.workspace) / binding.config_path)
+    role = config["_defaults"].get(attempt.role)
+    require(role, f"Configure a default {attempt.role} worker for isolated Review")
+    assert role is not None
+    request_worker(parent, attempt.dispatch, pool(config, role), review_id=run.run_id)
 
 
 def initialize(
@@ -1169,9 +1184,22 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
                     Path.cwd(), "code-review", saved.run_id, request, args.action, inputs, apply
                 )
             )
-    result = engine.change(
-        Path.cwd(), "code-review", saved.run_id, request, args.action, inputs, apply
-    )
+    workspace = Path.cwd().resolve()
+    if args.action == "bind":
+        with mutation(workspace) as parent:
+            if parent is not None:
+                review_worker_slot(saved, args.id, parent, args.dispatch)
+            result = engine.change(
+                workspace, "code-review", saved.run_id, request, args.action, inputs, apply
+            )
+    else:
+        result = engine.change(
+            workspace, "code-review", saved.run_id, request, args.action, inputs, apply
+        )
+        if args.action == "assignment":
+            with mutation(workspace) as parent:
+                if parent is not None:
+                    review_worker_slot(record(saved.run_id), args.id, parent, None)
     if args.action == "cancel" or (
         args.action == "mutation-submit" and value.get("action") in {"patches", "author-stopped"}
     ):

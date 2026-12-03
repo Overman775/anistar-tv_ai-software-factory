@@ -35,7 +35,7 @@ from factory.runtime.workflow_core import (
     snapshot,
 )
 from factory.runtime.workflow_core import lock as lock
-from factory.runtime.workspace import controlling_checkout
+from factory.runtime.workspace import runtime_checkout
 
 if TYPE_CHECKING:
     from factory.runtime.run_journal import RunJournal
@@ -90,7 +90,7 @@ def group_live(pid: int) -> bool:
 @contextmanager
 def project_check_resource(root: Path, owner: str, *, wait: bool = False) -> Iterator[Path]:
     """Serialize physical project checks, retaining ownership through unknown exits."""
-    root = controlling_checkout(root)
+    root = runtime_checkout(root)
     resource = relative(root, ".factory/memory/project-checks.lock")
     marker = relative(root, ".factory/memory/project-checks-owner.json")
     with lock(resource, wait=wait):

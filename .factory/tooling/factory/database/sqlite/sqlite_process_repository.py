@@ -15,11 +15,11 @@ from factory.database.sqlite.workflow_schema import REVIEW_SCHEMA
 from factory.processes.records import ProcessRun
 from factory.runtime.observability import export_policy
 from factory.runtime.workflow_core import Invalid, graph_identity, relative, require
-from factory.runtime.workspace import controlling_checkout
+from factory.runtime.workspace import runtime_checkout
 
 
 def _review_exists(root: Path, run_id: str) -> bool:
-    path = relative(controlling_checkout(root), review_db.DATABASE).absolute()
+    path = relative(runtime_checkout(root), review_db.DATABASE).absolute()
     if not path.is_file():
         return False
 

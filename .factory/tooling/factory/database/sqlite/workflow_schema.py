@@ -231,9 +231,30 @@ CREATE TABLE graph_document_fields (
 ) STRICT, WITHOUT ROWID;
 """
 
+ISOLATED_RUNS_SCHEMA = """
+CREATE TABLE isolated_runs (
+    seq INTEGER PRIMARY KEY,
+    run_id TEXT NOT NULL UNIQUE,
+    request_key TEXT NOT NULL UNIQUE,
+    record TEXT NOT NULL CHECK (json_valid(record)),
+    reserved INTEGER GENERATED ALWAYS AS (json_extract(record, '$.reserved')) STORED NOT NULL,
+    finished_at REAL GENERATED ALWAYS AS (json_extract(record, '$.finished_at')) STORED,
+    CHECK (reserved IN (0, 1) AND (finished_at IS NULL OR reserved = 0))
+);
+CREATE INDEX isolated_runs_open ON isolated_runs(seq) WHERE finished_at IS NULL;
+CREATE TABLE isolated_worker_leases (
+    dispatch_id TEXT PRIMARY KEY NOT NULL,
+    run_id TEXT NOT NULL REFERENCES isolated_runs(run_id),
+    pool TEXT NOT NULL,
+    released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0,1))
+) STRICT;
+CREATE INDEX isolated_worker_pool ON isolated_worker_leases(pool) WHERE released=0;
+"""
+
 SCHEMA = (
     PROCESS_SCHEMA.format(process_scope="process != 'code-review'")
     + WORKFLOW_SCHEMA
     + DOCUMENT_SCHEMA
+    + ISOLATED_RUNS_SCHEMA
 )
 REVIEW_SCHEMA = PROCESS_SCHEMA.format(process_scope="process = 'code-review'") + DOCUMENT_SCHEMA

@@ -15,8 +15,8 @@ from factory.review.review_policy import (
     configured_project,
     factory_reader,
     git,
-    git_reader,
     map_locations,
+    project_reader,
 )
 from factory.review.rule_selection import LAYERS, FileSide, load_map, resolve
 
@@ -35,7 +35,7 @@ def check(root: Path, path: str, show_text: str | None) -> tuple[dict[str, objec
     revision = git(root, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
     factory = factory_reader(root, FACTORY_ROOT, revision)
     profile = configured_project(factory)
-    policy = load_policy(factory, git_reader(root, revision), profile)
+    policy = load_policy(factory, project_reader(root, revision), profile)
     decision = policy.classify(path)
     if decision.role == "excluded":
         return {"role": decision.role, "reason": decision.reason, "calls": 0}, [decision.reason]

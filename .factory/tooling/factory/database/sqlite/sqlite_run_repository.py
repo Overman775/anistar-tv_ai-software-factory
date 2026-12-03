@@ -31,6 +31,11 @@ def has_current(root: Path) -> bool:
     return workflow_db.current_row(root) is not None
 
 
+def worker_pool_available(root: Path, pool: str, profile_limit: int) -> bool:
+    with workflow_db.read_only(), workflow_db.database(root) as db:
+        return workflow_db.shared_pool_available(db, root, pool, profile_limit)
+
+
 def create_run(root: Path, state: State, evidence: tuple[artifacts.Artifact, ...]) -> None:
     workflow_db.save(root, state, create=True, evidence=evidence)
 

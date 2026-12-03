@@ -1,17 +1,23 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
+from factory.isolated_runs.binding import CONTROL, Binding
+from factory.isolated_runs.contracts import Request
+from factory.isolated_runs.project import submit
+from factory.isolated_runs.worktree import create
 from factory.runtime.workflow_config import load_config
-from factory.runtime.workflow_core import Invalid
-from factory.runtime.workspace import check_workspace
+from factory.runtime.workflow_core import Invalid, atomic_json
+from factory.runtime.workspace import prepare_workspace
 from tests import CLI
 from tests.fixture_bundle import ROOT
 
@@ -73,87 +79,65 @@ class WorkspaceTests(unittest.TestCase):
             {"mode": "shared", "workspace": str(self.root), "config": str(self.config)},
         )
 
-    def test_container_blocks_preparation_and_direct_intake(self) -> None:
-        self.mode("container")
-        for args in (("prepare-workspace",), ("init", str(self.graph))):
-            result = self.invoke(*args)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Container workspace is not implemented", result.stderr)
-        self.assertFalse((self.root / ".factory/memory/state/workflow.json").exists())
-
-    def test_preparation_writes_diagnostics_only_in_selected_worktree(self) -> None:
-        self.mode("worktree")
-        self.git("init", "-q")
-        (self.root / ".factory/.gitignore").unlink(missing_ok=True)
-        self.git("add", ".")
-        self.git("commit", "-qm", "Fixture")
-        journal = Path(".factory/diagnostics/journal.sqlite3")
-        preview = self.invoke("prepare-workspace", "--dry-run")
-        self.assertEqual(preview.returncode, 0, preview.stderr)
-        self.assertFalse((self.root / journal).exists())
-        result = self.invoke("prepare-workspace")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        target = Path(json.loads(result.stdout)["result"]["workspace"])
-        self.assertFalse((self.root / journal).exists())
-        self.assertTrue((target / journal).is_file())
+    def test_isolated_modes_require_the_host_registry(self) -> None:
+        for mode in ("container", "worktree"):
+            self.mode(mode)
+            for args in (("prepare-workspace",), ("init", str(self.graph))):
+                with self.subTest(mode=mode, action=args[0]):
+                    result = self.invoke(*args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("runs submit from the controlling checkout", result.stderr)
+        self.assertFalse((self.root / ".factory/memory/workflow.sqlite3").exists())
 
     def test_worktree_uses_committed_checkout_and_reuses_prepared_directory(self) -> None:
         self.mode("worktree")
         self.git("init", "-q")
         (self.root / ".gitignore").write_text(
-            "local-data\n/.factory/diagnostics/\n", encoding="utf-8"
+            "local-data\n/.factory/diagnostics/\n/.factory/memory/workflow.sqlite3*\n",
+            encoding="utf-8",
         )
         (self.root / "local-data").write_text("local", encoding="utf-8")
         source = self.root / "tracked.txt"
         source.write_text("before", encoding="utf-8")
         self.git("add", ".")
+        self.git("add", "-f", ".factory/factory.yaml")
         self.git("commit", "-qm", "Fixture")
         original = self.git("rev-parse", "HEAD")
         original_branch = self.git("rev-parse", "--abbrev-ref", "HEAD")
 
-        refused = self.invoke("init", str(self.graph))
-        self.assertIn("use the returned worktree", refused.stderr)
+        request = Request(key="owner-key", task="Worktree fixture")
         source.write_text("uncommitted", encoding="utf-8")
-        dirty = self.invoke("prepare-workspace")
-        self.assertNotEqual(dirty.returncode, 0)
-        self.assertIn("requires a clean checkout", dirty.stderr)
-        journal = self.root / ".factory/diagnostics/journal.sqlite3"
-        journal_before_preview = journal.read_bytes()
-        dirty_preview = self.invoke("prepare-workspace", "--dry-run")
-        self.assertNotEqual(dirty_preview.returncode, 0)
-        self.assertIn("requires a clean checkout", dirty_preview.stderr)
+        with self.assertRaisesRegex(Invalid, "require a clean checkout"):
+            submit(self.root, str(self.config), request)
         source.write_text("before", encoding="utf-8")
-
-        worktrees = self.git("worktree", "list", "--porcelain")
-        preview = self.invoke("prepare-workspace", "--dry-run")
-        self.assertEqual(preview.returncode, 0, preview.stderr)
-        plan = json.loads(preview.stdout)["result"]
-        self.assertTrue(plan["would_create"])
-        self.assertEqual(plan["head"], original)
-        self.assertFalse(Path(plan["workspace"]).exists())
-        self.assertEqual(journal.read_bytes(), journal_before_preview)
-        self.assertEqual(self.git("worktree", "list", "--porcelain"), worktrees)
-
-        result = self.invoke("prepare-workspace")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        selected = json.loads(result.stdout)["result"]
-        target = Path(selected["workspace"])
+        run = submit(self.root, str(self.config), request)
+        target = create(self.root, run)
+        self.assertEqual(create(self.root, run), target)
         self.assertEqual(target.parent, self.root.parent)
         self.assertRegex(
             self.git("rev-parse", "--abbrev-ref", "HEAD", workspace=target),
-            r"^worktree/factory-[0-9a-f]{12}$",
+            r"^worktree/factory-run-[0-9a-f]{12}$",
         )
         self.assertEqual(self.git("rev-parse", "HEAD", workspace=target), original)
         self.assertEqual(self.git("rev-parse", "--abbrev-ref", "HEAD"), original_branch)
         self.assertFalse((target / "local-data").exists())
-        check_workspace(target, load_config(selected["config"]))
-        with self.assertRaisesRegex(Invalid, "config in the selected checkout"):
-            check_workspace(target, load_config(self.config))
         (target / "tracked.txt").write_text("agent edit", encoding="utf-8")
         self.assertEqual(source.read_text(encoding="utf-8"), "before")
-        again = self.invoke("prepare-workspace", workspace=target)
-        self.assertEqual(again.returncode, 0, again.stderr)
-        self.assertEqual(json.loads(again.stdout)["result"], selected)
+        control = self.root.parent / "receiver"
+        config_path = target / run.config_path
+        binding = Binding(
+            run_id=run.id,
+            workspace=str(target),
+            config_path=run.config_path,
+            task=request.task,
+            mode="worktree",
+        )
+        atomic_json(control / "start.json", binding.model_dump(mode="json"))
+        with patch.dict(os.environ, {CONTROL: str(control)}):
+            selected = prepare_workspace(target, load_config(config_path))
+        self.assertEqual(
+            selected, {"mode": "worktree", "workspace": str(target), "config": str(config_path)}
+        )
 
     def test_unknown_workspace_is_rejected_at_config_boundary(self) -> None:
         self.mode("sandbox")

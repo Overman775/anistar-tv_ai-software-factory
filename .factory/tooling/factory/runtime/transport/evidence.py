@@ -4,7 +4,7 @@ from hashlib import file_digest
 from pathlib import Path
 
 from factory import file_reader
-from factory.runtime.contracts import State
+from factory.runtime.contracts import LedgerEvent, State
 from factory.runtime.transport import streams as transport_streams
 from factory.runtime.workflow_core import lock, relative, require
 
@@ -12,6 +12,21 @@ from factory.runtime.workflow_core import lock, relative, require
 def file_hash(path: Path) -> str:
     with file_reader.open_binary(path) as stream:
         return file_digest(stream, "sha256").hexdigest()
+
+
+def accepted_prompt(state: State, dispatch: str) -> LedgerEvent | None:
+    return next(
+        (
+            event
+            for event in reversed(state["events"])
+            if event["event"] == "transport_returned"
+            and event.get("dispatch_id") == dispatch
+            and event.get("operation") == "prompt"
+            and event.get("exit_code") == 0
+            and event.get("status") != "stale"
+        ),
+        None,
+    )
 
 
 def transport_paths(root: Path, state: State) -> list[Path]:

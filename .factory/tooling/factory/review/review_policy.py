@@ -6,9 +6,16 @@ import subprocess
 from pathlib import Path, PurePosixPath
 
 from factory.git_environment import checkout_environment
+from factory.isolated_runs.binding import (
+    control_directory,
+    overlay_path,
+    read_binding,
+    uses_factory_overlay,
+)
 from factory.project.profile_io import parse_yaml
 from factory.project.profile_rules import relative
 from factory.review.path_policy import RULES_DIRECTORY, Reader, disk_reader
+from factory.runtime.workflow_core import require
 
 RULE_FILE = "review-rules.yaml"
 
@@ -47,11 +54,37 @@ def git_reader(root: Path, revision: str) -> Reader:
 
 def factory_reader(root: Path, factory_root: Path, revision: str) -> Reader:
     factory_root = factory_root.resolve()
+    if uses_factory_overlay(root):
+        verify_overlay(root)
+        return disk_reader(factory_root)
     if not factory_root.is_relative_to(root.resolve()):
         return disk_reader(factory_root)
     prefix = factory_root.relative_to(root.resolve())
     read_tree = git_reader(root, revision)
     return lambda path: read_tree((prefix / path).as_posix())
+
+
+def project_reader(root: Path, revision: str) -> Reader:
+    tracked = git_reader(root, revision)
+    if not uses_factory_overlay(root):
+        return tracked
+    verify_overlay(root)
+    installed = disk_reader(root)
+    return lambda path: installed(path) if overlay_path(path) else tracked(path)
+
+
+def verify_overlay(root: Path) -> None:
+    from factory.isolated_runs.project import overlay_digest
+    from factory.runtime.workflow_config import load_config
+
+    directory = control_directory()
+    assert directory is not None
+    binding = read_binding(directory)
+    config = load_config(root / binding.config_path)
+    require(
+        overlay_digest(root, config) == binding.overlay_sha256,
+        "The factory installation changed after isolated run submission",
+    )
 
 
 def configured_project(read_factory: Reader, factory_prefix: str = ".factory") -> str:

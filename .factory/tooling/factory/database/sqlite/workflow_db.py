@@ -93,8 +93,9 @@ def database(root: Path, *, timeout: float = 5) -> Iterator[sqlite3.Connection]:
     try:
         if not read_only:
             preflight_recovery(path, SCHEMA, "workflow database", timeout)
-        source = path.as_uri() + "?mode=ro" if read_only else path
-        with closing(sqlite3.connect(source, timeout=timeout, uri=read_only)) as db, db:
+        mode = "ro" if read_only else "rwc"
+        source = f"{path.as_uri()}?mode={mode}"
+        with closing(sqlite3.connect(source, timeout=timeout, uri=True)) as db, db:
             db.execute("PRAGMA foreign_keys=ON")
             check_layout(db, SCHEMA, "workflow database", initialize=not read_only)
             if db.in_transaction:
@@ -115,11 +116,61 @@ def current_row(root: Path) -> tuple[str, str | None] | None:
         return (row[0], row[1]) if row else None
 
 
+def pool_usage(db: sqlite3.Connection, pool: str) -> int:
+    (used,) = db.execute(
+        """SELECT
+        (SELECT count(*) FROM isolated_worker_leases WHERE pool=? AND released=0) +
+        (SELECT count(*) FROM graph_attempts a JOIN runs r USING(run_id)
+         WHERE r.current=1 AND r.status='active' AND a.pool=?
+         AND a.status IN ('reserved','running','unknown'))""",
+        (pool, pool),
+    ).fetchone()
+    return int(used)
+
+
+def shared_pool_available(
+    db: sqlite3.Connection, root: Path, pool: str, profile_limit: int
+) -> bool:
+    control = db.execute(
+        "SELECT json_extract(record, '$.config_path') FROM isolated_runs ORDER BY seq LIMIT 1"
+    ).fetchone()
+    if control is not None:
+        from factory.runtime.workflow_config import load_worker_limits
+
+        config = control[0]
+        require(
+            isinstance(config, str) and Path(config).is_relative_to(".factory"),
+            "Invalid controlling configuration",
+        )
+        try:
+            limits = load_worker_limits(relative(root, config))
+        except (OSError, ValueError) as exc:
+            raise Invalid(f"Controlling configuration: {exc}") from exc
+        require(pool in limits, f"Worker pool {pool} is missing from the controlling YAML")
+        profile_limit = limits[pool]
+    return pool_usage(db, pool) < profile_limit
+
+
+def _guard_shared_claim(db: sqlite3.Connection, root: Path, state: State) -> None:
+    events = state["events"]
+    if state.get("isolated_workers") or not events or events[-1]["event"] != "reserved":
+        return
+    node = events[-1]["node"]
+    pool = state["nodes"][node]["pool"]
+    require(
+        shared_pool_available(db, root, pool, state["config"]["_limits"][pool]),
+        "QUEUED_CAPACITY",
+    )
+
+
 def save(
     root: Path, state: State, *, create: bool = False, evidence: tuple[Artifact, ...] = ()
 ) -> None:
     state = parse_state(state)
     with database(root) as db:
+        db.execute("BEGIN IMMEDIATE")
+        if not create:
+            _guard_shared_claim(db, root, state)
         values = (
             state["status"],
             state["revision"],
