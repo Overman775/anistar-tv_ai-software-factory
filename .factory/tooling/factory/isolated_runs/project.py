@@ -65,8 +65,7 @@ def overlay_digest(root: Path, config: Config) -> str:
     return graph_identity(files)
 
 
-def _submit(root: Path, config_name: str, request: Request) -> Run:
-    path = config_location(root, config_name)
+def _submit(root: Path, path: Path, request: Request) -> Run:
     relative_config = path.relative_to(root).as_posix()
     raw = parse_yaml(path.read_text(encoding="utf-8"))
     require(isinstance(raw, dict), "Invalid controlling configuration")
@@ -116,11 +115,13 @@ def _submit(root: Path, config_name: str, request: Request) -> Run:
 
 def submit(root: Path, config: str, request: Request) -> Run:
     require(request.key.strip() and request.task.strip(), "Request key and task must not be blank")
+    path = config_location(root, config)
+    config_path = path.relative_to(root).as_posix()
     registry = Registry(root)
-    already = registry.existing(request)
+    already = registry.existing(request, config_path)
     if already is not None:
         return already
-    return registry.submit(request, lambda: _submit(root, config, request))
+    return registry.submit(request, config_path, lambda: _submit(root, path, request))
 
 
 def run_directory(root: Path, run_id: str) -> Path:

@@ -43,28 +43,31 @@ class Registry:
     def __init__(self, root: Path):
         self.root = root
 
-    def existing(self, request: Request) -> Run | None:
+    def existing(self, request: Request, config_path: str) -> Run | None:
         """Check a retry without re-reading mutable checkout inputs."""
         if not relative(self.root, DATABASE).is_file():
             return None
         with read_only(), database(self.root) as db:
-            return self._retry(db, request)
+            return self._retry(db, request, config_path)
 
     @staticmethod
-    def _retry(db: Connection, request: Request) -> Run | None:
+    def _retry(db: Connection, request: Request, config_path: str) -> Run | None:
         row = db.execute(
             "SELECT record FROM isolated_runs WHERE request_key=?", (request.key,)
         ).fetchone()
         if row is None:
             return None
         original = Run.model_validate_json(row[0])
-        require(original.request == request, "Request key already belongs to different inputs")
+        require(
+            original.request == request and original.config_path == config_path,
+            "Request key already belongs to different inputs",
+        )
         return original
 
-    def submit(self, request: Request, new: Callable[[], Run]) -> Run:
+    def submit(self, request: Request, config_path: str, new: Callable[[], Run]) -> Run:
         with database(self.root) as db:
             db.execute("BEGIN IMMEDIATE")
-            if existing := self._retry(db, request):
+            if existing := self._retry(db, request, config_path):
                 return existing
             if request.predecessor:
                 _require_run(db, request.predecessor)
@@ -97,6 +100,17 @@ class Registry:
                 for (record,) in db.execute("SELECT record FROM isolated_runs ORDER BY seq")
             ]
 
+    def inferred_pr_base(self, run: Run) -> str | None:
+        branch = run.source_branch
+        if branch is None or run.predecessor is None:
+            return branch
+        with read_only(), database(self.root) as db:
+            while run.predecessor is not None:
+                run = _require_run(db, run.predecessor)
+                if run.source_branch != branch:
+                    return None
+        return branch
+
     def pending_publication(self) -> Sequence[Run]:
         if not relative(self.root, DATABASE).is_file():
             return []
@@ -113,6 +127,16 @@ class Registry:
                     ORDER BY seq"""
                 )
             ]
+
+    def record_publication_failure(self, run_id: str, reason: str) -> None:
+        self.change(
+            run_id,
+            lambda run: (
+                run
+                if run.requested_delivery_done
+                else run.model_copy(update={"delivery_error": reason})
+            ),
+        )
 
     def change(self, run_id: str, update: Callable[[Run], Run]) -> Run:
         with database(self.root) as db:

@@ -55,7 +55,7 @@ class RegistryTests(unittest.TestCase):
         )
 
     def submit(self, run: Run) -> Run:
-        return self.registry.submit(run.request, lambda: run)
+        return self.registry.submit(run.request, run.config_path, lambda: run)
 
     def test_request_is_replayed_before_mutable_inputs_are_read(self) -> None:
         run = self.request(1)
@@ -66,9 +66,11 @@ class RegistryTests(unittest.TestCase):
         self.assertFalse(self.registry.list())
         self.assertFalse((self.root / ".factory").exists())
         self.assertEqual(self.submit(run), run)
-        self.assertEqual(Registry(self.root).submit(run.request, unexpected), run)
+        self.assertEqual(Registry(self.root).submit(run.request, run.config_path, unexpected), run)
         with self.assertRaisesRegex(Invalid, "different inputs"):
-            self.registry.submit(run.request.model_copy(update={"task": "different"}), unexpected)
+            self.registry.submit(
+                run.request.model_copy(update={"task": "different"}), run.config_path, unexpected
+            )
         self.assertEqual(self.registry.list(), [run])
 
     def test_one_slot_for_both_modes_with_two_concurrent_admissions(self) -> None:
@@ -182,7 +184,7 @@ class RegistryTests(unittest.TestCase):
         selected.write_text(yaml.safe_dump(policy), encoding="utf-8")
         registry = Registry(shared.ledger.root)
         run = self.request(1)
-        registry.submit(run.request, lambda: run)
+        registry.submit(run.request, run.config_path, lambda: run)
         registry.admit(lambda _config: 1)
         lease = Lease(run_id=run.id, dispatch="b" * 32, pool="native")
         next_lease = Lease(run_id=run.id, dispatch="c" * 32, pool="native")

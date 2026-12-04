@@ -26,14 +26,14 @@ def build_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     )
     actions = parser.add_subparsers(dest="action", required=True, metavar="COMMAND")
     put = actions.add_parser("submit", help="Register an isolated Implement request")
-    put.add_argument("--key", required=True, help="Unique client key, kept across retries")
+    put.add_argument("--key", required=True, help="Retry with this key, inputs and config path")
     put.add_argument("--task", required=True, help="Complete bounded owner request")
     put.add_argument("--mode", choices=("container", "worktree"), help="Override configured mode")
     put.add_argument("--after", help="Run ID whose accepted result is the base")
     destination = put.add_mutually_exclusive_group()
     destination.add_argument("--branch", help="Create this local branch after acceptance")
     destination.add_argument("--pr", action="store_true", help="Publish a PR after acceptance")
-    put.add_argument("--base", help="Explicit PR target branch")
+    put.add_argument("--base", help="PR target branch, required if source branches are ambiguous")
     put.add_argument("--remote", help="GitHub remote for a requested PR")
     actions.add_parser("list", help="List registered runs in submission order")
     for name, help_text in (
@@ -60,7 +60,7 @@ def build_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
             command.add_argument("name", help="Local result branch name")
         elif name == "pr":
             command.add_argument(
-                "--base", help="Explicit base, otherwise the recorded source branch"
+                "--base", help="PR target branch, required if source branches are ambiguous"
             )
             command.add_argument("--remote", default="origin", help="GitHub remote name")
         elif name == "after":

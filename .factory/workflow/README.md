@@ -673,7 +673,7 @@ SQLite stores. Keep the project configuration and user settings.
 .factory/tooling/bin/cli runs branch RUN feature/example --json
 ```
 
-Use the original key and inputs after a lost response. Use `--after RUN` to
+Use the original key, inputs and configuration path after a lost response. Use `--after RUN` to
 take the named predecessor's accepted result as the base. Read the ready stage
 and reason from status. Use `runs recover` to wake the host after an interruption
 and `runs stop RUN REASON` to close a named run. A finished result stays
@@ -682,3 +682,6 @@ Code Review ran, its journal with registered check evidence. Use `runs pr`
 only on an explicit publication request.
 To request delivery as part of submission, add `--branch NAME` or `--pr`
 with optional `--base BRANCH` and `--remote NAME`.
+Without `--base`, PR delivery requires the run and every effective predecessor
+to have the same recorded source branch. For ambiguous or detached starts,
+supply `runs pr RUN --base BRANCH` to complete a waiting PR request.

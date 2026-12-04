@@ -39,9 +39,9 @@ class Host:
                 delivery = run.request.delivery
                 assert delivery is not None
                 try:
-                    publish_result(self.root, run.id, delivery)
+                    publish_result(self.root, run.id, delivery, automatic=True)
                 except (OSError, ValueError) as exc:
-                    self.update(run, delivery_error=str(exc))
+                    self.registry.record_publication_failure(run.id, str(exc))
             time.sleep(0.5)
 
     def update(self, run: Run, **changes: object) -> Run:
