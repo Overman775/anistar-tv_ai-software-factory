@@ -50,6 +50,18 @@ class CommandProcessTests(unittest.TestCase):
         self.assertIn("FileNotFoundError", result["error"] or "")
         self.assertTrue(self.out.is_file() and self.err.is_file())
 
+    def test_deadline_belongs_to_a_started_process(self) -> None:
+        observations: list[tuple[int, float]] = []
+
+        def started(pid: int, deadline: float) -> None:
+            self.assertGreater(pid, 0)
+            self.assertGreater(deadline, time.monotonic())
+            observations.append((pid, deadline))
+
+        result = self.run_script("print('fixture')", on_deadline=started)
+        self.assertEqual(result["exit_code"], 0)
+        self.assertEqual(len(observations), 1)
+
     def test_invalid_command_or_existing_output_never_spawns(self) -> None:
         execution: dict[str, Any] = {"argv": ["unused"], "cwd": ".", "timeout_seconds": 0}
 

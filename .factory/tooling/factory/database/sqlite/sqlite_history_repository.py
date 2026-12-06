@@ -257,20 +257,26 @@ def verify_history(root: Path, run: str, *, bind: bool) -> int:
 def document(root: Path, run: str, name: str, checksum: str, kind: str) -> object:
     with database(root) as db:
         db.execute("BEGIN")
-        row = db.execute(
-            "SELECT a.document_id,r.sha256 FROM artifacts a JOIN runs r USING(run_id) WHERE a.run_id=? AND a.path=? AND a.sha256=? AND a.kind=?",
-            (run, name, checksum, kind),
+        return document_from_connection(db, run, name, checksum, kind)
+
+
+def document_from_connection(
+    db: sqlite3.Connection, run: str, name: str, checksum: str, kind: str
+) -> object:
+    row = db.execute(
+        "SELECT a.document_id,r.sha256 FROM artifacts a JOIN runs r USING(run_id) WHERE a.run_id=? AND a.path=? AND a.sha256=? AND a.kind=?",
+        (run, name, checksum, kind),
+    ).fetchone()
+    require(row is not None and row[0], "Missing or changed graph document")
+    assert row is not None
+    if row[1] is not None:
+        graph_state.verify_seal(db, run, row[1])
+        sealed = db.execute(
+            "SELECT document_id,sha256 FROM sealed_artifacts WHERE run_id=? AND path=?",
+            (run, name),
         ).fetchone()
-        require(row is not None and row[0], "Missing or changed graph document")
-        assert row is not None
-        if row[1] is not None:
-            graph_state.verify_seal(db, run, row[1])
-            sealed = db.execute(
-                "SELECT document_id,sha256 FROM sealed_artifacts WHERE run_id=? AND path=?",
-                (run, name),
-            ).fetchone()
-            require(sealed == (row[0], checksum), "Graph document inventory mismatch")
-        return graph_documents.read(db, kind, row[0])
+        require(sealed == (row[0], checksum), "Graph document inventory mismatch")
+    return graph_documents.read(db, kind, row[0])
 
 
 def stored_evidence(root: Path, run: str, name: str, *, allow_loose: bool) -> bytes | None:

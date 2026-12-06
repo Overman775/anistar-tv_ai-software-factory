@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory.isolated_runs.delivery import DeliveryError, deliver_pr
+from factory.isolated_runs.contracts import PullRequestRecipient
+from factory.isolated_runs.delivery import DeliveryError, RemoteDestination, deliver_pr
 
 
 def git(root: Path, *argv: str) -> str:
@@ -37,6 +38,10 @@ class DeliveryTest(unittest.TestCase):
         git(self.checkout, "commit", "--allow-empty", "-m", "accepted")
         self.accepted = git(self.checkout, "rev-parse", "HEAD")
         self.ref = "refs/heads/factory/isolated/one"
+        self.target = RemoteDestination(
+            PullRequestRecipient(remote="origin", repository="github.example/owner/project"),
+            str(self.remote),
+        )
 
     def test_lost_pull_request_receipt_recovers_existing_immutable_result(self) -> None:
         url = "https://github.example/owner/project/pull/42"
@@ -58,16 +63,15 @@ class DeliveryTest(unittest.TestCase):
         )
         missing = subprocess.CompletedProcess([], 0, "[]", "")
         lost = subprocess.CompletedProcess([], 1, "", "lost response")
-        with (
-            patch(
-                "factory.isolated_runs.delivery._remote_repository", return_value="owner/project"
-            ),
-            patch(
-                "factory.isolated_runs.delivery._gh", side_effect=[missing, lost, receipt, receipt]
-            ) as gh,
-        ):
-            self.assertEqual(deliver_pr(self.checkout, "one", self.accepted, "main"), url)
-            self.assertEqual(deliver_pr(self.checkout, "one", self.accepted, "main"), url)
+        with patch(
+            "factory.isolated_runs.delivery._gh", side_effect=[missing, lost, receipt, receipt]
+        ) as gh:
+            self.assertEqual(
+                deliver_pr(self.checkout, "one", self.accepted, "main", self.target), url
+            )
+            self.assertEqual(
+                deliver_pr(self.checkout, "one", self.accepted, "main", self.target), url
+            )
         self.assertEqual(
             [call.args[1] for call in gh.call_args_list], ["list", "create", "list", "list"]
         )
@@ -78,14 +82,9 @@ class DeliveryTest(unittest.TestCase):
     def test_remote_branch_conflict_is_preserved_without_creating_pr(self) -> None:
         git(self.checkout, "push", "origin", f"{self.base}:{self.ref}")
         missing = subprocess.CompletedProcess([], 0, "[]", "")
-        with (
-            patch(
-                "factory.isolated_runs.delivery._remote_repository", return_value="owner/project"
-            ),
-            patch("factory.isolated_runs.delivery._gh", return_value=missing) as gh,
-        ):
+        with patch("factory.isolated_runs.delivery._gh", return_value=missing) as gh:
             with self.assertRaisesRegex(DeliveryError, "different commit"):
-                deliver_pr(self.checkout, "one", self.accepted, "main")
+                deliver_pr(self.checkout, "one", self.accepted, "main", self.target)
         self.assertEqual([call.args[1] for call in gh.call_args_list], ["list"])
         self.assertEqual(git(self.remote, "rev-parse", self.ref), self.base)
 
@@ -97,13 +96,8 @@ class DeliveryTest(unittest.TestCase):
         )
         hook.chmod(0o755)
         missing = subprocess.CompletedProcess([], 0, "[]", "")
-        with (
-            patch(
-                "factory.isolated_runs.delivery._remote_repository", return_value="owner/project"
-            ),
-            patch("factory.isolated_runs.delivery._gh", return_value=missing) as gh,
-        ):
-            with self.assertRaisesRegex(DeliveryError, "push blocked by fixture"):
-                deliver_pr(self.checkout, "one", self.accepted, "main")
+        with patch("factory.isolated_runs.delivery._gh", return_value=missing) as gh:
+            with self.assertRaisesRegex(DeliveryError, "pre-push hook"):
+                deliver_pr(self.checkout, "one", self.accepted, "main", self.target)
         self.assertEqual([call.args[1] for call in gh.call_args_list], ["list"])
         self.assertEqual(git(self.remote, "for-each-ref", self.ref), "")

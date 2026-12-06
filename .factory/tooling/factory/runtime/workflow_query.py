@@ -390,7 +390,8 @@ def next_actions(
             )
     tickets = {
         key: assignment_ticket(run_id, state["revision"], key, state["nodes"][key]["attempt"] + 1)
-        for key in ready
+        for key in state["nodes"]
+        if key in ready or blockers.get(key) == "QUEUED_CAPACITY"
     }
     bound_reviews = state.get("review_bindings", {})
     result = {

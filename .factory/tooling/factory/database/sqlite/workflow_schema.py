@@ -242,13 +242,31 @@ CREATE TABLE isolated_runs (
     CHECK (reserved IN (0, 1) AND (finished_at IS NULL OR reserved = 0))
 );
 CREATE INDEX isolated_runs_open ON isolated_runs(seq) WHERE finished_at IS NULL;
-CREATE TABLE isolated_worker_leases (
-    dispatch_id TEXT PRIMARY KEY NOT NULL,
-    run_id TEXT NOT NULL REFERENCES isolated_runs(run_id),
-    pool TEXT NOT NULL,
-    released INTEGER NOT NULL DEFAULT 0 CHECK(released IN (0,1))
+CREATE TABLE isolated_project (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    project_id TEXT NOT NULL
 ) STRICT;
-CREATE INDEX isolated_worker_pool ON isolated_worker_leases(pool) WHERE released=0;
+CREATE TABLE isolated_hosts (
+    server TEXT PRIMARY KEY NOT NULL,
+    host_limit INTEGER CHECK(host_limit>0),
+    bad_limit INTEGER NOT NULL DEFAULT 0 CHECK(bad_limit IN (0,1)),
+    draining INTEGER NOT NULL DEFAULT 0 CHECK(draining IN (0,1)),
+    generation INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE TABLE worker_requests (
+    seq INTEGER PRIMARY KEY,
+    dispatch_id TEXT NOT NULL UNIQUE,
+    run_id TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    source TEXT NOT NULL CHECK(source IN ('shared','isolated')),
+    requested_at REAL NOT NULL,
+    granted_at REAL,
+    released_at REAL,
+    ready INTEGER NOT NULL DEFAULT 1 CHECK(ready IN (0,1)),
+    status TEXT NOT NULL DEFAULT 'waiting'
+        CHECK(status IN ('waiting','granted','attached','released'))
+) STRICT;
+CREATE INDEX worker_pool_queue ON worker_requests(pool,seq) WHERE status='waiting';
 """
 
 SCHEMA = (

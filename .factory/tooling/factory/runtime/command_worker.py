@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import signal
 import subprocess
@@ -17,7 +18,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from factory import file_reader
 from factory.runtime.commands import verification, windows_job
-from factory.runtime.commands.process import run_process
+from factory.runtime.commands.process import ProcessResult, run_process
 from factory.runtime.contracts import (
     ExecutionReceipt,
     ProcessFacts,
@@ -50,6 +51,87 @@ RUNTIME_MARKER = b"FACTORY_CHECK_RUNTIME "
 
 def artifact(root: Path, record: ExecutionReceipt, suffix: str) -> Path:
     return relative(root, record["output"] + suffix)
+
+
+def _command_incarnation(process: int) -> str | None:
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        stat = Path(f"/proc/{process}/stat").read_text(encoding="ascii")
+        started = stat.rsplit(")", 1)[1].split()[19]
+    except OSError, IndexError, UnicodeError:
+        return None
+    return f"{boot}:{started}"
+
+
+def active_timing(
+    root: Path, execution_id: str, record: ExecutionReceipt
+) -> tuple[str, float] | None:
+    owner = record.get("owner")
+    if (
+        os.name != "posix"
+        or not owner
+        or owner["execution_id"] != execution_id
+        or record["status"] != "RUNNING"
+    ):
+        return None
+    try:
+        marker = relative(runtime_checkout(root), ".factory/memory/project-checks-owner.json")
+        state = read_json(marker)
+        if not isinstance(state, dict):
+            return None
+        child, group = state.get("child"), state.get("pid")
+        deadline, stage = state.get("deadline_monotonic"), state.get("stage")
+        allowed = {
+            record["spec"]["id"],
+            *(item["spec"]["id"] for item in record.get("composite_stages", [])),
+        }
+        if (
+            state.get("kind") != "implement"
+            or state.get("owner") != execution_id
+            or group != owner["process_group"]
+            or type(child) is not int
+            or child < 1
+            or not isinstance(deadline, float)
+            or not math.isfinite(deadline)
+            or not isinstance(stage, str)
+            or stage not in allowed
+            or os.getpgid(child) != group
+        ):
+            return None
+        identity = _command_incarnation(child)
+        if identity is None or identity != state.get("child_incarnation"):
+            return None
+    except OSError, ValueError:
+        return None
+    return stage, deadline - time.monotonic()
+
+
+def timed_process(
+    marker: Path,
+    execution_id: str,
+    stage: str,
+    execution: object,
+    cwd: Path,
+    output: Path,
+) -> ProcessResult:
+    owner = {"kind": "implement", "owner": execution_id, "pid": os.getpid()}
+
+    def started(child: int, deadline: float) -> None:
+        atomic_json(
+            marker,
+            {
+                **owner,
+                "stage": stage,
+                "child": child,
+                "deadline_monotonic": deadline,
+                "child_incarnation": _command_incarnation(child),
+            },
+        )
+
+    try:
+        return run_process(execution, cwd, output, separate_group=False, on_deadline=started)
+    finally:
+        atomic_json(marker, owner)
 
 
 def launch(
@@ -254,11 +336,17 @@ def supervise(ledger: RunJournal, execution_id: str) -> None:
     with project_check_resource(ledger.root, execution_id, wait=True) as marker:
         record = own(ledger, execution_id)
         atomic_json(marker, {"kind": "implement", "owner": execution_id, "pid": os.getpid()})
-        _execute(ledger, execution_id, record)
+        _execute(ledger, execution_id, record, marker=marker)
         marker.unlink()
 
 
-def _execute(ledger: RunJournal, execution_id: str, record: ExecutionReceipt) -> None:
+def _execute(
+    ledger: RunJournal,
+    execution_id: str,
+    record: ExecutionReceipt,
+    *,
+    marker: Path,
+) -> None:
     composite = record.get("composite_stages", [])
     stages = composite or [
         {"execution_id": execution_id, "spec": record["spec"], "output": record["output"]}
@@ -278,7 +366,7 @@ def _execute(ledger: RunJournal, execution_id: str, record: ExecutionReceipt) ->
             before = snapshot(ledger.root, scope)
             log = relative(ledger.root, output)
             started = time.time()
-            result = run_process(execution, cwd, log, separate_group=False)
+            result = timed_process(marker, execution_id, spec["id"], execution, cwd, log)
             selection = None
             files_required = execution.get("selection_files", False)
             if result["exit_code"] is not None and (

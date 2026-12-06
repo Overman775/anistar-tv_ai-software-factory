@@ -959,6 +959,14 @@ class Session(TypedDict):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
+class IsolatedQuestion(TypedDict):
+    id: str
+    text: str
+    purpose: NotRequired[Literal["choice", "final-failure"]]
+    opened_at: NotRequired[float]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
 class State(TypedDict):
     route_holds: NotRequired[dict[str, str]]
     final_review: NotRequired[FinalReview]
@@ -998,7 +1006,7 @@ class State(TypedDict):
     isolated_failure: NotRequired[str]
     isolated_failure_authority: NotRequired[str]
     isolated_failure_authorizations: NotRequired[list[str]]
-    isolated_question: NotRequired[dict[str, str]]
+    isolated_question: NotRequired[IsolatedQuestion]
     isolated_answers: NotRequired[dict[str, str]]
     isolated_workers: NotRequired[bool]
     processed_results: NotRequired[list[str]]

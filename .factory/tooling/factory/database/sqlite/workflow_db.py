@@ -1,6 +1,7 @@
 """One checkout's workflow state, Teacher outbox and packet receipts."""
 
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
@@ -14,6 +15,7 @@ from factory.diagnostics.events import event
 from factory.diagnostics.records import error_code
 from factory.runtime.contracts import State
 from factory.runtime.observability import export_policy
+from factory.runtime.scheduling.attempt_graph import assignment_ticket
 from factory.runtime.state_io import parse_state
 from factory.runtime.workflow_core import Invalid, relative, require
 
@@ -119,7 +121,7 @@ def current_row(root: Path) -> tuple[str, str | None] | None:
 def pool_usage(db: sqlite3.Connection, pool: str) -> int:
     (used,) = db.execute(
         """SELECT
-        (SELECT count(*) FROM isolated_worker_leases WHERE pool=? AND released=0) +
+        (SELECT count(*) FROM worker_requests WHERE pool=? AND status='granted') +
         (SELECT count(*) FROM graph_attempts a JOIN runs r USING(run_id)
          WHERE r.current=1 AND r.status='active' AND a.pool=?
          AND a.status IN ('reserved','running','unknown'))""",
@@ -131,6 +133,17 @@ def pool_usage(db: sqlite3.Connection, pool: str) -> int:
 def shared_pool_available(
     db: sqlite3.Connection, root: Path, pool: str, profile_limit: int
 ) -> bool:
+    return pool_usage(db, pool) < worker_limit(db, root, pool, profile_limit) or bool(
+        db.execute(
+            """SELECT 1 FROM worker_requests w JOIN runs r USING(run_id)
+            WHERE r.current=1 AND r.status='active' AND w.pool=? AND w.source='shared'
+            AND w.status='granted' LIMIT 1""",
+            (pool,),
+        ).fetchone()
+    )
+
+
+def worker_limit(db: sqlite3.Connection, root: Path, pool: str, profile_limit: int) -> int:
     control = db.execute(
         "SELECT json_extract(record, '$.config_path') FROM isolated_runs ORDER BY seq LIMIT 1"
     ).fetchone()
@@ -148,7 +161,52 @@ def shared_pool_available(
             raise Invalid(f"Controlling configuration: {exc}") from exc
         require(pool in limits, f"Worker pool {pool} is missing from the controlling YAML")
         profile_limit = limits[pool]
-    return pool_usage(db, pool) < profile_limit
+    return profile_limit
+
+
+def grant_waiters(db: sqlite3.Connection, pool: str, limit: int) -> None:
+    available = limit - pool_usage(db, pool)
+    if available > 0:
+        db.execute(
+            """UPDATE worker_requests SET status='granted',granted_at=COALESCE(granted_at,?) WHERE seq IN (
+                SELECT seq FROM worker_requests WHERE status='waiting' AND ready=1 AND pool=?
+                ORDER BY seq LIMIT ?
+            )""",
+            (time.time(), pool, available),
+        )
+
+
+def request_worker_slot(
+    db: sqlite3.Connection,
+    run_id: str,
+    dispatch: str,
+    pool: str,
+    source: str,
+    limit: int,
+) -> bool:
+    db.execute(
+        """INSERT OR IGNORE INTO worker_requests(dispatch_id,run_id,pool,source,requested_at)
+        VALUES (?,?,?,?,?)""",
+        (dispatch, run_id, pool, source, time.time()),
+    )
+    row = db.execute(
+        "SELECT run_id,pool,source,status FROM worker_requests WHERE dispatch_id=?",
+        (dispatch,),
+    ).fetchone()
+    require(
+        row is not None and row[:3] == (run_id, pool, source), "Worker request identity changed"
+    )
+    assert row is not None
+    if row[3] != "waiting":
+        return bool(row[3] == "granted")
+    db.execute("UPDATE worker_requests SET ready=1 WHERE dispatch_id=?", (dispatch,))
+    grant_waiters(db, pool, limit)
+    return bool(
+        db.execute(
+            "SELECT 1 FROM worker_requests WHERE dispatch_id=? AND status='granted'",
+            (dispatch,),
+        ).fetchone()
+    )
 
 
 def _guard_shared_claim(db: sqlite3.Connection, root: Path, state: State) -> None:
@@ -156,11 +214,45 @@ def _guard_shared_claim(db: sqlite3.Connection, root: Path, state: State) -> Non
     if state.get("isolated_workers") or not events or events[-1]["event"] != "reserved":
         return
     node = events[-1]["node"]
-    pool = state["nodes"][node]["pool"]
-    require(
-        shared_pool_available(db, root, pool, state["config"]["_limits"][pool]),
-        "QUEUED_CAPACITY",
+    attempt = state["nodes"][node]
+    pool, dispatch = attempt["pool"], attempt["dispatch_id"]
+    limit = worker_limit(db, root, pool, state["config"]["_limits"][pool])
+    if not request_worker_slot(db, state["run_id"], dispatch, pool, "shared", limit):
+        db.commit()
+        raise Invalid("QUEUED_CAPACITY")
+    db.execute(
+        "UPDATE worker_requests SET status='attached' WHERE dispatch_id=? AND status='granted'",
+        (dispatch,),
     )
+
+
+def _settle_shared_waiters(db: sqlite3.Connection, root: Path, state: State) -> None:
+    possible = {
+        assignment_ticket(state["run_id"], state["revision"], node, attempt["attempt"] + 1)
+        for node, attempt in state["nodes"].items()
+        if attempt["status"] == "pending"
+    }
+    paused = bool(state.get("pause_reason"))
+    for dispatch, status in db.execute(
+        """SELECT dispatch_id,status FROM worker_requests WHERE run_id=? AND source='shared'
+        AND status IN ('waiting','granted')""",
+        (state["run_id"],),
+    ).fetchall():
+        if dispatch not in possible:
+            db.execute(
+                "UPDATE worker_requests SET status='released' WHERE dispatch_id=?", (dispatch,)
+            )
+        elif paused or status == "waiting":
+            db.execute(
+                "UPDATE worker_requests SET ready=?,status='waiting' WHERE dispatch_id=?",
+                (not paused, dispatch),
+            )
+    pools = db.execute(
+        "SELECT DISTINCT pool FROM worker_requests WHERE ready=1 AND status='waiting'"
+    )
+    for (pool,) in pools.fetchall():
+        if pool in state["config"]["_limits"]:
+            grant_waiters(db, pool, worker_limit(db, root, pool, state["config"]["_limits"][pool]))
 
 
 def save(
@@ -194,6 +286,8 @@ def save(
                 "Run is not current",
             )
         graph_state.write(db, state)
+        if not create and not state.get("isolated_workers"):
+            _settle_shared_waiters(db, root, state)
         for item in evidence:
             put(db, state["run_id"], item)
 
@@ -208,3 +302,4 @@ def clean(root: Path, run: str) -> None:
             == 1,
             "Run is not terminal and current",
         )
+        db.execute("UPDATE worker_requests SET status='released' WHERE run_id=?", (run,))

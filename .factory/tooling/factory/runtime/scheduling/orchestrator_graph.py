@@ -29,6 +29,7 @@ from factory.runtime.contracts import (
 )
 from factory.runtime.reports import review_findings
 from factory.runtime.scheduling import escalation
+from factory.runtime.scheduling.attempt_graph import assignment_ticket as assignment_ticket
 from factory.runtime.scheduling.claim_policy import check_contention
 from factory.runtime.workflow_config import check_capabilities, pool
 from factory.runtime.workflow_core import (
@@ -74,13 +75,6 @@ class Eligible:
 @dataclass(frozen=True)
 class Assign(Eligible):
     action: Literal["spawn", "continue", "prepare_acp"]
-
-
-def assignment_ticket(run_id: str, revision: int, node_id: str, attempt: int) -> str:
-    """The same permitted attempt has the same identity in every CLI process."""
-    from uuid import NAMESPACE_URL, uuid5
-
-    return uuid5(NAMESPACE_URL, f"overfactory/{run_id}/{revision}/{node_id}/{attempt}").hex
 
 
 def stop_identity(state: State, task: str) -> str:
@@ -177,6 +171,7 @@ class Checkpoint:
     nodes: dict[str, Node]
     evidence: GateEvidence
     run_blocker: str | None = None
+    enqueue_assignment: bool = False
     paths: dict[str, list[str]] = field(default_factory=dict, init=False)
     commands: bool = field(init=False)
     active: bool = field(init=False)
@@ -284,14 +279,12 @@ def authorize_assignment(cp: Checkpoint, candidate: Candidate) -> Eligible | Hol
         cp.evidence.check_sources(state, state["graph"]["tasks"][node["task"]])
         acceptance_guard(escalation.guard, state, node["task"], profile, key)
         resource_pool = pool(state["config"], profile)
-        if not state.get("isolated_workers"):
-            require(
-                cp.evidence.worker_pool_available(
-                    resource_pool, state["config"]["_limits"][resource_pool]
-                ),
-                "QUEUED_CAPACITY",
-            )
         check_contention(state, cp.nodes, node, has_active_commands=cp.commands)
+        if not state.get("isolated_workers"):
+            available = cp.evidence.worker_pool_available(
+                resource_pool, state["config"]["_limits"][resource_pool]
+            )
+            require(available or cp.enqueue_assignment, "QUEUED_CAPACITY")
         session = state["sessions"].get(agent_key(node))
         return Eligible(
             key,

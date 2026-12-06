@@ -274,7 +274,7 @@ class Ledger(RunJournal):
                     "replayed": True,
                     "action": "reconcile",
                 }
-            checkpoint = Checkpoint(s, nodes, self)
+            checkpoint = Checkpoint(s, nodes, self, enqueue_assignment=not dry_run)
             permit = checkpoint.evaluate([node_id])[node_id]
             if isinstance(permit, Hold):
                 if current["status"] != "pending":

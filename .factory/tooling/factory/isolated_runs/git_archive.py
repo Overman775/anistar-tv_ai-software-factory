@@ -15,12 +15,30 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from factory.isolated_runs.docker import Container, DockerAdapter
+    from factory.isolated_runs.opensandbox import OpenSandboxAdapter, SandboxResource
 
 BUNDLE_NAME = "result.bundle"
+INPUT_REF = "refs/factory/input/base"
 _BASE = "refs/factory/archive/base"
 _RESULT = "refs/factory/archive/result"
 _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _REMOTE_TEMP = re.compile(r"/tmp/overfactory-git\.[A-Za-z0-9]{10}")
+_SANDBOX_TEMP = re.compile(r"/factory-run/overfactory-git\.[A-Za-z0-9]{10}")
+_ENV_EXAMPLE = ".factory/.env.example"
+# Git blob IDs of the shipped template, whose credential assignments are all empty.
+_ENV_EXAMPLE_BLOBS = {
+    "sha1": "6af106be091647fddc73176661128a2c22097e54",
+    "sha256": "0db17d6534a4a127bef6bc4b7a724111f12120a2db28b2e7b1c9898f2481622a",
+}
+_BASE_HISTORY = (
+    "--format=",
+    "-z",
+    "--root",
+    "--full-history",
+    "--no-renames",
+    "--ignore-submodules=none",
+    "-m",
+)
 _SECRET_PATHS = (
     "**/.env",
     "**/.env.*",
@@ -35,6 +53,8 @@ _SECRET_PATHS = (
     "**/.claude/.credentials.json",
     "**/.config/gh/hosts.yml",
     "**/.docker/config.json",
+    "**/.factory/hosts.local.yaml",
+    "**/.factory/ca/**",
 )
 
 
@@ -182,7 +202,66 @@ def _working_snapshot(root: Path, base_sha: str, temp: Path) -> str:
 
 def _bare(root: Path, sha: str) -> None:
     root.mkdir()
-    _git(root, "init", "--bare", f"--object-format={_object_format(sha)}")
+    _git(root, "init", "--bare", "--template=", f"--object-format={_object_format(sha)}")
+
+
+def _known_env_example(repository: Path, sha: str, env: dict[str, str]) -> bool:
+    blob = _ENV_EXAMPLE_BLOBS[_object_format(sha)]
+    allowed = {("100644", blob), ("000000", "0" * len(blob))}
+    raw = _git(
+        repository,
+        "log",
+        "--raw",
+        "--no-abbrev",
+        *_BASE_HISTORY,
+        sha,
+        "--",
+        _ENV_EXAMPLE,
+        extra_env=env,
+    ).stdout
+    entries = raw.removesuffix("\0").split("\0")
+    if not raw.endswith("\0") or len(entries) % 2:
+        return False
+    for header, path in zip(entries[::2], entries[1::2], strict=True):
+        fields = header.split()
+        if path != _ENV_EXAMPLE or len(fields) != 5 or not fields[0].startswith(":"):
+            return False
+        previous_mode, mode, previous_blob, current_blob, _ = fields
+        if (previous_mode[1:], previous_blob) not in allowed or (mode, current_blob) not in allowed:
+            return False
+    return True
+
+
+def _assert_base_history(repository: Path, sha: str, env: dict[str, str]) -> None:
+    paths = _git(
+        repository, "log", "--name-only", *_BASE_HISTORY, sha, "--", extra_env=env
+    ).stdout.split("\0")
+    private_path = any(path != _ENV_EXAMPLE and _secret_path(path) for path in paths if path)
+    if private_path or (_ENV_EXAMPLE in paths and not _known_env_example(repository, sha, env)):
+        raise GitArchiveError("Git base contains a private file in its reachable history")
+
+
+def package_base(root: Path, sha: str, destination: Path) -> str:
+    """Seal one exact base with all reachable objects, forbidding private history."""
+    _commit(root, sha)
+    tree = _tree(root, sha)
+    with tempfile.TemporaryDirectory(prefix="factory-git-input-") as temporary:
+        scratch = Path(temporary)
+        origin = scratch / "origin.git"
+        _bare(origin, sha)
+        objects = _git(root, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+        env = {"GIT_ALTERNATE_OBJECT_DIRECTORIES": objects.stdout.rstrip("\n")}
+        _git(origin, "update-ref", INPUT_REF, sha, extra_env=env)
+        # Inspect the same ancestry the bundle will carry, without source grafts or shallow state.
+        _assert_base_history(origin, sha, env)
+        _git(origin, "bundle", "create", str(destination), INPUT_REF, extra_env=env)
+        check = scratch / "check.git"
+        _bare(check, sha)
+        _git(check, "bundle", "verify", str(destination))
+        advertised = _git(check, "bundle", "unbundle", str(destination)).stdout.strip()
+        if advertised != f"{sha} {INPUT_REF}" or _tree(check, _commit(check, sha)) != tree:
+            raise GitArchiveError("Git base package differs from its pinned commit and tree")
+    return tree
 
 
 def _write_bundle(root: Path, base_sha: str, accepted_sha: str | None, bundle: Path) -> GitArchive:
@@ -258,6 +337,55 @@ def _capture_docker(
         )
 
 
+def _capture_sandbox(
+    sandbox: tuple[OpenSandboxAdapter, SandboxResource],
+    base_sha: str,
+    accepted_sha: str | None,
+    bundle: Path,
+) -> GitArchive:
+    adapter, resource = sandbox
+    temporary = adapter.call(
+        resource, ("mktemp", "-d", "/factory-run/overfactory-git.XXXXXXXXXX")
+    ).strip()
+    if _SANDBOX_TEMP.fullmatch(temporary) is None:
+        raise GitArchiveError("OpenSandbox returned an invalid Git export directory")
+    worker = f"{temporary}/capture.py"
+    remote_bundle = f"{temporary}/{BUNDLE_NAME}"
+    try:
+        adapter.upload(resource, Path(__file__).resolve(strict=True), worker)
+        output = adapter.call(
+            resource,
+            (
+                ".factory/.venv/bin/python",
+                "-I",
+                worker,
+                base_sha,
+                accepted_sha or "",
+                remote_bundle,
+            ),
+            timeout=120,
+        )
+        try:
+            evidence = GitArchive(**json.loads(output))
+        except TypeError, ValueError:
+            raise GitArchiveError("OpenSandbox returned an invalid Git export receipt") from None
+        if evidence.base_sha != base_sha or evidence.accepted_sha != accepted_sha:
+            raise GitArchiveError("OpenSandbox Git export differs from the recorded result")
+        adapter.download(resource, remote_bundle, bundle)
+        return evidence
+    finally:
+        adapter.call(
+            resource,
+            (
+                "sh",
+                "-ec",
+                'rm -f -- "$1/capture.py" "$1/result.bundle"; rmdir -- "$1"',
+                "sh",
+                temporary,
+            ),
+        )
+
+
 def _verify_bundle(bundle: Path, evidence: GitArchive) -> None:
     if _digest(bundle) != evidence.bundle_sha256:
         raise GitArchiveError("Git archive bundle hash disagrees with its receipt")
@@ -286,21 +414,25 @@ def capture_git(
     archive: Path,
     *,
     docker: tuple[DockerAdapter, Container] | None = None,
+    sandbox: tuple[OpenSandboxAdapter, SandboxResource] | None = None,
 ) -> GitArchive:
     """Write a self-contained Git bundle and verify it in an empty host repository."""
     if docker is not None and docker[1].run_id != run_id:
         raise GitArchiveError("Docker run ID disagrees with the Git archive request")
+    if sandbox is not None and sandbox[1].run_id != run_id:
+        raise GitArchiveError("OpenSandbox run ID disagrees with the Git archive request")
     archive.mkdir(mode=0o700, parents=True, exist_ok=True)
     if archive.is_symlink():
         raise GitArchiveError("Git archive directory may not be a symlink")
     destination = archive.resolve(strict=True) / BUNDLE_NAME
     with tempfile.TemporaryDirectory(prefix=".capture-", dir=destination.parent) as temporary:
         bundle = Path(temporary) / BUNDLE_NAME
-        evidence = (
-            _capture_docker(docker, base_sha, accepted_sha, bundle)
-            if docker is not None
-            else _write_bundle(root, base_sha, accepted_sha, bundle)
-        )
+        if sandbox is not None:
+            evidence = _capture_sandbox(sandbox, base_sha, accepted_sha, bundle)
+        elif docker is not None:
+            evidence = _capture_docker(docker, base_sha, accepted_sha, bundle)
+        else:
+            evidence = _write_bundle(root, base_sha, accepted_sha, bundle)
         _verify_bundle(bundle, evidence)
         with bundle.open("rb") as stream:
             os.fsync(stream.fileno())

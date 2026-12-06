@@ -22,6 +22,8 @@ class Binding(Record):
     mode: Mode
     overlay_sha256: str | None = None
     source_branch: str | None = None
+    resource_id: str | None = None
+    start_attempt_id: Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")] | None = None
 
 
 class Lease(Record):

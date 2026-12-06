@@ -113,6 +113,10 @@ def _check_files(files: list[Path], agents: Path) -> int:
                 raise ValueError("document must be a mapping")
             if file.stem in {"factory", "factory.example"}:
                 load_config(file)
+            elif file == agents / "hosts.local.example.yaml":
+                from factory.isolated_runs.hosts import validate_host_example
+
+                validate_host_example(file, data)
             elif file == agents / "tooling/yamllint.yaml":
                 # The yamllint stage owns validation of its own configuration.
                 continue
@@ -134,7 +138,7 @@ def _check_files(files: list[Path], agents: Path) -> int:
                 elif file.stem == "isolated-run":
                     from factory.isolated_runs.contracts import graph
 
-                    graph(file.read_text(encoding="utf-8"))
+                    graph(file.read_text(encoding="utf-8"), remote=True)
                 else:
                     load(file.parent, file.stem)
             elif file.stem in {"review-rules", "review-rules.example"}:

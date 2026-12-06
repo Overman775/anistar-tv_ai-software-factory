@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from factory.database.port import DatabaseBackend
+from factory.isolated_runs.history import retro_summary
 from factory.processes.improvement_usage import workflow_usage
 from factory.runtime.contracts import LedgerEvent, State
 from factory.runtime.observability.export_feed import RunObservation
@@ -204,6 +205,12 @@ def workflow_material(root: Path, run: str, db: DatabaseBackend) -> SourceMateri
             for key, task in state["graph"]["tasks"].items()
         },
     }
+    try:
+        if isolated := retro_summary(root, run):
+            facts["isolated_archive"] = isolated
+            evidence.append(f"{run}/isolated-archive")
+    except OSError, ValueError:
+        gaps.append("The controller's isolated run archive did not pass verification")
     material = SourceMaterial(
         source=RetroSource(
             source_id=run,

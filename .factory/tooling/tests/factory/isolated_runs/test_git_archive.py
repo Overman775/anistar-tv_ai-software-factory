@@ -11,9 +11,11 @@ from factory.isolated_runs.git_archive import (
     BUNDLE_NAME,
     GitArchiveError,
     capture_git,
+    package_base,
     restore_git_archive,
     verify_git_archive,
 )
+from factory.paths import FACTORY_ROOT
 
 
 def git(root: Path, *argv: str) -> str:
@@ -42,6 +44,58 @@ class ArchiveTest(unittest.TestCase):
         git(self.source, "add", ".")
         git(self.source, "commit", "-m", "base")
         self.base = git(self.source, "rev-parse", "HEAD")
+
+    def _commit_example(self) -> Path:
+        example = self.source / ".factory" / ".env.example"
+        example.parent.mkdir()
+        example.write_bytes((FACTORY_ROOT / ".env.example").read_bytes())
+        git(self.source, "add", str(example))
+        git(self.source, "commit", "-m", "add shipped example")
+        return example
+
+    def test_package_shipped_public_example_at_its_exact_path(self) -> None:
+        example = self._commit_example()
+        head = git(self.source, "rev-parse", "HEAD")
+        tree = git(self.source, "rev-parse", "HEAD^{tree}")
+        bundle = self.home / "input.bundle"
+        self.assertEqual(package_base(self.source, head, bundle), tree)
+        self.assertEqual(
+            git(self.source, "bundle", "list-heads", str(bundle)), f"{head} refs/factory/input/base"
+        )
+
+        git(self.source, "mv", str(example), ".env.example")
+        git(self.source, "commit", "-m", "move example outside its public path")
+        with self.assertRaisesRegex(GitArchiveError, "private file"):
+            package_base(
+                self.source, git(self.source, "rev-parse", "HEAD"), self.home / "bad.bundle"
+            )
+        self.assertFalse((self.home / "bad.bundle").exists())
+
+    def test_reject_private_revision_before_the_shipped_example_was_restored(self) -> None:
+        example = self._commit_example()
+        original = example.read_bytes()
+        example.write_bytes(original + b"TOKEN=fixture-only\n")
+        git(self.source, "commit", "-am", "record populated example")
+        example.write_bytes(original)
+        git(self.source, "commit", "-am", "restore shipped example")
+        bundle = self.home / "input.bundle"
+        with self.assertRaisesRegex(GitArchiveError, "private file"):
+            package_base(self.source, git(self.source, "rev-parse", "HEAD"), bundle)
+        self.assertFalse(bundle.exists())
+
+    def test_audit_package_ancestry_even_if_source_marks_its_tip_shallow(self) -> None:
+        (self.source / ".env").write_text("fixture only", encoding="utf-8")
+        git(self.source, "add", ".env")
+        git(self.source, "commit", "-m", "added")
+        git(self.source, "rm", ".env")
+        git(self.source, "commit", "-m", "removed")
+        head = git(self.source, "rev-parse", "HEAD")
+        (self.source / ".git" / "shallow").write_text(f"{head}\n", encoding="utf-8")
+        self.assertEqual(git(self.source, "rev-list", "--count", head), "1")
+        bundle = self.home / "input.bundle"
+        with self.assertRaisesRegex(GitArchiveError, "private file"):
+            package_base(self.source, head, bundle)
+        self.assertFalse(bundle.exists())
 
     def test_restore_accepted_head_and_exact_tree_after_worktree_moves(self) -> None:
         (self.source / "removed").unlink()

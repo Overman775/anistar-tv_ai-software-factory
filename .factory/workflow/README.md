@@ -630,6 +630,9 @@ Planning, Decompose and standalone Review retain their own artifact validators.
 actions, dispatches, command ownership, correction routes and blockers.
 `next` remains an alias. Pass the returned cursor as `--after CURSOR` to detect
 an unchanged response.
+A shared node blocked only with `QUEUED_CAPACITY` still has an assignment ticket.
+Use it with `claim NODE --ticket TICKET` to enter the pool queue, and retry that
+claim after capacity returns. Dispatch only after the claim grants a reservation.
 Reconcile recorded handles and unknown dispatches before retry. Read immutable
 reports with `read-report RUN NODE DISPATCH`, then acknowledge a processed result with
 `ack-result NODE DISPATCH_ID`. `pause REASON` and `resume` record the user's
@@ -662,6 +665,13 @@ the selected connection. For a Codex sign-in file, set
 `execution.container.codex_auth_file_env` to the name of a variable pointing
 to the private file on the host. Docker mounts that file read-only.
 
+For OpenSandbox, copy `.factory/hosts.local.example.yaml` to
+`.factory/hosts.local.yaml` on the controller. Use a named HTTPS origin and
+the key variable for that origin. Relative `ca_file` values name public PEM
+files beneath `.factory/`. Use `--host worker-a` with container mode. The
+controller must verify outgoing access for the sandbox before transferring
+project data or model credentials.
+
 For a fresh installation stop the previous factory and start with new workflow
 SQLite stores. Keep the project configuration and user settings.
 
@@ -669,7 +679,9 @@ SQLite stores. Keep the project configuration and user settings.
 .factory/tooling/bin/cli runs submit --key owner-42 --task 'Update the example' --json
 .factory/tooling/bin/cli runs list --json
 .factory/tooling/bin/cli runs status RUN --json
+.factory/tooling/bin/cli runs status RUN --live --json
 .factory/tooling/bin/cli runs answer RUN QUESTION 'Continue with option A' --json
+.factory/tooling/bin/cli runs verify RUN --json
 .factory/tooling/bin/cli runs branch RUN feature/example --json
 ```
 
@@ -685,3 +697,24 @@ with optional `--base BRANCH` and `--remote NAME`.
 Without `--base`, PR delivery requires the run and every effective predecessor
 to have the same recorded source branch. For ambiguous or detached starts,
 supply `runs pr RUN --base BRANCH` to complete a waiting PR request.
+
+`runs status RUN --live --json` reads the resource and its processes once.
+For periodic observation at the owner's request, repeat it every 60 seconds
+with one call at a time and report meaningful changes. After two consecutive
+command-channel failures for the same reachable resource, report a possible
+channel problem. Reset that count after a successful response, a resource
+change, or a failure in the provider layer. Stop observing when the run finishes,
+the owner cancels observation, access is denied, or ownership differs. For a
+single status question, run the command once. Use `runs recover RUN` only for
+explicit recovery. Observation itself is read-only.
+For a provider pause with a future deadline, wait until then and read the
+current session and dispatch again. If authorization failed or the provider
+gave no deadline, present the affected route for the owner to inspect.
+Continue only with confirmed evidence from the same session or an explicit
+recovery action allowed by the graph.
+
+`runs drain --host worker-a` prevents new admissions to that host.
+`runs undrain --host worker-a` resumes admission in queue order.
+`runs verify RUN --archive ./copied-archive --json` checks an archive copy
+without the registry. `runs logs RUN --json` retrieves a saved sanitized
+command diagnostic.

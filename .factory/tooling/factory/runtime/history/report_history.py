@@ -87,9 +87,13 @@ def reference(raw: object) -> ReportRef:
 def read(root: Path, raw: object, *, history: HistoryRepository | None = None) -> HistoricalReport:
     ref = reference(raw)
     data = read_evidence(root, ref["path"], run_id=ref["run_id"], history=history)
-    require(digest(data) == ref["sha256"], "Report reference digest mismatch")
     history = current_database().history if history is None else history
     original = history.document(root, ref["run_id"], ref["path"], ref["sha256"], "report")
+    return verify_document(ref, data, original)
+
+
+def verify_document(ref: ReportRef, data: bytes, original: object) -> HistoricalReport:
+    require(digest(data) == ref["sha256"], "Report reference digest mismatch")
     require(render(original) == data, "Historical report differs from its graph document")
     require(graph_identity(original) == ref["content_identity"], "Report content identity mismatch")
     body = validated_body(original)

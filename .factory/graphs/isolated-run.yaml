@@ -8,10 +8,12 @@ nodes:
       - {outcome: cancelled, target: finalize}
   prepare:
     decision: preparation
+    limit: 2
     routes:
       - {outcome: ready, target: start}
       - {outcome: failed, target: archive}
       - {outcome: stop, target: stopping}
+      - {outcome: requeue, target: queued}
   start:
     decision: startup
     routes:
@@ -47,6 +49,8 @@ nodes:
     decision: archive
     routes:
       - {outcome: docker, target: cleanup}
+      - {outcome: opensandbox, target: cleanup}
+      - {outcome: lost, target: finalize}
       - {outcome: retained, target: finalize}
   cleanup:
     decision: cleanup

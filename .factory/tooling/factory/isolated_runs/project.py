@@ -7,7 +7,18 @@ from pathlib import Path
 
 from factory.database.sqlite.isolated_run_registry import Registry
 from factory.git_environment import checkout_environment
-from factory.isolated_runs.contracts import Base, Request, Run, graph, read_graph
+from factory.isolated_runs.contracts import (
+    Base,
+    PullRequestDelivery,
+    Request,
+    Run,
+    WaitSpan,
+    graph,
+    read_graph,
+)
+from factory.isolated_runs.delivery import remote_destination
+from factory.isolated_runs.hosts import control_key_names, select_host
+from factory.isolated_runs.probe_deadline import time_left
 from factory.project.profile_io import parse_yaml
 from factory.runtime.contracts import Config
 from factory.runtime.workflow_config import load_config, validate_settings
@@ -25,6 +36,7 @@ def git(root: Path, *args: str) -> str:
         text=True,
         capture_output=True,
         check=False,
+        timeout=time_left(),
     )
     require(result.returncode == 0, f"Git {args[0]} failed: {result.stderr.strip()}")
     return result.stdout.rstrip("\r\n")
@@ -51,6 +63,10 @@ def run_limit(root: Path, config_path: str) -> int:
 
 
 def overlay_digest(root: Path, config: Config) -> str:
+    return graph_identity(overlay_checksums(root, config))
+
+
+def overlay_checksums(root: Path, config: Config) -> dict[str, str]:
     files = {
         Path(path).relative_to(root).as_posix(): checksum
         for path, checksum in config["_files"].items()
@@ -62,7 +78,7 @@ def overlay_digest(root: Path, config: Config) -> str:
                 files[name] = digest(relative(root, name).read_bytes())
     if (root / "AGENTS.md").is_file():
         files["AGENTS.md"] = digest(relative(root, "AGENTS.md").read_bytes())
-    return graph_identity(files)
+    return files
 
 
 def _submit(root: Path, path: Path, request: Request) -> Run:
@@ -78,6 +94,8 @@ def _submit(root: Path, path: Path, request: Request) -> Run:
     mode = request.mode if request.mode is not None else cfg.get("workspace", "shared")
     if mode not in ("worktree", "container"):
         raise Invalid("Select an isolated mode: worktree or container")
+    require(request.host is None or mode == "container", "Sandbox host requires container mode")
+    target = select_host(root, request.host) if request.host is not None else None
     container = cfg.get("container")
     image = container["image"] if container is not None else None
     require(mode != "container" or image, "Set execution.container.image in the controlling YAML")
@@ -92,7 +110,20 @@ def _submit(root: Path, path: Path, request: Request) -> Run:
     if not git(root, "ls-files", "--", relative_config):
         require(mode == "container", "Worktree runs require a tracked factory configuration")
         overlay = overlay_digest(root, load_config(path))
-    definition = read_graph(path)
+    definition = read_graph(path, remote=target is not None)
+    credentials = tuple(container.get("credential_env", ())) if container else ()
+    auth_file = container.get("codex_auth_file_env") if container else None
+    if target is not None:
+        require(
+            not control_key_names(root).intersection((*credentials, auth_file)),
+            "Sandbox control credentials cannot be supplied to the project profile",
+        )
+    recipient = (
+        remote_destination(root, request.delivery.remote).recipient
+        if isinstance(request.delivery, PullRequestDelivery)
+        else None
+    )
+    created_at = time.time()
     return Run(
         id="run-" + uuid.uuid4().hex[:12],
         request=request,
@@ -100,16 +131,20 @@ def _submit(root: Path, path: Path, request: Request) -> Run:
         definition_sha256=digest(definition.encode("utf-8")),
         config_path=relative_config,
         mode=mode,
+        target=target,
+        pr_recipient=recipient,
         image=image if mode == "container" else None,
-        credential_names=tuple(container.get("credential_env", ())) if container else (),
-        codex_auth_file_env=container.get("codex_auth_file_env") if container else None,
+        credential_names=credentials,
+        codex_auth_file_env=auth_file,
         overlay_sha256=overlay,
         base=Base(commit=before, branch=branch) if request.predecessor is None else None,
         source_branch=branch,
         predecessor=request.predecessor,
-        stage=graph(definition).entry,
-        created_at=time.time(),
+        stage=graph(definition, remote=target is not None).entry,
+        created_at=created_at,
         reason="Awaiting admission",
+        wait_reason="admission",
+        waits=(WaitSpan(reason="admission", began_at=created_at),),
     )
 
 

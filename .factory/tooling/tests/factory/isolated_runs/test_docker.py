@@ -17,6 +17,7 @@ from factory.isolated_runs.docker import (
     DockerError,
     _Counters,
 )
+from factory.isolated_runs.observer import ObserverWorkspaceUnavailable
 
 _ID = "1" * 64
 _IMAGE_ID = "sha256:" + "2" * 64
@@ -88,6 +89,38 @@ class DockerAdapterTest(unittest.TestCase):
         self.assertTrue(observed.oom_killed)
         self.assertTrue(
             all(entry.args[:2] == ("container", "inspect") for entry in cli.call_args_list)
+        )
+
+    def test_observer_never_initializes_an_absent_workspace(self) -> None:
+        missing = self.adapter.root / "missing-workspace"
+
+        def docker(*argv: str, allow_failure: bool = False) -> subprocess.CompletedProcess[str]:
+            if argv[:2] == ("container", "inspect"):
+                return subprocess.CompletedProcess(
+                    argv, 0, self._inspect_data(owner=self.adapter.owner), ""
+                )
+            self.assertEqual(argv[:6], ("container", "exec", "--workdir", "/", "--", _ID))
+            self.assertEqual(
+                argv[-3:], ("factory.isolated_runs.receiver", "observe", "/factory-run")
+            )
+            self.assertIn("-B", argv)
+            return subprocess.run(
+                argv[6:], cwd=self.adapter.root, capture_output=True, text=True, check=False
+            )
+
+        with (
+            patch("factory.isolated_runs.docker.WORKSPACE", str(missing)),
+            patch.object(self.adapter, "_docker", side_effect=docker) as command,
+            patch.object(self.adapter, "_harness_call") as harness,
+        ):
+            for _ in range(2):
+                with self.assertRaises(ObserverWorkspaceUnavailable):
+                    self.adapter.observe(self.resource)
+                self.assertFalse(missing.exists())
+            harness.assert_not_called()
+        self.assertEqual(
+            [entry.args[:2] for entry in command.call_args_list],
+            [("container", "inspect"), ("container", "exec")] * 2,
         )
 
     def test_docker_counters_report_workload_units_and_unlimited_memory(self) -> None:

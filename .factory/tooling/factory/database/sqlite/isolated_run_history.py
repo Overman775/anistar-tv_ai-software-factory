@@ -24,7 +24,7 @@ def publish(root: Path, path: Path, run_id: str, source_branch: str | None) -> N
         _publish(db, root, run_id, path, source_branch)
 
 
-def _verify_artifacts(db: sqlite3.Connection, run_id: str, files: dict[str, str]) -> None:
+def verify_artifacts(db: sqlite3.Connection, run_id: str, files: dict[str, str]) -> None:
     artifacts.verify_manifest(db, run_id, files)
     for document, kind in db.execute(
         "SELECT DISTINCT document_id,kind FROM artifacts WHERE run_id=? AND document_id IS NOT NULL",
@@ -44,13 +44,13 @@ def _publish(
     if previous := db.execute("SELECT sha256 FROM runs WHERE run_id=?", (run_id,)).fetchone():
         require(previous[0] == digest, "Host journal already has a different run with this ID")
         record = _inventory(db, run_id)
-        _verify_artifacts(db, run_id, record.files)
+        verify_artifacts(db, run_id, record.files)
         return
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as source:
         check_layout(source, SCHEMA, "isolated Implement journal")
         source.execute("BEGIN")
         record = _inventory(source, run_id)
-        _verify_artifacts(source, run_id, record.files)
+        verify_artifacts(source, run_id, record.files)
         if event_id := record.state.get("final_teacher_event"):
             event = sqlite_teacher_job_repository.load_job(source, event_id)
             expected_checkout = f"refs/heads/{source_branch}" if source_branch is not None else None
@@ -119,7 +119,7 @@ def _publish(
         (run_id,),
     )
     graph_state.verify_seal(db, run_id, digest)
-    _verify_artifacts(db, run_id, record.files)
+    verify_artifacts(db, run_id, record.files)
     db.execute(
         "INSERT INTO history_bindings VALUES (?,?,?)",
         (run_id, record.state["workspace"], str(root)),

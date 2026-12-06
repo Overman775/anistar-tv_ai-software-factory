@@ -1,0 +1,17 @@
+# Copy to hosts.local.yaml in the controlling checkout. Replace the example URLs.
+# Choose any unique host names. api_key_env names a secret on the controller.
+# For a private CA, place its public PEM certificate in ca/ next to this file.
+# Omit ca_file to use the client's default TLS trust store.
+hosts:
+  worker-a:
+    provider: opensandbox
+    endpoint: https://worker-a.example.invalid
+    api_key_env: SANDBOX_KEY_A
+    ca_file: ca/worker-a.pem
+    max_containers: 1
+    egress_targets:
+      - models.example.invalid
+  worker-b:
+    provider: opensandbox
+    endpoint: https://worker-b.example.invalid
+    api_key_env: SANDBOX_KEY_B

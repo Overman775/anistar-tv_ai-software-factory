@@ -7,9 +7,14 @@ from pathlib import Path
 
 from factory.git_environment import checkout_environment
 from factory.isolated_runs.contracts import Run
+from factory.isolated_runs.probe_deadline import time_left
 from factory.isolated_runs.project import LAUNCHER, git
-from factory.runtime.workflow_core import require
+from factory.runtime.workflow_core import Invalid, require
 from factory.runtime.workspace import BRANCH_PREFIX
+
+
+class WorktreeOwnershipError(Invalid):
+    """The linked checkout does not match the run's registered worktree."""
 
 
 def location(root: Path, run: Run) -> Path:
@@ -42,16 +47,20 @@ def inspect(root: Path, run: Run) -> Path | None:
     path = location(root, run)
     if not path.exists() and not path.is_symlink():
         return None
-    require(
-        not path.is_symlink()
-        and path.is_dir()
-        and (path / ".git").is_file()
-        and not (path / ".git").is_symlink()
-        and _common(root) == _common(path)
-        and git(path, "branch", "--show-current") == _branch(run)
-        and Path(git(path, "rev-parse", "--show-toplevel")).resolve() == path,
-        f"Worktree identity mismatch: {path}",
-    )
+    try:
+        matches = (
+            not path.is_symlink()
+            and path.is_dir()
+            and (path / ".git").is_file()
+            and not (path / ".git").is_symlink()
+            and _common(root) == _common(path)
+            and git(path, "branch", "--show-current") == _branch(run)
+            and Path(git(path, "rev-parse", "--show-toplevel")).resolve() == path
+        )
+    except Invalid as exc:
+        raise WorktreeOwnershipError(f"Worktree identity mismatch: {path}") from exc
+    if not matches:
+        raise WorktreeOwnershipError(f"Worktree identity mismatch: {path}")
     return path
 
 
@@ -88,6 +97,7 @@ def call(root: Path, argv: tuple[str, ...], *, detach: bool = False) -> str:
         capture_output=True,
         text=True,
         check=False,
+        timeout=time_left(),
     )
     require(
         process_result.returncode == 0,
@@ -115,12 +125,19 @@ def prepare(root: Path, profile_check: tuple[str, ...]) -> dict[str, object]:
     }
 
 
-def receiver_command(action: str, path: str, *extra: str) -> tuple[str, ...]:
-    python = ".factory/.venv/Scripts/python.exe" if os.name == "nt" else ".factory/.venv/bin/python"
+def receiver_command(
+    action: str, path: str, *extra: str, posix: bool = False, read_only: bool = False
+) -> tuple[str, ...]:
+    python = (
+        ".factory/.venv/Scripts/python.exe"
+        if os.name == "nt" and not posix
+        else ".factory/.venv/bin/python"
+    )
     return (
         "/usr/bin/env",
         "PYTHONPATH=.factory/tooling",
         python,
+        *(("-B",) if read_only else ()),
         "-m",
         "factory.isolated_runs.receiver",
         action,

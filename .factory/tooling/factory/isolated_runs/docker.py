@@ -25,6 +25,8 @@ from pydantic_ai.workspaces import WorkspaceError, WorkspaceRef
 from pydantic_ai_harness.docker_container import DockerContainer
 
 from factory.git_environment import checkout_environment
+from factory.isolated_runs.observer import check_observer_output, observer_command
+from factory.isolated_runs.probe_deadline import time_left
 from factory.runtime.workspace import BRANCH_PREFIX
 
 WORKSPACE = "/workspace"
@@ -52,6 +54,10 @@ cat -- "$2"
 
 class DockerError(ValueError):
     """Docker execution or ownership could not be established."""
+
+
+class DockerOwnershipError(DockerError):
+    """The container ID or ownership labels disagree with the run's record."""
 
 
 @dataclass(frozen=True)
@@ -181,6 +187,7 @@ class DockerAdapter:
         self.codex_auth_file_env = codex_auth_file_env
 
     def _docker(self, *argv: str, allow_failure: bool = False) -> subprocess.CompletedProcess[str]:
+        timeout = time_left()
         try:
             result = subprocess.run(
                 [self.executable, *argv],
@@ -189,6 +196,7 @@ class DockerAdapter:
                 encoding="utf-8",
                 errors="replace",
                 check=False,
+                timeout=timeout,
             )
         except OSError as exc:
             raise DockerError(f"Docker executable unavailable: {exc.strerror}") from exc
@@ -241,9 +249,11 @@ class DockerAdapter:
             raise DockerError("Docker returned invalid container data") from None
         labels = record.Config.Labels or {}
         if record.Id != container_id or labels.get(RUN_LABEL) != run_id:
-            raise DockerError("Docker container ID or run label disagrees with the run record")
+            raise DockerOwnershipError(
+                "Docker container ID or run label disagrees with the run record"
+            )
         if labels.get(OWNER_LABEL) != self.owner or labels.get(HARNESS_LABEL) != "true":
-            raise DockerError("Docker container ownership does not match the run record")
+            raise DockerOwnershipError("Docker container ownership does not match the run record")
         state = record.State
         return Container(
             run_id,
@@ -408,6 +418,19 @@ class DockerAdapter:
             ).stdout
         return asyncio.run(self._harness_call(current.id, argv))
 
+    def observe(self, resource: Container) -> str:
+        current = self._require(resource, running=True)
+        output = self._docker(
+            "container",
+            "exec",
+            "--workdir",
+            "/",
+            "--",
+            current.id,
+            *observer_command(WORKSPACE, SCRATCH),
+        )
+        return check_observer_output(output.stdout)
+
     async def _harness_call(self, container_id: str, argv: tuple[str, ...]) -> str:
         # Harness attaches by starting a stopped container. The host alone can authorize a start.
         with tempfile.TemporaryDirectory(prefix="factory-docker-exec-") as temporary:
@@ -424,7 +447,10 @@ class DockerAdapter:
             )
             backend = harness.backend(WorkspaceRef(provider="docker", id=container_id))
             try:
-                result = await backend.run(list(argv))
+                async with asyncio.timeout(time_left()):
+                    result = await backend.run(list(argv), timeout=time_left())
+            except TimeoutError:
+                raise
             except WorkspaceError as exc:
                 raise DockerError(f"Container {argv[0]} failed: {exc}") from exc
         if result.exit_code != 0:

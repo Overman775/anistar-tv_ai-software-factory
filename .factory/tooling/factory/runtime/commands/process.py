@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import tempfile
+import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
@@ -88,6 +89,7 @@ def run_process(
     input_bytes: bytes | None = None,
     popen: Spawn | None = None,
     separate_group: bool = True,
+    on_deadline: Callable[[int, float], None] | None = None,
 ) -> ProcessResult:
     """Return exit_code/error facts, never a gate verdict.
 
@@ -121,7 +123,13 @@ def run_process(
             try:
                 if on_started is not None:
                     on_started(process.pid)
-                code = process.wait(timeout=execution["timeout_seconds"])
+                timeout = execution["timeout_seconds"]
+                if on_deadline is None:
+                    code = process.wait(timeout=timeout)
+                else:
+                    deadline = time.monotonic() + timeout
+                    on_deadline(process.pid, deadline)
+                    code = process.wait(timeout=max(0.0, deadline - time.monotonic()))
             except BaseException:
                 try:
                     process.kill()
