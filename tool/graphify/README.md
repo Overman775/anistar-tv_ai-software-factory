@@ -53,7 +53,7 @@ python3 tool/graphify/prepare.py
 Остальные роли могут читать текущий граф через query. Если после refresh меняется
 индексируемый файл, владелец обновляет граф снова после последнего изменения.
 
-Для нативных Git hooks отдельно выполните `graphify hook install` из корня проекта. Graphify устанавливает hooks `post-commit`, `post-checkout`, `post-merge` и `post-rewrite`, а также merge driver `graphify` и правило для `graphify-out/graph.json` в `.gitattributes`. Эти post-event hooks обновляют граф после Git-событий. Они дополняют Lefthook `pre-commit` и `pre-push`; установка Graphify не заменяет Lefthook.
+Для нативных Git hooks отдельно выполните `graphify hook install` из корня проекта. Graphify устанавливает hooks `post-commit`, `post-checkout`, `post-merge` и `post-rewrite`, а также merge driver `graphify` и правило для `graphify-out/graph.json` в `.gitattributes`. Эти post-event hooks обновляют граф после Git-событий. Они дополняют Lefthook `pre-commit`; установка Graphify не заменяет Lefthook.
 
 Полная пересборка включает корпус, разрешённый tracked `.graphifyignore`: code
 nodes строятся для maintained исходников и тестов, а документы требуют отдельной

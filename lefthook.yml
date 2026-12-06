@@ -21,11 +21,3 @@ pre-commit:
         - '**/*.freezed.dart'
         - '**/generated_plugin_registrant.dart'
       run: '{dart} format --output=none --set-exit-if-changed {staged_files}'
-
-pre-push:
-  piped: true
-  jobs:
-    - name: secrets-history
-      run: fvm dart run melos run security:secrets
-    - name: check
-      run: fvm dart run melos run check

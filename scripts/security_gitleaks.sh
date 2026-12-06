@@ -4,8 +4,8 @@ set -euo pipefail
 project_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$project_root"
 
-if [[ $# != 1 || ( $1 != staged && $1 != history ) ]]; then
-  echo 'Usage: bash scripts/security_gitleaks.sh staged|history' >&2
+if [[ $# != 1 || ( $1 != staged && $1 != history && $1 != branch ) ]]; then
+  echo 'Usage: bash scripts/security_gitleaks.sh staged|history|branch' >&2
   exit 64
 fi
 if ! command -v gitleaks >/dev/null 2>&1; then
@@ -35,7 +35,17 @@ else
     echo 'Full secrets history scan requires a complete local clone. Fetch the missing history before retrying.' >&2
     exit 2
   fi
-  scan_args=(--log-opts='--all --full-history')
+  if [[ $1 == branch ]]; then
+    target_ref=${ANISTAR_GITLEAKS_BASE_REF:-refs/remotes/origin/HEAD}
+    if ! target=$(git rev-parse --verify --end-of-options "$target_ref^{commit}") ||
+       ! git merge-base "$target" HEAD >/dev/null; then
+      echo 'Set ANISTAR_GITLEAKS_BASE_REF to a local target ref with a common ancestor.' >&2
+      exit 2
+    fi
+    scan_args=(--log-opts="--full-history --diff-merges=combined $target..HEAD")
+  else
+    scan_args=(--log-opts='--all --full-history')
+  fi
 fi
 
 # Ignore inline suppression comments; no baseline or extra local ignore file.

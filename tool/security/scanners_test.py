@@ -174,6 +174,26 @@ class GitleaksTest(ScannerFixture):
         self.command("git", "checkout", "main")
         self.scan("gitleaks", "history", expected=1)
 
+    def test_branch_scans_new_commits_including_removed_secrets(self):
+        self.env.pop("ANISTAR_GITLEAKS_BASE_REF", None)
+        self.scan("gitleaks", "branch", expected=2)
+        self.stage("old.txt", self.live())
+        self.command("git", "commit", "-qm", "Target history fixture")
+        self.command("git", "update-ref", "refs/remotes/origin/main", "HEAD")
+        self.command("git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        self.scan("gitleaks", "branch")
+        self.stage("notes.txt", "clean change\n")
+        self.command("git", "commit", "-qm", "Clean branch commit")
+        self.scan("gitleaks", "branch")
+        self.stage("new.txt", self.live())
+        self.command("git", "commit", "-qm", "New synthetic fixture")
+        self.command("git", "rm", "new.txt")
+        self.command("git", "commit", "-qm", "Remove new fixture")
+        result = self.scan("gitleaks", "branch", expected=1)
+        self.assertNotIn(self.password(), result.stdout + result.stderr)
+        self.env["ANISTAR_GITLEAKS_BASE_REF"] = "HEAD"
+        self.scan("gitleaks", "branch")
+
     def test_history_clean_and_shallow_rejected(self):
         self.scan("gitleaks", "history")
         clone = self.root.parent / "shallow"

@@ -47,7 +47,7 @@ Tag `vX.Y.Z`, commit, PR/merge, push и публикация требуют от
 
 ## 5. Локальные Git hooks
 
-`pre-commit` проверяет staged diff на whitespace, секреты и запрещённые файлы. Формат Dart проверяется для staged путей по содержимому рабочего дерева. `pre-push` сканирует committed историю и запускает полный `check` на рабочем дереве. Fixture E2E, APK и live запускаются отдельно. [Настройка и проверки безопасности](git_hooks_and_security.md).
+`pre-commit` проверяет staged diff на whitespace, секреты и запрещённые файлы. Формат Dart проверяется для staged путей по содержимому рабочего дерева. Push выполняется без проверок Lefthook. Analyzer, `check` и скан истории запускаются вручную. [Настройка и проверки безопасности](git_hooks_and_security.md).
 
 <a id="установка"></a>
 

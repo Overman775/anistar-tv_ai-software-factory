@@ -4,6 +4,37 @@ gates:
   - id: verification-ready
     at: [implement.verify]
     checks:
+      - id: anistar-security-code
+        level: final
+        kind: static
+        method: Scan project sources with Semgrep
+        for:
+          path_regex: '\.(dart|kt|kts|py)$|^\.semgrep/|^\.semgrepignore$|^scripts/(security_semgrep|with_python)\.sh$'
+        execution:
+          argv: [fvm, dart, run, melos, run, 'security:code']
+          cwd: .
+          timeout_seconds: 300
+          inputs: [pubspec.yaml, pubspec.lock, scripts/security_semgrep.sh, scripts/with_python.sh, .semgrep/security.yaml, .semgrepignore]
+      - id: anistar-security-deps
+        level: final
+        kind: static
+        method: Scan locked dependencies with OSV-Scanner
+        for:
+          paths_any: [pubspec.lock, scripts/security_osv.sh]
+        execution:
+          argv: [fvm, dart, run, melos, run, 'security:deps']
+          cwd: .
+          timeout_seconds: 300
+          inputs: [pubspec.yaml, pubspec.lock, scripts/security_osv.sh]
+      - id: anistar-security-commits
+        level: final
+        kind: static
+        method: Scan commits introduced since the target branch with Gitleaks
+        execution:
+          argv: [bash, scripts/security_gitleaks.sh, branch]
+          cwd: .
+          timeout_seconds: 300
+          inputs: [scripts/security_gitleaks.sh, .gitleaks.toml]
       - id: anistar-check
         level: final
         decision: application-changes

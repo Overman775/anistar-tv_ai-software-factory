@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shlex
 import shutil
 import subprocess
 import sys
@@ -36,11 +35,6 @@ class LefthookTest(unittest.TestCase):
         for relative in (
             "lefthook.yml",
             "scripts/lefthook.sh",
-            "scripts/quality_runner.sh",
-            "scripts/with_python.sh",
-            "tool/e2e/e2e_report.py",
-            "tool/quality/verify_sdk.dart",
-            ".fvmrc",
             ".gitleaks.toml",
             "scripts/security_gitleaks.sh",
         ):
@@ -244,73 +238,6 @@ class LefthookTest(unittest.TestCase):
         self.stage("partial.txt", "clean index\n")
         self.write("partial.txt", content)
         self.assert_hook(True)
-
-    def test_local_push_runs_melos_check_and_allows_dirty_worktree(self):
-        remote = self.root.parent / "remote.git"
-        self.run_command("git", "init", "--bare", str(remote))
-        self.run_command("git", "remote", "add", "fixture", str(remote))
-        trace = self.root.parent / "push-trace"
-        self.env["ANISTAR_GATE_TRACE"] = str(trace)
-        sdk = self.root.parent / "sdk"
-        (sdk / "bin").mkdir(parents=True)
-        dart = PROJECT / ".fvm/flutter_sdk/bin/dart"
-        # Keep the real project Melos scripts; only native leaf tools are replaced.
-        project_pubspec = (PROJECT / "pubspec.yaml").read_text()
-        self.write("pubspec.yaml", "name: hook_fixture\nenvironment:\n  sdk: ^3.13.0\ndev_dependencies:\n  melos: 7.8.0\nmelos:\n" + project_pubspec.split("\nmelos:\n", 1)[1])
-        self.write(".gitignore", ".dart_tool/\n.fvm/\n")
-        self.write(".dart_tool/package_config.json", (PROJECT / ".dart_tool/package_config.json").read_text())
-        (self.root / ".fvm").mkdir()
-        (self.root / ".fvm/flutter_sdk").symlink_to((PROJECT / ".fvm/flutter_sdk").resolve())
-        version = json.loads((PROJECT / ".fvmrc").read_text())["flutter"]
-        commands = {
-            self.bin / "fvm": '#!/bin/sh\n[ "$1" = dart ] || exit 98\nshift\nexec ' + shlex.quote(str(dart)) + ' "$@"\n',
-            sdk / "bin/dart": '#!/bin/sh\nif [ "$1" = format ]; then echo format >> "$ANISTAR_GATE_TRACE"; exit "${ANISTAR_GATE_FORMAT_EXIT:-0}"; fi\nexec ' + shlex.quote(str(dart)) + ' "$@"\n',
-            sdk / "bin/flutter": '#!/bin/sh\n[ "$1" = --no-version-check ] && shift\ncase "$1" in\n--version) echo \'{"frameworkVersion":"' + version + '"}\';;\npub) echo pub >> "$ANISTAR_GATE_TRACE";;\nanalyze) echo analyze >> "$ANISTAR_GATE_TRACE";;\ntest) case " $* " in *" --tags=golden "*) echo golden >> "$ANISTAR_GATE_TRACE";; *) echo unit >> "$ANISTAR_GATE_TRACE";; esac\nreport=\nfor argument in "$@"; do case "$argument" in --file-reporter=json:*) report=${argument#--file-reporter=json:};; esac; done\nif [ -n "$report" ]; then mkdir -p "$(dirname "$report")"; printf \'%s\\n\' \'{"type":"testStart","test":{"id":1,"name":"fixture test","hidden":false},"time":0}\' \'{"type":"testDone","testID":1,"result":"success","hidden":false,"time":1}\' \'{"type":"done","success":true}\' > "$report"; fi;;\n*) exit 90;;\nesac\n',
-            self.bin / "dcm": '#!/bin/sh\necho dcm >> "$ANISTAR_GATE_TRACE"\n',
-            self.bin / "gitleaks": '#!/bin/sh\ncase " $* " in *" --log-opts="*) echo secrets >> "$ANISTAR_GATE_TRACE";; esac\nexec ' + shlex.quote(shutil.which("gitleaks")) + ' "$@"\n',
-        }
-        for path, content in commands.items():
-            path.write_text(content)
-            path.chmod(0o755)
-        self.env["ANISTAR_FLUTTER_SDK"] = str(sdk)
-        for relative in ("infrastructure", "test", "integration_test"):
-            (self.root / relative).mkdir(exist_ok=True)
-        self.write("lib/example.dart", FORMATTED)
-        self.write("scripts/test_tooling.sh", 'echo tooling >> "$ANISTAR_GATE_TRACE"\n')
-        self.write("tool/version/app_version.py", 'import os\nwith open(os.environ["ANISTAR_GATE_TRACE"], "a") as trace:\n    trace.write("version\\n")\n')
-        # Resolve and compile the real Melos runtime before the immutability snapshot.
-        self.run_command(str(dart), "run", "melos", "run", "--list")
-        # Untracked files and unstaged tracked edits are intentional push input.
-        self.write("notes.txt", "dirty untracked fixture\n")
-        self.write("pubspec.yaml", (self.root / "pubspec.yaml").read_text() + "# dirty\n")
-        before = self.snapshot()
-        self.run_command("git", "push", "fixture", "HEAD:refs/heads/main")
-        self.assertEqual(self.snapshot(), before)
-        self.assertEqual(trace.read_text().splitlines(), ["secrets", "pub", "format", "analyze", "dcm", "unit", "golden", "tooling", "version"])
-        first = self.run_command("git", "rev-parse", "HEAD").stdout.strip()
-        self.stage("notes.txt", "second fixture\n")
-        self.run_command("git", "commit", "-m", "Second fixture")
-        self.env["ANISTAR_GATE_FORMAT_EXIT"] = "17"
-        trace.write_text("")
-        before = self.snapshot()
-        result = self.run_command("git", "push", "fixture", "HEAD:refs/heads/main", expected=None)
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("FAIL suite=format-check", result.stdout + result.stderr)
-        self.assertEqual(trace.read_text().splitlines(), ["secrets", "pub", "format"])
-        self.assertEqual(self.snapshot(), before)
-        actual = self.run_command("git", "--git-dir", str(remote), "rev-parse", "refs/heads/main").stdout.strip()
-        self.assertEqual(actual, first, "Failed check updated the remote branch")
-        self.stage("historical.txt", json.dumps({"ANISTAR_TEST_" + "PASSWORD": "synthetic-" + "history-password-fixture"}))
-        self.run_command("git", "-c", "core.hooksPath=/dev/null", "commit", "-m", "Synthetic history regression")
-        self.run_command("git", "rm", "historical.txt")
-        self.run_command("git", "-c", "core.hooksPath=/dev/null", "commit", "-m", "Remove synthetic fixture")
-        trace.write_text("")
-        before = self.snapshot()
-        blocked = self.run_command("git", "push", "fixture", "HEAD:refs/heads/main", expected=None)
-        self.assertNotEqual(blocked.returncode, 0)
-        self.assertEqual(trace.read_text().splitlines(), ["secrets"])
-        self.assertEqual(self.snapshot(), before)
-        self.assertEqual(self.run_command("git", "--git-dir", str(remote), "rev-parse", "refs/heads/main").stdout.strip(), first)
 
 
 if __name__ == "__main__":
