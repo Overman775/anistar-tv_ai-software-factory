@@ -1,22 +1,28 @@
 """Capture a review subject and check the accepted checkout at each transition."""
 
+import ast
+import json
+import os
 import subprocess
+import sys
 import tarfile
 import tempfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 from factory import file_reader
 from factory.git_environment import checkout_environment
 from factory.graphs.definition import load
 from factory.isolated_runs.binding import overlay_path, uses_factory_overlay
+from factory.paths import TOOLS
 from factory.project.profile_io import filter_review_snapshot, parse_yaml
 from factory.project.profile_rules import relative
 from factory.project.project import review_snapshot
 from factory.review import local_snapshot, revision_selection, rule_package, selection
+from factory.review.check_receipt_contract import PreparedProvenance
 from factory.review.command_plan import command_inputs
 from factory.review.path_policy import PathPolicy, load_policy
 from factory.review.protocol.artifact_io import Document, load_object
@@ -37,6 +43,245 @@ sys.path.insert(0, project_directory)
 sys.argv = [script, *arguments]
 runpy.run_path(script, run_name="__main__")
 """
+
+_SUBJECT_UNITTEST_ENTRY = """\
+import json
+import sys
+import unittest
+
+tools, selection_mode, *arguments = sys.argv[1:]
+sys.path.insert(0, tools)
+sys.argv = ['unittest', *arguments]
+seen = []
+original = unittest.TestResult.startTest
+def started(self, test):
+    seen.append(test.id())
+    original(self, test)
+unittest.TestResult.startTest = started
+result = unittest.main(module=None, exit=False).result
+skipped_ids = {test.id() for test, _ in result.skipped if test.id() in seen}
+skipped = len(skipped_ids)
+print('FACTORY_TEST_SELECTION ' + json.dumps({
+    'mode': selection_mode, 'selected': result.testsRun,
+    'completed': result.testsRun - skipped, 'skipped': skipped,
+    'tests': sorted(name for name in seen if name not in skipped_ids),
+}), flush=True)
+print('FACTORY_SUBJECT_MODULE ' + json.dumps({
+    name: getattr(module, '__file__', None)
+    for name, module in sys.modules.items() if name == 'factory'
+}), flush=True)
+sys.exit(not result.wasSuccessful())
+"""
+
+_SUBJECT_CHECKER_ENTRY = """\
+import runpy
+import sys
+
+tools, subject, *arguments = sys.argv[1:]
+sys.path.insert(0, tools)
+from pathlib import Path
+from factory import quality
+quality.set_subject(Path(subject))
+sys.argv = ['factory.cli', *arguments]
+runpy.run_module('factory.cli', run_name='__main__')
+"""
+
+
+def prepared_python(
+    runtime_root: Path, *, development: bool = False, runner_tools: Path = TOOLS
+) -> Path:
+    environment = runtime_root / ".factory/.venv"
+    interpreter = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    marker = environment / ".factory-ready.json"
+    require(
+        interpreter.is_file() and os.access(interpreter, os.X_OK) and marker.is_file(),
+        "Factory Python is not prepared or executable",
+    )
+    identity = json.loads(file_reader.read_text(marker, encoding="utf-8"))
+    require(isinstance(identity, dict), "Invalid factory environment identity")
+    require(
+        identity.get("environment") == str(environment)
+        and identity.get("python") == list(sys.version_info[:3])
+        and identity.get("requirements")
+        == sha256(file_reader.read_bytes(runner_tools / "requirements.txt")).hexdigest(),
+        "Factory Python environment is stale or does not match the accepted runner",
+    )
+    if development:
+        require(
+            identity.get("development") is True
+            and identity.get("dev_requirements")
+            == sha256(file_reader.read_bytes(runner_tools / "requirements-dev.txt")).hexdigest(),
+            "Factory Python development environment is not prepared",
+        )
+        ruff = environment / ("Scripts/ruff.exe" if os.name == "nt" else "bin/ruff")
+        require(
+            ruff.is_file() and os.access(ruff, os.X_OK),
+            "Factory development environment is missing the ruff executable",
+        )
+        ruff_probe = subprocess.run(
+            [str(ruff), "--version"], capture_output=True, text=True, check=False, timeout=30
+        )
+        require(ruff_probe.returncode == 0, "Factory development ruff executable is not usable")
+    modules = ["yaml", "pydantic"]
+    if development:
+        modules += ["ruff", "mypy.api", "importlinter.cli", "yamllint", "coverage"]
+    probe = subprocess.run(
+        [
+            str(interpreter),
+            "-E",
+            "-s",
+            "-B",
+            "-P",
+            "-c",
+            "import importlib,sys; [importlib.import_module(name) for name in sys.argv[1:]]",
+            *modules,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    require(
+        probe.returncode == 0,
+        "Factory Python is missing required dependencies: " + probe.stderr.strip(),
+    )
+    return interpreter
+
+
+def _record_provenance(
+    metadata: PreparedProvenance | None,
+    *,
+    kind: Literal["checker", "unittest"],
+    interpreter: Path,
+    factory: Path,
+    runner_tools: Path,
+    revision: str | None,
+) -> None:
+    if metadata is None:
+        return
+    from factory.source_digest import source_digest
+
+    metadata.update(
+        {
+            "kind": kind,
+            "runner_revision": revision or "unversioned",
+            "runtime": str(interpreter.resolve()),
+            "runtime_sha256": sha256(file_reader.read_bytes(interpreter)).hexdigest(),
+            "environment_sha256": sha256(
+                file_reader.read_bytes(interpreter.parent.parent / ".factory-ready.json")
+            ).hexdigest(),
+            "subject": str(factory.resolve()),
+            "subject_sha256": source_digest(factory),
+            "runner_sha256": sha256(
+                file_reader.read_bytes(runner_tools / "factory/quality.py")
+                if kind == "checker"
+                else _SUBJECT_UNITTEST_ENTRY.encode()
+            ).hexdigest(),
+            "requirements_sha256": sha256(
+                file_reader.read_bytes(runner_tools / "requirements.txt")
+            ).hexdigest(),
+        }
+    )
+
+
+def subject_unittest(
+    argv: list[str],
+    cwd: str,
+    subject_root: Path,
+    runtime_root: Path,
+    *,
+    runner_tools: Path = TOOLS,
+    metadata: PreparedProvenance | None = None,
+    revision: str | None = None,
+    selection_mode: Literal["full", "filtered"] = "full",
+) -> list[str] | None:
+    """Bind the declared factory Python and unittest imports to separate roots."""
+    if not argv or Path(argv[0]) != Path(".factory/.venv/bin/python"):
+        return None
+    index = 1
+    while index < len(argv) and argv[index] in {"-E", "-s", "-B"}:
+        index += 1
+    if argv[index : index + 2] != ["-m", "unittest"]:
+        return None
+    require(
+        file_reader.read_bytes(subject_root / cwd / ".factory/tooling/requirements.txt")
+        == file_reader.read_bytes(runner_tools / "requirements.txt"),
+        "Subject dependencies differ from the prepared accepted environment",
+    )
+    interpreter = prepared_python(runtime_root, runner_tools=runner_tools)
+    tools = subject_root / cwd / ".factory/tooling"
+    require((tools / "factory/__init__.py").is_file(), f"Missing subject package: {tools}")
+    _record_provenance(
+        metadata,
+        kind="unittest",
+        interpreter=interpreter,
+        factory=tools.parent,
+        runner_tools=runner_tools,
+        revision=revision,
+    )
+    return [
+        str(interpreter),
+        *argv[1:index],
+        "-P",
+        "-c",
+        _SUBJECT_UNITTEST_ENTRY,
+        str(tools.resolve()),
+        selection_mode,
+        *argv[index + 2 :],
+    ]
+
+
+def subject_checker(
+    argv: list[str],
+    cwd: str,
+    subject_root: Path,
+    runner_root: Path,
+    runtime_root: Path,
+    *,
+    metadata: PreparedProvenance | None = None,
+    revision: str | None = None,
+) -> list[str] | None:
+    if Path(argv[0]) != Path(".factory/tooling/bin/cli") or argv[1:3] != ["tooling", "check"]:
+        return None
+    runner_tools = runner_root / cwd / ".factory/tooling"
+    subject_tools = subject_root / cwd / ".factory/tooling"
+    for name in ("requirements.txt", "requirements-dev.txt"):
+        require(
+            file_reader.read_bytes(subject_tools / name)
+            == file_reader.read_bytes(runner_tools / name),
+            "Subject dependencies differ from the prepared accepted environment",
+        )
+    checker = ast.parse(
+        file_reader.read_text(runner_tools / "factory/quality.py", encoding="utf-8")
+    )
+    require(
+        any(
+            isinstance(node, ast.FunctionDef) and node.name == "set_subject"
+            for node in checker.body
+        ),
+        "Accepted checker does not support an explicit subject",
+    )
+    interpreter = prepared_python(runtime_root, development=True, runner_tools=runner_tools)
+    _record_provenance(
+        metadata,
+        kind="checker",
+        interpreter=interpreter,
+        factory=subject_tools.parent,
+        runner_tools=runner_tools,
+        revision=revision,
+    )
+    return [
+        str(interpreter),
+        "-E",
+        "-s",
+        "-B",
+        "-P",
+        "-c",
+        _SUBJECT_CHECKER_ENTRY,
+        str(runner_root / cwd / ".factory/tooling"),
+        str(subject_root / cwd),
+        *argv[1:],
+    ]
 
 
 def hashes(paths: Iterable[str]) -> dict[str, str | None]:
@@ -154,10 +399,29 @@ def accepted_revision(manifest: dict[str, Any], factory_root: Path) -> str | Non
 
 
 @contextmanager
-def command_arguments(revision: str | None, argv: list[str], cwd: str) -> Iterator[list[str]]:
+def command_arguments(
+    revision: str | None,
+    argv: list[str],
+    cwd: str,
+    *,
+    metadata: PreparedProvenance | None = None,
+    selection_mode: Literal["full", "filtered"] = "full",
+) -> Iterator[list[str]]:
     """Run project-local check programs from the accepted tree, with candidate data as cwd."""
     root = Path.cwd().resolve()
     if revision is None:
+        targeted = subject_unittest(
+            argv,
+            cwd,
+            root,
+            root,
+            metadata=metadata,
+            revision=revision,
+            selection_mode=selection_mode,
+        )
+        if targeted is not None:
+            yield targeted
+            return
         yield argv
         return
     directory = (root / cwd).resolve()
@@ -189,6 +453,23 @@ def command_arguments(revision: str | None, argv: list[str], cwd: str) -> Iterat
             if not overlay or not overlay_path(relative_path.as_posix()):
                 paths[index] = relative_path
     if not paths:
+        targeted = subject_unittest(
+            argv,
+            cwd,
+            root,
+            root,
+            runner_tools=root / cwd / ".factory/tooling",
+            metadata=metadata,
+            revision=revision,
+            selection_mode=selection_mode,
+        )
+        if targeted is None:
+            targeted = subject_checker(
+                argv, cwd, root, root, root, metadata=metadata, revision=revision
+            )
+        if targeted is not None:
+            yield targeted
+            return
         yield argv
         return
     prefix = (
@@ -212,6 +493,25 @@ def command_arguments(revision: str | None, argv: list[str], cwd: str) -> Iterat
         installed.mkdir()
         with tarfile.open(archive) as bundle:
             bundle.extractall(installed, filter="data")
+        targeted = subject_unittest(
+            argv,
+            cwd,
+            root,
+            root,
+            runner_tools=installed / cwd / ".factory/tooling",
+            metadata=metadata,
+            revision=revision,
+            selection_mode=selection_mode,
+        )
+        if targeted is not None:
+            yield targeted
+            return
+        checker = subject_checker(
+            argv, cwd, root, installed, root, metadata=metadata, revision=revision
+        )
+        if checker is not None:
+            yield checker
+            return
         effective = list(argv)
         for index, path in paths.items():
             program = (installed / path).resolve()

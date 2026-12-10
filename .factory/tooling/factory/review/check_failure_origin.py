@@ -11,14 +11,19 @@ import tarfile
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NotRequired
 
 from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import TypedDict
 
 from factory.git_environment import checkout_environment
-from factory.review import command_execution, local_snapshot
-from factory.review.check_receipt_contract import CheckSelection, CheckStageResult
+from factory.review import command_execution, local_snapshot, subject
+from factory.review.check_receipt_contract import (
+    CheckSelection,
+    CheckStageResult,
+    CommandProvenance,
+    PreparedProvenance,
+)
 from factory.review.command_plan import (
     mode_for,
     receipt_errors,
@@ -69,6 +74,7 @@ class FailureComparison(TypedDict):
     baseline_status: BaselineStatus
     baseline_exit_code: int | None
     baseline_selection: CheckSelection | None
+    baseline_provenance: NotRequired[CommandProvenance]
     next_action: Literal["repair_candidate", "diagnose_failure"]
     reason: str
     settled: bool
@@ -278,9 +284,35 @@ def _same_selection(
 
 
 def _relocate_working_environment(
-    root: Path, checkout: Path, spec: dict[str, Any]
+    root: Path, checkout: Path, spec: dict[str, Any], *, metadata: PreparedProvenance, revision: str
 ) -> dict[str, Any]:
     root = root.resolve()
+    execution = spec["execution"]
+    try:
+        targeted = subject.subject_unittest(
+            execution["argv"],
+            execution["cwd"],
+            checkout,
+            root,
+            runner_tools=checkout / execution["cwd"] / ".factory/tooling",
+            metadata=metadata,
+            revision=revision,
+            selection_mode=mode_for(spec),
+        )
+        if targeted is None:
+            targeted = subject.subject_checker(
+                execution["argv"],
+                execution["cwd"],
+                checkout,
+                checkout,
+                root,
+                metadata=metadata,
+                revision=revision,
+            )
+    except (OSError, ValueError) as exc:
+        raise command_execution.PreparationFailed(str(exc)) from exc
+    if targeted is not None:
+        spec = {**spec, "execution": {**execution, "argv": targeted}}
     mapped = {}
     for key in ("PWD", "OLDPWD", "_"):
         if value := os.environ.get(key):
@@ -311,6 +343,8 @@ def _observed(
         "baseline_exit_code": exit_code,
         "baseline_selection": stage["selection"],
     }
+    if provenance := stage.get("provenance"):
+        found["baseline_provenance"] = provenance
     if status == "FAIL":
         return _record(
             found, status, "The same registered stage also fails on the accepted baseline"
@@ -423,10 +457,25 @@ def _run(
         )
     atomic_json(journal, {"scratch": str(scratch), "launching": True})
     try:
-        invocation = _relocate_working_environment(root, checkout, spec)
-        stage, command = command_execution._physical_stage(
-            checkout, baseline, None, state, scratch / "physical.json", invocation
+        provenance: PreparedProvenance = {}
+        invocation = _relocate_working_environment(
+            root, checkout, spec, metadata=provenance, revision=evidence["baseline_sha"]
         )
+        stage, command = command_execution._physical_stage(
+            checkout,
+            baseline,
+            None,
+            state,
+            scratch / "physical.json",
+            invocation,
+            prepared_provenance=provenance,
+        )
+    except command_execution.PreparationFailed as exc:
+        result = _publish(
+            journal, marker, _record(evidence, "BLOCKED", f"Command preparation failed: {exc}")
+        )
+        shutil.rmtree(scratch)
+        return result
     except OSError, ValueError:
         return _resume(journal, marker, evidence, None)
     observed = _observed(root, checkout, evidence, spec, stage, command["exit_code"])

@@ -81,6 +81,42 @@ class RemotePreflightTests(unittest.TestCase):
         self.executable(self.bin / "claude")
         self.assert_only_login_probes(self.preflight())
 
+    def test_review_checker_prepares_development_runtime_before_coordinator(self) -> None:
+        self.fixture.fixture_policy = """\
+id: fixture-readiness
+gates:
+  - id: review-checker
+    at: [code-review.complete]
+    checks:
+      - id: full-checker
+        level: slice
+        kind: static
+        method: full checker
+        execution: {argv: [.factory/tooling/bin/cli, tooling, check, --json], cwd: ., timeout_seconds: 10}
+"""
+        self.config()
+        run = self.preflight()
+        self.assertIn(
+            [".factory/tooling/bin/cli", "setup", "--dev"],
+            [call.args[0] for call in run.call_args_list],
+        )
+        setup = next(
+            call
+            for call in run.call_args_list
+            if call.args[0] == [".factory/tooling/bin/cli", "setup", "--dev"]
+        )
+        self.assertEqual(
+            setup.kwargs["env"]["FACTORY_SETUP_PYTHON"],
+            str(
+                self.root.resolve()
+                / ".factory/.venv"
+                / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            ),
+        )
+        marker = self.root / ".factory/.venv/.factory-ready.json"
+        atomic_json(marker, {"development": True})
+        self.assert_only_login_probes(self.preflight())
+
     def test_remote_preflight_resolves_project_test_commands_in_each_stage_cwd(self) -> None:
         self.fixture.fixture_policy = """\
 id: fixture-readiness

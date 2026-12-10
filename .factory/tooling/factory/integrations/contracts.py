@@ -21,19 +21,13 @@ from pydantic import (
 )
 
 from factory.project.profile_io import parse_yaml
+from factory.source_digest import component_local_entry as component_local_entry
 from factory.validation import validation_message
 
 ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 type Commit = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{40}$")]
 type Version = Annotated[str, StringConstraints(pattern=r"^[0-9A-Za-z][0-9A-Za-z.+!-]*$")]
 type HookPhase = Literal["preinstall", "install", "postinstall"]
-
-
-def component_local_entry(name: str) -> bool:
-    folded = name.casefold()
-    return folded in {"installed", ".maintenance.lock", ".skill-links.json"} or folded.startswith(
-        (".backup-", ".transaction-")
-    )
 
 
 class IntegrationError(ValueError):

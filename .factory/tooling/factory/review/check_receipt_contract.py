@@ -31,6 +31,31 @@ class ReportedStage(TypedDict):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
+class CommandProvenance(TypedDict):
+    kind: Literal["checker", "unittest"]
+    runner_revision: Nonblank
+    runtime: Nonblank
+    runtime_sha256: Hash
+    environment_sha256: Hash
+    subject: Nonblank
+    subject_sha256: Hash
+    runner_sha256: Hash
+    requirements_sha256: Hash
+
+
+class PreparedProvenance(TypedDict, total=False):
+    kind: Literal["checker", "unittest"]
+    runner_revision: str
+    runtime: str
+    runtime_sha256: str
+    environment_sha256: str
+    subject: str
+    subject_sha256: str
+    runner_sha256: str
+    requirements_sha256: str
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
 class CheckStageResult(TypedDict):
     id: Nonblank
     execution_id: Hash
@@ -42,3 +67,4 @@ class CheckStageResult(TypedDict):
     observations: list[ReportedStage]
     log_hashes: dict[Literal["stdout_path", "stderr_path"], Hash]
     reused_from: NotRequired[Hash]
+    provenance: NotRequired[CommandProvenance]

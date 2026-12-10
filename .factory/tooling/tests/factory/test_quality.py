@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,44 @@ from factory.paths import FACTORY_ROOT, TOOLS
 
 
 class QualityFailureTests(unittest.TestCase):
+    def test_explicit_subject_equal_to_runner_is_still_staged(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(quality, "_SUBJECT_EXPLICIT", False),
+        ):
+            quality.set_subject(FACTORY_ROOT.parent)
+            original_digest = quality.source_digest()
+            with quality.test_subject(Path(directory)):
+                staged = quality.__dict__["FACTORY_ROOT"]
+                self.assertNotEqual(staged, FACTORY_ROOT)
+                self.assertEqual(quality.source_digest(), original_digest)
+                command = quality.commands("tests", Path(directory), [])[0]
+                self.assertEqual(
+                    Path(command[0]),
+                    staged / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python"),
+                )
+            quality.set_subject(FACTORY_ROOT.parent)
+
+    def test_disposable_suite_does_not_inherit_managed_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            reports = Path(directory)
+            command = [
+                sys.executable,
+                "-c",
+                "import os; print(os.environ.get('FACTORY_ISOLATED_CONTROL', 'cleared'))",
+            ]
+            with (
+                patch.dict(os.environ, {"FACTORY_ISOLATED_CONTROL": "unrelated-owner"}),
+                patch.object(quality, "_SUBJECT_EXPLICIT", True),
+                patch.object(quality, "prepare_coverage", return_value=reports / ".coverage"),
+                patch.object(quality, "commands", return_value=[command]),
+                patch.object(quality, "verify_subprocess_coverage"),
+            ):
+                result = quality.run_stage("tests", reports, [])
+                self.assertEqual(os.environ["FACTORY_ISOLATED_CONTROL"], "unrelated-owner")
+            self.assertEqual(result.status, "PASS")
+            self.assertIn("cleared", (reports / "tests.log").read_text())
+
     def test_checker_json_reports_failed_stage_and_keeps_progress_on_stderr(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             reports = Path(directory).resolve()

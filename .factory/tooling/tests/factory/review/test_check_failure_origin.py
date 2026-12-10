@@ -269,6 +269,24 @@ class FailureComparisonTests(unittest.TestCase):
         self.assertEqual("repair_candidate", result["next_action"])
         self.assertEqual(fixture.runs()[-1], ["unit", "before", False])
 
+    def test_baseline_prelaunch_failure_releases_resource(self) -> None:
+        fixture = self.case()
+        candidate = fixture.fail()
+        with patch(
+            "factory.review.check_failure_origin.command_execution._physical_stage",
+            side_effect=command_execution.PreparationFailed("interpreter missing"),
+        ):
+            result = check_failure_origin.compare(
+                fixture.root, fixture.manifest, "check", candidate
+            )
+        self.assertEqual(result["baseline_status"], "BLOCKED")
+        self.assertIn("interpreter missing", result["reason"])
+        self.assertEqual(
+            result, check_failure_origin.compare(fixture.root, fixture.manifest, "check", candidate)
+        )
+        with project_check_resource(fixture.root, "next-project-check"):
+            pass
+
     def test_lost_baseline_result_does_not_launch_another_physical_attempt(self) -> None:
         fixture = self.case()
         candidate = fixture.fail()

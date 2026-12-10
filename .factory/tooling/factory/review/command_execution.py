@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
+import tarfile
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import file_digest
 from pathlib import Path
 from typing import Any, Literal
@@ -17,7 +19,13 @@ from pydantic import TypeAdapter, ValidationError
 from factory import file_reader
 from factory.git_environment import checkout_environment
 from factory.review import local_snapshot, subject
-from factory.review.check_receipt_contract import CheckSelection, CheckStageResult, ReportedStage
+from factory.review.check_receipt_contract import (
+    CheckSelection,
+    CheckStageResult,
+    CommandProvenance,
+    PreparedProvenance,
+    ReportedStage,
+)
 from factory.review.command_plan import (
     command_inputs,
     mode_for,
@@ -46,7 +54,12 @@ from factory.runtime.workflow_core import (
 
 _SELECTION = TypeAdapter[CheckSelection](CheckSelection)
 _LOCAL = TypeAdapter[LocalSnapshot](LocalSnapshot)
+_PROVENANCE = TypeAdapter[CommandProvenance](CommandProvenance)
 _MARKER = b"FACTORY_TEST_SELECTION "
+
+
+class PreparationFailed(Exception):
+    """The command could not be resolved before creating a process."""
 
 
 def command_environment() -> dict[str, str]:
@@ -290,6 +303,8 @@ def _physical_stage(
     state: dict[str, Any],
     journal: Path,
     spec: dict[str, Any],
+    *,
+    prepared_provenance: PreparedProvenance | None = None,
 ) -> tuple[CheckStageResult, CommandResult]:
     scope, current_hash = _inputs(root, manifest, state["tool_id"], revision)
     require(state["input_hash"] == current_hash, "Review command inputs drifted before launch")
@@ -297,15 +312,25 @@ def _physical_stage(
     argv, cwd = execution["argv"], execution["cwd"]
     directory = root if cwd == "." else relative(root, cwd)
     stage_id = stage_execution_id(state["attempt_id"], spec["id"])
-    state["pending"] = {"id": stage_id, "pid": None}
-    atomic_json(journal, state)
 
     def started(pid: int) -> None:
         state["pending"]["pid"] = pid
         atomic_json(journal, state)
 
     start = time.time()
-    with subject.command_arguments(revision, argv, cwd) as effective:
+    provenance: PreparedProvenance = {**(prepared_provenance or {})}
+    with ExitStack() as stack:
+        try:
+            effective = stack.enter_context(
+                subject.command_arguments(
+                    revision, argv, cwd, metadata=provenance, selection_mode=mode_for(spec)
+                )
+            )
+            verified_provenance = _PROVENANCE.validate_python(provenance) if provenance else None
+        except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
+            raise PreparationFailed(str(exc)) from exc
+        state["pending"] = {"id": stage_id, "pid": None}
+        atomic_json(journal, state)
         result = run_command(
             effective,
             str(directory),
@@ -348,6 +373,24 @@ def _physical_stage(
         after_hash = None
     if current_hash != after_hash:
         status, reason = "BLOCKED", "Review command inputs drifted during execution"
+    if verified_provenance:
+        from factory.source_digest import source_digest
+
+        if verified_provenance["subject_sha256"] != source_digest(
+            Path(verified_provenance["subject"])
+        ):
+            status, reason = "BLOCKED", "Checked subject changed during execution"
+        if verified_provenance["kind"] == "checker" and "--json" in effective:
+            try:
+                report = json.loads(file_reader.read_text(logs[0], encoding="utf-8"))
+                if (
+                    Path(report["source"]).resolve() != Path(verified_provenance["subject"])
+                    or report["source_sha256"] != verified_provenance["subject_sha256"]
+                    or report["source_unchanged"] is not True
+                ):
+                    status, reason = "BLOCKED", "Checker did not confirm the pinned subject"
+            except OSError, ValueError, KeyError, TypeError:
+                status, reason = "BLOCKED", "Checker did not provide verifiable subject evidence"
     stage: CheckStageResult = {
         "id": spec["id"],
         "execution_id": stage_id,
@@ -359,6 +402,8 @@ def _physical_stage(
         "observations": observations,
         "log_hashes": {"stdout_path": _log_hash(logs[0]), "stderr_path": _log_hash(logs[1])},
     }
+    if verified_provenance:
+        stage["provenance"] = verified_provenance
     return stage, result
 
 
@@ -456,7 +501,10 @@ def run_check(
     if journal.is_file():
         state = read_json(journal)
         if result := state.get("result"):
-            return validate_receipt(manifest, key, request, result)
+            recovered = validate_receipt(manifest, key, request, result)
+            if marker.is_file() and read_json(marker).get("owner") == attempt:
+                marker.unlink()
+            return recovered
         raise ValueError("Original command attempt has unknown outcome; reconcile it before retry")
     specs = stages_for(manifest, key)
     state = _new_state(root, manifest, key, attempt, revision)
@@ -473,7 +521,12 @@ def run_check(
             prior_result, command = prior_stage
             stage = _carry(prior_result, attempt, len(state["commands"]))
         else:
-            stage, command = _physical_stage(root, manifest, revision, state, journal, spec)
+            try:
+                stage, command = _physical_stage(root, manifest, revision, state, journal, spec)
+            except PreparationFailed as exc:
+                return _reconcile_stopped(
+                    manifest, state, journal, marker, str(exc), preparation=True
+                )
         state["stages"].append(stage)
         state["commands"].append(command)
         state["pending"] = None
@@ -557,7 +610,13 @@ def _stopped_logs(stage: CheckStageResult, command: CommandResult, journal: Path
 
 
 def _reconcile_stopped(
-    manifest: Mapping[str, Any], state: dict[str, Any], journal: Path, marker: Path, stopped: str
+    manifest: Mapping[str, Any],
+    state: dict[str, Any],
+    journal: Path,
+    marker: Path,
+    stopped: str,
+    *,
+    preparation: bool = False,
 ) -> dict[str, Any]:
     pending = state.get("pending")
     pid = pending.get("pid") if pending else None
@@ -570,7 +629,11 @@ def _reconcile_stopped(
     if remaining and all(stage["status"] == "PASS" for stage in state["stages"]):
         spec, *remaining = remaining
         execution = spec["execution"]
-        reason = "Stopped without a confirmed exit status: " + stopped
+        reason = (
+            "Command preparation failed: "
+            if preparation
+            else "Stopped without a confirmed exit status: "
+        ) + stopped
         stage = _skipped(spec, state["attempt_id"], reason)
         stage["status"] = "BLOCKED"
         stage["launched"] = True if pid is not None else None if pending else False

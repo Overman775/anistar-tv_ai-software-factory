@@ -2,26 +2,41 @@
 
 import base64
 import json
+import os
+import shlex
+import shutil
 import subprocess
+import sys
+import sysconfig
 import tempfile
 import unittest
 from collections.abc import Iterator
 from contextlib import chdir, contextmanager, suppress
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from unittest.mock import patch
 
 import yaml
 
-from factory.paths import FACTORY_ROOT
+from factory import quality
+from factory.paths import FACTORY_ROOT, TOOLS
 from factory.project.profile_io import load_profile, snapshot
 from factory.project.project import review_snapshot
-from factory.review import command_execution, local_snapshot, review_run, subject
+from factory.review import (
+    check_failure_origin,
+    command_execution,
+    local_snapshot,
+    review_run,
+    subject,
+)
+from factory.review.check_receipt_contract import CheckSelection
 from factory.review.command_plan import (
     command_inputs,
     receipt_errors,
     scenario_is_covered,
+    selection_error,
     stages_for,
 )
 from factory.review.protocol.evidence import validate_tool_results
@@ -202,6 +217,179 @@ def fixture(**options: Any) -> Iterator[CheckFixture]:
 
 
 class ReviewCheckTests(unittest.TestCase):
+    def test_offline_staged_subject_launcher(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            checkout = root / "subject"
+            shutil.copytree(
+                FACTORY_ROOT,
+                checkout / ".factory",
+                ignore=shutil.ignore_patterns(".venv", "__pycache__", "*.pyc", ".ocr"),
+            )
+            original_root, original_tools = (
+                quality.__dict__["FACTORY_ROOT"],
+                quality.__dict__["TOOLS"],
+            )
+            original_explicit = quality._SUBJECT_EXPLICIT
+            quality.set_subject(checkout)
+            try:
+                with quality.test_subject(root):
+                    from factory.ocr import resolve_ocr
+
+                    self.assertTrue(
+                        resolve_ocr(quality.__dict__["FACTORY_ROOT"].parent).path.is_file()
+                    )
+                    result = subprocess.run(
+                        [str(quality.__dict__["TOOLS"] / "bin/cli"), "help", "--json"],
+                        cwd=checkout,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                    self.assertIsInstance(json.loads(result.stdout), dict)
+                    staged_root = quality.__dict__["FACTORY_ROOT"].parent
+                    staged_venv = staged_root / ".factory/.venv"
+                    staged_python = staged_venv / (
+                        "Scripts/python.exe" if os.name == "nt" else "bin/python"
+                    )
+                    ruff = staged_venv / ("Scripts/ruff.exe" if os.name == "nt" else "bin/ruff")
+                    version = subprocess.run(
+                        [str(staged_python), "-E", "-s", "-P", "-m", "ruff", "--version"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(version.returncode, 0, version.stderr)
+                    original_ruff = ruff.read_bytes()
+                    ruff.unlink()
+                    with self.assertRaisesRegex(ValueError, "missing the ruff executable"):
+                        subject.prepared_python(staged_root, development=True)
+                    ruff.write_bytes(original_ruff)
+                    ruff.chmod(0o755)
+                    site = staged_venv / Path(sysconfig.get_path("purelib")).relative_to(sys.prefix)
+                    shutil.rmtree(site / "ruff")
+                    with self.assertRaisesRegex(
+                        ValueError, "missing required dependencies"
+                    ) as error:
+                        subject.prepared_python(staged_root, development=True)
+                    self.assertIn("ruff", str(error.exception))
+            finally:
+                quality.__dict__["FACTORY_ROOT"] = original_root
+                quality.__dict__["TOOLS"] = original_tools
+                quality._SUBJECT_EXPLICIT = original_explicit
+
+    def test_checker_uses_explicit_subject_in_real_child(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="review checker ") as folder:
+            root = Path(folder)
+            checkout = root / "subject"
+            shutil.copytree(
+                FACTORY_ROOT,
+                checkout / ".factory",
+                ignore=shutil.ignore_patterns(".venv", "__pycache__", "*.pyc", "memory", ".ocr"),
+            )
+            argv = subject.subject_checker(
+                [".factory/tooling/bin/cli", "tooling", "check", "--stage", "lint", "--json"],
+                ".",
+                checkout,
+                checkout,
+                FACTORY_ROOT.parent,
+            )
+            assert argv is not None
+            result = subprocess.run(argv, cwd=checkout, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["source"], str((checkout / ".factory").resolve()))
+            self.assertTrue(report["source_unchanged"])
+
+    @unittest.skipIf(sys.platform == "win32", "fixture uses a POSIX executable")
+    def test_targeted_unittest_imports_selected_subject(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            runtime = root / "runtime"
+            python = runtime / ".factory/.venv/bin/python"
+            python.parent.mkdir(parents=True)
+            python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+            python.chmod(0o755)
+            (python.parent.parent / ".factory-ready.json").write_text(
+                json.dumps(
+                    {
+                        "environment": str(python.parent.parent),
+                        "python": list(sys.version_info[:3]),
+                        "requirements": sha256(
+                            (TOOLS / "requirements.txt").read_bytes()
+                        ).hexdigest(),
+                        "development": False,
+                    }
+                )
+            )
+            for side, value in (("candidate", "broken"), ("baseline", "good")):
+                tools = root / side / "nested/.factory/tooling"
+                (tools / "factory").mkdir(parents=True)
+                (root / side / "nested/json.py").write_text("raise RuntimeError('cwd shadow')\n")
+                shutil.copyfile(TOOLS / "requirements.txt", tools / "requirements.txt")
+                (tools / "factory/__init__.py").write_text(f"VALUE = {value!r}\n")
+                (tools / "test_subject.py").write_text(
+                    "import unittest, factory\n"
+                    "class SubjectTest(unittest.TestCase):\n"
+                    "    def test_value(self): self.assertEqual(factory.VALUE, 'good')\n"
+                    "    def test_subtests(self):\n"
+                    "        for value in range(2):\n"
+                    "            with self.subTest(value=value): self.skipTest('subtest')\n"
+                    "    @unittest.skip('whole test')\n"
+                    "    def test_skipped(self): pass\n"
+                )
+                argv = subject.subject_unittest(
+                    [
+                        ".factory/.venv/bin/python",
+                        "-E",
+                        "-s",
+                        "-B",
+                        "-m",
+                        "unittest",
+                        "discover",
+                        "-s",
+                        ".factory/tooling",
+                        "-p",
+                        "test_subject.py",
+                    ],
+                    "nested",
+                    root / side,
+                    runtime,
+                    selection_mode="filtered",
+                )
+                assert argv is not None
+                result = subprocess.run(
+                    argv, cwd=root / side / "nested", capture_output=True, text=True
+                )
+                self.assertEqual(result.returncode, 1 if side == "candidate" else 0, result.stderr)
+                self.assertIn("test_value", result.stderr if result.returncode else "test_value")
+                selection_line = next(
+                    line
+                    for line in result.stdout.splitlines()
+                    if line.startswith("FACTORY_TEST_SELECTION ")
+                )
+                selection = cast(
+                    CheckSelection,
+                    json.loads(selection_line.removeprefix("FACTORY_TEST_SELECTION ")),
+                )
+                self.assertEqual(
+                    selection["tests"],
+                    [
+                        "test_subject.SubjectTest.test_subtests",
+                        "test_subject.SubjectTest.test_value",
+                    ],
+                )
+                self.assertEqual(
+                    (selection["selected"], selection["completed"], selection["skipped"]), (3, 2, 1)
+                )
+                self.assertIsNone(selection_error({"execution": {"mode": "filtered"}}, selection))
+                full_selection: CheckSelection = {**selection, "mode": "full"}
+                self.assertIsNotNone(selection_error({"execution": {}}, full_selection))
+                self.assertTrue(
+                    check_failure_origin._same_selection(root, root, selection, selection)
+                )
+                self.assertIn(str((tools / "factory/__init__.py").resolve()), result.stdout)
+
     def test_feature_cannot_replace_the_project_profile_with_an_untracked_profile(self) -> None:
         with fixture() as f, chdir(f.root):
             f.use_mode("feature")
@@ -378,6 +566,40 @@ class ReviewCheckTests(unittest.TestCase):
                 Path(retry["commands"][0]["stdout_path"]).unlink()
             with self.assertRaisesRegex(ValueError, "unavailable or invalid"):
                 f.run("check", "explicit-retry")
+
+    def test_prelaunch_resolution_failure_releases_resource_and_replays_receipt(self) -> None:
+        with fixture() as f:
+            with patch(
+                "factory.review.command_execution.subject.command_arguments",
+                side_effect=ValueError("accepted interpreter missing"),
+            ):
+                receipt = f.run("check", "missing")
+            self.assertEqual(receipt["status"], "BLOCKED")
+            self.assertFalse(receipt["stages"][0]["launched"])
+            self.assertIsNone(receipt["commands"][0]["exit_code"])
+            self.assertIn("accepted interpreter missing", receipt["stages"][0]["reason"])
+            self.assertEqual(f.commands.runs(), [])
+            self.assertEqual(receipt, f.run("check", "missing"))
+            self.assertEqual(f.run("check", "next")["status"], "PASS")
+
+    def test_result_replay_releases_own_marker_after_interrupted_publication(self) -> None:
+        with fixture() as f:
+            original_unlink = Path.unlink
+            interrupted = False
+
+            def unlink(path: Path, *args: Any, **kwargs: Any) -> None:
+                nonlocal interrupted
+                if not interrupted and path.name == "project-checks-owner.json":
+                    interrupted = True
+                    raise OSError("interrupted before release")
+                original_unlink(path, *args, **kwargs)
+
+            with patch.object(Path, "unlink", unlink):
+                with self.assertRaisesRegex(OSError, "interrupted before release"):
+                    f.run("check", "publish")
+            self.assertTrue(interrupted)
+            self.assertEqual(f.run("check", "publish")["status"], "PASS")
+            self.assertEqual(f.run("check", "next")["status"], "PASS")
 
     def test_equal_command_name_covers_only_the_recorded_test_identity(self) -> None:
         with fixture(scenario="ordinary exit") as f:

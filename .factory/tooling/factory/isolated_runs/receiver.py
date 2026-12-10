@@ -588,6 +588,33 @@ def preflight(
         )
     coordinator_command(config)
     root = Path.cwd().resolve()
+    requires_development = any(
+        check["execution"]["argv"][:3] == [".factory/tooling/bin/cli", "tooling", "check"]
+        for check in project_checks(cfg["_project"]["data"])
+        if check["kind"] != "observation"
+    )
+    if requires_development:
+        marker = root / ".factory/.venv/.factory-ready.json"
+        ready = json.loads(marker.read_text(encoding="utf-8")) if marker.is_file() else {}
+        if ready.get("development") is not True:
+            interpreter = (
+                root
+                / ".factory/.venv"
+                / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            )
+            setup = subprocess.run(
+                [".factory/tooling/bin/cli", "setup", "--dev"],
+                cwd=root,
+                env={**os.environ, "FACTORY_SETUP_PYTHON": str(interpreter)},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            require(
+                setup.returncode == 0,
+                "Development environment preparation failed: "
+                + (setup.stderr or setup.stdout or "").strip(),
+            )
     if remote:
         _remote_worker_executables(cfg, root)
         _project_test_executables(root, cfg["_project"]["data"])

@@ -6,20 +6,141 @@ import argparse
 import ast
 import hashlib
 import json
+import os
+import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import tomllib
+import venv
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 
 from factory import file_reader
 from factory.cli_output import emit_json
-from factory.environment import settings
+from factory.environment import ISOLATED_CONTROL, settings
 from factory.integrations.contracts import component_local_entry
 from factory.paths import FACTORY_ROOT, TOOLS
+from factory.source_digest import source_digest as digest_source
+
+RUNNER_TOOLS = TOOLS
+_SUBJECT_EXPLICIT = False
+
+
+def set_subject(subject: Path) -> None:
+    global FACTORY_ROOT, TOOLS, _SUBJECT_EXPLICIT
+    FACTORY_ROOT = subject.resolve() / ".factory"
+    TOOLS = FACTORY_ROOT / "tooling"
+    _SUBJECT_EXPLICIT = True
+
+
+@contextmanager
+def test_subject(reports: Path) -> Iterator[None]:
+    """Prepare an offline disposable copy for tests which invoke its launcher."""
+    global FACTORY_ROOT, TOOLS
+    if not _SUBJECT_EXPLICIT:
+        yield
+        return
+    import bootstrap
+    from factory.ocr import installed_directory, read_release, resolve_ocr
+
+    original_root, original_tools = FACTORY_ROOT, TOOLS
+    ready = json.loads((Path(sys.prefix) / ".factory-ready.json").read_text(encoding="utf-8"))
+    identity = bootstrap.identity(True)
+    if (
+        ready != {**identity, "environment": str(Path(sys.prefix))}
+        or identity["requirements"]
+        != hashlib.sha256((original_tools / "requirements.txt").read_bytes()).hexdigest()
+        or identity["dev_requirements"]
+        != hashlib.sha256((original_tools / "requirements-dev.txt").read_bytes()).hexdigest()
+    ):
+        raise ValueError("Prepared development environment differs from the subject dependencies")
+    trusted_project = Path(sys.prefix).parent.parent
+    ocr = resolve_ocr(trusted_project)
+    if read_release(ocr.path.with_name("release.json")) != read_release(
+        original_tools / "factory/ocr-release.json"
+    ):
+        raise ValueError("Prepared OCR differs from the subject release")
+    with tempfile.TemporaryDirectory(prefix="test-subject-", dir=reports) as folder:
+        staged = Path(folder).resolve() / ".factory"
+        ignored = shutil.ignore_patterns(
+            ".venv",
+            ".python",
+            "__pycache__",
+            "*.pyc",
+            ".ruff_cache",
+            ".mypy_cache",
+            ".pytest_cache",
+            ".coverage*",
+            "htmlcov",
+        )
+
+        def ignore(directory: str, names: list[str]) -> set[str]:
+            omitted = set(ignored(directory, names))
+            relative = Path(directory).relative_to(original_root)
+            if relative == Path("."):
+                omitted.update({".env", "diagnostics"}.intersection(names))
+            elif relative == Path("memory"):
+                omitted.update(set(names) - {"USER.md", "lessons"})
+            elif relative == Path("memory/lessons"):
+                omitted.update(set(names) - {"project", "factory"})
+            elif relative.is_relative_to("memory/lessons"):
+                omitted.update(
+                    name for name in names if name != ".gitkeep" and not name.endswith(".md")
+                )
+            elif len(relative.parts) == 2 and relative.parts[0] == "integrations":
+                omitted.update(name for name in names if component_local_entry(name))
+            return omitted
+
+        shutil.copytree(
+            original_root,
+            staged,
+            symlinks=True,
+            ignore=ignore,
+        )
+        ocr_target = installed_directory(staged.parent)
+        ocr_target.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ocr.path, ocr_target / ocr.path.name)
+        shutil.copy2(ocr.path.with_name("release.json"), ocr_target / "release.json")
+        resolve_ocr(staged.parent)
+        FACTORY_ROOT, TOOLS = staged, staged / "tooling"
+        try:
+            if source_digest() != _digest_at(original_root):
+                raise ValueError("Disposable test subject differs from the selected subject")
+            env = staged / ".venv"
+            venv.EnvBuilder(with_pip=False, symlinks=True).create(env)
+            site = env / Path(sysconfig.get_path("purelib")).relative_to(sys.prefix)
+            shutil.copytree(
+                Path(sysconfig.get_path("purelib")),
+                site,
+                dirs_exist_ok=True,
+                ignore=shutil.ignore_patterns("factory-bundle.pth", "__pycache__", "*.pyc"),
+            )
+            ruff_name = "ruff.exe" if os.name == "nt" else "ruff"
+            shutil.copy2(
+                Path(sysconfig.get_path("scripts")) / ruff_name,
+                env / ("Scripts" if os.name == "nt" else "bin") / ruff_name,
+            )
+            (site / "factory-bundle.pth").write_text(
+                bootstrap.bundle_site_line(TOOLS), encoding="ascii"
+            )
+            (env / ".factory-ready.json").write_text(
+                json.dumps({**identity, "environment": str(env)}) + "\n", encoding="utf-8"
+            )
+            yield
+            if source_digest() != _digest_at(original_root):
+                raise ValueError("Disposable test subject changed during execution")
+        finally:
+            FACTORY_ROOT, TOOLS = original_root, original_tools
+
+
+def _digest_at(root: Path) -> str:
+    return source_digest(root)
+
 
 OFFLINE = ("lint", "format", "types", "imports", "yaml-lint", "yaml-contracts", "tests")
 
@@ -97,63 +218,13 @@ def source_files() -> list[Path]:
     )
 
 
-def source_digest() -> str:
-    digest = hashlib.sha256()
-    files: list[Path] = []
-    for directory, dirs, names in FACTORY_ROOT.walk():
-        dirs[:] = [
-            name
-            for name in dirs
-            if name not in {".venv", ".python"}
-            and not (directory == FACTORY_ROOT and name == "diagnostics")
-        ]
-        parts = directory.relative_to(FACTORY_ROOT).parts
-        if len(parts) == 2 and parts[0] == "integrations":
-            dirs[:] = [name for name in dirs if not component_local_entry(name)]
-            names = [name for name in names if not component_local_entry(name)]
-        elif parts == ("memory",):
-            dirs[:] = [d for d in dirs if d == "lessons"]
-            names = [n for n in names if n == "USER.md"]
-        elif parts == ("memory", "lessons"):
-            dirs[:] = [d for d in dirs if d in {"project", "factory"}]
-            names = []
-        elif parts[:2] == ("memory", "lessons"):
-            dirs.clear()
-            names = [n for n in names if n == ".gitkeep" or n.endswith(".md")]
-        files.extend(directory / name for name in names)
-    for file in sorted(files):
-        parts = file.relative_to(FACTORY_ROOT).parts
-        if {
-            ".venv",
-            ".ocr",
-            ".python",
-            ".venv.setup.lock",
-            "__pycache__",
-            ".mypy_cache",
-            ".ruff_cache",
-            ".pytest_cache",
-            ".DS_Store",
-            "htmlcov",
-        }.intersection(parts):
-            continue
-        if parts == (".env",):
-            continue
-        if file.name.startswith(".coverage") or file.suffix in {".pyc", ".pyo"}:
-            continue
-        if not file.is_file() and not file.is_symlink():
-            continue
-        digest.update(str(file.relative_to(FACTORY_ROOT)).encode())
-        digest.update(b"\0")
-        digest.update(
-            str(file.readlink()).encode() if file.is_symlink() else file_reader.read_bytes(file)
-        )
-        digest.update(b"\0")
-    return digest.hexdigest()
+def source_digest(root: Path | None = None) -> str:
+    return digest_source(FACTORY_ROOT if root is None else root)
 
 
 def prepare_coverage(reports: Path) -> Path:
     configuration = tomllib.loads(
-        file_reader.read_text(TOOLS / "pyproject.toml", encoding="utf-8")
+        file_reader.read_text(RUNNER_TOOLS / "pyproject.toml", encoding="utf-8")
     )["tool"]["coverage"]
     configuration["run"]["source"] = [
         str((TOOLS / source).resolve()) for source in configuration["run"]["source"]
@@ -191,8 +262,13 @@ def verify_subprocess_coverage(reports: Path) -> None:
 
 
 def commands(stage: str, reports: Path, files: list[str]) -> list[list[str]]:
-    python = [sys.executable, "-E", "-s", "-B", "-m"]
-    config = str(TOOLS / "pyproject.toml")
+    executable = sys.executable
+    if stage == "tests" and _SUBJECT_EXPLICIT:
+        executable = str(
+            FACTORY_ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        )
+    python = [executable, "-E", "-s", "-B", "-P", "-m"]
+    config = str(RUNNER_TOOLS / "pyproject.toml")
     if stage == "lint":
         return [[*python, "ruff", "check", "--no-cache", "--config", config, *files]]
     if stage == "format":
@@ -211,10 +287,11 @@ def commands(stage: str, reports: Path, files: list[str]) -> list[list[str]]:
                 "-E",
                 "-s",
                 "-B",
+                "-P",
                 "-c",
-                "from importlinter.cli import lint_imports_command; lint_imports_command()",
+                f"import sys; from importlinter.cli import lint_imports_command; sys.path.insert(0, {str(TOOLS)!r}); lint_imports_command()",
                 "--config",
-                str(TOOLS / "imports.ini"),
+                str(RUNNER_TOOLS / "imports.ini"),
                 "--no-cache",
             ]
         ]
@@ -229,16 +306,31 @@ def commands(stage: str, reports: Path, files: list[str]) -> list[list[str]]:
                 "--format",
                 "parsable",
                 "--config-file",
-                str(TOOLS / "yamllint.yaml"),
+                str(RUNNER_TOOLS / "yamllint.yaml"),
                 *[str(file) for file in yaml_files(FACTORY_ROOT)],
             ]
         ]
     if stage == "yaml-contracts":
-        return [[*python, "factory.yaml_checks"]]
+        return [
+            [
+                sys.executable,
+                "-E",
+                "-s",
+                "-B",
+                "-P",
+                "-c",
+                f"import sys; from pathlib import Path; sys.path.insert(0, {str(RUNNER_TOOLS)!r}); from factory.yaml_checks import check; raise SystemExit(check(Path({str(FACTORY_ROOT)!r})))",
+            ]
+        ]
     if stage == "tests":
         config = str(reports / "coverage.toml")
+        suite = reports / "subject_test_suite.py"
+        suite.write_text(
+            f"import runpy, sys\nsys.path.insert(0, {str(TOOLS)!r})\nrunpy.run_path({str(RUNNER_TOOLS / 'factory/test_suite.py')!r}, run_name='__main__')\n",
+            encoding="utf-8",
+        )
         return [
-            [*python, "coverage", "run", "--rcfile", config, "-m", "factory.test_suite"],
+            [*python, "coverage", "run", "--rcfile", config, str(suite)],
             [*python, "coverage", "combine", "--rcfile", config],
             [*python, "coverage", "report", "--rcfile", config],
             [*python, "coverage", "json", "--rcfile", config, "-o", str(reports / "coverage.json")],
@@ -275,6 +367,10 @@ def run_stage(stage: str, reports: Path, files: list[str]) -> StageResult:
         COVERAGE_RCFILE=str(reports / "coverage.toml"),
     )
     environment.pop("MYPYPATH", None)
+    if stage == "types":
+        environment["MYPYPATH"] = str(TOOLS)
+    if stage == "tests" and _SUBJECT_EXPLICIT:
+        environment.pop(ISOLATED_CONTROL, None)
     code: int | None = 0
     diagnostics: list[str] = []
     with log.open("wb") as output:
@@ -337,7 +433,11 @@ def check(stages: list[str], reports: Path, *, as_json: bool = False, retain: bo
     results = []
     progress = sys.stderr if as_json else sys.stdout
     for stage in stages:
-        result = run_stage(stage, reports, files)
+        if stage == "tests":
+            with test_subject(reports):
+                result = run_stage(stage, reports, files)
+        else:
+            result = run_stage(stage, reports, files)
         results.append(result)
         print(f"{stage}: {result.status} ({result.log})", flush=True, file=progress)
         if result.status != "PASS":
