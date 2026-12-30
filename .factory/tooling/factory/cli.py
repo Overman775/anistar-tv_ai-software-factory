@@ -8,14 +8,14 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 
 from pydantic import ValidationError
 
-from factory import ocr_cli, quality
+from factory import ocr_cli
 from factory.adapters import acpx_adapter
 from factory.cli_help import (
     ArgumentParser,
-    add_setup_options,
     children,
     describe,
     path_for,
@@ -26,6 +26,7 @@ from factory.cli_output import (
     LAUNCHER,
     configure_process_io,
     emit_error,
+    emit_json,
     json_requested,
     output_mode,
 )
@@ -35,12 +36,17 @@ from factory.decompose import generate_task_graph, source_lock
 from factory.diagnostics.records import error_code
 from factory.gates import catalog
 from factory.github import fetch_note, fetch_recent_notes
+from factory.installation import diagnose, install_arguments, update_arguments
 from factory.integrations import cli as integrations_cli
-from factory.isolated_runs import cli as isolated_runs
+from factory.integrations import visibility
+from factory.isolated_runs.arguments import build_parser as run_arguments
+from factory.locations import Installation, resolve_project
 from factory.planning import validate_plan
 from factory.processes import cli as process_cli
 from factory.processes import improvement_run, retro_run
 from factory.project import project
+from factory.project.initialize import initialize, require_trust
+from factory.project.profile_io import use_project_locations
 from factory.review import (
     policy_import,
     preview_cli,
@@ -53,6 +59,8 @@ from factory.runtime import workflow_cli
 from factory.runtime.knowledge import cli as lessons
 from factory.runtime.observability import cli as telemetry
 from factory.runtime.retro import cli as retro
+from factory.runtime.workflow_core import Invalid, require
+from factory.runtime.workspace import preview_installed_workspace
 
 type Handler = Callable[[argparse.Namespace], int | None]
 type ParserHandler = Callable[[argparse.Namespace, argparse.ArgumentParser], int | None]
@@ -83,10 +91,16 @@ def parser_command(name: str, configure: Configure, run: ParserHandler) -> Comma
     return Command(name, configure, bind)
 
 
+def _runs(args: argparse.Namespace) -> int | None:
+    from factory.isolated_runs.cli import execute
+
+    return execute(args)
+
+
 def routes() -> tuple[Command | Group, ...]:
     return (
         parser_command("workflow", workflow_cli.build_parser, workflow_cli.run),
-        command("runs", isolated_runs.build_parser, isolated_runs.execute),
+        command("runs", run_arguments, _runs),
         parser_command("checks", partial(workflow_cli.build_parser, checks=True), workflow_cli.run),
         parser_command("lessons", lessons.command_parser, lessons.run),
         command("retro", retro.build_parser, retro.run),
@@ -122,7 +136,6 @@ def routes() -> tuple[Command | Group, ...]:
                 for mode in integrations_cli.MODES
             ),
         ),
-        Group("tooling", (parser_command("check", quality.build_parser, quality.run),)),
         Group(
             "planning",
             (
@@ -184,14 +197,17 @@ def add_routes(
             parser.set_defaults(_factory_handler=command.bind(parser))
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(*, installed: bool = False) -> argparse.ArgumentParser:
+    launcher = "factory" if installed else LAUNCHER
     parser: argparse.ArgumentParser = ArgumentParser(
-        prog=LAUNCHER,
+        prog=launcher,
         description=help_details(()).description,
-        epilog=f"Start with `{LAUNCHER} help agents`. Use `{LAUNCHER} help --json` for the command catalog.",
+        epilog=f"Start with `{launcher} help agents`. Use `{launcher} help --json` for the command catalog.",
         allow_abbrev=False,
     )
-    subcommands = parser.add_subparsers(title="commands", metavar="COMMAND")
+    subcommands = parser.add_subparsers(
+        dest="_factory_command", title="commands", metavar="COMMAND"
+    )
     help_parser = subcommands.add_parser("help", help=command_summary(("help",)))
     help_parser.add_argument("path", nargs="*", metavar="COMMAND_OR_TOPIC")
     help_parser.set_defaults(
@@ -199,12 +215,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     help_parser.epilog = "Topics: " + ", ".join(topic_names()) + "."
     setup = subcommands.add_parser("setup", help=command_summary(("setup",)))
-    add_setup_options(setup)
     setup.set_defaults(
         _factory_handler=lambda _args: setup.error("Use the project launcher to set up Python")
     )
 
+    install = subcommands.add_parser("install", help=command_summary(("install",)))
+    install_arguments(install)
+    install.set_defaults(
+        _factory_handler=lambda _args: install.error(
+            "Use the original downloaded launcher to install"
+        )
+    )
+    if installed:
+        update = subcommands.add_parser(
+            "update", help=command_summary(("update",)), allow_abbrev=False
+        )
+        update_arguments(update)
+        update.set_defaults(
+            _factory_handler=lambda _args: update.error("Use the installed launcher")
+        )
+        doctor = subcommands.add_parser("doctor", help=command_summary(("doctor",)))
+        doctor.set_defaults(
+            _factory_handler=lambda _args: doctor.error("Use the installed Factory launcher")
+        )
+
     add_routes(subcommands, path_for(parser), routes())
+    if installed:
+        children(parser)["workflow"].set_defaults(config=None)
+        children(parser)["acpx"].set_defaults(config=None)
+        children(parser)["runs"].set_defaults(config=None)
+        children(parser)["project"].set_defaults(config=None)
     prepare_help(parser)
     return parser
 
@@ -227,18 +267,97 @@ def normalize_help_args(args: list[str]) -> list[str]:
     return args
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def _installed_project(installation: Installation, args: argparse.Namespace) -> int:
+    settings = installation.method / "factory.yaml"
+    require(
+        args.config is None or Path(args.config).absolute() == settings,
+        "Use the selected method settings",
+    )
+    if args.action == "init":
+        emit_json({"ok": True, "result": initialize(installation, args)})
+        return 0
+    workspace = Path(args.workspace)
+    if args.action == "skill":
+        visibility.check_shared_graphify(installation, workspace, Path(args.path))
+        if args.json:
+            emit_json({"ok": True, "result": {"path": args.path}})
+        return 0
+    require(args.action in {"checks", "context", "review-policy"}, "Unsupported project command")
+    locations = resolve_project(installation, workspace)
+    require(locations is not None, "Run factory project init to attach and approve this checkout.")
+    assert locations is not None
+    # Review reads the accepted Git revision even when the working policy has changed.
+    if args.action == "checks" or (args.action == "context" and args.process != "code-review"):
+        require_trust(locations)
+    args.config = str(settings)
+    args.workspace = locations.workspace.root.path
+    with use_project_locations(locations):
+        return args._factory_handler(args) or 0
+
+
+def _installed_command(installation: Installation, args: argparse.Namespace) -> int:
+    # Installed commands enter only through explicitly bound activation routes.
+    if args._factory_command == "doctor":
+        return diagnose(installation, as_json=args.json)
+    if args._factory_command == "project":
+        return _installed_project(installation, args)
+    if args._factory_command == "workflow" and args.action == "prepare-workspace" and args.dry_run:
+        require(
+            args.config is None or Path(args.config) == installation.method / "factory.yaml",
+            "Use the selected method",
+        )
+        selection = preview_installed_workspace(installation, Path(args.workspace))
+        emit_json({"ok": True, "result": selection})
+        return 0
+    if args._factory_command == "lessons":
+        with lessons.installed_controller(installation, args.workspace):
+            return args._factory_handler(args) or 0
+    acpx_setup = args._factory_command == "acpx" and args.action in {"doctor", "setup"}
+    if args._factory_command in {"integrations", "ocr"} or acpx_setup:
+        from factory.database.sqlite.adapter import use_project_store
+
+        workspace = Path(args.workspace) if acpx_setup else Path.cwd()
+        locations = resolve_project(installation, workspace)
+        require(locations is not None, "Attach this project before maintaining its integrations")
+        if acpx_setup:
+            settings = installation.method / "factory.yaml"
+            require(
+                args.config is None or Path(args.config).absolute() == settings,
+                "Use the selected method settings",
+            )
+            args.config = str(settings)
+            args.workspace = str(workspace.resolve(strict=True))
+        assert locations is not None
+        with use_project_store(locations), use_project_locations(locations):
+            return args._factory_handler(args) or 0
+    if args._factory_command == "runs":
+        from factory.isolated_runs.cli import execute_installed
+
+        return execute_installed(installation, args)
+    if args._factory_command == "telemetry":
+        return telemetry.execute_installed(installation, args)
+    raise Invalid("Installed command requires the bound project storage adapter")
+
+
+def main(argv: Sequence[str] | None = None, *, installation_home: Path | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     args = normalize_help_args(args)
     as_json = json_requested(args)
     with output_mode(as_json):
         try:
-            parser = build_parser()
+            installation = (
+                Installation.source()
+                if installation_home is None
+                else Installation.installed(installation_home, cli_file=Path(__file__))
+            )
+            parser = build_parser(installed=not installation.is_source)
             namespace = parser.parse_args(args, namespace=argparse.Namespace(json=as_json))
             handler: Handler | None = getattr(namespace, "_factory_handler", None)
             if handler is None:
                 parser.print_help()
                 return 0
+            if not installation.is_source and namespace._factory_command != "help":
+                return _installed_command(installation, namespace)
             return handler(namespace) or 0
         except Exception as exc:
             if as_json:
@@ -265,4 +384,6 @@ def report_error(exc: Exception) -> None:
 
 if __name__ == "__main__":
     configure_process_io(sys.argv[1:])
+    if sys.argv[1:2] == ["--_factory-home"]:
+        sys.exit(main(sys.argv[3:], installation_home=Path(sys.argv[2])))
     sys.exit(main())

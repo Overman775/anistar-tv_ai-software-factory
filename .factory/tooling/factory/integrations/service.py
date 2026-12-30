@@ -13,8 +13,6 @@ from shutil import rmtree
 from tempfile import NamedTemporaryFile, mkdtemp
 from typing import Any
 
-from pydantic import ValidationError
-
 from factory.database.provider import current_database
 from factory.integrations import visibility
 from factory.integrations.contracts import (
@@ -34,9 +32,18 @@ from factory.integrations.files import (
     adjustments,
     file_identity,
     inventory,
+    matches_pin,
     preserve_files,
+    read_installation,
+    shared_component_definition,
+    shared_component_directory,
+    verify_installed_file,
+    verify_inventory,
 )
 from factory.integrations.hooks import HookScripts, Preparation, identities, read_hooks
+from factory.locations import Installation
+from factory.maintenance import MaintenanceBlocked, activation, blockers, identity, runtime_use
+from factory.project.profile_io import bound_project_locations
 
 type Result = dict[str, Any]
 
@@ -46,43 +53,48 @@ class Component:
     root: Path
     id: str
     backend: Backend
+    installation: Installation | None = None
+
+    @classmethod
+    def for_project(cls, root: Path, name: str, backend: Backend) -> Component:
+        bound = bound_project_locations(root)
+        return cls(root, name, backend, bound.installation if bound else None)
+
+    @property
+    def definition(self) -> Path:
+        if self.installation is None:
+            return self.directory
+        return shared_component_definition(self.installation, self.id)
 
     @property
     def directory(self) -> Path:
         if not ID.fullmatch(self.id):
             raise IntegrationError("integration_id", f"Invalid integration ID: {self.id}.")
+        if self.installation is not None:
+            return shared_component_directory(self.installation, self.id)
         return local_directory(self.root, ".factory", "integrations", self.id)
 
     @property
     def card_path(self) -> Path:
-        return self.directory / "integration.yaml"
+        return self.definition / "integration.yaml"
 
     @property
     def installed(self) -> Path:
         return local_directory(self.directory, "installed")
 
     def state(self) -> Installed | None:
-        receipt = self.installed / RECEIPT
-        if not self.installed.exists():
-            return None
-        try:
-            if receipt.is_symlink() or receipt.is_junction():
-                raise OSError("receipt must be a regular file")
-            return Installed.model_validate_json(receipt.read_bytes())
-        except OSError, ValidationError:
-            raise IntegrationError(
-                "integration_receipt", f"Missing or invalid installation receipt at {receipt}."
-            ) from None
+        return read_installation(self.installed)
 
     def diagnose(self, card: Card, state: Installed | None) -> Result:
-        self.validate_hook_install(card)
+        scripts = self.hook_scripts(card)
         if state is None:
             raise IntegrationError(
                 "integration_missing",
                 f"{self.id} is not installed on this machine at {self.installed}.",
             )
         discovery = self.skill_links(card, write=False)
-        details = {**self.check(card, state), **discovery}
+        with runtime_use(self.root, self.id):
+            details = {**self.check(card, state), **discovery}
         if not matches_pin(card, state):
             return {
                 **details,
@@ -91,7 +103,7 @@ class Component:
                 "pinned": card.source.target,
                 "next_action": f"Run integrations install {self.id} to reconcile the card and local copy.",
             }
-        target_hooks = identities(self.hook_scripts(card))
+        target_hooks = identities(scripts)
         if state.hooks != target_hooks:
             return {
                 **details,
@@ -135,43 +147,50 @@ class Component:
 
     def hook_scripts(self, card: Card) -> HookScripts:
         self.validate_hook_install(card)
-        return read_hooks(self.id, self.directory, card)
+        scripts = read_hooks(self.id, self.definition, card)
+        if self.installation is not None:
+            project = local_directory(self.root, ".factory", "integrations", self.id)
+            override = project / "integration.yaml"
+            if override.exists() or override.is_symlink() or override.is_junction():
+                local = load_card(override)
+                if local.hooks and read_hooks(self.id, project, local) != scripts:
+                    raise IntegrationError(
+                        "integration_hook_foreign",
+                        f"Project hooks at {project} cannot prepare shared {self.id}.",
+                    )
+        return scripts
 
     def skill_links(self, card: Card, *, write: bool) -> dict[str, object]:
         directory = self.backend.skill_directory
         if not card.skill or directory is None:
             return {}
+        if write and self.installation is not None:
+            local_directory(self.root, ".factory", "integrations", self.id).mkdir(
+                parents=True, exist_ok=True
+            )
         apply = visibility.sync if write else visibility.inspect
         return apply(self.root, self.id, card, directory(self.installed))
 
     def check(self, card: Card, state: Installed) -> dict[str, str]:
-        for name, expected in state.files.items():
-            entry = self.installed / name
-            if not entry.is_relative_to(
-                self.installed
-            ) or not entry.parent.resolve().is_relative_to(self.installed):
-                raise IntegrationError(
-                    "integration_path", f"Installed path escapes its component: {name}."
-                )
-            if not entry.exists() and not entry.is_symlink():
-                raise IntegrationError(
-                    "integration_file_missing", f"Installed file is missing at {entry}."
-                )
-            if file_identity(entry) != expected:
-                raise IntegrationError(
-                    "integration_damaged", f"Installed file was changed at {entry}."
+        if self.installation is None:
+            for name in state.files:
+                verify_installed_file(self.installed, state, self.installed / name)
+        else:
+            if self.id == "acpx":
+                from factory.integrations.acpx import verify_client
+
+                verify_client(self.installed, card, state)
+            else:
+                verify_inventory(self.installed, state)
+            if self.id == "ocr":
+                from factory.ocr import engine_release, resolve_installation
+
+                resolve_installation(
+                    self.installed, release=engine_release(self.installation.engine)
                 )
         return self.backend.check(
             self.root, card.model_copy(update={"source": state.source}), self.installed
         )
-
-
-def matches_pin(card: Card, state: Installed | None) -> bool:
-    return (
-        state is not None
-        and state.source == card.source
-        and state.skill_path == (card.skill.path if card.skill else None)
-    )
 
 
 def hook_data(hooks: dict[HookPhase, HookIdentity]) -> dict[str, dict[str, str]]:
@@ -179,6 +198,10 @@ def hook_data(hooks: dict[HookPhase, HookIdentity]) -> dict[str, dict[str, str]]
 
 
 def require_idle(component: Component) -> None:
+    if component.installation is not None:
+        if found := blockers(component.installation, frozenset({component.id})):
+            raise MaintenanceBlocked(found)
+        return
     if current_database().has_active_workflow(component.root / ".factory"):
         raise IntegrationError(
             "integration_active_run",
@@ -188,6 +211,8 @@ def require_idle(component: Component) -> None:
 
 @contextmanager
 def lock(component: Component) -> Iterator[None]:
+    if component.installation is not None:
+        component.directory.mkdir(parents=True, exist_ok=True)
     directory = component.directory / ".maintenance.lock"
     try:
         directory.mkdir()
@@ -269,6 +294,10 @@ def confirmation(
 
 
 def migration(component: Component) -> tuple[Edit, ...]:
+    if component.id == "acpx" and component.installation is not None:
+        from factory.integrations.acpx import client_migration
+
+        return client_migration(component.root)
     migrate = component.backend.migrate
     return migrate(component.root) if migrate else ()
 
@@ -313,8 +342,14 @@ def replace(
     operation: str,
     token: str | None,
 ) -> Result:
+    if component.installation is not None and target != card:
+        raise IntegrationError(
+            "integration_shared_pin",
+            f"Update the selected Factory distribution to change its shared {component.id} pin.",
+        )
     with lock(component):
-        require_idle(component)
+        if component.installation is None:
+            require_idle(component)
         if load_card(component.card_path) != card:
             raise IntegrationError(
                 "integration_card_changed",
@@ -403,6 +438,8 @@ def stage_replacement(
     token: str | None,
     scripts: HookScripts,
 ) -> Result:
+    if component.installation is not None:
+        require_idle(component)
     directory = Path(mkdtemp(prefix=".transaction-", dir=component.directory))
     stage = directory / "candidate"
     stage.mkdir()
@@ -436,12 +473,27 @@ def prepare_candidate(
     stage: Path,
     scripts: HookScripts,
 ) -> Result:
+    targets = (component.installed, component.card_path)
+    expected = identity(targets)
     staged_edits = build_candidate(component, card, target, stage, scripts)
     if (stage / RECEIPT).exists() or (stage / RECEIPT).is_symlink():
         raise IntegrationError("integration_receipt", f"The source uses reserved file {RECEIPT}.")
     candidate = inventory(stage)
     local = inventory(component.installed)
     keep, conflicts = adjustments(state, local, candidate)
+    if component.installation is not None:
+        # An unreadable receipt cannot authorize replacing unknown payloads.
+        # Identical staged bytes can establish ownership of an interrupted install.
+        unowned = {
+            name
+            for name, identity in local.items()
+            if (state is None or name not in state.files) and candidate.get(name) != identity
+        }
+        if unowned:
+            name = min(unowned)
+            raise IntegrationError(
+                "integration_unowned", f"Foreign file in shared {component.id}: {name}."
+            )
     edits = [*staged_edits, *migration(component)]
     if target != card:
         from factory.integrations.sources import card_update
@@ -460,14 +512,22 @@ def prepare_candidate(
         hooks=identities(scripts),
     )
     (stage / RECEIPT).write_text(receipt.model_dump_json(), encoding="utf-8")
-    require_idle(component)
-    if load_card(component.card_path) != card or inventory(component.installed) != local:
-        raise IntegrationError(
-            "integration_changed",
-            "The card or installation changed during maintenance. Review and retry.",
-        )
-    recheck_hooks(component, target, scripts)
-    result = activate(component, target, receipt, directory, stage, snapshots, bool(conflicts))
+
+    def publish() -> Result:
+        if load_card(component.card_path) != card or inventory(component.installed) != local:
+            raise IntegrationError(
+                "integration_changed",
+                "The card or installation changed during maintenance. Review and retry.",
+            )
+        recheck_hooks(component, target, scripts)
+        return activate(component, target, receipt, directory, stage, snapshots, bool(conflicts))
+
+    if component.installation is not None:
+        with activation(component.installation, frozenset({component.id}), targets, expected):
+            result = publish()
+    else:
+        require_idle(component)
+        result = publish()
     if scripts:
         result["hooks_applied"] = hook_data(receipt.hooks)
     return result
@@ -476,12 +536,26 @@ def prepare_candidate(
 def build_candidate(
     component: Component, pinned: Card, target: Card, stage: Path, scripts: HookScripts
 ) -> tuple[Edit, ...]:
-    if not scripts:
+    def stage_backend() -> tuple[Edit, ...]:
+        if component.installation is not None and component.id == "ocr":
+            from factory.integrations.ocr import stage_shared
+
+            return stage_shared(component.installation.engine, target, stage)
         return component.backend.stage(component.root, pinned, target, stage)
+
+    if not scripts:
+        return stage_backend()
     override = scripts.get("install")
     work = stage.parent / "work"
     work.mkdir()
-    preparation = Preparation(component.id, stage, component.installed, work, target)
+    preparation = Preparation(
+        component.id,
+        stage,
+        component.installed,
+        work,
+        target,
+        shared=component.installation is not None,
+    )
     if pre := scripts.get("preinstall"):
         preparation.run("preinstall", pre)
     edits: tuple[Edit, ...]
@@ -489,7 +563,7 @@ def build_candidate(
         preparation.run("install", override)
         edits = ()
     else:
-        edits = component.backend.stage(component.root, pinned, target, stage)
+        edits = stage_backend()
     if post := scripts.get("postinstall"):
         protected = {
             name: file_identity(stage / name) for name in component.backend.protected_stage_files
@@ -584,6 +658,12 @@ def failed(component: Component, card: Card, state: Installed | None, exc: Excep
         "code": getattr(exc, "code", "integration_failed"),
         "reason": str(exc),
     }
+    if isinstance(exc, MaintenanceBlocked):
+        return {
+            **result,
+            "code": "integration_active_run",
+            "blockers": [item.public() for item in exc.blockers],
+        }
     if state is None:
         return result
     try:

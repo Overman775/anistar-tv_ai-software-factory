@@ -7,12 +7,15 @@ from typing import Annotated, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from factory.integrations.acpx import CLIENT_COMMAND, CLIENT_DIRECTORY, client_path
+from factory.integrations.acpx import CLIENT_COMMAND, CLIENT_DIRECTORY, client_path, pinned_client
+from factory.project.profile_io import bound_project_locations
 from factory.runtime.contracts import Config, Dispatch, LedgerEvent, State
 from factory.runtime.observability.usage import (
     Basis,
+    DirectRequest,
     Measurement,
     NativeObservation,
+    archived_receipts,
     counters,
 )
 from factory.runtime.observability.usage import (
@@ -51,6 +54,24 @@ class Cost(ExternalCost):
     model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
 
 
+class ManagedUsageReceipt(Owned):
+    collection: Literal["ok", "unavailable"]
+    collection_error: (
+        Literal["session_identity_unavailable", "rollout_unavailable", "response_usage_unavailable"]
+        | None
+    ) = None
+    request_token_usage: dict[str, Usage] = Field(default_factory=dict)
+    acpxRecordId: str | None = None
+    acpSessionId: str | None = None
+    basis: Basis = "unknown"
+    counter_scope: Literal["acp_request", "model_response"] | None = None
+    tool_calls: Annotated[int, Field(ge=0)] | None = None
+    model_calls: Annotated[int, Field(ge=0)] | None = None
+    cumulative_cost: Cost | None = None
+    effective_model: str | None = None
+    effective_effort: str | None = None
+
+
 class Attempt(Owned):
     node_id: str
     dispatch_id: str
@@ -61,6 +82,8 @@ class Attempt(Owned):
     requested_model: str | None = None
     requested_effort: str | None = None
     effective_model: str | None = None
+    effective_effort: str | None = None
+    managed_usage: ManagedUsageReceipt | None = None
 
 
 class Session(Owned):
@@ -102,11 +125,139 @@ class ArchiveUsage(Owned):
     native: list[NativeObservation] = Field(default_factory=list)
 
 
+def _review_attempt(event: LedgerEvent) -> Attempt:
+    return Attempt(
+        node_id=event["node"],
+        dispatch_id=event["dispatch_id"],
+        agent=event["node"],
+        role=event["role"],
+        transport="acp",
+        requested_model=event["model"],
+        requested_effort=event["effort"],
+    )
+
+
+def _managed_session_usage(sessions: dict[tuple[str, str, str], Session], state: State) -> None:
+    events = state["events"]
+    for event in events:
+        if event["event"] == "managed_review_usage":
+            cwd, connection, handle = state["workspace"], event["connection"], event["handle"]
+            sessions.setdefault(
+                (cwd, connection, handle),
+                Session(
+                    name=handle, connection=connection, cwd=cwd, attempts=[_review_attempt(event)]
+                ),
+            )
+    receipts = {
+        (event.get("dispatch_id"), event.get("handle")): event["managed_acpx_usage"]
+        for event in events
+        if event.get("managed_acpx_usage") is not None
+    }
+    for session in sessions.values():
+        usage: dict[str, Usage] = {}
+        bases: set[Basis] = set()
+        complete = True
+        for attempt in session.attempts:
+            try:
+                receipt = ManagedUsageReceipt.model_validate(
+                    receipts.get((attempt.dispatch_id, session.name))
+                )
+            except ValidationError:
+                complete = False
+                continue
+            complete = complete and receipt.collection == "ok"
+            attempt.managed_usage = receipt
+            if receipt.effective_model is not None:
+                attempt.effective_model = receipt.effective_model
+            if receipt.effective_effort is not None:
+                attempt.effective_effort = receipt.effective_effort
+            if receipt.basis != "unknown":
+                bases.add(receipt.basis)
+            usage.update(
+                {
+                    f"{attempt.dispatch_id}:{request}": values
+                    for request, values in receipt.request_token_usage.items()
+                    if values.model_fields_set
+                }
+            )
+        if usage:
+            session.request_token_usage = usage
+            if len(bases) == 1:
+                session.usage_basis = next(iter(bases))
+            if session.usage_basis != "unknown":
+                session.normalized_usage = {
+                    key: fields
+                    for key, value in usage.items()
+                    if "input_tokens" in (fields := session.prompt_counters(value))
+                }
+        if usage and complete:
+            session.collection = "ok"
+        else:
+            session.collection_error = "unavailable"
+
+
+def review_usage_sessions(
+    sessions: list[Session], events: list[LedgerEvent], workspace: str
+) -> list[Session]:
+    """Read Review receipt owners omitted by the published archive projection."""
+    by_session = {(s.cwd, s.connection, s.name): s for s in sessions}
+    for event in events:
+        if event["event"] != "managed_review_usage":
+            continue
+        key = workspace, event["connection"], event["handle"]
+        session = by_session.get(key)
+        if session is not None and any(
+            attempt.dispatch_id == event["dispatch_id"] for attempt in session.attempts
+        ):
+            continue
+        attempt = _review_attempt(event)
+        try:
+            attempt.managed_usage = ManagedUsageReceipt.model_validate(
+                event.get("managed_acpx_usage")
+            )
+        except ValidationError:
+            pass
+        if session is None:
+            session = Session(
+                cwd=workspace,
+                connection=event["connection"],
+                name=event["handle"],
+                collection=attempt.managed_usage.collection
+                if attempt.managed_usage
+                else "unavailable",
+            )
+        by_session[key] = session.model_copy(update={"attempts": [*session.attempts, attempt]})
+    return list(by_session.values())
+
+
 def native_usage(events: list[LedgerEvent]) -> list[NativeObservation]:
-    result = []
+    result: list[NativeObservation] = []
+    direct_slots: dict[tuple[str, str], int] = {}
     for event in events:
         if not (dispatch := event.get("dispatch_id")) or not (node := event.get("node")):
             continue
+        for raw in event.get("pydantic_requests", []):
+            direct = DirectRequest.model_validate(raw)
+            observation = NativeObservation.from_receipt(dispatch, node, direct.receipt)
+            observation.direct = direct
+            key = direct.receipt.session, direct.receipt.request
+            if key in direct_slots:
+                index = direct_slots[key]
+                old = result[index]
+                if old == observation:
+                    continue
+                if (
+                    old.dispatch != dispatch
+                    or old.node != node
+                    or old.direct is None
+                    or old.direct.status != "unknown"
+                    or old.direct.started != direct.started
+                ):
+                    raise ValueError("Conflicting direct usage evidence")
+                result[index] = observation
+            else:
+                direct_slots[key] = len(result)
+                result.append(observation)
         for raw in event.get("usage", []):
             row = Measurement.model_validate(raw)
             result.append(NativeObservation.from_receipt(dispatch, node, row))
@@ -149,7 +300,7 @@ def acpx_session_probe(
 
 def _session_command(
     argv: list[str], operation: str, config: Config
-) -> tuple[str, str, str, str] | None:
+) -> tuple[str, str, str, str | None] | None:
     try:
         cwd = argv[argv.index("--cwd") + 1]
         if operation == "create":
@@ -171,6 +322,13 @@ def _session_command(
         if acpx is None or alias not in acpx["connections"]:
             return None
         command = acpx["command"]
+        if bound_project_locations(cwd) is not None:
+            # Keep the observed session even when its current executable cannot be verified.
+            try:
+                pinned = str(pinned_client(command, Path(config["_path"]).parent))
+            except ValueError, OSError:
+                return cwd, alias, name, None
+            return cwd, alias, name, pinned if argv[0] == pinned else None
         if command == CLIENT_COMMAND:
             command = str(client_path(Path(config["_path"]).parent / CLIENT_DIRECTORY))
         elif "/" in command or "\\" in command:
@@ -187,11 +345,15 @@ def _session_command(
 
 def _collect_session_usage(
     sessions: dict[tuple[str, str, str], Session],
-    commands: dict[tuple[str, str, str], str],
+    commands: dict[tuple[str, str, str], str | None],
     probe: SessionProbe,
 ) -> None:
     deadline = time.monotonic() + 10.0
     for key, session in sessions.items():
+        command = commands[key]
+        if command is None:
+            session.collection_error = "identity_mismatch"
+            continue
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             session.collection_error = "budget_exhausted"
@@ -199,7 +361,7 @@ def _collect_session_usage(
         try:
             response = probe(
                 [
-                    commands[key],
+                    command,
                     "--cwd",
                     session.cwd,
                     "--format",
@@ -249,7 +411,7 @@ def _collect_session_usage(
 def collect(state: State, *, probe: SessionProbe | None = None) -> dict[str, object]:
     """Capture observed sessions once each, with 2 s per call and 10 s total."""
     dispatches = _dispatches(state)
-    commands: dict[tuple[str, str, str], str] = {}
+    commands: dict[tuple[str, str, str], str | None] = {}
     bases: dict[tuple[str, str, str], set[Basis]] = {}
     sessions: dict[tuple[str, str, str], Session] = {}
     bound_models: dict[tuple[str, str], str] = {}
@@ -294,7 +456,8 @@ def collect(state: State, *, probe: SessionProbe | None = None) -> dict[str, obj
                 collection="unavailable",
             ),
         )
-        commands[key] = command
+        if commands.setdefault(key, command) != command:
+            commands[key] = None
         dispatch = dispatches.get(dispatch_id or "")
         if (
             not dispatch_id
@@ -339,8 +502,11 @@ def collect(state: State, *, probe: SessionProbe | None = None) -> dict[str, obj
             bound_key = (attempt.dispatch_id, session.name)
             if bound_key in bound_models:
                 attempt.effective_model = bound_models[bound_key]
-    _collect_session_usage(sessions, commands, acpx_session_probe if probe is None else probe)
-    native = native_usage(state["events"])
+    if state.get("managed_intake_sha256") or state.get("pilot_bundle_sha256"):
+        _managed_session_usage(sessions, state)
+    else:
+        _collect_session_usage(sessions, commands, acpx_session_probe if probe is None else probe)
+    native = archived_receipts(native_usage(state["events"]))
     archive = ArchiveUsage(
         run_id=state["run_id"],
         project_id=state["config"]["_project"]["data"]["id"],

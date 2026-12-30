@@ -1,12 +1,25 @@
 # Capture an observed case
 
-Use `.factory/tooling/bin/cli lessons`
-from the project root. Run `packet EVENT` for the incident, sources and full
+Use `factory lessons` from the attached checkout. In source mode use `.factory/tooling/bin/cli lessons`. Run `packet EVENT` for the incident, sources and full
 catalog. For a completed run, review all entries in `event.incidents` together. Each incident’s `accepted_reports` identifies the accepted version of each step. Use `reports` for the history of superseded and current attempts.
 Each entry contains its task reports, confirmed reuse and linked retrospective notes.
-Publish each supported observation with `publish EVENT LESSON_ID --dispatch DISPATCH --incident INCIDENT_ID`
-using the relevant packet key. If multiple independent incidents support the same
-card, update its current revision for each additional incident. Complete the event
+For an installed automatic analysis, retain each supported project proposal with
+`propose EVENT DOCUMENT --dispatch DISPATCH --incident INCIDENT_ID`, using the
+relevant packet key and `--revision HASH` for an existing card. This does not
+publish a file. Complete the event after analysis; no worker waits for approval.
+For a job publishing an approved proposal, use `publish EVENT DOCUMENT --dispatch DISPATCH`
+with the exact retained document and recorded revision. Do not redraft it. In source mode,
+publish only changes within the owner's assigned scope. Use
+`publish EVENT DOCUMENT --dispatch DISPATCH`. If `event.incidents` has multiple
+entries, append `--incident INCIDENT_ID` using the relevant map key. If it has one
+entry, you may omit `--incident`. For a standalone event (`event.incidents` is `null`),
+omit `--incident` so publication uses `event.incident`. Retain
+`--revision HASH` for an existing card. Do not call the installed automatic `propose`
+operation. If scope excludes a change, complete a
+resolved skip with its actual reason. For a genuine unresolved owner decision, use
+`wait-owner`; retain other real blockers. Do not infer mode or authority from an error.
+If multiple independent incidents support the same
+card, compare its current revision for each additional incident. Complete the event
 once after reviewing all entries. For every relevant report reference, use the existing workflow
 `read-report RUN NODE DISPATCH` command with the IDs from that exact reference.
 Compare failed attempts with the corrected, accepted result for the same incident. Check the source before
@@ -62,15 +75,15 @@ that it supplies the step that resolved that specific problem in the source
 and still permits the nearest allowed case. Check any implementation link
 from the card’s directory.
 
-Register the typed card using `factory.runtime.graph_inputs.propose_lesson(workspace, Lesson(...))`. Pass its ID to `publish EVENT LESSON_ID --dispatch DISPATCH`, adding
+For a newly drafted card, register it using `factory.runtime.graph_inputs.propose_lesson(workspace, Lesson(...))`; registration does not publish it. Pass its document ID to the applicable `propose` or `publish` operation, adding
 `--revision HASH` from the packet for an update. The card fields below illustrate the proposed action:
 
 ```python
-Lesson.model_validate({"id":"confirm-current-packet","scope":"factory","title":"Confirm the current packet","applies_when":"Coordinator receives READY after a multipart handoff","observed":"A stale receipt named the previous assignment","action":"Check the current assignment, digest and coverage of all part numbers.","allowed_case":"A repeated read is valid when all parts were read.","roles":["orchestrator"],"tags":["packet","handoff","квитанция","пакет","передача"]})
+Lesson.model_validate({"id":"confirm-current-packet","scope":"project","title":"Confirm the current packet","applies_when":"Coordinator receives READY after a multipart handoff","observed":"A stale receipt named the previous assignment","action":"Check the current assignment, digest and coverage of all part numbers.","allowed_case":"A repeated read is valid when all parts were read.","roles":["orchestrator"],"tags":["packet","handoff","квитанция","пакет","передача"]})
 ```
 
 The host assigns provenance. A conflict requires a fresh packet and comparison.
-After publishing this event’s cards, repeat each saved query. Report whether
+After publishing an authorized event’s cards, repeat each saved query. Report whether
 the intended ID appears in the ordinary top three. For a needed repair,
 return its ID, symptom query and expected action; leave Capture pending until
 the coordinator queues the targeted Edit. Otherwise call `complete EVENT --dispatch DISPATCH --reason "SHORT OUTCOME"`. When no card changed, give the reason for that decision.

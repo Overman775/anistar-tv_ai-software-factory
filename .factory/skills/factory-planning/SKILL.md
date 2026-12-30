@@ -9,7 +9,9 @@ Use Planning for an explicit planning request or a material decision about behav
 
 ## Entry
 
-Read [project policy](../../contracts/common/project-policy.md) and resolve the coordinator's applicable instructions with `cli project context --process planning --audience coordinator`. Read the architecture and structure documents selected by the project profile in full. Read the other selected project documents before making decisions. Use the task/project language for the plan and the dialogue language for the owner. Preserve machine keys, exact identifiers and template headings.
+Standalone Planning lifecycle uses a prepared source checkout. Personal `factory` does not bind this route to project storage. Report the missing route on an installed-only project.
+
+Read [project policy](../../contracts/common/project-policy.md) and resolve the coordinator's applicable instructions with `factory project context --process planning --audience coordinator`. Read the architecture and structure documents selected by the project profile in full. Read the other selected project documents before making decisions. Use the [communication contract](../../contracts/common/communication.md) to assign the plan language. Preserve template headings.
 
 ```sh
 .factory/tooling/bin/cli planning run init --request REQUEST --task "Authorized goal" --destination docs/plans/PLAN.md

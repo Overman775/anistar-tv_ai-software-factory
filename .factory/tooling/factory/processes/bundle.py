@@ -8,25 +8,29 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from factory.decompose.assemble import policy_binding
+from factory.decompose.assemble import policy_evidence
 from factory.decompose.generate_task_graph import _write_graph
 from factory.decompose.graph.task_data import _relation_ids, load_tasks
 from factory.decompose.source_lock import prepare
 from factory.decompose.staging.manifest import staged_manifest
 from factory.processes.records import ProcessRun
+from factory.project.contracts import PolicyEvidence
 from factory.runtime import upstream as source_fields
 from factory.runtime.workflow_core import digest, graph_identity, relative, require
 
 
-def fresh(run: ProcessRun) -> None:
+def fresh(run: ProcessRun) -> PolicyEvidence:
     subject = run.subject
     source = subject["source_lock"]
-    current = prepare(Path(source["plan_path"]), Path(subject["config"]))
+    workspace = Path(subject["workspace"]) if "workspace" in subject else None
+    current = prepare(Path(source["plan_path"]), Path(subject["config"]), workspace=workspace)
+    evidence = policy_evidence(subject["config"], workspace=workspace)
     require(
-        policy_binding(subject["config"]) == subject["policy_binding"],
+        evidence.identity == subject["policy_binding"],
         "Selected decomposition instructions changed; new intake required",
     )
     require(current == source, "Approved plan or project policy changed; start a new intake")
+    return evidence
 
 
 @contextmanager
@@ -57,6 +61,7 @@ def check(run: ProcessRun) -> dict[str, Any]:
         result = _write_graph(
             argparse.Namespace(
                 config=run.subject["config"],
+                workspace=run.subject.get("workspace"),
                 staging_dir=stage,
                 source_lock=lock,
                 output=str(output),

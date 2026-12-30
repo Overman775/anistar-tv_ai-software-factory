@@ -1,12 +1,20 @@
 # Project configuration verification
 
 Use the [factory environment](../../factory-install/references/integration.md#interpreter).
-Commands below run from application root. Native Windows: replace
-`.factory/tooling/bin/cli` with `.\.factory\tooling\bin\cli.cmd`.
+For installed Local, run `factory project init --preview` from the checkout and review its policy and inputs. After the owner commits and trusts the exact inputs, use:
+
+```sh
+factory project context --process implement --audience coordinator --json
+factory project checks TASK.json --json
+factory project review-policy --revision FULL_COMMIT_SHA --json
+factory project context --process code-review --audience coordinator --policy-snapshot POLICY.json --json
+```
+
+Use the actual task and accepted baseline snapshot. For another checkout pass `--workspace ROOT` before the subcommand. The examples further below describe source-development validation.
 Missing runtime: report validation pending; setup follows Factory Install within
 authorized scope. Initial file inspection does not require Python.
 
-YAML edits follow [YAML tooling](../../factory-meta-develop-tooling/references/yaml.md).
+YAML edits follow the installed `~/.factory/engine/guides/yaml.md` guide (or `tooling/guides/yaml.md` in source development).
 After authorized development setup, the shared checker exposes `--stage yaml-lint`
 and `--stage yaml-contracts`. Run both after YAML changes when the development
 tools are available. Inspect each stage exit/result; a command that starts and

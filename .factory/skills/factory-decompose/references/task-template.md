@@ -32,9 +32,8 @@ its own package manifest. List other components only in architectural context.
 
 Specify `Assignee` only with an actual assignment and an available task system.
 
-Ordinary prose follows task/project language, otherwise the dialogue language.
 If translation does not change technical identity, use natural words in the
-chosen language. Exact template headings and machine values remain unchanged.
+assigned artifact language. Exact template headings and machine values remain unchanged.
 
 ---
 

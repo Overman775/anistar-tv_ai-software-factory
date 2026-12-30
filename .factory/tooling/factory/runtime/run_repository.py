@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
-from factory.runtime.contracts import State
+from factory.runtime.contracts import LedgerEvent, State
 from factory.runtime.history.artifact_ref import Artifact
 
 if TYPE_CHECKING:
+    from factory.runtime.history.artifact_ref import ArtifactDeferred, ArtifactPage, ArtifactRange
     from factory.runtime.knowledge.teacher_models import TeacherJob
 
 
@@ -19,6 +22,17 @@ class ArchiveReference:
 
     source: str
     location: str
+
+
+@dataclass(frozen=True)
+class ObservationSlice:
+    """An active fact range and the committed artifact boundary from one source cut."""
+
+    identity: tuple[int, int]
+    head: int
+    artifact_head: int
+    seal: str | None
+    events: tuple[LedgerEvent, ...]
 
 
 class RunRepository(Protocol):
@@ -32,6 +46,22 @@ class RunRepository(Protocol):
     def create_run(self, root: Path, state: State, evidence: tuple[Artifact, ...]) -> None: ...
     def save_progress(self, root: Path, state: State, evidence: tuple[Artifact, ...]) -> None: ...
     def store_artifact(self, root: Path, run: str, artifact: Artifact) -> None: ...
+    def artifact_head(self, root: Path, run: str) -> int:
+        """Read the committed ordinal boundary of the already authorized Runtime run."""
+        ...
+
+    def observation_slice(
+        self, root: Path, run: str, start: int, limit: int
+    ) -> ObservationSlice | None:
+        """Read an indexed live slice. A sealed run still needs normal seal verification."""
+        ...
+
+    def collect_artifacts(
+        self, root: Path, run: str, window: ArtifactRange
+    ) -> AbstractContextManager[tuple[ArtifactPage | ArtifactDeferred, Iterator[bytes]]]:
+        """Verify one bounded live page, then yield it with its detached body chunks."""
+        ...
+
     def cleanup_paths(self, root: Path, state: State) -> list[Path]: ...
     def release_current(self, root: Path, run: str) -> None: ...
 

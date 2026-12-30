@@ -4,8 +4,8 @@ Explicit definitions loaded by `gate_files` in [project.yaml](../project.yaml).
 
 | File | Boundary / usual executor |
 | --- | --- |
-| [roles/authors.yaml](roles/authors.yaml) | implement.verify — standalone static checks by Tester |
-| [roles/judge.yaml](roles/judge.yaml) | implement.verify — final verification by Tester |
+| [roles/authors.yaml](roles/authors.yaml) | implement.verify — standalone static checks by registered Verify |
+| [roles/judge.yaml](roles/judge.yaml) | implement.verify — final verification by registered Verify |
 | [skills/decompose/gate.yaml](skills/decompose/gate.yaml) | decompose.complete — общий валидатор вызывает проектную проверку |
 | [skills/code-review.yaml](skills/code-review.yaml) | implement.review + code-review.complete — Judge or standalone Review |
 

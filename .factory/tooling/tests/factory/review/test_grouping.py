@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from typing import Any, Literal
 
+import pytest
 import yaml
 
 from factory.processes import engine
@@ -91,6 +92,7 @@ def git(root: Path, *args: str) -> str:
 
 
 class ThresholdTests(unittest.TestCase):
+    @pytest.mark.level("unit")
     def test_threshold_equality_and_primary_roles(self) -> None:
         for lines, expected in ((2999, False), (3000, False), (3001, True)):
             with self.subTest(lines=lines):
@@ -114,6 +116,7 @@ class ThresholdTests(unittest.TestCase):
         self.assertTrue(tests["required"])
         self.assertEqual(tests["changed_lines"], 9000)
 
+    @pytest.mark.level("integration")
     def test_installed_strict_config_and_pinned_values(self) -> None:
         factory_root = Path(__file__).resolve().parents[4]
         settings = yaml.safe_load((factory_root / "factory.yaml").read_text(encoding="utf-8"))
@@ -147,6 +150,7 @@ class ThresholdTests(unittest.TestCase):
                         with self.assertRaises(Invalid):
                             review_grouping(path)
 
+    @pytest.mark.level("unit")
     def test_invalid_layout_keeps_issuance_closed(self) -> None:
         run = run_at("candidate")
         grouping.prepare(run, [feature("large.py", 3001)], LIMITS, run.run_id)
@@ -181,6 +185,7 @@ class ThresholdTests(unittest.TestCase):
 
 
 class ReadingTests(unittest.TestCase):
+    @pytest.mark.level("unit")
     def test_split_rename_remains_one_operation_with_both_sides(self) -> None:
         run = run_at("rename")
         operation: Operation = {
@@ -213,6 +218,7 @@ class ReadingTests(unittest.TestCase):
             ],
         )
 
+    @pytest.mark.level("unit")
     def test_source_continuation_and_context_test_on_same_snapshot(self) -> None:
         run = run_at("candidate")
         test = {
@@ -292,6 +298,7 @@ class ReadingTests(unittest.TestCase):
 
 
 class GroupActionTests(unittest.TestCase):
+    @pytest.mark.level("unit")
     def test_bound_helper_retry_and_duplicate_delivery(self) -> None:
         run = run_at("candidate")
         manifest = {"snapshot_id": "candidate"}
@@ -374,6 +381,7 @@ class GroupActionTests(unittest.TestCase):
 
 
 class OwnerQuestionTests(unittest.TestCase):
+    @pytest.mark.level("unit")
     def test_access_observation_and_risk_have_distinct_effects(self) -> None:
         for kind in ("access", "observation", "risk_accepted"):
             with self.subTest(kind=kind):
@@ -597,6 +605,7 @@ class LargeGitReviewTests(unittest.TestCase):
             self.assertNotIn("potential issue", json.dumps(status))
         return coverage
 
+    @pytest.mark.level("integration")
     def test_same_git_scope_sequential_and_distributed(self) -> None:
         coverage = []
         for distributed in (False, True):
@@ -670,6 +679,7 @@ class LargeGitReviewTests(unittest.TestCase):
         grouping.record_checkpoint(run, "main", {**checkpoint, "evidence": [found["receipt"]]})
         self.assertEqual(grouping.closure_errors(run), [])
 
+    @pytest.mark.level("integration")
     def test_recheck_reopens_local_and_cross_group_assignments(self) -> None:
         previous = self.prepare()
         groups = grouping.accept_layout(previous, self.proposal)
@@ -737,6 +747,7 @@ class LargeGitReviewTests(unittest.TestCase):
         self.diff = git(self.root, "diff", "--no-ext-diff", "--no-color", self.base, self.head)
         return self.prepare(self.head)
 
+    @pytest.mark.level("integration")
     def test_second_repair_reopens_changes_outside_the_previous_subset(self) -> None:
         original = self.prepare(self.head)
         groups = grouping.accept_layout(original, self.proposal)

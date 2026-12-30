@@ -7,7 +7,8 @@ Report inaccessible sources and the coverage of time and token measurements.
 
 Look up prior findings in the persistent registry. Record whether the affected
 run used the established correction, with evidence or an explicit unknown.
-Offer observations about unnecessary work in successful runs as well as failures.
+Consider avoidable work even in successful runs. For a series, compare episodes
+on consistent terms including unsuccessful attempts. Choose the useful leads.
 Describe the observed harm, evidence, candidate cause and existing safeguards.
 Return the report for this assignment. An analysis-only ticket permits reads.
 A normal ticket additionally permits submitting its observations and returning

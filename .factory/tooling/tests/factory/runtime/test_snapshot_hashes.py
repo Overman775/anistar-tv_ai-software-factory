@@ -3,9 +3,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 from factory.runtime.workflow_core import snapshot
 
 
+@pytest.mark.level("integration")
 class SnapshotHashesTest(unittest.TestCase):
     def test_file_hashes_match_original_and_detect_changes(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

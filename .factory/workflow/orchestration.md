@@ -1,62 +1,59 @@
-# Dynamic orchestration
-
-The parent builds and drives the workflow using `factory.yaml` and its configured
-[router](router.md). Roles define permissions; skills define domain checks.
-Scripts validate/record decisions, not product semantics. Apply the router
-before creating or revising assignments; persist decisions before dispatch.
-
-Every child launch or follow-up, including intake/research helpers, must use
-an eligible configured role/profile and its adapter. ACP forbids direct native
-spawn or implicit coordinator model/effort inheritance. If the adapter cannot
-execute the assignment, report a blocker; never silently substitute native.
-Until a valid Implement assignment can be reserved, prepare directly as coordinator.
-
-Read [coordinator communication and waiting](../contracts/common/agent-checkpoint.md).
+# Factory Implement entry and recovery
 
 ## Entry
 
-Complete this entry before preparation or delegation, whether invoked through
-Factory Implement or directly as Orchestrator.
+Work from the controlling Git checkout. Use the
+[execution source contract](../skills/factory-implement/references/execution-source-contract.md)
+to qualify the owner's complete request. Resolve its task scope, accepted
+source, project policy, router, checks and applicable role instructions.
+Read the installed project context for each relevant path with
+`factory project context --process implement --audience coordinator --scope PATH`.
+Intake pins the approved inputs and policy. Use the
+[source configuration commands](README.md#configuration-and-preparation)
+only when developing from a source checkout. Take an unresolved semantic
+gap to the owner or Planning as the source contract directs.
 
-From the checkout root, run `.factory/tooling/bin/cli workflow status`
-(`.\.factory\tooling\bin\cli.cmd workflow status` on native Windows). The shorthand
-`cli` below means that checkout's launcher. For an active run, continue from the
-accepted factory instructions via `cli workflow read-instructions - PATH...` and
-accepted coordinator project reading via `cli workflow read-project`. Use that policy
-and instruction text for current-run
-decisions. Inspect candidate files separately for scoped edits. Reconcile files
-and runtime before resuming. Cancel an old run only on user instruction.
-Never silently replace legacy `pipeline.md` or an unknown writer.
+Prepare JSON ProposedGraph outside the checkout. Use empty `nodes` and
+`agents` for an ordinary graph-built proposal. Preserve the exact authorized
+request, directive, scope and checks. Publish with
+`factory runs propose --file PATH --json`. For an approved plan pass
+`--plan PATH --source-id ID`; add `--scope`, `--ac` and the published
+`--decomposition RUN` as applicable. See the [installed steps](README.md#isolated-runs).
 
-For a new Implement intake (route a planning-only request to Planning first):
+Submit the returned proposal ID and follow one watch. Control owns
+preparation and scheduling. Runtime owns worker delivery, correction,
+verification, acceptance and archival. Present open owner questions with their
+task and question IDs. Relay only the explicit reply through `runs answer`.
+Report the terminal outcome and verified accepted evidence, or the exact
+blocker. A portable export is a separate explicit operation, not a required
+per-run artifact.
 
-Run `.factory/tooling/bin/cli workflow prepare-workspace`.
-Use the returned workspace and config for all remaining steps, including coordinator
-reads, native and ACP workers, checks and handoff. Switch command cwd explicitly.
-If the native host cannot place a worker in that checkout, report a blocker.
-Keep the path and branch in the handoff so continuation opens the same checkout.
-See [workspace selection](README.md#workspace-selection) for setup and failure modes.
+## Operator recovery and diagnostic operations
 
-Keep the instruction pin printed by `.factory/tooling/bin/cli workflow config` through initialization.
-Read mandatory Implement instructions with `cli workflow read-instructions PIN PATH...`.
-Paths are relative to `.factory/`. Use the returned content, including when
-rereading this policy and the entry skill. The command verifies the same bytes.
-Read the Orchestrator role and contract, communication and project policy,
-execution source contract, configured router, this policy and their applicable
-Implement instruction links through that command. Other process handoffs follow
-their own entry instructions. On changed bytes, obtain a fresh pin, reread the instructions and pass that pin to `init`.
+For an explicitly authorized direct workflow in a prepared source checkout,
+use [source development](README.md#source-development) through [finalization](#history).
+`--accept-local-commit` belongs to installed submission. A direct workflow can
+leave the changes in the checkout without a commit. For Native assignments,
+check the host's exposed agent tools and use its configured adapter. The login
+status of a separate shell client does not establish Native availability.
 
-Resolve project inputs with `.factory/tooling/bin/cli project context --process implement --audience coordinator`.
-Add `--scope PATH` for each known scope. Read returned instructions and applicable
-documents: project `AGENTS.md`, architecture, structure, codestyle, testing, specs,
-ADRs and package READMEs. Unknown scope retains obligations; read actual domain
-rules and command definitions, not only indexes. Read selected adapter instructions
-and role contracts before their assignments.
+For an existing installed run, keep its original address.
+From the attached checkout, use `factory runs status RUN` or
+`factory runs recover RUN`. Reconcile the exact run, node and dispatch. For workflow-level diagnostics
+read the accepted instructions and project snapshots in the workspace of that
+run. Use `workflow read-instructions - PATH...` and `workflow read-project`.
+Active assignments keep their pinned policies, model and adapter. Never
+substitute a worker session or start another execution of the same run.
+See [coordinator communication](../contracts/common/agent-checkpoint.md).
 
+Use `factory` from the attached checkout. Source-development and historical
+manual procedures below use the source launcher. `prepare-workspace`,
+`workflow init` and manual transitions are for authorized lower-level
+operations, not a second path to drive an installed run.
 
 ## Intake
 
-One active implementation run per checkout, with a fixed batch of direct tasks,
+One active Ledger per assigned workspace, with a fixed batch of direct tasks,
 intents, approved plans or decomposed tasks. Resolve each source using
 [execution source contract](../skills/factory-implement/references/execution-source-contract.md); preserve hashes and
 approvals. New unrelated tasks need another run. A follow-up records its bounded
@@ -85,7 +82,7 @@ graphs in history.
 
 ## Graph and verification
 
-For direct work register the typed execution with `graph_inputs.propose`; for an approved plan use `graph_inputs.propose_plan(root, execution, source_id, plan)`. To consume published Decompose tasks pass `decomposition_run=RUN_ID`. IDs, coverage, parent edges and prerequisites are verified from that run. Supply write scope, investigation objective, relevant public surfaces, binding directives and mandatory gates. Use empty nodes and agents for the ordinary graph-built route. Initialize with `cli workflow init PROPOSAL_ID --config-pin PIN`.
+For new installed submissions use the [public proposal entry](#entry). IDs, coverage, parent edges and prerequisites are verified from that run. Supply write scope, investigation objective, relevant public surfaces, binding directives and mandatory gates. Use empty nodes and agents for the ordinary graph-built route. The public submission initializes the Ledger inside the assigned Runtime.
 
 `workflow status` shows eligible nodes, source stops, selected roles and required checks. Resolve a named external fact with `workflow resume-task TASK EVIDENCE --stop STOP_ID`. Worker packages include their exact inputs, scope, authority, evidence and requested result. [State contract](../skills/factory-implement/references/shared-state.md) · [CLI](README.md)
 
@@ -93,15 +90,50 @@ For direct work register the typed execution with `graph_inputs.propose`; for an
 
 Read the offered operation, target, evidence and remaining budget in `workflow status`. Inspect `workflow explain NODE --dispatch TICKET` for the recorded route. Qualify a confirmed finding with owner and affected paths. State what is still unknown when evidence cannot identify the cause. The graph checks the permitted transition again on mutation. Only the coordinator can issue a correction, grant an additional check or accept a result.
 
-Refer to [verification rules](../gates/common/verification-rules.md) for the evidence standard. Implementer hands over code, tests, documentation or the basis for current documentation; Tester executes scoped or integrated checks. Judge assesses the current AC evidence and can request additional verification. Retain open findings and the original review subject when recording new receipts.
+Route an unambiguous failure to its authorized owner with the current source,
+author dispatch and exact evidence. Integration and linked Review evidence must
+meet their recorded correction route. For an unexplained or contradictory symptom,
+use the established diagnosis process; retain prior diagnosis as history. Preserve
+dependencies, open findings and independent review. A correction decision does
+not debit the task repair budget: reservation of the repair does. Replaying the
+same decision or delivery is idempotent. Changes of cause, profile, revision or
+session do not reset the limit. Exhaustion holds the task; budget is not authority.
+If an applicable limit prevents mandatory fresh evidence, hold and refer the decision
+under the configured exhaustion policy per [gate result](../gates/result-contract.md).
+
+Refer to [verification rules](../gates/common/verification-rules.md) for the evidence standard. Implementer hands over code, tests, documentation or the basis for current documentation; the engine executes scoped or integrated checks. Judge assesses the current AC evidence and can request additional verification. Retain open findings and the original review subject when recording new receipts.
+Preserve the authorized scope and required gates on every graph revision.
+Moderate and high risk require an independent Judge. An owner request for
+independent judgment also requires Judge at low risk. In either case, reassess
+capacity and remaining limits before dispatching the revised team. Once all
+relevant writers stop, run Verify and required independent review on the same
+unchanged snapshot. Refresh affected evidence after later edits.
 
 ## Sessions and recovery
 
-After reserving a dispatch, bind the observed native handle or ACP session. Deliver only the accepted worker packet. A reservation alone does not prove that a worker started. Reconcile a lost reply against the stored ticket and host. A quiet worker remains active until terminal evidence arrives. Retry an identical mutation with its original key. Read `workflow status` after returning from a pause; use its applicable adapter action and preserve the remaining budget.
+After reservation resolve the selected profile's model alias through the same pinned
+configuration's `models` entry, including ID, effort and adapter. A role default
+cannot override the selected escalation profile. Preserve authorized backend defaults;
+block genuine absence or drift. Bind the observed handle and actual model identity.
+Deliver only the accepted packet. A reservation alone does not prove a worker started.
+Scope mandatory reading to the decisions of this assignment. Include every
+applicable requirement. For optional background give a precise locator in the
+accepted version when the worker has access. Keep other roles' reading with their
+assignments. A matching handle or identical text cannot establish retained context.
+Reconcile a lost reply against the stored ticket and host. A quiet worker remains
+active until terminal evidence arrives. Retry an identical mutation with its original
+key. Read status after a pause and preserve the remaining budget.
+
+Runtime admits ready work under graph dependencies and configured resource limits.
+Active and unknown reservations hold capacity. `project-checks` is exclusive.
+Before a manual launch, the coordinator or adapter separately checks actual host
+slots and provider quota. Hold dependents without dispatch. A free slot grants no
+authority to change role, model or adapter. Reassess on roster changes. Reconcile
+status before replacement.
 
 ## History
 
-Follow [finalize](../skills/factory-implement/references/shared-finalize.md), then
+For source-development manual operations follow [finalize](../skills/factory-implement/references/shared-finalize.md), then
 [cleanup](../skills/factory-implement/references/shared-cleanup.md). Commit, push,
 publication, live tests, golden changes and destructive cleanup retain their
 explicit authorization rules.
@@ -112,13 +144,25 @@ unresolved work and measured usage (`null` when unknown). After all workers stop
 place additional evidence under `.factory/memory/history/<run-id>/` and archive
 the completed or cancelled run. Record its run ID and database path. The journal
 retains the original packets, reports and transport logs, which may contain sensitive data.
-`cli workflow clean` verifies the inventory, removes its working copies and releases
-the current run slot. For later inspection use `list-artifacts` and `export-artifact`.
+For a direct run, follow [Finalize](../skills/factory-implement/references/shared-finalize.md)
+through status, `workflow verify-history RUN_ID`, and the applicable Teacher handoff.
+Stop on verification failure and preserve state. On success `cli workflow clean`
+verifies the inventory, removes its working copies and releases the current run slot.
+For later inspection use `list-artifacts` and `export-artifact`.
 Report any failed archival or cleanup with the remaining path and cause.
 
 ## Final integration execution
 
-Slice acceptance releases its own dependents. Final acceptance needs evidence for all project and owner obligations against the combined changes. For an owner-requested verdict, set `independent_review` and `owner_review_ref`. If a task-level acceptance observation specifically needs Judge, set its `assessor` to `judge`; use `tester` for a Tester-only observation. For the first review of an unchanged candidate, dispatch the Judge with the packet and source. Preserve upstream hypotheses in their original reports while the Judge assesses the candidate independently. Assign checks by authority, including on a full verification. Tester owns execution. Judge owns any required independent verdict. Record the actual checks, exclusions, source and revision.
+Slice acceptance releases its own dependents. Multiple tasks require one integration
+depending on every predecessor, with union scope and independent review. After writers
+stop, verify all selected criteria and mandatory project checks on one current combined
+snapshot under the [verification rules](../gates/common/verification-rules.md);
+retain earlier evidence as history. Passing slices or acceptance tests do
+not cancel required checks or confirmed in-scope regressions. For an owner-requested
+verdict, set `independent_review` and `owner_review_ref`. If a task-level acceptance
+observation needs Judge, set `assessor: judge`. Judge independently assesses the source
+and candidate; preserve upstream hypotheses. The engine executes registered checks.
+Record actual checks, exclusions, source and revision.
 
 ## Reconciliation
 
@@ -144,11 +188,14 @@ helpers, platform features and installed dependencies before new abstractions.
 ## Final report
 
 Report actual outcome, completed slices, agents/models used, checks, review kind,
-docs updates, unresolved work and history path. Missing checks are `NOT_RUN` or
-`BLOCKED`, never success. Canonical instructions are English; user-facing reports
-follow dialogue language and history follows task/project language. Internal
-messages follow the shared communication contract.
+docs updates, unresolved work and history path. Apply the execution and gate status
+distinction in [verification rules](../gates/common/verification-rules.md). Keep canonical instructions in English. Follow the
+[communication contract](../contracts/common/communication.md) for messages
+and the history artifact.
 
 ## Teacher at run completion
 
-Read `workflow status` after archive. Deliver the named Capture event through the [Teacher assignment](../skills/factory-lessons/references/dispatch.md). The event retains the archived run ID across cleanup, owner input and subsequent runs. A cancelled run produces no Capture event.
+Successful archival records the Capture event. It retains the archived run ID
+across cleanup and owner input. Cancellation creates no Capture event. See
+[Teacher assignment](../skills/factory-lessons/references/dispatch.md) for
+the explicit knowledge workflow.

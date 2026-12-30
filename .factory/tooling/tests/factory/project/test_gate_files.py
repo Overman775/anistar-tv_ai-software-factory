@@ -10,6 +10,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from factory.project.profile_io import (
@@ -23,6 +24,7 @@ from factory.project.project import review_snapshot
 from tests.factory.project.fixture_policy import policy
 
 
+@pytest.mark.level("integration")
 class GateFileTests(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()

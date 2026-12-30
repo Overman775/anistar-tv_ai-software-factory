@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
+
 from factory.checks.contracts import CheckSpec
-from factory.runtime.contracts import CheckResult
+from factory.runtime.contracts import CheckResult, Report, ReportDraft
 from factory.tasks.contracts import Criterion, Task
 from factory.tasks.criteria import criteria_map as criteria_map
 from factory.tasks.criteria import ensure as ensure
@@ -56,6 +58,31 @@ def has_failed_observation(specifications: list[CheckSpec], checks: list[CheckRe
     )
 
 
+def duplicate_check_ids(checks: list[CheckResult]) -> set[str]:
+    return {check_id for check_id, count in Counter(c["id"] for c in checks).items() if count > 1}
+
+
+def has_failure_evidence(report: Report | ReportDraft) -> bool:
+    """Evidence shared by author handoff and quality correction."""
+    checks = report.get("checks", [])
+    duplicates = duplicate_check_ids(checks)
+    return bool(
+        report.get("unsuccessful_attempt")
+        or report.get("evidence", "").strip()
+        or any(
+            c["id"] not in duplicates
+            and c.get("kind") != "observation"
+            and c.get("execution_id", "").strip()
+            and c.get("result") == "FAIL"
+            for c in checks
+        )
+        or any(
+            item.get("blocking") and item.get("evidence", "").strip()
+            for item in report.get("findings", [])
+        )
+    )
+
+
 def successful(check: CheckResult) -> bool:
     if check.get("kind") == "observation":
         return check.get("result") == "PASS" and bool(check.get("evidence"))
@@ -94,6 +121,11 @@ def verify_results(specifications: list[CheckSpec], checks: list[CheckResult]) -
             spec = expected[cid]
             ensure(check.get("category") == spec["category"], "Required check category changed")
             ensure(check.get("kind") == spec["kind"], "Required check kind changed")
+            if spec["kind"] == "observation":
+                ensure(
+                    check.get("assessor") == spec.get("assessor"),
+                    "Required observation assessor changed",
+                )
             ensure(
                 ids(check.get("criteria"), "result criteria", empty=True) == set(spec["criteria"]),
                 "Required check criteria changed",

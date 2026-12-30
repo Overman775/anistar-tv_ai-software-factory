@@ -13,10 +13,13 @@ def component_local_entry(name: str) -> bool:
     )
 
 
-def source_digest(root: Path) -> str:
+def source_digest(root: Path, *, exclude_root: frozenset[str] = frozenset()) -> str:
     digest = hashlib.sha256()
     files: list[Path] = []
     for directory, dirs, names in root.walk():
+        if directory == root:
+            dirs[:] = [name for name in dirs if name not in exclude_root]
+            names = [name for name in names if name not in exclude_root]
         dirs[:] = [
             name
             for name in dirs
@@ -29,7 +32,7 @@ def source_digest(root: Path) -> str:
             names = [name for name in names if not component_local_entry(name)]
         elif parts == ("memory",):
             dirs[:] = [d for d in dirs if d == "lessons"]
-            names = [n for n in names if n == "USER.md"]
+            names = []
         elif parts == ("memory", "lessons"):
             dirs[:] = [d for d in dirs if d in {"project", "factory"}]
             names = []

@@ -16,6 +16,6 @@ project's golden baseline policy.
 
 Return the [writer handoff](common/implement-write-result.md) after the files
 are ready. Identify affected behavior, relevant tests by name, and known gaps.
-The Tester executes project verification. When a correction returns, address
+The engine executes registered project verification. When a correction returns, address
 its original finding ID and identify the changed evidence for independent review.
 Apply the [Implementer gates](../gates/roles/implementer.md).

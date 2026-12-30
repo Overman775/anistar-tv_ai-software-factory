@@ -22,7 +22,6 @@ def proposal() -> ProposedGraph:
         },
         "agents": {
             "author": {"role": "implementer", "profile": "middle-implementer"},
-            "tester": {"role": "tester", "profile": "tester"},
         },
         "tasks": {
             "label": {
@@ -38,15 +37,17 @@ def proposal() -> ProposedGraph:
                 "acceptance_ids": ["AC-01"],
                 "required_checks": [
                     {
-                        "id": "behavior",
-                        "category": "acceptance",
+                        "id": "anistar-test-e2e",
+                        "category": "project",
                         "criteria": ["AC-01"],
-                        "method": "Direct behavior regression for the declared criteria",
+                        "method": "AniStar required test:e2e",
                         "kind": "tests",
                         "execution": {
-                            "argv": ["flutter", "test", "test/REPLACE_WITH_ACTUAL_TEST.dart"],
+                            "argv": ["fvm", "dart", "run", "melos", "run", "test:e2e"],
                             "cwd": ".",
-                            "timeout_seconds": 600,
+                            "result_format": "anistar-quality",
+                            "timeout_seconds": 3600,
+                            "inputs": ["pubspec.yaml", "pubspec.lock"],
                         },
                     }
                 ],
@@ -99,7 +100,7 @@ def proposal() -> ProposedGraph:
                 "id": "verify-label",
                 "task": "label",
                 "stage": "verify",
-                "agent": "tester",
+                "agent": None,
                 "depends_on": ["write-label"],
                 "owns": [],
                 "resources": ["project-checks"],

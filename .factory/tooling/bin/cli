@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-TOOLS=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+TOOLS=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 PYTHON="$TOOLS/../../.venv/bin/python"
 
 # Setup can run before the checkout environment exists.
@@ -24,17 +24,42 @@ fail() {
     exit 1
 }
 
-if [ "$first_command" = setup ]; then
+if [ "${0##*/}" = factory ]; then
+    HOME_DIR="$TOOLS/.."
+    HOME_DIR=$(CDPATH= cd -- "$HOME_DIR" && pwd -P)
+    if ! IFS= read -r PYTHON < "$TOOLS/.factory-python" || [ ! -x "$PYTHON" ]; then
+        fail environment_not_ready 'Factory bootstrap Python is unavailable. Repair from the original downloaded launcher.'
+    fi
+    pending="$HOME_DIR/.update.pending"
+    if { [ -e "$pending" ] || [ -L "$pending" ]; } && [ "$first_command" != _update-health ]; then
+        if [ ! -f "$pending/recovery.py" ] || [ -L "$pending/recovery.py" ]; then
+            fail environment_not_ready 'Unknown Factory update ownership. Reconcile .update.pending.'
+        fi
+        exec "$PYTHON" -E -s -B -S "$pending/recovery.py" _recover-update "$HOME_DIR" "$@"
+    fi
+    if [ ! -f "$HOME_DIR/engine/bootstrap.py" ]; then
+        fail environment_not_ready 'Factory engine is unavailable. Repair from the original downloaded launcher.'
+    fi
+    exec "$PYTHON" -E -s -B -S "$HOME_DIR/engine/bootstrap.py" _installed "$HOME_DIR" "$@"
+fi
+
+code=setup_failed
+if [ "$first_command" = install ]; then
+    code=install_failed
+    # Install and repair create private runtime and integration files.
+    umask 077
+fi
+if [ "$first_command" = setup ] || [ "$first_command" = install ]; then
     if [ -n "${FACTORY_SETUP_PYTHON-}" ]; then
         if [ ! -x "$FACTORY_SETUP_PYTHON" ]; then
-            fail setup_failed 'FACTORY_SETUP_PYTHON must point to an executable Python 3.14.'
+            fail "$code" 'FACTORY_SETUP_PYTHON must point to an executable Python 3.14.'
         fi
-        exec "$FACTORY_SETUP_PYTHON" -E -s -B "$TOOLS/../bootstrap.py" "$@"
+        exec "$FACTORY_SETUP_PYTHON" -E -s -B -S "$TOOLS/../bootstrap.py" "$@"
     fi
     if ! command -v python3.14 >/dev/null 2>&1; then
-        fail setup_failed 'Factory setup needs python3.14 on PATH or FACTORY_SETUP_PYTHON.'
+        fail "$code" 'Factory setup needs python3.14 on PATH or FACTORY_SETUP_PYTHON.'
     fi
-    exec python3.14 -E -s -B "$TOOLS/../bootstrap.py" "$@"
+    exec python3.14 -E -s -B -S "$TOOLS/../bootstrap.py" "$@"
 fi
 if [ ! -x "$PYTHON" ]; then
     fail environment_not_ready 'Factory Python is not ready. Run .factory/tooling/bin/cli setup.'

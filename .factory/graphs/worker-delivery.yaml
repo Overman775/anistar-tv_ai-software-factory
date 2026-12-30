@@ -6,9 +6,11 @@ nodes:
     routes:
       - {outcome: held, priority: 40, target: hold}
       - {outcome: acp, priority: 30, target: acp}
+      - {outcome: pydantic, priority: 25, target: direct}
       - {outcome: bound, priority: 20, target: reuse}
       - {outcome: native, priority: 10, target: spawn}
   hold: {operation: wait}
   acp: {operation: prepare_acp}
+  direct: {operation: run_pydantic}
   reuse: {operation: continue_native}
   spawn: {operation: spawn_native}

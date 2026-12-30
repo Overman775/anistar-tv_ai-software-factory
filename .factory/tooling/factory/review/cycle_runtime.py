@@ -24,8 +24,11 @@ from factory.review.protocol.contracts import identity_errors, wire_identity
 from factory.review.protocol.diff import load_diff_context
 from factory.review.protocol.evidence import validate_tool_results
 from factory.review.protocol.lenses import validate_lens
+from factory.review.protocol.shapes import NormalizedFinding
 from factory.review.receipt_view import receipt_map
 from factory.runtime.workflow_core import Invalid, graph_identity, require
+
+type PendingCitations = dict[str, dict[str, int]]
 
 
 def receipts(run: ProcessRun) -> dict[str, Any]:
@@ -48,7 +51,7 @@ def _main(run: ProcessRun) -> Attempt | None:
     )
 
 
-def _current_main(run: ProcessRun) -> Attempt | None:
+def current_main(run: ProcessRun) -> Attempt | None:
     attempt = _main(run)
     if run.state.facts.get("main_basis") != _basis(run):
         return None
@@ -87,14 +90,20 @@ def plan_questions(run: ProcessRun, manifest: dict[str, Any]) -> list[reviewer_j
 def register_question(
     run: ProcessRun, manifest: dict[str, Any], value: dict[str, Any]
 ) -> dict[str, Any]:
-    require(_main(run) is not None, "An accepted main Reviewer result must ground the follow-up")
+    main = current_main(run)
+    require(main is not None, "An accepted current main Reviewer result must ground the follow-up")
+    assert main is not None
     require(
         set(value) <= {"question", "assessment"} and "question" in value,
         "Supply a question and its main assessment",
     )
     plan = reviewer_jobs.plan_question(run, manifest, value["question"], value.get("assessment"))
     question = plan["question"]
-    saved = {"question": question, "assessment": value.get("assessment")}
+    saved = {
+        "question": question,
+        "assessment": value.get("assessment"),
+        "main_dispatch": main.dispatch,
+    }
     existing = questions(run).setdefault(question["id"], saved)
     require(
         existing == saved, "Review question ID already binds a different question or assessment"
@@ -107,6 +116,9 @@ def _offered(run: ProcessRun, manifest: dict[str, Any], node: str) -> engine.Off
         checks_green(run, manifest),
         "All mandatory command receipts must pass before Reviewer intake",
     )
+    require(
+        not run.state.facts.get("followup_executing"), "Reconcile the outstanding Review command"
+    )
     if node == reviewer_jobs.MAIN:
         require(
             decisions.decision_route(run)["verification"] is not None,
@@ -117,8 +129,49 @@ def _offered(run: ProcessRun, manifest: dict[str, Any], node: str) -> engine.Off
         return group_offer
     for plan in plan_questions(run, manifest):
         if plan["assignment"] == node:
-            return engine.Offer(node, "tester" if plan["action"] == "tester" else "reviewer")
+            return engine.Offer(node, "reviewer")
     raise Invalid("Review question has no open assignment with this ID")
+
+
+def managed_offer(
+    run: ProcessRun, manifest: dict[str, Any], *, qa_ready: bool
+) -> engine.Offer | None:
+    """Choose ready semantic work for the one-shot managed Review transport."""
+    if not checks_green(run, manifest):
+        return None
+    route = decisions.decision_route(run)
+    if route["verification"] is None or route["depth"] is None:
+        return engine.Offer("managed-review-decision", "judge")
+    if current_main(run) is None:
+        layout = grouping.get(run)
+        require(
+            layout is None or not layout["required"] and not grouping.closure_errors(run),
+            "Managed Review cannot retain a session for grouped continuation",
+        )
+        return _offered(run, manifest, reviewer_jobs.MAIN)
+    plans = plan_questions(run, manifest)
+    for plan in plans:
+        if (node := plan["assignment"]) and _remaining(run, node, run.state.attempts.get(node, [])):
+            return _offered(run, manifest, node)
+    if any(plan["action"] != "closed" for plan in plans):
+        return None
+    return engine.Offer("managed-review-qa", "judge") if qa_ready else None
+
+
+def managed_packet(run: ProcessRun, manifest: dict[str, Any], worker: Attempt) -> dict[str, Any]:
+    if worker.node == "managed-review-decision":
+        return decisions.decision_packet(run, manifest)
+    if worker.node == "managed-review-qa":
+        return {
+            **decisions.decision_packet(run, manifest),
+            "direction_reports": {
+                lens: rows[-1] for lens, rows in run.state.facts.get("reports", {}).items()
+            },
+            "previous_review": run.subject.get("previous_review"),
+            "questions": plan_questions(run, manifest),
+            "followup_check_receipts": receipt_map(run.state.facts.get("followup_receipts", {})),
+        }
+    return packet(run, manifest, worker, managed=True)
 
 
 def _question(run: ProcessRun, node: str) -> dict[str, Any]:
@@ -128,12 +181,14 @@ def _question(run: ProcessRun, node: str) -> dict[str, Any]:
         if node
         in {
             reviewer_jobs.question_job_id(kind, item["question"])
-            for kind in ("targeted", "tester", "independent")
+            for kind in reviewer_jobs.FOLLOWUPS
         }
     )
 
 
-def packet(run: ProcessRun, manifest: dict[str, Any], worker: Attempt) -> dict[str, Any]:
+def packet(
+    run: ProcessRun, manifest: dict[str, Any], worker: Attempt, *, managed: bool = False
+) -> dict[str, Any]:
     if worker.node == reviewer_jobs.MAIN:
         result = reviewer_jobs.main_packet(run, manifest, worker)
         if previous := _main(run):
@@ -151,42 +206,17 @@ def packet(run: ProcessRun, manifest: dict[str, Any], worker: Attempt) -> dict[s
     assert main is not None
     if worker.node.startswith("reviewer-targeted:"):
         return reviewer_jobs.targeted_packet(
-            run, manifest, worker, question, main, run.state.facts.get("cycle_findings", [])
+            run,
+            manifest,
+            worker,
+            question,
+            main,
+            run.state.facts.get("cycle_findings", []),
+            isolated=managed,
         )
     if worker.node.startswith("reviewer-independent:"):
         return reviewer_jobs.independent_packet(run, manifest, worker, question, main)
-    command = (question.get("test_subject") or {}).get("followup_check_id")
-    return {
-        **decisions.review_materials(manifest),
-        "worker_rules": CandidateMaterial(run, Path(run.subject["workspace"])).worker_rules(
-            "tester"
-        )
-        if "rules_policy" in run.subject
-        else [],
-        "dispatch": worker.dispatch,
-        "job": "tester",
-        "question": question,
-        "check_receipts": receipt_map(receipts(run)),
-        **(
-            {
-                "followup_command": [
-                    "review",
-                    "run",
-                    "followup-check",
-                    "--run",
-                    run.run_id,
-                    "--id",
-                    worker.node,
-                    "--dispatch",
-                    worker.dispatch,
-                    "--handle",
-                    worker.handle or "OBSERVED_HANDLE",
-                ]
-            }
-            if command
-            else {}
-        ),
-    }
+    raise Invalid("Historical Review assignment is read-only")
 
 
 def _submit_main(run: ProcessRun, manifest: dict[str, Any], value: dict[str, Any]) -> list[str]:
@@ -212,31 +242,12 @@ def _submit_main(run: ProcessRun, manifest: dict[str, Any], value: dict[str, Any
     corrections = run.state.facts.setdefault("citation_corrections", {})
     for lens, item in indexed.items():
         history = run.state.facts.setdefault("reports", {}).setdefault(lens, [])
-        pending: dict[str, dict[str, int]] = corrections.get(lens, {})
-        item = retain_findings(item, history, manifest, diff, counts, registry, pending)
-        _, confirmed, invalid, _ = validate_lens(item, manifest, diff, counts, registry)
+        item, confirmed, invalid, pending = _validate_main_direction(
+            item, history, manifest, diff, counts, registry, corrections.get(lens, {})
+        )
         issues.extend(invalid)
-        verified = {row["finding_id"]: quote_counts(row["evidence"]) for row in confirmed}
-        if invalid and not identity_errors(item, manifest, f"lens {lens}"):
-            for row in item["findings"] if isinstance(item.get("findings"), list) else []:
-                if (
-                    isinstance(row, dict)
-                    and isinstance(key := row.get("finding_id"), str)
-                    and key.strip()
-                    and key not in verified
-                    and (quotes := quote_counts(row.get("evidence")))
-                ):
-                    pending[key] = dict(Counter(pending.get(key, {})) | quotes)
-        pending = {
-            key: quotes
-            for key, quotes in pending.items()
-            if Counter(quotes) - verified.get(key, Counter())
-        }
         if pending:
             corrections[lens] = pending
-            issues.extend(
-                f"Clarify the citation for finding {key} in {lens}" for key in sorted(pending)
-            )
         else:
             corrections.pop(lens, None)
         findings.extend(confirmed)
@@ -245,6 +256,39 @@ def _submit_main(run: ProcessRun, manifest: dict[str, Any], value: dict[str, Any
         run.state.facts["cycle_findings"] = findings
         run.state.facts["main_basis"] = _basis(run)
     return issues
+
+
+def _validate_main_direction(
+    item: dict[str, Any],
+    history: list[dict[str, Any]],
+    manifest: dict[str, Any],
+    diff: dict[str, Any],
+    counts: dict[str, int],
+    registry: dict[str, list[str]],
+    pending: PendingCitations,
+) -> tuple[dict[str, Any], list[NormalizedFinding], list[str], PendingCitations]:
+    item = retain_findings(item, history, manifest, diff, counts, registry, pending)
+    _, confirmed, errors, _ = validate_lens(item, manifest, diff, counts, registry)
+    lens = item["lens"]
+    verified = {row["finding_id"]: quote_counts(row["evidence"]) for row in confirmed}
+    pending = dict(pending)
+    if errors and not identity_errors(item, manifest, f"lens {lens}"):
+        for row in item["findings"] if isinstance(item.get("findings"), list) else []:
+            if (
+                isinstance(row, dict)
+                and isinstance(key := row.get("finding_id"), str)
+                and key.strip()
+                and key not in verified
+                and (quotes := quote_counts(row.get("evidence")))
+            ):
+                pending[key] = dict(Counter(pending.get(key, {})) | quotes)
+    pending = {
+        key: quotes
+        for key, quotes in pending.items()
+        if Counter(quotes) - verified.get(key, Counter())
+    }
+    errors.extend(f"Clarify the citation for finding {key} in {lens}" for key in sorted(pending))
+    return item, confirmed, errors, pending
 
 
 def quote_counts(evidence: object) -> Counter[str]:
@@ -268,7 +312,7 @@ def retain_findings(
     diff: dict[str, Any],
     counts: dict[str, int],
     registry: dict[str, list[str]],
-    pending: dict[str, dict[str, int]],
+    pending: PendingCitations,
 ) -> dict[str, Any]:
     submitted = item.get("findings")
     if not isinstance(submitted, list) or not history:
@@ -317,14 +361,19 @@ def retain_findings(
 
 
 def worker_action(
-    run: ProcessRun, manifest: dict[str, Any], args: argparse.Namespace, value: dict[str, Any]
+    run: ProcessRun,
+    manifest: dict[str, Any],
+    args: argparse.Namespace,
+    value: dict[str, Any],
+    *,
+    managed: bool = False,
 ) -> dict[str, Any]:
     worker = None
     if args.action == "assignment":
         offered = _offered(run, manifest, args.id)
         attempts = run.state.attempts.get(args.id, [])
         continuing = (
-            args.id == reviewer_jobs.MAIN and _current_main(run) is None and _main(run) is not None
+            args.id == reviewer_jobs.MAIN and current_main(run) is None and _main(run) is not None
         )
         if (
             not attempts
@@ -338,15 +387,19 @@ def worker_action(
                 run.state.attempts[args.id][-1].evidence.append({"main_route": _basis(run)})
         worker = run.state.attempts[args.id][-1]
         require(worker.status in {"reserved", "running", "unknown"}, "Assignment already submitted")
-        return packet(run, manifest, worker)
+        return packet(run, manifest, worker, managed=managed)
     worker = engine.active(run, args.id, args.dispatch)
+    require(
+        not worker.node.startswith("reviewer-tester:"), "Historical Review assignment is read-only"
+    )
     require(worker.status in {"reserved", "running", "unknown"}, "Review assignment is closed")
     if args.action == "bind":
         require(
             bool(args.handle) and worker.handle in {None, args.handle},
             "Bind the actual session handle",
         )
-        reviewer_jobs.validate_session(run, worker, args.handle)
+        isolated = managed and worker.node != reviewer_jobs.MAIN
+        reviewer_jobs.validate_session(run, worker, args.handle, isolated=isolated)
         if worker.node == reviewer_jobs.MAIN and (previous := _main(run)):
             require(
                 args.handle == previous.handle or bool(args.evidence),
@@ -357,12 +410,6 @@ def worker_action(
     require(worker.handle == args.handle, "Use the original Review session binding")
     if args.action in {"note", "lost", "stopped"}:
         require(bool(args.evidence), "Supply the actual observation")
-        if args.action == "stopped":
-            require(
-                worker.node.removeprefix("reviewer-tester:")
-                not in run.state.facts.get("followup_executing", {}),
-                "Reconcile the original Tester command before closing its ticket",
-            )
         worker.evidence.append({"observation": args.evidence, "event": args.action})
         if args.action == "lost":
             worker.status = "unknown"
@@ -379,6 +426,16 @@ def worker_action(
             any(note.get("main_route") == _basis(run) for note in worker.evidence),
             "Reviewer ticket predates the current Review Decision",
         )
+        if managed:
+            questions_to_register = value.get("questions", [])
+            require(
+                isinstance(questions_to_register, list)
+                and all(isinstance(item, dict) for item in questions_to_register),
+                "Submit Review questions as a list of question and assessment objects",
+            )
+            value = {key: field for key, field in value.items() if key != "questions"}
+        else:
+            questions_to_register = []
         errors = _submit_main(run, manifest, value)
     else:
         require(
@@ -387,12 +444,15 @@ def worker_action(
         question = _question(run, worker.node)
         require(
             question["id"] not in run.state.facts.get("followup_executing", {}),
-            "Reconcile the Tester command before submitting its answer",
+            "Reconcile the registered command before submitting its answer",
         )
         reviewer_jobs.record_answer(run, manifest, question, worker, value)
         errors = []
     worker.status = "failed" if errors else "done"
     worker.outcome = "INCOMPLETE" if errors else "COMPLETE"
+    if worker.node == reviewer_jobs.MAIN and not errors:
+        for item in questions_to_register:
+            register_question(run, manifest, item)
     return {"dispatch": worker.dispatch, "status": worker.outcome, "errors": errors}
 
 
@@ -408,11 +468,19 @@ def pending_commands(
         commands = []
     jobs = (
         [reviewer_jobs.MAIN]
-        if route["verification"] is not None and _current_main(run) is None
+        if route["verification"] is not None and current_main(run) is None
         else []
     )
     jobs.extend(group_actions.node(key) for key in grouping.pending(run))
-    jobs.extend(plan["assignment"] for plan in plan_questions(run, manifest) if plan["assignment"])
+    plans = plan_questions(run, manifest)
+    for plan in plans:
+        question_id = plan["question"]["id"]
+        if (
+            plan["action"] == "registered-check"
+            and questions(run)[question_id].get("main_dispatch") is not None
+        ):
+            commands.append([*prefix, "followup-check", "--run", run.run_id, "--id", question_id])
+    jobs.extend(plan["assignment"] for plan in plans if plan["assignment"])
     for node in jobs:
         attempts = run.state.attempts.get(node, [])
         last = attempts[-1] if attempts else None
@@ -484,7 +552,7 @@ def enrich_result(
     if not (
         checks_green(run, manifest)
         and route["depth"]
-        and _current_main(run)
+        and current_main(run)
         and not unresolved
         and not working
         and not grouping.closure_errors(run)
@@ -495,11 +563,7 @@ def enrich_result(
         )
     if result["code_verdict"] == "NEEDS_WORK":
         result["next_action"] = "repair_candidate"
-        result["blocking_finding_ids"] = [
-            item["finding_id"]
-            for item in result["findings"]
-            if item["severity"] in {"critical", "high"}
-        ]
+        result["blocking_finding_ids"] = [item["finding_id"] for item in result["findings"]]
     elif result["code_verdict"] == "RETHINK":
         result["next_action"] = "reconsider_approach"
     return {

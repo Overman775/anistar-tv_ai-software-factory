@@ -1,69 +1,31 @@
 -- Load with .read in sqlite3 -readonly. All objects are connection-local.
 CREATE TEMP VIEW factory_usage AS
-WITH legacy_attempts AS (
-    SELECT p.run_id, p.process, p.state_id, attempt.ordinal
-    FROM process_runs p JOIN graph_document_fields attempts
-         ON attempts.document_id=p.state_id AND attempts.parent=0 AND attempts.name='attempts'
-    JOIN graph_document_fields role ON role.document_id=p.state_id AND role.parent=attempts.ordinal
-    JOIN graph_document_fields attempt ON attempt.document_id=p.state_id AND attempt.parent=role.ordinal
-    WHERE NOT EXISTS (SELECT 1 FROM graph_document_fields a WHERE a.document_id=p.state_id
-                      AND a.parent=0 AND a.name='usage_archive' AND a.kind='str')
-), legacy_receipts AS (
-    SELECT a.run_id, a.process, dispatch.value AS dispatch, handle.value AS session,
-           request.value AS request, total.value AS tokens, amount.value AS amount,
-           currency.value AS currency,
-           row_number() OVER (PARTITION BY a.run_id,handle.value,request.value
-                              ORDER BY record.ordinal) AS delivery
-    FROM legacy_attempts a
-    JOIN graph_document_fields dispatch ON dispatch.document_id=a.state_id AND dispatch.parent=a.ordinal
-         AND dispatch.name='dispatch'
-    JOIN graph_document_fields handle ON handle.document_id=a.state_id AND handle.parent=a.ordinal
-         AND handle.name='handle' AND handle.kind='str'
-    JOIN graph_document_fields evidence ON evidence.document_id=a.state_id AND evidence.parent=a.ordinal
-         AND evidence.name='evidence'
-    JOIN graph_document_fields entry ON entry.document_id=a.state_id AND entry.parent=evidence.ordinal
-    JOIN graph_document_fields record ON record.document_id=a.state_id AND record.parent=entry.ordinal
-         AND record.name='usage'
-    JOIN graph_document_fields session ON session.document_id=a.state_id AND session.parent=record.ordinal
-         AND session.name='session' AND session.value=handle.value
-    JOIN graph_document_fields request ON request.document_id=a.state_id AND request.parent=record.ordinal
-         AND request.name='request'
-    LEFT JOIN graph_document_fields total ON total.document_id=a.state_id AND total.parent=record.ordinal
-         AND total.name='tokens'
-    LEFT JOIN graph_document_fields charge ON charge.document_id=a.state_id AND charge.parent=record.ordinal
-         AND charge.name='cost'
-    LEFT JOIN graph_document_fields amount ON amount.document_id=a.state_id AND amount.parent=charge.ordinal
-         AND amount.name='amount'
-    LEFT JOIN graph_document_fields currency ON currency.document_id=a.state_id AND currency.parent=charge.ordinal
-         AND currency.name='currency'
-), native AS (
-    SELECT a.run_id, 'implement' AS process, item.value AS item
+WITH scopes AS (
+    SELECT a.run_id, 'implement' AS process, 'native' AS transport,
+           item.value ->> '$.dispatch' AS dispatch_id,
+           item.value ->> '$.receipt.session' AS session_key,
+           item.value ->> '$.receipt.request' AS request_id,
+           coalesce(item.value ->> '$.receipt.scope','request') AS scope,
+           coalesce(item.value ->> '$.receipt.basis','unknown') AS basis,
+           item.value ->> '$.receipt.provider' AS provider, item.value ->> '$.receipt.model' AS model,
+           item.value ->> '$.receipt.cost.amount' AS observed_cost,
+           item.value ->> '$.receipt.cost.currency' AS observed_currency,
+           NULL AS observed_session_cost, item.value -> '$.counters' AS counters,
+           item.value -> '$.receipt.usage' AS raw, item.value -> '$.receipt.previous_usage' AS baseline
     FROM artifacts a JOIN closed_runs r ON r.run_id=a.run_id
     JOIN artifact_blobs b ON b.sha256=a.sha256, json_each(CAST(b.body AS TEXT), '$.native') item
     WHERE a.kind='usage' AND a.path='.factory/memory/history/' || a.run_id || '/usage.acpx.json'
     UNION ALL
-    SELECT p.run_id, p.process, item.value
-    FROM process_runs p JOIN graph_document_fields f
-         ON f.document_id=p.state_id AND f.parent=0 AND f.name='usage_archive' AND f.kind='str',
-         json_each(f.value) item
-    UNION ALL
-    SELECT run_id, process, json_object('dispatch',dispatch,
-           'receipt',json_object('session',session,'request',request,
-                                 'cost',json_object('amount',amount,'currency',currency)),
-           'counters',json_object('total_tokens',tokens))
-    FROM legacy_receipts
-    WHERE delivery=1 AND (tokens IS NOT NULL OR (amount IS NOT NULL AND currency IS NOT NULL))
-), scopes AS (
-    SELECT run_id, process, 'native' AS transport, item ->> '$.dispatch' AS dispatch_id,
-           item ->> '$.receipt.session' AS session_key, item ->> '$.receipt.request' AS request_id,
-           coalesce(item ->> '$.receipt.scope','request') AS scope,
-           coalesce(item ->> '$.receipt.basis','unknown') AS basis,
-           item ->> '$.receipt.provider' AS provider, item ->> '$.receipt.model' AS model,
-           item ->> '$.receipt.cost.amount' AS observed_cost,
-           item ->> '$.receipt.cost.currency' AS observed_currency,
-           NULL AS observed_session_cost, item -> '$.counters' AS counters,
-           item -> '$.receipt.usage' AS raw, item -> '$.receipt.previous_usage' AS baseline
-    FROM native
+    SELECT p.run_id, p.process, 'native', item.value ->> '$.dispatch',
+           item.value ->> '$.session', item.value ->> '$.request',
+           item.value ->> '$.scope', item.value ->> '$.basis',
+           item.value ->> '$.provider', item.value ->> '$.model',
+           item.value ->> '$.cost.amount', item.value ->> '$.cost.currency',
+           NULL, item.value -> '$.counters',
+           json_extract(item.value,'$.raw'), json_extract(item.value,'$.baseline')
+    FROM process_runs p JOIN graph_documents d ON d.id=p.state_id AND d.kind='process-state',
+         json_each(d.payload, '$.usage_archive') item
+    WHERE json_type(d.payload, '$.usage_archive')='array'
     UNION ALL
     SELECT s.run_id, 'implement', 'acpx', NULL,
            json_array(s.session ->> '$.cwd', s.session ->> '$.connection', s.session ->> '$.name'),
@@ -95,6 +57,13 @@ SELECT run_id, process, transport, dispatch_id, session_key, request_id, scope, 
        counters ->> '$.derived_total_tokens' AS derived_total_tokens,
        observed_cost, observed_currency, observed_session_cost, raw, baseline
 FROM scopes;
+
+-- Coverage issues in the standalone process calculation, including gaps without a measured row.
+CREATE TEMP VIEW factory_usage_gaps AS
+SELECT p.run_id, p.process, gap.value AS gap
+FROM process_runs p JOIN graph_documents d ON d.id=p.state_id AND d.kind='process-state',
+     json_each(d.payload, '$.usage_gaps') gap
+WHERE json_type(d.payload, '$.usage_gaps')='array';
 
 -- One explicit tariff per provider/model. NULL cache-write rate means writes
 -- use the same rate as ordinary input. All rates are per million tokens.

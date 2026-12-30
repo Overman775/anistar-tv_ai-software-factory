@@ -2,7 +2,7 @@
 
 Use [Worker Rules](common/worker-rules.md) in standalone and embedded Code
 Review. Read the [Reviewer gates](../gates/roles/reviewer.md) and use the
-output contract for the assigned job. Assignments and reports use English.
+output contract for the assigned job.
 
 ## Required Reading
 
@@ -58,8 +58,12 @@ Apply a project instruction to the actual operation and the relevant side. For
 example, the AniStar project allows CLI output on stdout and requires Logger
 where its logging rule applies. Prove any disclosure from the pinned code or
 observed behavior. When the finding depends on a project norm, cite the
-delivered instruction and exact passage. Cite source conclusions with the
-snapshot, path, side, line and a short exact quote. The `citation_corrections`
+delivered instruction and exact passage. Cite source conclusions with path,
+side, line and a short exact quote in the direction result for the snapshot.
+Use `old` for removed text and `new` for candidate text. Before resubmitting,
+check each rejected location against that side of the pinned source, including
+citations in gates with no findings.
+The `snapshot_id` belongs to the direction result, not an evidence object. The `citation_corrections`
 field lists findings awaiting source clarification. Resubmit each correction
 under its original ID with a verified quote for each outstanding citation.
 Explain behavior before and after for a material change

@@ -2,18 +2,19 @@
 
 import argparse
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from factory import file_reader
 from factory.cli_output import emit_error, emit_json
 from factory.context import context
 from factory.database.provider import current_database
+from factory.maintenance import reservation
 from factory.paths import FACTORY_ROOT
 from factory.processes import bundle, decompose, engine, planning, publication
-from factory.processes.records import Process, ProcessRun
-from factory.project.profile_io import parse_yaml
-from factory.runtime.workflow_config import default_profile, load_config
-from factory.runtime.workflow_core import require
+from factory.processes.records import PlanningPredecessor, Process, ProcessRun
+from factory.project.profile_io import bound_project_locations, parse_yaml
+from factory.runtime.workflow_config import load_config
+from factory.runtime.workflow_core import digest, require
 
 
 def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.ArgumentParser:
@@ -28,6 +29,7 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
             "authorize-repair",
             "confirm-files",
             "packet",
+            "list",
             "status",
             "history",
             "diagram",
@@ -51,12 +53,20 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
     parser.add_argument("--workspace", type=Path, default=Path.cwd())
     parser.add_argument("--config", type=Path, default=FACTORY_ROOT / "factory.yaml")
     parser.add_argument("--run", help="Standalone process ID")
+    parser.add_argument(
+        "--process",
+        choices=["planning", "decompose", "code-review", "meta-retro", "self-improvement"],
+        help="Select a process family for open-run inspection",
+    )
     parser.add_argument("--request", help="Stable request ID for a mutation")
     parser.add_argument("--task", help="Authorized planning goal")
     parser.add_argument("--destination", help="Public artifact path relative to the workspace")
     parser.add_argument(
         "--previous", help="Authorized existing plan content SHA-256 for replacement"
     )
+    parser.add_argument("--predecessor", help="Planning run explicitly selected for transfer")
+    parser.add_argument("--predecessor-revision", type=int, help="Exact predecessor plan revision")
+    parser.add_argument("--predecessor-draft", help="Exact SHA-256 of the predecessor draft")
     parser.add_argument(
         "--continuation", choices=["none", "implement", "decompose"], default="none"
     )
@@ -76,7 +86,9 @@ def build_parser(parser: argparse.ArgumentParser | None = None) -> argparse.Argu
     parser.add_argument("--allow", dest="paths", action="append", help="An authorized repair path")
     parser.add_argument("--source", help="Required source that could not be read")
     parser.add_argument("--basis", help="Exact candidate hash for the independent review")
-    parser.add_argument("--reference", help="Owner decision or supporting reference")
+    parser.add_argument(
+        "--reference", help="Owner decision, transfer acknowledgement or supporting reference"
+    )
     return parser
 
 
@@ -88,6 +100,19 @@ def initialize(root: Path, args: argparse.Namespace, process: Process) -> dict[s
         for k in ("task", "plan", "destination", "continuation", "previous", "authorization")
     }
     intake["config"] = str(config)
+    transfer = {
+        name: getattr(args, name)
+        for name in ("predecessor", "predecessor_revision", "predecessor_draft")
+    }
+    if any(value is not None for value in transfer.values()):
+        require(
+            process == "planning"
+            and all(value is not None for value in transfer.values())
+            and args.authorization
+            and args.authorization.strip(),
+            "Transfer requires a Planning predecessor ID, revision, draft SHA-256 and cited owner authority",
+        )
+        intake.update(transfer)
     repo = current_database().processes
     run_id = engine.identifier(process, args.request)
     if repo.exists(root, run_id):
@@ -128,6 +153,17 @@ def initialize(root: Path, args: argparse.Namespace, process: Process) -> dict[s
         "workspace": str(root),
         "policy_hash": planning.policy_basis(config, root),
     }
+    if "predecessor" in intake:
+        require(args.predecessor != run_id, "Cannot transfer a Planning run to itself")
+        source = repo.get(root, args.predecessor)
+        predecessor = PlanningPredecessor(
+            run_id=args.predecessor,
+            plan_revision=args.predecessor_revision,
+            draft_sha256=args.predecessor_draft,
+            record_revision=source.revision,
+        )
+        previous = planning.transfer_draft(root, source, predecessor, args.destination)
+        subject.update(predecessor=predecessor.model_dump(), previous_text=previous)
     record = engine.start(
         root, process, args.request, subject, args.config.resolve().parent / "graphs"
     )
@@ -200,22 +236,39 @@ def worker_packet(root: Path, run: ProcessRun, args: argparse.Namespace) -> dict
         "Need the bound worker handle and ticket",
     )
     require(engine.resolve(run).action == attempt.node, "Assignment is not the current node")
-    if process == "decompose":
-        bundle.fresh(run)
-    else:
-        planning.fresh(run)
+    evidence = bundle.fresh(run) if process == "decompose" else planning.fresh(run)
     config = run.subject["config"]
     source = {"kind": process, "run_id": run.run_id}
     assignment: dict[str, Any] = {"source": source}
     if attempt.role == "task-reviewer":
         assignment["decompose_mode"] = "repair" if attempt.node == "repair" else "review"
+    composition = load_config(config)
+    require(
+        composition["_project"]["hash"] == evidence.project_hash
+        and composition["_files"][composition["_path"]] == evidence.files[config],
+        "Project policy or settings drift before packet delivery",
+    )
+    accepted = composition["_files"] | evidence.files
+
+    def read_packet_material(file: Path) -> bytes:
+        raw = file_reader.read_bytes(file)
+        require(accepted.get(str(file)) == digest(raw), f"Packet material drift: {file}")
+        return raw
+
     instructions = context.build(
-        load_config(config),
+        composition,
         root,
-        default_profile(config, attempt.role),
+        composition["_defaults"][attempt.role],
         attempt.role,
         process,
         assignment,
+        read_bytes=read_packet_material,
+    )
+    agents = str(root / "AGENTS.md")
+    require(
+        agents not in evidence.files
+        or any(entry["path"] == agents for entry in instructions["instructions"]),
+        f"Packet material drift: {agents}",
     )
     result: dict[str, Any] = {
         "context": instructions,
@@ -322,12 +375,43 @@ def worker_packet(root: Path, run: ProcessRun, args: argparse.Namespace) -> dict
     return result
 
 
+def read_status(root: Path, run: ProcessRun, event: str | None) -> dict[str, Any]:
+    inspected = engine.inspect_status(root, run, event)
+    if run.process == "decompose":
+        return {
+            **inspected,
+            **decompose.progress(run),
+            "gates": run.state.facts.get("gates", []),
+        }
+    return {
+        **inspected,
+        "facts": {
+            k: v
+            for k, v in run.state.facts.items()
+            if k not in {"publication", "candidate", "approved"}
+        },
+        "candidate": {k: v for k, v in run.state.facts.get("candidate", {}).items() if k != "text"},
+    }
+
+
 def operate(args: argparse.Namespace, process: Process) -> dict[str, Any]:
     root = args.workspace.resolve()
+    bound_project_locations(root)
     if args.action == "init":
-        return initialize(root, args, process)
+        with reservation(root):
+            return initialize(root, args, process)
+    database = current_database()
+    if args.action == "list":
+        require(not args.run and not args.dispatch, "List open runs without a worker or run ID")
+        return engine.list_open(root, cast(Process, args.process) if args.process else process)
+    require(not args.process, "--process applies only to listing open runs")
     require(args.run, "Select --run")
-    repo = current_database().processes
+    repo = database.processes
+    if args.action == "status" and not args.dispatch:
+        rows = database.inspect_processes(root, process, args.run)
+        require(rows, "Unknown standalone run ID for this process")
+        run, event = rows[0]
+        return read_status(root, run, event)
     run = repo.get(root, args.run)
     require(run.process == process, "Run belongs to another process")
     if args.dispatch and args.action in {"status", "packet"}:
@@ -365,24 +449,6 @@ def operate(args: argparse.Namespace, process: Process) -> dict[str, Any]:
         raise ValueError("Use the coordinator for this operation")
     if args.action == "packet":
         return worker_packet(root, run, args)
-    if args.action == "status" and process == "decompose":
-        return {
-            **engine.status(run),
-            **decompose.progress(run),
-            "gates": run.state.facts.get("gates", []),
-        }
-    if args.action == "status":
-        return {
-            **engine.status(run),
-            "facts": {
-                k: v
-                for k, v in run.state.facts.items()
-                if k not in {"publication", "candidate", "approved"}
-            },
-            "candidate": {
-                k: v for k, v in run.state.facts.get("candidate", {}).items() if k != "text"
-            },
-        }
     if args.action == "history":
         return {
             "status": engine.status(run, verify=False),
@@ -436,7 +502,7 @@ def operate(args: argparse.Namespace, process: Process) -> dict[str, Any]:
         if process == "planning" and args.action not in {"lost", "stopped", "pause", "cancel"}:
             planning.fresh(record)
         if args.action in {"claim", "bind", "lost", "stopped", "pause", "resume", "cancel"}:
-            if process == "decompose" and args.action in {"claim", "bind"}:
+            if process == "decompose" and args.action in {"claim", "bind", "resume"}:
                 bundle.fresh(record)
             return control(root, record, selected, args.action, data)
         perform = decompose.perform if process == "decompose" else planning.perform

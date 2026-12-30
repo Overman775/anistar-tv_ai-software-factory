@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from factory.runtime import verifier
 from factory.runtime.commands.evidence import active_commands, check_receipts
-from factory.runtime.contracts import Node, Report, ReportDraft
+from factory.runtime.contracts import (
+    Node,
+    PilotReportBinding,
+    Report,
+    ReportDraft,
+    ReportSubmission,
+    agent_key,
+)
 from factory.runtime.history import report_history
 from factory.runtime.history.artifact_ref import Artifact
 from factory.runtime.history.document import render
@@ -16,6 +23,7 @@ from factory.runtime.reports import (
     finish_requirements,
     review_findings,
     role_material,
+    transition_gates,
     write_handoff,
 )
 from factory.runtime.run_journal import RunJournal
@@ -32,6 +40,24 @@ from factory.runtime.workflow_core import (
 )
 from factory.runtime.workflow_graph import overlaps
 from factory.tasks.contracts import Task
+
+
+def validate_author_failure(node: Node, role: str | None, report: Report | ReportDraft) -> None:
+    if (
+        node["stage"] == "work"
+        and role == "implementer"
+        and report["outcome"] == "FAIL"
+        and report.get("stage_result") in {"FAIL_CODE", "FAIL_TEST"}
+    ):
+        require(
+            not acceptance.duplicate_check_ids(report.get("checks", [])),
+            "Duplicate result check ID",
+        )
+        require(
+            acceptance.has_failure_evidence(report),
+            "Failure needs actual evidence; without an artifact provide unsuccessful_attempt "
+            "with attempted_work, unmet_requirement and evidence",
+        )
 
 
 def report_scope(
@@ -58,6 +84,9 @@ def prepare_report(
     receipt_ids: list[str],
     *,
     submit: bool = False,
+    expected_generation: int | None = None,
+    expected_handle: str | None = None,
+    expected_operation_key: str | None = None,
 ) -> Report:
     """Capture the author's evidence at handoff for its exact running dispatch."""
     with journal.locked(wait=submit):
@@ -65,7 +94,48 @@ def prepare_report(
         node = next((n for n in state["graph"]["nodes"] if n["id"] == node_id), None)
         if node is None or node_id not in state["nodes"]:
             raise Invalid("Unknown report node")
-        dispatch_id = state["nodes"][node_id].get("dispatch_id")
+        current = state["nodes"][node_id]
+        require(current.get("role") != "tester", "Tester reports are historical and read-only")
+        dispatch_id = current.get("dispatch_id")
+        pilot_prompt: PilotReportBinding | None = None
+        if expected_generation is not None:
+            require(
+                state.get("epochs", {}).get(agent_key(node), 0) == expected_generation,
+                "Report belongs to another session generation",
+            )
+            require(
+                bool(expected_handle) and current.get("handle") == expected_handle,
+                "Report belongs to another session",
+            )
+            latest = next(
+                (
+                    event
+                    for event in reversed(state["events"])
+                    if event["event"] == "transport_requested"
+                    and event.get("dispatch_id") == dispatch_id
+                    and event.get("operation") in {"create", "prompt"}
+                ),
+                None,
+            )
+            require(
+                submit
+                and current.get("prompt_submitted")
+                and bool(expected_operation_key)
+                and latest is not None
+                and latest.get("operation") == "prompt"
+                and latest.get("operation_key") == expected_operation_key,
+                "Report belongs to another operation",
+            )
+            require(
+                "packet_receipt" not in current or packet_confirmed(current),
+                "Acknowledge the packet before submitting a report",
+            )
+            assert expected_operation_key is not None and expected_handle is not None
+            pilot_prompt = {
+                "operation_key": expected_operation_key,
+                "handle": expected_handle,
+                "generation": expected_generation,
+            }
         if isinstance(draft, dict):
             if (
                 dispatch_id is not None
@@ -79,12 +149,15 @@ def prepare_report(
         report.pop("observed_source_drift", None)
         checks = report.get("checks", [])
         draft_checks = checks
-        current = state["nodes"][node_id]
         task = state["graph"]["tasks"][node["task"]]
         require(len(set(receipt_ids)) == len(receipt_ids), "Duplicate receipt")
         request_id = graph_identity([report, sorted(receipt_ids)])
         previous = current.get("submission")
         if submit and previous is not None and previous["request_id"] == request_id:
+            require(
+                pilot_prompt is None or previous.get("pilot_prompt") == pilot_prompt,
+                "Stored submission belongs to another report ingress",
+            )
             return parse_report(
                 journal.runs.read_input(journal.root, "submission", previous["report_id"])
             )
@@ -142,6 +215,8 @@ def prepare_report(
                 "Selected receipt duplicates a draft check",
             )
             checks = [*checks, record["result"]]
+        report["checks"] = checks
+        validate_author_failure(node, current.get("role"), report)
         check_receipts(
             journal.root, state, node_id, draft_checks, complete=False, require_pass=require_pass
         )
@@ -151,7 +226,6 @@ def prepare_report(
                 **report,
                 "task_id": node["task"],
                 "slice_id": task["slice"],
-                "checks": checks,
                 "files": snapshot(
                     journal.root,
                     report_scope(
@@ -163,18 +237,30 @@ def prepare_report(
                 ),
             }
         )
-        acceptance_guard(
-            finish_requirements.validate_tester_outcome, state, node, obligations, result
-        )
         if require_pass:
             acceptance_guard(finish_requirements.validate_pass, obligations, result)
             if current.get("role") == "implementer" and node.get("owns"):
                 write_handoff.validate(journal.root, state, node, current, result)
         role_material.validate(journal.root, state, node, current, result)
+        acceptance_guard(review_findings.validated_registry, state, node, result)
+        if verifier.is_verifier(state, node):
+            acceptance_guard(review_findings.check_assessments, state, node, result)
+            verifier.validate_verifier_report(journal.root, state, node, result)
+            if require_pass:
+                acceptance_guard(
+                    transition_gates.evaluate,
+                    state["config"]["_project"]["data"],
+                    node,
+                    task,
+                    result,
+                )
         journal.source_drifted(state, task, outcome)
         if submit:
             report_id = graph_identity(["submission", result])
-            current["submission"] = {"request_id": request_id, "report_id": report_id}
+            submission: ReportSubmission = {"request_id": request_id, "report_id": report_id}
+            if pilot_prompt is not None:
+                submission["pilot_prompt"] = pilot_prompt
+            current["submission"] = submission
             path = f".factory/memory/history/{state['run_id']}/submissions/{report_id}.md"
             artifact = Artifact(
                 path, "submission", render(result), node_id, current["dispatch_id"], document=result
@@ -186,6 +272,7 @@ def prepare_report(
                 node=node_id,
                 dispatch_id=current["dispatch_id"],
                 result=report_id,
+                **(dict(pilot_prompt) if pilot_prompt is not None else {}),
             )
         return result
 
@@ -205,6 +292,11 @@ def finish(
         s = journal.read()
         n = next(n for n in s["graph"]["nodes"] if n["id"] == node_id)
         v, task = s["nodes"][node_id], s["graph"]["tasks"][n["task"]]
+        require(
+            n["agent"] is not None and v.get("role"),
+            "Engine verification does not accept worker reports",
+        )
+        require(v.get("role") != "tester", "Tester reports are historical and read-only")
         recorded = [row.model_dump(mode="json", exclude_none=True) for row in usage or []]
         submission_key = graph_identity(
             ["terminal", report, recorded] if recorded else ["terminal", report]
@@ -218,6 +310,7 @@ def finish(
             known = (
                 Measurement.model_validate(row)
                 for event in s["events"]
+                if event.get("dispatch_id") == v["dispatch_id"]
                 for row in event.get("usage", [])
             )
             committed = new_receipts(v.get("handle"), known, usage)
@@ -249,7 +342,9 @@ def finish(
                 case_search.verified_case(journal.root, case["report_ref"], history=journal.history)
             require(
                 "packet_receipt" not in v or packet_confirmed(v),
-                "Confirm native packet before finishing successful work",
+                "Confirm native packet before finishing successful work"
+                if s["config"]["profiles"][v["profile"]]["runner"] == "native"
+                else "Confirm ACP packet before finishing successful work",
             )
             check_config(s)
         acceptance_guard(
@@ -298,9 +393,9 @@ def finish(
                     "Failed/incomplete command evidence",
                 )
         acceptance_guard(finish_requirements.validate_selection, obligations, checks)
-        acceptance_guard(finish_requirements.validate_tester_outcome, s, n, obligations, report)
         if outcome == "PASS":
             acceptance_guard(finish_requirements.validate_pass, obligations, report)
+        validate_author_failure(n, v.get("role"), report)
         check_receipts(
             journal.root, s, node_id, checks, complete=False, require_pass=outcome == "PASS"
         )

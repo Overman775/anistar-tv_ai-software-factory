@@ -4,7 +4,7 @@ Read the saved investigation with `workflow note NODE --dispatch TICKET`.
 Record reproduction conditions, excluded hypotheses and confirmed causes with
 `--request ID --kind KIND --observation TEXT --path FILE`. For an executable
 probe use `--kind request-check --check ID`. The coordinator authorizes the
-Tester assignment. Inspect the returned receipt and cite it with `--receipt ID`.
+Verify operation. Inspect the returned receipt and cite it with `--receipt ID`.
 One final report can carry the same records in `role_material`.
 
 ## Required Reading

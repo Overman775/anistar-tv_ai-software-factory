@@ -1,8 +1,8 @@
 # Project policy boundary
 
 Factory roles, permissions, process transitions, source/AC identities and evidence
-semantics stay in the common base. `.factory/factory.yaml` explicitly selects one
-local `project` YAML. That profile owns project documents, additional rules,
+semantics stay in the common base. Installed `.factory/project.yaml` selects its
+factory. In source development the checkout factory YAML selects its project. That profile owns project documents, additional rules,
 commands, conditional review gates and optional skill-specific instructions/checks. Runtime model,
 adapter and tool grants remain in factory.yaml; project text grants no authority.
 
@@ -10,7 +10,7 @@ For a new Implement intake or another process, the coordinator resolves project
 inputs before dependent work:
 
 ```bash
-.factory/tooling/bin/cli project context --process PROCESS --audience coordinator --scope PATH
+factory project context --process PROCESS --audience coordinator --scope PATH
 ```
 
 Repeat `--scope` for every affected path. No scope means unknown: conservatively
@@ -20,12 +20,12 @@ Preserve the output with the process evidence. The command rejects missing files
 invalid fields and duplicate IDs. Apply the process's own freshness rules.
 It reads project inputs without starting Implement or running project commands.
 
-After Implement intake, use `cli workflow read-project`.
-Apply its accepted policy and instruction text. Read edited files directly when
+After Implement intake, apply the accepted policy and instruction text from the
+assignment. Use `workflow read-project` only on an authorized bound Ledger route. Read edited files directly when
 inspecting the candidate.
 
-Worker `cli context` resolves the same profile for process, role, stage and scope.
-Deliver its full packet. Rule selectors remain visible: a server rule does not
+Deliver the worker's selected packet for process, role, stage and scope.
+Source coordinators can resolve it with `context`. Rule selectors remain visible: a server rule does not
 become a UI-wide rule merely because both scopes share one Implementer assignment.
 Explicit assignment reads supplement the profile; they cannot remove obligations.
 Profile data never overrides the worker role or introduces new roles/stages.
@@ -78,7 +78,7 @@ still supplies task policy_decisions; no external decision provider is connected
 
 ## Checks and change control
 
-Use `cli project checks TASK.json [--final]` to populate project required_checks.
+Use `factory project checks TASK.json [--final]` to populate project required_checks.
 Add task acceptance checks separately. Apply [Decisions](decisions.md) when
 recording applicability answers or assigning their evaluation to an agent.
 Unknown is not false. The last integration task, or sole task of a one-task run,
@@ -98,7 +98,7 @@ can refresh accepted prose or existing decision definitions. Structural policy
 changes such as gate, check and selector changes apply at the next intake.
 
 Standalone review pins `project_policy` from the accepted base before reading
-candidate policy. Capture it with `cli project --workspace ROOT review-policy
+candidate policy. Capture it with `factory project --workspace ROOT review-policy
 --revision FULL_BASE_SHA`; copy the JSON into the manifest before calculating
 scope_hash. Branch/PR baseline matches base_sha. Feature review requires a prior
 accepted policy snapshot with explicit provenance. Missing baseline blocks review;
@@ -118,7 +118,6 @@ Implementer, universal backend/frontend/mobile roles, vertical slices and final
 independent Judge retain their contracts. Profile selection does not prove model
 quality, runtime tool availability or live application verification.
 
-Run factory commands from the checkout root. The shorthand `cli` means
-`.factory/tooling/bin/cli` on macOS/Linux or `.\.factory\tooling\bin\cli.cmd` on
-native Windows. The launcher selects the factory environment. If unavailable,
-report setup pending; do not install dependencies while doing an unrelated task.
+Run `factory` from the attached checkout. Use `~/.factory/bin/factory` if PATH
+lacks it. Use the source launcher only in a prepared source checkout. Report
+missing setup without changing the host as part of unrelated work.

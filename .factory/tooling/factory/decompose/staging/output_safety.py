@@ -3,14 +3,20 @@
 import os
 import tempfile
 from pathlib import Path
+from typing import TypedDict
 
 from factory import file_reader
 from factory.context.context import WORKER_PROFILE_FIELDS, factory_materials
 from factory.decompose.graph.task_data import load_source_lock
-from factory.paths import FACTORY_ROOT
+from factory.paths import FACTORY_ROOT, TOOLING_ROOT
 from factory.project.contracts import Policy
-from factory.project.profile_io import parse_yaml, safe_path, sha
-from factory.runtime.workflow_config import execution_model, expand_profiles, validate_settings
+from factory.project.profile_io import bound_project_locations, parse_yaml, safe_path, sha
+from factory.runtime.workflow_config import (
+    execution_model,
+    expand_profiles,
+    validate_installed_settings,
+    validate_settings,
+)
 
 
 def atomic_write_text(path: str | Path, content: str) -> None:
@@ -44,18 +50,17 @@ def reject_symlink_ancestors(path: Path) -> None:
 def factory_inputs() -> set[Path]:
     """Factory files protected from outputs, including unrelated tools."""
     # Freeze the gate's actual code, common contract and role instructions as well as project policy.
-    required_modules = [
-        FACTORY_ROOT / "tooling/factory/runtime/commands/process.py",
-        FACTORY_ROOT / "tooling/factory/checks/command.py",
-    ]
-    for module in required_modules:
-        safe_path(FACTORY_ROOT, module.relative_to(FACTORY_ROOT).as_posix())
+    selected = bound_project_locations()
+    method = selected.installation.method if selected else FACTORY_ROOT
+    engine = selected.installation.engine if selected else TOOLING_ROOT
+    for relative in ("factory/runtime/commands/process.py", "factory/checks/command.py"):
+        safe_path(engine, relative)
     files: list[Path] = []
-    files += list((FACTORY_ROOT / "gates/skills/decompose").glob("*.md")) + list(
-        (FACTORY_ROOT / "skills/factory-decompose").rglob("*.md")
+    files += list((method / "gates/skills/decompose").glob("*.md")) + list(
+        (method / "skills/factory-decompose").rglob("*.md")
     )
     files += [
-        FACTORY_ROOT / name
+        method / name
         for name in [
             "roles/task-reviewer.md",
             "contracts/task-reviewer.md",
@@ -70,14 +75,17 @@ def factory_inputs() -> set[Path]:
             "gates/common/verification-rules.md",
         ]
     ]
-    files += list((FACTORY_ROOT / "tooling/factory").rglob("*.py"))
-    files += list((FACTORY_ROOT / "contracts/common").rglob("*.md"))
-    files += list((FACTORY_ROOT / "adapters/worker").rglob("*.md"))
-    files += [
-        FACTORY_ROOT / name
-        for name in ("tooling/bootstrap.py", "tooling/bin/cli", "tooling/bin/cli.cmd")
+    files += list((method / "contracts/common").rglob("*.md"))
+    files += list((method / "adapters/worker").rglob("*.md"))
+    engine_files = [
+        *(engine / "factory").rglob("*.py"),
+        *(engine / name for name in ("bootstrap.py", "bin/cli", "bin/cli.cmd")),
     ]
-    return {safe_path(FACTORY_ROOT, p.relative_to(FACTORY_ROOT).as_posix()) for p in files}
+    return {
+        safe_path(parent, p.relative_to(parent).as_posix())
+        for parent, owned in ((method, files), (engine, engine_files))
+        for p in owned
+    }
 
 
 def configured_worker_inputs(config: str | Path) -> set[Path]:
@@ -99,7 +107,9 @@ def configured_worker_inputs(config: str | Path) -> set[Path]:
 def review_inputs() -> set[Path]:
     """Review instructions and the code dependencies of assembly and its gates."""
     inputs = factory_inputs()
-    package = FACTORY_ROOT / "tooling/factory"
+    selected = bound_project_locations()
+    engine = selected.installation.engine if selected else TOOLING_ROOT
+    package = engine / "factory"
     relevant_packages = {
         "decompose",
         "planning",
@@ -129,18 +139,33 @@ def review_inputs() -> set[Path]:
     }
 
 
-def review_worker_materials(config: str | Path, selected: dict[str, str]) -> dict[str, object]:
+class ReviewWorkerMaterial(TypedDict):
+    name: str
+    profile: dict[str, object]
+    model: object
+    instructions: dict[str, str]
+
+
+def review_worker_materials(
+    config: str | Path, selected: dict[str, str], *, config_bytes: bytes | None = None
+) -> dict[str, ReviewWorkerMaterial]:
     """Bind the same documents that the selected Decompose packets receive."""
     location = Path(config).resolve()
-    settings = parse_yaml(file_reader.read_bytes(location))
+    settings = parse_yaml(
+        file_reader.read_bytes(location) if config_bytes is None else config_bytes
+    )
     if isinstance(settings, dict) and set(settings) == {"project"}:
         # A graph-only configuration may carry just a project profile.
         location = FACTORY_ROOT / "factory.yaml"
         settings = parse_yaml(file_reader.read_bytes(location))
-    config_settings = validate_settings(settings)
+    config_settings = (
+        validate_installed_settings(settings)
+        if bound_project_locations() is not None
+        else validate_settings(settings)
+    )
     profiles, defaults = expand_profiles(config_settings)
     adapters = config_settings["adapters"]
-    result: dict[str, object] = {}
+    result: dict[str, ReviewWorkerMaterial] = {}
     for role in ("task-decomposer", "task-reviewer"):
         role_path = f"roles/{role}.md"
         name = (

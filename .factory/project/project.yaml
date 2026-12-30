@@ -105,11 +105,6 @@ rules:
         roles: [implementer]
       file: rules/implementer-reading.md
 
-    - id: tester-reading
-      for:
-        roles: [implementer, tester]
-      file: rules/tester-reading.md
-
     - id: architect-reading
       for:
         roles: [architect]
@@ -159,7 +154,7 @@ rules:
     - id: commands-worker
       for:
         stages: [work, verify, review]
-        roles: [implementer, tester, judge]
+        roles: [implementer, judge]
       file: rules/checks.md
 
     - id: document-architecture
@@ -174,7 +169,7 @@ rules:
 
     - id: document-testing
       for:
-        roles: [implementer, tester, task-decomposer, task-reviewer, reviewer, judge, bug-hunter]
+        roles: [implementer, task-decomposer, task-reviewer, reviewer, judge, bug-hunter]
       documents: [testing]
 
     - id: document-product
@@ -184,14 +179,13 @@ rules:
 
     - id: document-specifications
       for:
-        roles: [architect, bug-hunter, code-explorer, implementer, judge, reviewer, task-decomposer, task-reviewer,
-                tester]
+        roles: [architect, bug-hunter, code-explorer, implementer, judge, reviewer, task-decomposer, task-reviewer]
       documents: [specifications]
 
     - id: domain-context-worker
       for:
         roles: [architect, bug-hunter, code-explorer, implementer, doc-writer, judge, reviewer, task-decomposer,
-                task-reviewer, tester]
+                task-reviewer]
         paths_any: ["lib/**", "infrastructure/**", "test/**", "integration_test/**", "android/**", "ios/**",
                     "docs/specs/**", "docs/adr/**", "docs/01_01_domain_glossary.md", "docs/01_02_feature_responsibilities.md",
                     "PRODUCT.md"]
@@ -206,7 +200,7 @@ rules:
     - id: verification-context
       for:
         stages: [verify, review]
-        roles: [implementer, tester, judge]
+        roles: [implementer, judge]
         processes: [implement]
       documents: [commands, testing]
 

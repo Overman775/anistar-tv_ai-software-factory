@@ -28,7 +28,7 @@
    `reported_runtime` or a version printed by that check itself. The receipt's
    `environment.factory_python` (legacy `environment.python`) is the Factory
    interpreter. If the check's version is unavailable, state that explicitly.
-   Tell the owner in the dialogue language. Open with the concrete user-visible
+   Open the owner's report with the concrete user-visible
    outcome or the failed scenario and its next action. Make each delivery
    self-contained. Give each relevant criterion's ID, original wording and
    outcome. When Review was used, include its exact run ID and publication

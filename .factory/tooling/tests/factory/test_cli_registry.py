@@ -9,12 +9,15 @@ from contextlib import redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 
+import pytest
+
 from factory import cli
 from factory.cli_metadata.model import details
 from factory.cli_output import emit_json
 from factory.cli_topics import COMMAND_HELP
 
 
+@pytest.mark.level("unit")
 class CLIRegistryTests(unittest.TestCase):
     def test_new_group_and_commands_share_parser_for_help_and_execution(self) -> None:
         configured: list[argparse.ArgumentParser] = []

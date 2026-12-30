@@ -10,11 +10,11 @@ from typing import Any
 
 from factory.project.profile_io import filter_review_snapshot, fingerprint
 from factory.review import local_snapshot, selection
-from factory.review.path_policy import PathPolicy, disk_reader, load_policy
+from factory.review.path_policy import PathPolicy, load_policy
 from factory.review.protocol.contracts import valid_scope_path
 from factory.review.protocol.diff import parse_diff
 from factory.review.protocol.shapes import LocalFile, SelectedOperation
-from factory.review.review_policy import factory_reader, git, project_reader
+from factory.review.review_policy import factory_reader, git, installed_profile, project_reader
 from factory.review.source_lines import source_lines
 from factory.runtime.workflow_core import require
 
@@ -26,10 +26,9 @@ def _policy(
     require(isinstance(profile, dict), "Review needs an accepted project policy")
     assert isinstance(profile, dict)
     path = (PurePosixPath(profile["profile_root"]) / profile["manifest"]).as_posix()
-    factory = (
-        factory_reader(root, factory_root, revision) if revision else disk_reader(factory_root)
-    )
-    project = project_reader(root, revision) if revision else disk_reader(root)
+    installed_profile(root, path)
+    factory = factory_reader(root, factory_root, revision)
+    project = project_reader(root, revision)
     return load_policy(factory, project, path), path
 
 

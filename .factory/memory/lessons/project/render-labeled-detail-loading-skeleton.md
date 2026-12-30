@@ -8,7 +8,6 @@ observed: REV-1 отклонил полупрозрачный AppButton посл
   Judge подтвердил заглушку, исключение ввода и стабильную геометрию на TV и телефоне.
 roles:
 - implementer
-- tester
 tags:
 - loading
 - skeleton

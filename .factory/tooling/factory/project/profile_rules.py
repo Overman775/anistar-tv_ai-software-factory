@@ -6,13 +6,13 @@ import re
 from copy import deepcopy
 from graphlib import CycleError
 from pathlib import PurePosixPath
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
+from factory.checks.command import literal_make_target
 from factory.checks.contracts import CheckSpec
 from factory.decisions.decision_contract import validate_answers, validate_definition
-from factory.dependency_graph import DependencyGraph, compile_dependencies
 from factory.project.contracts import (
     BoundaryGate,
     Gate,
@@ -26,6 +26,9 @@ from factory.project.contracts import (
 )
 from factory.tasks.contracts import Task, TaskSelection
 from factory.validation import validation_message
+
+if TYPE_CHECKING:
+    from factory.dependency_graph import DependencyGraph
 
 PROCESSES = {
     "planning",
@@ -52,7 +55,9 @@ ROLES = {
     "reviewer",
     "doc-writer",
     "bug-hunter",
+    "teacher",
 }
+SPECIALIZABLE_ROLES = {"implementer", "doc-writer", "architect", "code-explorer", "task-decomposer"}
 STAGES = {"work", "docs", "explore", "verify", "review", "accept"}
 LENSES = {"system-design", "runtime-safety", "verification-quality"}
 
@@ -110,10 +115,10 @@ def glob_pattern(pattern: str) -> str:
     return "".join(parts)
 
 
-def validate_selector(selector: Selector) -> None:
+def validate_selector(selector: Selector, *, roles: set[str] = ROLES) -> None:
     for name, entries, allowed in [
         ("processes", selector.get("processes"), PROCESSES),
-        ("roles", selector.get("roles"), ROLES),
+        ("roles", selector.get("roles"), roles),
         ("stages", selector.get("stages"), STAGES),
     ]:
         if entries is not None:
@@ -140,13 +145,14 @@ def matches(
     role: str | None = None,
     stage: str | None = None,
     scope: list[str] | None = None,
+    specialization: str | None = None,
 ) -> bool:
-    for choices, value in [
-        (selector.get("processes"), process),
-        (selector.get("roles"), role),
-        (selector.get("stages"), stage),
+    for choices, values in [
+        (selector.get("processes"), (process,)),
+        (selector.get("roles"), (role, specialization)),
+        (selector.get("stages"), (stage,)),
     ]:
-        if choices is not None and value not in choices:
+        if choices is not None and not any(value in choices for value in values):
             return False
     # Unknown scope conservatively includes path-dependent obligations.
     if scope is None:
@@ -174,12 +180,43 @@ def validate_document_paths(profile: ProjectData) -> None:
         relative(value["path"])
 
 
+def role_base(profile: ProjectData, role: str) -> str:
+    return profile.get("specializations", {}).get(role, role)
+
+
+def validate_extensions(profile: ProjectData) -> None:
+    for name, path in profile.get("skills", {}).items():
+        require(
+            re.fullmatch(r"factory-project-[a-z0-9]+(?:-[a-z0-9]+)*", name),
+            f"invalid project skill name: {name}",
+        )
+        require(
+            PurePosixPath(relative(path)).parts[-2:] == (name, "SKILL.md"),
+            f"project skill needs a matching directory and SKILL.md: {name}",
+        )
+    for alias, base in profile.get("specializations", {}).items():
+        require(
+            re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", alias),
+            f"invalid project specialization: {alias}",
+        )
+        require(alias not in ROLES, f"specialization shadows a built-in role: {alias}")
+        require(base in SPECIALIZABLE_ROLES, f"ineligible specialization base role: {base}")
+        require(
+            any(
+                alias in rule.get("for", {}).get("roles", [])
+                for rule in profile.get("rules", {}).get("worker", [])
+            ),
+            f"specialization has no worker instructions: {alias}",
+        )
+
+
 def validate(raw: object) -> ProjectData:
     try:
         profile = PROJECT.validate_python(raw)
     except ValidationError as exc:
         raise ValueError(validation_message("Project policy", exc, PROJECT)) from None
     validate_document_paths(profile)
+    validate_extensions(profile)
     documents = profile.get("documents", {})
     validate_gate_containers(profile)
     groups = rule_groups(profile)
@@ -195,7 +232,12 @@ def validate(raw: object) -> ProjectData:
             require(entry["id"] not in seen, f"duplicate {group} id: {entry['id']}")
             seen.add(entry["id"])
             if group != "decisions":
-                validate_selector(cast(Selector, entry.get("for", {})))
+                validate_selector(
+                    cast(Selector, entry.get("for", {})),
+                    roles=ROLES | set(profile.get("specializations", {}))
+                    if group == "rules"
+                    else ROLES,
+                )
     decisions = {x["id"] for x in profile.get("decisions", [])}
     for definition in profile.get("decisions", []):
         validate_definition(definition)
@@ -287,9 +329,10 @@ def select_rules(
     require(
         process in PROCESSES and audience in {"worker", "coordinator"}, "unknown process/audience"
     )
-    if not (role is None or role in ROLES):
+    base = role_base(profile, role) if role is not None else None
+    if not (base is None or base in ROLES):
         raise ValueError("Project policy: " + "unknown role")
-    require(audience != "worker" or role in ROLES, "worker selection needs an explicit role")
+    require(audience != "worker" or base in ROLES, "worker selection needs an explicit role")
     if not (stage is None or stage in STAGES):
         raise ValueError("Project policy: " + "unknown stage")
     if scope is not None:
@@ -299,8 +342,30 @@ def select_rules(
     return [
         r
         for r in rule_groups(profile).get(audience, [])
-        if matches(r.get("for", {}), process=process, role=role, stage=stage, scope=scope)
+        if matches(
+            r.get("for", {}),
+            process=process,
+            role=base,
+            stage=stage,
+            scope=scope,
+            specialization=role if role != base else None,
+        )
     ]
+
+
+def _check_spec(item: ProjectCheck) -> CheckSpec:
+    spec: dict[str, object] = {
+        "id": item["id"],
+        "kind": item["kind"],
+        "method": item["method"],
+        "category": "project",
+        "criteria": [],
+    }
+    if item["kind"] == "observation":
+        spec["assessor"] = "judge"
+    else:
+        spec["execution"] = item["execution"]
+    return CHECK_SPEC.validate_python(spec)
 
 
 def registered_check(profile: ProjectData, check_id: str, scope: list[str]) -> CheckSpec:
@@ -310,23 +375,13 @@ def registered_check(profile: ProjectData, check_id: str, scope: list[str]) -> C
         "registered Review follow-up check belongs to Review",
     )
     item = next((check for check in project_checks(profile) if check["id"] == check_id), None)
-    require(item is not None, "unknown registered check")
     if item is None:
         raise ValueError("Project policy: unknown registered check")
     require(
         matches(item.get("for", {}), process="implement", scope=scope),
         "registered check outside task scope",
     )
-    spec: dict[str, object] = {
-        "id": item["id"],
-        "kind": item["kind"],
-        "method": item["method"],
-        "category": "project",
-        "criteria": [],
-    }
-    if item["kind"] != "observation":
-        spec["execution"] = item["execution"]
-    return CHECK_SPEC.validate_python(spec)
+    return _check_spec(item)
 
 
 def required_checks(profile: ProjectData, task: object, *, final: bool = False) -> list[CheckSpec]:
@@ -350,16 +405,7 @@ def required_checks(profile: ProjectData, task: object, *, final: bool = False) 
             if not decision["value"]:
                 continue
         try:
-            spec: dict[str, object] = {
-                "id": item["id"],
-                "kind": item["kind"],
-                "method": item["method"],
-                "category": "project",
-                "criteria": [],
-            }
-            if item["kind"] != "observation":
-                spec["execution"] = item["execution"]
-            result.append(CHECK_SPEC.validate_python(spec))
+            result.append(_check_spec(item))
         except ValidationError as exc:
             raise ValueError(
                 validation_message("Invalid required project check", exc, CHECK_SPEC)
@@ -371,16 +417,37 @@ def required_checks(profile: ProjectData, task: object, *, final: bool = False) 
     return result
 
 
-def check_task(profile: ProjectData, task: Task | TaskSelection, *, final: bool = False) -> None:
+def check_task(
+    profile: ProjectData,
+    task: Task | TaskSelection,
+    *,
+    final: bool = False,
+    registered_only: bool = False,
+) -> None:
+    """Validate the effective declarations against the frozen policy."""
     actual = {x["id"]: x for x in task["required_checks"]}
-    for expected in required_checks(profile, task, final=final):
-        check_definition(expected, actual.get(expected["id"]), label="mandatory")
+    mandatory = {c["id"]: c for c in required_checks(profile, task, final=final)}
+    for cid, expected in mandatory.items():
+        check_definition(expected, actual.get(cid), label="mandatory")
+        if registered_only and expected["kind"] != "observation":
+            literal_make_target(expected["execution"])
+    registered = {c["id"] for c in project_checks(profile)}
+    for cid, check in actual.items():
+        require(
+            cid in mandatory
+            or (
+                cid not in registered
+                and check["category"] != "project"
+                and (not registered_only or check["kind"] == "observation")
+            ),
+            f"Unregistered or inapplicable Implement check: {cid}",
+        )
 
 
 def check_definition(
     expected: CheckSpec, actual: CheckSpec | None, *, label: str = "registered"
 ) -> None:
-    """Permit stronger exact-file inputs, while preserving every registered operation field."""
+    """Preserve execution authority while allowing task criteria and stronger input pins."""
     candidate = deepcopy(actual)
     message = f"missing/changed {label} check: {expected['id']}"
     if expected["kind"] != "observation" and isinstance(candidate, dict):
@@ -392,6 +459,8 @@ def check_definition(
         for path in inputs:
             relative(path)
         require(set(expected["execution"].get("inputs", [])) <= set(inputs), message)
+        # check_plan validates the task's criterion bindings independently.
+        candidate["criteria"] = expected["criteria"]
         # Task-specific inputs strengthen freshness without changing the command.
         if "inputs" in expected["execution"]:
             execution["inputs"] = expected["execution"]["inputs"]
@@ -441,6 +510,8 @@ def review_followup_commands(profile: ProjectData) -> list[ProjectCommand]:
 
 
 def project_check_graph(profile: ProjectData, *, all_processes: bool = True) -> DependencyGraph:
+    from factory.dependency_graph import compile_dependencies
+
     checks = project_checks(profile, all_processes=all_processes)
     selected = {c["id"] for c in checks}
     return compile_dependencies(
@@ -453,6 +524,7 @@ def project_check_graph(profile: ProjectData, *, all_processes: bool = True) -> 
 
 def local_policy_files(profile: ProjectData, profile_root: str = ".") -> list[str]:
     paths = [r["file"] for entries in rule_groups(profile).values() for r in entries if "file" in r]
+    paths.extend(profile.get("skills", {}).values())
     for gate in profile.get("gates", []):
         if "decompose.complete" in gate["at"]:
             for check in gate["checks"]:

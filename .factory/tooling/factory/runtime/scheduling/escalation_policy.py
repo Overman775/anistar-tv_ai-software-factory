@@ -15,7 +15,9 @@ from factory.dependency_graph import compile_dependencies, run_program
 from factory.runtime.contracts import (
     Config,
     EscalationPolicy,
+    ExecutionPolicy,
     Profile,
+    RepairIntent,
     State,
 )
 from factory.runtime.reports.acceptance import ensure
@@ -26,6 +28,12 @@ CAUSES = {"static", "tests", "docs", "review"}
 
 
 CONFIG = TypeAdapter[Config](Config)
+EXECUTION = TypeAdapter[ExecutionPolicy](ExecutionPolicy)
+REPAIR_SETTINGS = (
+    "Set execution.max_repairs to a nonnegative integer; "
+    "keep only recovery under execution.retry_budgets. "
+    "Existing runs retain their original policy."
+)
 
 
 def configure(config: object) -> None:
@@ -34,6 +42,7 @@ def configure(config: object) -> None:
         value = CONFIG.validate_python(config)
     except ValidationError as exc:
         raise ValueError(validation_message("Invalid runtime configuration", exc, CONFIG)) from None
+    active_execution(value["execution"])
     routing(value["profiles"], value["routing"]["defaults"])
 
 
@@ -95,36 +104,76 @@ def routing(
     return roles, runtime_defaults
 
 
+def active_execution(value: object) -> ExecutionPolicy:
+    try:
+        return EXECUTION.validate_python(value)
+    except ValidationError as exc:
+        raise ValueError(validation_message(REPAIR_SETTINGS, exc, EXECUTION)) from None
+
+
+class RepairBudget:
+    """Count issued repairs by their original failed author dispatch."""
+
+    def __init__(self, state: State, task_id: str) -> None:
+        execution = state["config"]["execution"]
+        require("max_repairs" in execution, REPAIR_SETTINGS)
+        self.limit = cast(ExecutionPolicy, execution)["max_repairs"]
+        nonexecuted = {
+            event["dispatch_id"]
+            for event in state["events"]
+            if event["event"] == "pilot_worker_stopped"
+            and event.get("status") == "not_created"
+            and "dispatch_id" in event
+        }
+        self.issued = {
+            event["repair"]["author_dispatch_id"]
+            for event in state["events"]
+            if event["event"] == "reserved"
+            and "repair" in event
+            and event["repair"]["task_id"] == task_id
+            and event.get("dispatch_id") not in nonexecuted
+        }
+
+    @property
+    def used(self) -> int:
+        return len(self.issued)
+
+    @property
+    def remaining(self) -> int:
+        return self.limit - self.used
+
+    def allows(self, intent: RepairIntent) -> bool:
+        return intent["author_dispatch_id"] in self.issued or self.remaining > 0
+
+    def require_assignment(self, intent: RepairIntent) -> None:
+        require(
+            self.allows(intent),
+            "REPAIR_BUDGET_EXHAUSTED",
+        )
+
+
 def limits(state: State, task_id: str) -> dict[str, int]:
-    task = state["graph"]["tasks"][task_id]
-    feature = task["kind"] == "feature" or (
-        task["kind"] == "integration"
-        and any(t["kind"] == "feature" for t in state["graph"]["tasks"].values())
-    )
-    budgets = state["config"]["execution"]["retry_budgets"]
-    result = {
-        "static": budgets["static"],
-        "tests": budgets["tests"],
-        "docs": budgets["docs"],
-        "recovery": budgets["recovery"],
+    return {
+        "repair": RepairBudget(state, task_id).limit,
+        "recovery": RecoveryBudget.for_task(state, task_id).limit,
     }
-    result["review"] = budgets["review"]["feature" if feature else "other"]
-    return result
 
 
 @dataclass(frozen=True)
-class RetryBudget:
-    """A task's allowance against the counters of the locked run snapshot."""
+class RecoveryBudget:
+    """Separate allowance for retries of technical failures."""
 
     key: str
     limit: int
     counters: dict[str, int]
 
     @classmethod
-    def for_task(cls, state: State, task_id: str, cause: str) -> RetryBudget:
-        allowances = limits(state, task_id)
-        require(cause in allowances, "Unknown retry stage")
-        return cls(f"{task_id}:{cause}", allowances[cause], state["counters"])
+    def for_task(cls, state: State, task_id: str) -> RecoveryBudget:
+        return cls(
+            f"{task_id}:recovery",
+            state["config"]["execution"]["retry_budgets"]["recovery"],
+            state["counters"],
+        )
 
     @property
     def used(self) -> int:
@@ -162,7 +211,7 @@ type CorrectionRoute = tuple[str, Literal["blocked", "human", "retry", "escalate
 class CorrectionInput:
     kind: str
     profile: str
-    policy: EscalationPolicy
+    policy: EscalationPolicy | None
     failures: int
     used: int
     limit: int
@@ -181,7 +230,9 @@ async def retry_profile(ctx: StepContext) -> CorrectionRoute:
 
 
 async def escalate_profile(ctx: StepContext) -> CorrectionRoute:
-    return cast(CorrectionInput, ctx.inputs).policy["to"], "escalate"
+    policy = cast(CorrectionInput, ctx.inputs).policy
+    assert policy is not None
+    return policy["to"], "escalate"
 
 
 @cache
@@ -191,16 +242,6 @@ def correction_graph() -> Graph:
     human = builder.step(wait_for_human)
     retry = builder.step(retry_profile)
     escalate = builder.step(escalate_profile)
-    target = (
-        builder.decision(node_id="configured_escalation_target")
-        .branch(
-            builder.match(CorrectionInput, matches=lambda c: c.policy["to"] == "human").to(human)
-        )
-        .branch(
-            builder.match(CorrectionInput, matches=lambda c: c.policy["to"] == c.profile).to(retry)
-        )
-        .branch(builder.match(CorrectionInput).to(escalate))
-    )
     route = (
         builder.decision(node_id="diagnosis_and_budget")
         .branch(
@@ -211,8 +252,13 @@ def correction_graph() -> Graph:
         .branch(builder.match(CorrectionInput, matches=lambda c: c.used >= c.limit).to(human))
         .branch(
             builder.match(
-                CorrectionInput, matches=lambda c: c.failures >= c.policy["after_failed_attempts"]
-            ).to(target)
+                CorrectionInput,
+                matches=lambda c: (
+                    c.policy is not None
+                    and c.policy["to"] != "human"
+                    and c.failures >= c.policy["after_failed_attempts"]
+                ),
+            ).to(escalate)
         )
         .branch(builder.match(CorrectionInput).to(retry))
     )
@@ -222,7 +268,12 @@ def correction_graph() -> Graph:
 
 
 def correction_decision(
-    kind: str, profile_id: str, policy: EscalationPolicy, failures: int, used: int, budget: int
+    kind: str,
+    profile_id: str,
+    policy: EscalationPolicy | None,
+    failures: int,
+    used: int,
+    budget: int,
 ) -> CorrectionRoute:
     facts = CorrectionInput(kind, profile_id, policy, failures, used, budget)
     return cast(CorrectionRoute, run_program(correction_graph(), inputs=facts))

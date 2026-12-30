@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Annotated, Literal, NotRequired, Required
 
 from pydantic import ConfigDict, Field, StringConstraints, with_config
@@ -9,6 +10,14 @@ from typing_extensions import TypedDict
 
 from factory.checks.command import CommandExecution, CommandKind
 from factory.decisions.decision_contract import DefinitionData
+
+
+@dataclass(frozen=True)
+class PolicyEvidence:
+    identity: str
+    project_hash: str
+    files: dict[str, str]
+
 
 Nonblank = Annotated[str, StringConstraints(pattern=r"\S")]
 Identifier = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
@@ -95,10 +104,14 @@ class Gate(TypedDict):
     criteria: NotRequired[Annotated[list[ReviewCriterion], Field(min_length=1)]]
 
 
-@with_config(ConfigDict(strict=True, extra="forbid"))
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class ProjectData(TypedDict):
+    factory: NotRequired[Literal["current"]]
     public_contracts: NotRequired[dict[Nonblank, Annotated[list[Nonblank], Field(min_length=1)]]]
     id: Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*$")]
+    skills: NotRequired[dict[str, Nonblank]]
+    worktree_setup: NotRequired[Annotated[list[Nonblank], Field(min_length=1)]]
+    specializations: NotRequired[dict[str, Nonblank]]
     documents: NotRequired[dict[Annotated[str, Field(min_length=1)], Document]]
     rules: NotRequired[dict[Literal["coordinator", "worker"], list[Rule]]]
     gates: NotRequired[list[Gate]]
@@ -107,6 +120,7 @@ class ProjectData(TypedDict):
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class Policy(TypedDict):
+    connected: NotRequired[Literal[True]]
     data: ProjectData
     path: str
     workspace: str
@@ -130,7 +144,7 @@ class AcceptedDocument(TypedDict):
     sha256: Hash
 
 
-@with_config(ConfigDict(strict=True, extra="forbid"))
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class Snapshot(TypedDict):
     profile: ProjectData
     profile_root: str

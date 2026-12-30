@@ -2,11 +2,13 @@
 
 ## 1. Выбор процесса
 
+В репозитории хранится [исходная поставка](../.factory/workflow/README.md#source-development) Current из OverFactory Lab (`07d61f19`) с настройками AniStar. Из корня проекта выполните `.factory/tooling/bin/cli setup` с Python 3.14. Команда `.factory/tooling/bin/cli workflow config --role implementer` показывает выбранный профиль. Для проверки архитектора укажите `--role architect`. Персональная установка Factory Local обслуживается отдельно.
+
 Назовите скилл в запросе агенту. Опишите ожидаемое поведение, существенные отказы, границы работы и способ проверки. Правила приложения и документы по задаче перечислены в [AGENTS.md](../AGENTS.md).
 
 | Задача | Скилл |
 | :--- | :--- |
-| Подготовить фабрику или восстановить её инструменты | [`factory-install`](../.factory/skills/factory-install/SKILL.md) |
+| Настроить Factory Local или восстановить интеграции | [`factory-install`](../.factory/skills/factory-install/SKILL.md) |
 | Настроить окружение приложения, обновить Flutter или pub | [`anistar-install`](../.agents/skills/anistar-install/SKILL.md), [`anistar-flutter-update`](../.agents/skills/anistar-flutter-update/SKILL.md) |
 | Согласовать существенное поведение, границы или архитектуру | [`factory-planning`](../.factory/skills/factory-planning/SKILL.md) |
 | Разбить согласованный план на проверяемые задачи | [`factory-decompose`](../.factory/skills/factory-decompose/SKILL.md) |
@@ -14,9 +16,11 @@
 | Проверить изменения ветки, PR или фичи | [`factory-code-review`](../.factory/skills/factory-code-review/SKILL.md) |
 | Оценить существующий код или собрать отмеченный техдолг | [`factory-code-audit`](../.factory/skills/factory-code-audit/SKILL.md), [`factory-code-debt`](../.factory/skills/factory-code-debt/SKILL.md) |
 | Подготовить PR, разобраться с checks или выполнить порученный merge | [`factory-pr`](../.factory/skills/factory-pr/SKILL.md) |
-| Улучшить работу самой фабрики по итогам сессии | [`factory-meta-retro`](../.factory/skills/factory-meta-retro/SKILL.md) |
+| Разобрать завершённый запуск | [`factory-meta-retro`](../.factory/skills/factory-meta-retro/SKILL.md) |
+| Проверить улучшение фабрики по итогам ретро | [`factory-meta-self-improvement`](../.factory/skills/factory-meta-self-improvement/SKILL.md) |
+| Найти, добавить или обновить урок | [`factory-lessons`](../.factory/skills/factory-lessons/SKILL.md) |
 
-Для карты связей кода используйте [Graphify](../tool/graphify/README.md), для UI/UX — [Impeccable](../.agents/skills/impeccable/SKILL.md). Доступность skills и MCP зависит от среды. Context7 помогает сверять внешние API библиотек.
+Для карты связей кода используйте [Graphify](../tool/graphify/README.md), для UI/UX — локальный скилл `impeccable`. Доступность skills и MCP зависит от среды. Context7 помогает сверять внешние API библиотек.
 
 ## 2. План и исполнение
 
@@ -28,8 +32,8 @@
 
 ## 3. Приёмка и возобновление
 
-Сопоставьте результат с исходными критериями и диффом. Проверьте отказы, исключения и свежесть свидетельств. Для команд и границ fixture, live, goldens и устройств используйте [Melos](melos_tooling.md) и [руководство тестирования](05_development_and_testing.md). Для отдельного ревью см. [требования к отчёту и статусам](../.factory/skills/factory-code-review/references/qa-and-reporting.md).
+Implementer меняет код и тесты и передаёт список затронутых сценариев. На этапе Verify движок выполняет зарегистрированные команды. Judge сопоставляет результат с исходными критериями и диффом. Проверьте отказы, исключения и свежесть свидетельств. Для команд и границ fixture, live, goldens и устройств используйте [Melos](melos_tooling.md) и [руководство тестирования](05_development_and_testing.md). Для отдельного ревью см. [требования к отчёту и статусам](../.factory/skills/factory-code-review/references/qa-and-reporting.md).
 
 Коммит, push, публикация PR или комментария, merge и release требуют явного поручения. Объём live-проверок также задаётся явно. См. [AGENTS.md](../AGENTS.md) и [правила VCS](vcs_guidelines.md).
 
-Журнал Implement в `.factory/memory/workflow.sqlite3` хранит запуски, исходные пакеты, отчёты и логи. Дополнительные артефакты перед архивацией попадают в `.factory/memory/history/<run-id>/`. Архив доступен через `list-artifacts` и `export-artifact`. При блокировке укажите статус, причину и свидетельство. Возобновление, остановка и очистка описаны в [руководстве workflow](../.factory/workflow/README.md).
+Журнал Implement в `.factory/memory/workflow.sqlite3` хранит историю запусков и артефакты. Карточки уроков находятся в Git в `.factory/memory/lessons/project/` и `.factory/memory/lessons/factory/`. Поиск создаёт локальный индекс из Markdown. При блокировке укажите статус, причину и свидетельство. Возобновление, остановка и очистка описаны в [руководстве workflow](../.factory/workflow/README.md).

@@ -1,6 +1,9 @@
 """Final whole-task verification against the accepted source and technical evidence."""
 
+import json
 import re
+import subprocess
+from collections.abc import Mapping
 from contextlib import chdir
 from pathlib import Path
 from typing import Any
@@ -9,10 +12,14 @@ from pydantic import TypeAdapter
 
 from factory.context import context
 from factory.database.provider import current_database
+from factory.isolated_runs.binding import control_directory, read_binding, review_transport_node
+from factory.processes.records import ProcessRun
 from factory.review import local_snapshot, subject
-from factory.review.protocol.shapes import ReviewReportRef
+from factory.review.protocol.shapes import LocalSnapshot, ReviewReportRef
 from factory.review.report_versions import read_report, versioned_report
+from factory.review.review_policy import git
 from factory.runtime.contracts import (
+    ExecutionReceipt,
     Node,
     Report,
     ReviewBinding,
@@ -24,10 +31,12 @@ from factory.runtime.contracts import (
 from factory.runtime.workflow_core import (
     Invalid,
     acceptance_guard,
+    digest,
     graph_identity,
     require,
     snapshot,
 )
+from factory.runtime.workspace import ManagedWorktreeCommit
 from factory.tasks.contracts import Criterion
 
 OWNER_ANSWERS = TypeAdapter[dict[str, VerifierOwnerAnswer]](dict[str, VerifierOwnerAnswer])
@@ -113,7 +122,30 @@ def review_outcome(root: Path, binding: ReviewBinding) -> dict[str, Any] | None:
     }
 
 
-def accepted_review(root: Path, state: State, node_id: str) -> None:
+def accepted_review(
+    root: Path, state: State, node_id: str, *, managed_commit: ManagedWorktreeCommit | None = None
+) -> set[str]:
+    graph = state["graph"]
+    if (
+        state["final_review"]["launch"] == "auto"
+        and not state.get("review_bindings")
+        and all(
+            task.get("inquiry") in {"research", "diagnosis"}
+            and not task.get("write_scope")
+            and all(check["kind"] != "codegen" for check in task["required_checks"])
+            for task in graph["tasks"].values()
+        )
+        and all(
+            not node.get("owns") and node["stage"] not in {"work", "docs"}
+            for node in graph["nodes"]
+        )
+    ):
+        base = state["final_review"]["base_sha"]
+        require(
+            base is not None and _inquiry_checkout_clean(root, base, state),
+            "Inquiry checkout changed",
+        )
+        return set()
     binding = state.get("review_bindings", {}).get(node_id)
     if binding is None or "report" not in binding:
         raise Invalid("Synchronize the final Code Review and its exact report before Verifier")
@@ -124,10 +156,24 @@ def accepted_review(root: Path, state: State, node_id: str) -> None:
     )
     report = read_report(current_database().processes, root, binding["report"])
     run = current_database().processes.get(root, binding["report"]["review_id"])
-    candidate = run.subject["manifest"]["local_snapshot"]
-    require(local_snapshot.matches_checkout(candidate, root), "Code Review candidate changed")
+    candidate: LocalSnapshot = run.subject["manifest"]["local_snapshot"]
+    control = control_directory()
+    if control is not None:
+        runtime = read_binding(control)
+        if (
+            runtime.worker_scope is not None
+            and runtime.mode in {"shared", "worktree"}
+            and runtime.local_generation is not None
+            and state["final_review"]["launch"] == "auto"
+            and run.subject["manifest"]["scope_files"]
+        ):
+            _require_native_review_identity(state, run, binding)
+    require(
+        local_snapshot.matches_checkout(candidate, root, managed_commit=managed_commit),
+        "Code Review candidate changed",
+    )
     with chdir(root):
-        acceptance_guard(subject.fresh, run.subject)
+        acceptance_guard(subject.fresh, run.subject, managed_commit=managed_commit)
     require(
         binding["report"]["snapshot_id"] == binding["snapshot_id"], "Code Review snapshot changed"
     )
@@ -142,6 +188,153 @@ def accepted_review(root: Path, state: State, node_id: str) -> None:
         latest == binding["report"] or not blocks_approval(outcome),
         "A newer Code Review publication blocks approval; synchronize the current report",
     )
+    return set(candidate["files"])
+
+
+def _inquiry_checkout_clean(root: Path, base: str, state: State) -> bool:
+    try:
+        if git(root, "rev-parse", "--verify", "HEAD").strip().decode() != base:
+            return False
+        entries = git(root, "ls-files", "-v", "-z", "--").split(b"\0")
+        if any(item and not item.startswith(b"H ") for item in entries):
+            return False
+        if git(root, "status", "--porcelain", "--untracked-files=no"):
+            return False
+        untracked = set(git(root, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"))
+    except subprocess.CalledProcessError as exc:
+        raise Invalid("Cannot verify inquiry checkout") from exc
+    runtime_files = {
+        ".factory/memory/state/workflow.lock",
+        ".factory/memory/project-checks.lock",
+        ".factory/memory/project-checks-owner.json",
+        *(
+            f"{name}{suffix}"
+            for name in (".factory/memory/workflow.sqlite3", ".factory/diagnostics/journal.sqlite3")
+            for suffix in ("", "-wal", "-shm", "-journal")
+        ),
+    }
+    for execution in state.get("executions", {}).values():
+        outputs = [
+            execution["output"],
+            *(stage["output"] for stage in execution.get("composite_stages", [])),
+        ]
+        for output in outputs:
+            if output.startswith(f".factory/memory/history/{state['run_id']}/checks/"):
+                runtime_files.update((output, output + ".supervisor.log"))
+        if execution.get("status") == "PASS" and execution.get("output_hash"):
+            runtime_files.update(_inquiry_report_files(root, state, execution))
+    return not (untracked - {name.encode() for name in runtime_files} - {b""})
+
+
+def _inquiry_report_files(root: Path, state: State, execution: ExecutionReceipt) -> set[str]:
+    """Recognize only retained checker files tied to a sealed execution log."""
+    output = execution["output"]
+    if not output.startswith(f".factory/memory/history/{state['run_id']}/checks/"):
+        return set()
+    spec = execution["spec"]["execution"]
+    from factory.runtime.commands.verification import filtered_report_current, is_filtered_make
+
+    suffix = (
+        ".factory-check"
+        if spec.get("runner") == "factory-check"
+        else ".filtered-make"
+        if spec.get("argv") and is_filtered_make(spec)
+        else ""
+    )
+    if not suffix:
+        return set()
+    log = root / output
+    folder = log.with_suffix(suffix)
+    try:
+        if (
+            log.is_symlink()
+            or folder.is_symlink()
+            or folder.resolve().parent != log.parent.resolve()
+        ):
+            return set()
+        data = log.read_bytes()
+        if digest(data) != execution["output_hash"]:
+            return set()
+        report = folder / "result.json"
+        if report.is_symlink() or report.stat().st_size > 8_000_000:
+            return set()
+        content = report.read_bytes()
+        prefix = (
+            b"FACTORY_CHECK_REPORT " if suffix == ".factory-check" else b"FACTORY_FILTERED_REPORT "
+        )
+        markers = [line[len(prefix) :] for line in data.splitlines() if line.startswith(prefix)]
+        if len(markers) != 1:
+            return set()
+        if suffix == ".factory-check":
+            receipt = json.loads(markers[0])
+            if receipt["report"] != f"{folder.name}/result.json" or receipt[
+                "report_sha256"
+            ] != digest(content):
+                return set()
+        elif not filtered_report_current(log):
+            return set()
+        result = json.loads(content)
+        stages = [item["stage"] for item in result["stages"]]
+        if not all(
+            isinstance(name, str) and re.fullmatch(r"[a-z][a-z-]*", name) for name in stages
+        ):
+            return set()
+        names = {"result.json", *(f"{name}.log" for name in stages)}
+        names.update(f"{name}.xml" for name in stages if name.startswith("test"))
+        if "typecheck" in stages:
+            names.add("mypy-files.txt")
+        if "testcov" in stages:
+            names.add("coverage.json")
+        if "test" in stages:
+            names.add("test.outcomes")
+        return {str((folder / name).relative_to(root)) for name in names}
+    except OSError, ValueError, KeyError, TypeError:
+        return set()
+
+
+def _require_native_review_identity(state: State, run: ProcessRun, binding: ReviewBinding) -> None:
+    require(
+        run.run_id == binding.get("review_id")
+        and run.subject["manifest"]["snapshot_id"] == binding["snapshot_id"],
+        "Code Review belongs to another parent or candidate",
+    )
+    handles = {dispatch.get("handle") for dispatch in state["nodes"].values()}
+    threads: set[str] = set()
+    for key, role in (("reviewer-main", "reviewer"), ("managed-review-qa", "judge")):
+        attempts = run.state.attempts.get(key, [])
+        require(attempts, f"Code Review lacks its independent {role} assignment")
+        worker = attempts[-1]
+        identity = {
+            "parent": state["run_id"],
+            "review_id": run.run_id,
+            "snapshot_id": binding["snapshot_id"],
+            "node": key,
+            "dispatch": worker.dispatch,
+            "role": role,
+            "generation": worker.number - 1,
+        }
+        transport = review_transport_node(run.run_id, key)
+        handle = f"{state['run_id']}-{transport}-e{worker.number - 1}"
+        sealed: dict[str, Any] = next(
+            (fact["managed_sealed"] for fact in worker.evidence if "managed_sealed" in fact), {}
+        )
+        thread = sealed.get("thread_id")
+        require(
+            worker.role == role
+            and worker.status == "done"
+            and worker.handle == handle
+            and worker.handle not in handles
+            and {"managed_review": identity} in worker.evidence
+            and any("managed_reply" in fact for fact in worker.evidence)
+            and sealed.get("operation_key") == graph_identity([identity, "prompt"])
+            and sealed.get("stop") is False
+            and isinstance(thread, str)
+            and bool(thread)
+            and thread not in threads,
+            "Code Review lacks its qualified independent verdict",
+        )
+        handles.add(worker.handle)
+        threads.add(str(thread))
 
 
 def blocks_approval(report: dict[str, Any]) -> bool:
@@ -190,6 +383,25 @@ def review_questions(state: State, node: Node) -> dict[str, str]:
         for key, item in report.get("verifier_assessments", {}).items()
         if item["status"] == "missing" and not key.startswith("dod:")
     }
+
+
+def profile_path(state: State) -> str:
+    policy = state["config"]["_project"]
+    return (Path(policy["profile_root"]) / Path(policy["path"]).name).as_posix()
+
+
+def capture_candidate(root: Path, state: State, node: Node) -> LocalSnapshot:
+    cycle = state["final_review"]
+    local, _ = subject.capture_local(
+        root,
+        Path(state["config"]["_path"]).parent,
+        base=cycle["base_sha"],
+        policy_base=cycle.get("policy_base_sha"),
+        scope=state["graph"]["tasks"][node["task"]]["scope"],
+        profile=profile_path(state),
+        improvement_start=state.get("improvement_start") if cycle["launch"] == "auto" else None,
+    )
+    return local
 
 
 def candidate_identity(root: Path, state: State, node: Node) -> str:
@@ -372,11 +584,23 @@ def verifier_requirements(state: State, node: Node) -> dict[str, dict[str, str]]
     return requirements
 
 
-def validate_verifier_report(root: Path, state: State, node: Node, report: Report) -> None:
+def has_forbidden_verdict(report: Mapping[str, object]) -> bool:
+    return "verdict" in report
+
+
+def validate_verifier_report(
+    root: Path,
+    state: State,
+    node: Node,
+    report: Report,
+    *,
+    managed_commit: ManagedWorktreeCommit | None = None,
+) -> set[str]:
     if not is_verifier(state, node):
-        return
+        return set()
     require(
-        "verdict" not in report, "Verifier records criterion assessments and a whole-task outcome"
+        not has_forbidden_verdict(report),
+        "Verifier records criterion assessments and a whole-task outcome",
     )
     requirements = verifier_requirements(state, node)
     assessments = report.get("verifier_assessments")
@@ -418,4 +642,5 @@ def validate_verifier_report(root: Path, state: State, node: Node, report: Repor
     expected = "FAIL" if "defect" in states else "BLOCKED" if "missing" in states else "PASS"
     require(report["outcome"] == expected, "Verifier outcome must follow its criterion assessments")
     if report["outcome"] == "PASS" and state["final_review"]["launch"] != "disabled":
-        accepted_review(root, state, node["id"])
+        return accepted_review(root, state, node["id"], managed_commit=managed_commit)
+    return set()

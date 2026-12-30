@@ -26,9 +26,9 @@ For example edit:false with commands:true is not a read-only sandbox.
 
 ## Context ownership
 
-This document is coordinator-only. Deliver the configured worker_instructions
-through the shared context builder, not this setup/dispatch procedure. Native
-and ACP must use the same role/process/stage selection. Avoid full parent-history
+This document is coordinator-only. Deliver the resolved worker instructions
+through the shared context builder, not this setup/dispatch procedure. Use the same role,
+process and stage selection on every route. Avoid full parent-history
 inheritance by default, including same-model dispatch. If the user explicitly
 requires inheritance, record it as an exception and do not claim context isolation.
 Inspect auto-loaded AGENTS/skills and real host behavior; document unsupported

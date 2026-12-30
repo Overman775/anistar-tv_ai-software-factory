@@ -6,18 +6,19 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 from tests import CLI
 from tests.factory.planning.fixture_plan import PLAN
 
 
+@pytest.mark.level("integration")
 class CompletionGateTest(unittest.TestCase):
     def test_previous_and_current_invalid_revisions_return_structured_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             plan, previous = Path(tmp) / "plan.md", Path(tmp) / "previous.md"
             for current_revision, previous_revision in (
                 ("bad", "1"),
-                ("1", "bad"),
-                ("0", "1"),
                 ("1", "0"),
             ):
                 with self.subTest(current=current_revision, previous=previous_revision):

@@ -18,6 +18,11 @@ Changed signature, result or behavior: search every caller, including unchanged
 consumers. Reading may cross diff boundaries; finding scope stays assigned.
 Branch/PR finding: establish change-caused impact and anchor its cause to valid
 diff evidence. Unrelated pre-existing problems do not become PR findings.
+For a disputed regression, establish the prior behavior from decisive source
+evidence or matching examples. Compare failure causes. A shared failing test
+name alone proves neither a regression nor its absence. If the baseline is
+uncertain, identify the smallest missing comparison within the review contract.
+Explicit requirements and broken new tests still need a resolution.
 
 Find expected load from requirements, project docs, config and actual consumers.
 State consequential assumptions; unknown
@@ -65,8 +70,12 @@ relevant test would detect. Check observable outcomes, failure paths and consume
 regressions; test existence, coverage percentage or a green command is not enough.
 For bug fixes, inspect whether regression reproduces original failure and detects
 the correction. Parent evidence stays parent evidence; no invented red run.
-Mocked interactions must not hide the actual risk. Preserve independent expected
-outcomes from requirements; never treat implementation as its own oracle.
+Trace the test input through the production path to the assertion. A test that
+checks a stub's configured response leaves that path unverified. Check that the
+expected result comes from the requirements and would expose the fault. Look for
+uncovered risks and repeated cases that cover the same risk. For each costly
+boundary, identify the distinct failure that requires it, such as a duplicate
+execution after reopening persisted state.
 
 When tests are replaced or migrated, trace each old boundary condition to its
 new check; report significant lost coverage.

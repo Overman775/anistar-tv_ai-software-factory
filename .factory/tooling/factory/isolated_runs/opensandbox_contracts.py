@@ -1,7 +1,15 @@
 """Identity and safe outcomes shared by the controller and OpenSandbox adapter."""
 
+from __future__ import annotations
+
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from factory.install_source import OwnedFile
 
 
 class OpenSandboxError(ValueError):
@@ -60,3 +68,30 @@ class SandboxResource:
     platform: str | None = None
     status: str = "running"
     expires_at: datetime | None = None
+
+
+class VerifiedRuntimePayload(Protocol):
+    """The part of a selected installation payload consumed by this transport."""
+
+    @property
+    def sha256(self) -> str: ...
+
+    @property
+    def graph_sha256(self) -> str: ...
+
+    @property
+    def policy_sha256(self) -> str: ...
+
+    @property
+    def files(self) -> tuple[OwnedFile, ...]: ...
+
+    def verified_files(self, root: Path) -> Iterator[tuple[OwnedFile, bytes]]: ...
+
+
+@dataclass(frozen=True)
+class SandboxRuntime:
+    """The installation-owned payload and image explicitly selected for this start."""
+
+    payload: VerifiedRuntimePayload
+    installation_root: Path
+    image: str

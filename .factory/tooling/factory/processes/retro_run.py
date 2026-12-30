@@ -9,9 +9,9 @@ from factory.cli_output import emit_error, emit_json
 from factory.context import context
 from factory.database.provider import current_database
 from factory.graphs.program import Operations
-from factory.paths import FACTORY_ROOT
 from factory.processes import engine, improvement_usage
 from factory.processes.cli import control
+from factory.processes.configuration import load_process_config, process_config
 from factory.processes.records import ProcessRun
 from factory.processes.retro_sources import (
     SourceMaterial,
@@ -21,7 +21,7 @@ from factory.processes.retro_sources import (
     workflow_material,
 )
 from factory.runtime.retro.models import RetroAssignment, RetroReport
-from factory.runtime.workflow_config import improvement_profile, load_config
+from factory.runtime.workflow_config import improvement_profile
 from factory.runtime.workflow_core import Invalid, graph_identity, require
 
 
@@ -52,7 +52,6 @@ def build_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument(
         "--config",
         type=Path,
-        default=FACTORY_ROOT / "factory.yaml",
         help="Selected factory configuration",
     )
     parser.add_argument(
@@ -90,7 +89,7 @@ def build_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 def init(root: Path, args: argparse.Namespace) -> dict[str, Any]:
     require(args.request, "Provide a stable request ID")
     source = (args.source_workspace or root).resolve()
-    config = args.config.resolve()
+    config = process_config(root, args.config)
     intake = {
         "source": str(source),
         "run": args.source_run,
@@ -107,7 +106,7 @@ def init(root: Path, args: argparse.Namespace) -> dict[str, Any]:
         prior = db.processes.get(root, run_id)
         require(prior.subject["intake"] == intake, "Request ID already bound to another source")
         return engine.status(prior)
-    selected = load_config(config)
+    selected = load_process_config(root, config)
     materials: list[SourceMaterial] = []
     gaps = []
     try:

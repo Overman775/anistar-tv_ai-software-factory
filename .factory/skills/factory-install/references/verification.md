@@ -4,7 +4,7 @@ From the target root, after [interpreter setup](integration.md#interpreter),
 verify the launcher in a fresh agent command session:
 
 ```sh
-.factory/tooling/bin/cli help --json
+factory help --json
 ```
 
 Native Windows uses `.\.factory\tooling\bin\cli.cmd`. Require exit 0 and
@@ -18,7 +18,7 @@ Diagnose only the selected IDs. This example checks a project that selected all
 three built-in integrations:
 
 ```sh
-.factory/tooling/bin/cli integrations diagnose ocr acpx graphify --json
+factory integrations diagnose ocr acpx graphify --json
 ```
 
 Inspect each component row and record what ran, the project-local path, actual
@@ -41,9 +41,9 @@ include the tool name and original cause.
 In a disposable project with the shipped Graphify card, run:
 
 ```sh
-.factory/tooling/bin/cli integrations install graphify --dry-run --json
-.factory/tooling/bin/cli integrations install graphify --json
-.factory/tooling/bin/cli integrations diagnose graphify --json
+factory integrations install graphify --dry-run --json
+factory integrations install graphify --json
+factory integrations diagnose graphify --json
 ```
 
 Confirm the preview leaves the installation untouched. On a rebuild, match
@@ -86,8 +86,8 @@ ordinary requests to `factory-install`:
    `skill.visible: true` and run:
 
    ```sh
-   .factory/tooling/bin/cli integrations install fixture-guide --json
-   .factory/tooling/bin/cli integrations diagnose fixture-guide --json
+   factory integrations install fixture-guide --json
+   factory integrations diagnose fixture-guide --json
    ```
 
    In each host, discover the skill and open its `SKILL.md` and linked reference.
@@ -109,66 +109,14 @@ operation reports its path and preserves the folder and marker.
 
 ## Configuration and host
 
-If an actual project profile exists, additionally validate actual configuration.
-For a scope-limited configuration edit, load the candidate without CLI journal writes:
+From a fresh shell run `factory help --json` and `factory doctor`. From the
+checkout run `factory project init --preview` and inspect selected profiles,
+policy, command inputs and discovery. If settings are missing or invalid,
+report the exact diagnostic and correct them only within authorized scope.
+Do not treat a profile preview as evidence of backend authentication or a live
+run. Test actual client skill discovery separately from link existence.
 
-```sh
-.factory/.venv/bin/python -B -c "from pathlib import Path; from factory.runtime.workflow_config import load_config; load_config(Path('.factory/factory.yaml')); print('configuration loaded')"
-```
-
-Native Windows uses the prepared `.factory\.venv\Scripts\python.exe` interpreter.
-Read the selected profile/model/adapter fields needed by the request from this
-loaded result; do not dump unrelated credentials. This verifies configuration
-consistency, not backend availability or enforcement.
-
-`cli workflow --config .factory/factory.yaml config` writes the diagnostic journal,
-even when its main operation reads configuration. Do not run it in the target when
-only factory.yaml or another bounded set of files is writable. Inspect CLI command
-metadata before other validation too. For a needed journal-producing validation,
-use a disposable external copy of the actual candidate, preserving its selected
-profile, linked definitions, relative layout and applicable dependencies. Execute
-there and label the evidence as candidate-copy validation; do not substitute a
-fixture or claim a live run. Do not delete or overwrite target diagnostics, existing
-caches or unrelated files to make a scope check pass. Disable Python bytecode writes
-with `-B` for read-only imports.
-
-Configuration loading requires the project profile. Report real-project readiness as
-pending when the profile is absent. Do not generate a fake profile to claim project readiness.
-
-Verify [exclusions](exclusions.md), interpreter/tool visibility and skill discovery.
-Confirm the documented project installation is in effect: project files, dependency
-resolution, skill discovery and MCP registration use the selected project. Do not
-require every executable or package-manager cache to be physically under `.factory/`. Global-only discovery does not prove a local install. Check that no
-user-wide host/PATH settings were changed; remote MCP endpoints are compatible with
-local registration. Exclude local tool environments/packages from Git and Graphify.
-Live native/ACP probes require authorized scope and consume quota. Verify model, authentication, permissions and resume only within the live probe scope.
-Do not run app builds, full developer test suites or a production workflow as an
-installation smoke check. Report three separate results: factory installed,
-selected connections verified, project configured. List NOT_RUN checks honestly.
-Context7 MCP is required: verify connection, discovered tools and a harmless public
-library documentation lookup. Missing access/authorization remains a required pending
-step, not full readiness. Other MCP not selected is not an installation failure. Report actual
-connection/tool discovery per consuming environment; check worker/ACP access in the environments that consume it. Profile grants may remain pending until
-the project/runtime profiles are configured.
-
-From the intended host environment, check the system `rg` path and version,
-then search for a known line. Check Git version and read the selected existing
-repository without writing:
-
-```sh
-command -v rg
-rg --version
-rg --fixed-strings 'name: factory-install' .factory/skills/factory-install/SKILL.md
-git --version
-git ls-tree --name-only HEAD
-```
-
-Use the corresponding executable lookup in the current shell. If `rg` is
-missing, report it as a system prerequisite and show the installation method
-for that environment. For a target without a Git history, report the repository
-read as pending.
-
-For selected PR work, read a known pull request through the authenticated
-GitHub tool in the intended host. If the selected channel is `gh`, verify it
-with an authorized read such as `gh pr view NUMBER --repo OWNER/REPO --json number,url`.
-Report the tool, repository and returned PR number.
+Verify [exclusions](exclusions.md), selected integrations and the actual host.
+Preserve unrelated host settings, paths and files. A missing optional tool is
+reported independently. Model, authentication and live execution probes require
+explicit authorization and are not implied by installation.

@@ -65,4 +65,3 @@ Gate every envelope:
 - filenames are safe, unique basenames in format `NN-slug.md`, where `NN`
   exactly matches final `-NN` sequence of task ID; for example,
   `orders-list-core-01` becomes `01-orders-list-core.md`.
-

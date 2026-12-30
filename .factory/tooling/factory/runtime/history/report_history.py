@@ -18,13 +18,13 @@ from factory.runtime.contracts import (
 from factory.runtime.history.artifact_ref import Artifact
 from factory.runtime.history.document import render
 from factory.runtime.history.history_repository import HistoryRepository
-from factory.runtime.history.task_records import read_evidence
+from factory.runtime.history.task_records import _evidence_path
 from factory.runtime.reports.finish_requirements import FinishRequirements
 from factory.runtime.workflow_core import Invalid, digest, graph_identity, require
 from factory.validation import validation_message
 
 
-@with_config(ConfigDict(strict=True, extra="forbid"))
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class HistoricalReport(TypedDict):
     assignment: Assignment
     report: Report
@@ -86,17 +86,31 @@ def reference(raw: object) -> ReportRef:
 
 def read(root: Path, raw: object, *, history: HistoryRepository | None = None) -> HistoricalReport:
     ref = reference(raw)
-    data = read_evidence(root, ref["path"], run_id=ref["run_id"], history=history)
+    path = _evidence_path(ref["path"])
     history = current_database().history if history is None else history
-    original = history.document(root, ref["run_id"], ref["path"], ref["sha256"], "report")
+    require(
+        path.startswith(f".factory/memory/history/{ref['run_id']}/reports/"),
+        "Wrong report artifact owner",
+    )
+    data, original = history.evidence_document(
+        root.resolve(), ref["run_id"], path, ref["sha256"], "report"
+    )
     return verify_document(ref, data, original)
 
 
 def verify_document(ref: ReportRef, data: bytes, original: object) -> HistoricalReport:
     require(digest(data) == ref["sha256"], "Report reference digest mismatch")
-    require(render(original) == data, "Historical report differs from its graph document")
-    require(graph_identity(original) == ref["content_identity"], "Report content identity mismatch")
+    return verify_reference(ref, original)
+
+
+def verify_reference(ref: ReportRef, original: object) -> HistoricalReport:
     body = validated_body(original)
+    # The receipt binds the rendering of the original, including absent optional fields.
+    require(
+        digest(render(original)) == ref["sha256"],
+        "Historical report differs from its graph document",
+    )
+    require(graph_identity(original) == ref["content_identity"], "Report content identity mismatch")
     report = body["report"]
     assignment_data = body["assignment"]
     require(
@@ -119,6 +133,10 @@ def historical(
     *,
     history: HistoryRepository | None = None,
 ) -> HistoricalReport:
+    return read(root, historical_reference(state, node_id, dispatch_id), history=history)
+
+
+def historical_reference(state: State, node_id: str, dispatch_id: str) -> ReportRef:
     ref = state.get("report_index", {}).get(dispatch_id)
     require(
         ref is not None
@@ -128,4 +146,4 @@ def historical(
         "Unknown historical dispatch",
     )
     assert ref is not None
-    return read(root, ref, history=history)
+    return ref

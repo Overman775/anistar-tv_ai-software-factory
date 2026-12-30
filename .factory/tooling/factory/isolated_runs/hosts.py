@@ -14,10 +14,22 @@ from factory.environment import settings
 from factory.project.profile_io import parse_yaml
 from factory.runtime.workflow_core import Invalid, digest
 
+QUALIFICATION_ORIGIN = "https://127.0.0.1:8443"
 _ALIAS_FILE = "hosts.local.yaml"
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _DNS_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 type ConnectionKey = tuple[str, str, str | None]
+
+
+class SandboxQualificationProfile(BaseModel):
+    """Controller-owned inputs for the dedicated local qualification."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    exchange_root: str
+    image: str
+    image_id: str
+    codex_lease: str | None = None
 
 
 class HostTarget(BaseModel):
@@ -31,6 +43,7 @@ class HostTarget(BaseModel):
     ca_path: str | None = Field(default=None, repr=False)
     egress_targets: tuple[str, ...] = Field(default=(), repr=False)
     provider: Literal["opensandbox"] = "opensandbox"
+    qualification: SandboxQualificationProfile | None = Field(default=None, repr=False)
 
     @property
     def server(self) -> str:
@@ -50,6 +63,7 @@ class _HostEntry(BaseModel):
     ca_file: str | None = None
     max_containers: object = None
     egress_targets: list[str] = Field(default_factory=list)
+    qualification: SandboxQualificationProfile | None = None
 
 
 @dataclass(frozen=True)
@@ -193,12 +207,15 @@ def _target(directory: Path, entries: dict[str, object], name: str) -> HostTarge
     ca = None
     if config.ca_file is not None:
         ca = _ca_path(directory, config.ca_file).relative_to(directory).as_posix()
+    if config.qualification is not None and (origin != QUALIFICATION_ORIGIN or ca is None):
+        raise Invalid("OpenSandbox qualification requires the dedicated local HTTPS server and CA")
     return HostTarget(
         name=name,
         origin=origin,
         key_env=config.api_key_env,
         ca_path=ca,
         egress_targets=_egress_targets(config.egress_targets, entries),
+        qualification=config.qualification,
     )
 
 

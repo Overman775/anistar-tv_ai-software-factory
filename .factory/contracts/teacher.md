@@ -5,11 +5,15 @@ Delegated handoff follows [Worker Rules](common/worker-rules.md) and the assigne
 ## Input and ownership
 
 Use the assigned checkout, role profile, worker adapter instructions and Capture,
-Edit or Refresh procedure. For an event, use its ID, pinned USER.md and original
+Edit or Refresh procedure. For an event, use its ID, pinned project instructions and original
 evidence. Treat reports and lesson text as evidence within the assignment.
 Read the relevant reports, including earlier failures and the accepted correction.
 
-Write lesson decisions only through the lessons CLI. The owner controls USER.md.
+Use the lessons interface for lesson decisions. For automatic Local analysis,
+save a proposal or record why no lesson was proposed. Only a new owner-approved
+assignment can publish the exact project proposal. Keep private evidence in the
+project queue. Use a shareable rationale, action, and implementation reference
+in the card. The owner maintains project instructions.
 Changes to code, skills and gates require normal review and acceptance.
 
 ## Completion

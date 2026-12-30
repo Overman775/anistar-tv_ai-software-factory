@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -19,7 +20,7 @@ from factory.diagnostics.records import error_code
 from factory.graphs.definition import load as load_definitions
 from factory.logging_config import diagnostic_operation, finish, initialize
 from factory.paths import FACTORY_ROOT
-from factory.project.profile_io import material_entries
+from factory.project.profile_io import bound_project_locations, material_entries
 from factory.runtime import workflow_query
 from factory.runtime.contracts import RoleMaterial, WriteOffer
 from factory.runtime.knowledge.case_search import CaseIndex
@@ -29,7 +30,6 @@ from factory.runtime.reports import role_material, write_handoff
 from factory.runtime.scheduling import intake
 from factory.runtime.scheduling.orchestrator_graph import orchestrator_graph
 from factory.runtime.state_io import parse_report
-from factory.runtime.transitions.revisions import TestRetryRequest
 from factory.runtime.workflow import Ledger
 from factory.runtime.workflow_config import (
     check_config,
@@ -125,6 +125,9 @@ def build_parser(
     resume.add_argument("task")
     resume.add_argument("evidence")
     resume.add_argument("--stop", required=True, help="Current stop ID from workflow status")
+    request_approval = command("request-approval", _dispatch_approval)
+    request_approval.add_argument("node")
+    request_approval.add_argument("--dispatch", required=True)
     approved = command("resume-approved", _dispatch_workflow)
     approved.add_argument("node")
     approved.add_argument("request_id")
@@ -135,6 +138,11 @@ def build_parser(
     explain.add_argument("--run", help="Run ID for an archived or current attempt")
     next_action = command("status", _dispatch_workflow, aliases=["next"])
     next_action.add_argument("--after")
+    verify = command(
+        "verify", _dispatch_verify, help="Continue a scheduled registered verification"
+    )
+    verify.add_argument("node")
+    verify.add_argument("--ticket", required=True)
     paused = command("pause", _dispatch_workflow)
     paused.add_argument("reason")
     command("resume", _dispatch_workflow)
@@ -156,12 +164,6 @@ def build_parser(
     rev = command("revise", _dispatch_workflow)
     rev.add_argument("graph")
     rev.add_argument("reason")
-    rev.add_argument(
-        "--retry-tests",
-        nargs=4,
-        metavar=("TEST_NODE", "FAILED_DISPATCH", "DIAGNOSIS_NODE", "REPAIR_NODE"),
-        help="Reopen a failed Tester node after the diagnosed Implementer repair",
-    )
     intake = command(
         "reintake",
         _dispatch_workflow,
@@ -200,7 +202,7 @@ def build_parser(
     authorize = command(
         "authorize-check",
         _dispatch_packets_checks,
-        help="Grant a focused Tester assignment for a recorded investigation request",
+        help="Schedule focused verification for a recorded investigation request",
     )
     authorize.add_argument("node")
     authorize.add_argument("--dispatch", required=True)
@@ -260,11 +262,8 @@ def build_parser(
         ):
             packet.add_argument(field)
         packet.add_argument("--recipient", required=True)
-        packet.add_argument("--ack", required=name == "confirm-packet")
-        if name == "read-packet":
-            packet.add_argument("--chunk", type=int, default=1)
-        else:
-            packet.add_argument("--materials", required=True)
+        if name == "confirm-packet":
+            packet.add_argument("--ack", required=True)
     b = command("bind", _dispatch_packets_checks)
     b.add_argument("node")
     b.add_argument("handle")
@@ -404,7 +403,6 @@ def _dispatch_setup(args: argparse.Namespace, ledger: Ledger) -> tuple[bool, obj
         check_config(state)
         c = state["config"]
         task_scope = sorted({p for t in state["graph"]["tasks"].values() for p in t["scope"]})
-        user = Path(c["_path"]).parent / "memory/USER.md"
         instructions = material_entries(
             c["_project"],
             ledger.root,
@@ -413,11 +411,12 @@ def _dispatch_setup(args: argparse.Namespace, ledger: Ledger) -> tuple[bool, obj
             scope=task_scope,
             resolve=lambda root, rel: accepted_path(c, root, rel),
             read_bytes=lambda file: accepted_bytes(c, file),
-            user=user if str(user) in c["_files"] else None,
         )
-        agents = accepted_path(c, ledger.root, "AGENTS.md")
-        raw = accepted_bytes(c, agents)
-        if all(entry["path"] != str(agents) for entry in instructions):
+        agents = accepted_path(c, ledger.root, "AGENTS.md", exists=False)
+        if str(agents) not in c.get("_absent_project_documents", []) and all(
+            entry["path"] != str(agents) for entry in instructions
+        ):
+            raw = accepted_bytes(c, agents)
             instructions.append(
                 dict(
                     path=str(agents),
@@ -445,10 +444,18 @@ def _dispatch_setup(args: argparse.Namespace, ledger: Ledger) -> tuple[bool, obj
             intake.configure(
                 g, c, load_definitions(Path(c["_path"]).parent / "graphs", "implement")
             )
+            if intake.has_verifier(c):
+                intake.configure_verifier(g, c)
             g["sources"] = {
                 key: SOURCE.validate_python(lock_source(ledger.root, source))
                 for key, source in g["sources"].items()
             }
+            from factory.runtime.reports.finish_requirements import supplemental_nodes
+
+            require(
+                not supplemental_nodes(g),
+                "Named verification checks must be in the applicable task plan",
+            )
             result = list(validate_graph(g, c, ledger.root))
             validate_assignment_lineage(g, c)
     return False, result
@@ -464,6 +471,14 @@ def _dispatch_history(args: argparse.Namespace, ledger: Ledger) -> tuple[bool, o
         return False, {"output": str(args.output)}
     count = history.verify_history(root, args.run_id, bind=args.action == "rebind-history")
     return False, {"run_id": args.run_id, "verified_files": count}
+
+
+def _dispatch_approval(args: argparse.Namespace, ledger: Ledger) -> tuple[bool, object]:
+    return False, ledger.request_approval(args.node, args.dispatch, json.load(sys.stdin))
+
+
+def _dispatch_verify(args: argparse.Namespace, ledger: Ledger) -> tuple[bool, object]:
+    return False, ledger.verify(args.node, args.ticket)
 
 
 def _dispatch_workflow(
@@ -517,13 +532,11 @@ def _dispatch_workflow(
         ledger.expand_scope(args.task, args.paths, args.reason)
         result = None
     elif args.action == "revise":
-        retry_tests = TestRetryRequest(*args.retry_tests) if args.retry_tests is not None else None
         ledger.revise(
             expand_intake_checks(
                 ledger.runs.read_input(ledger.root, "plan", args.graph), ledger.read()["config"]
             ),
             args.reason,
-            retry_tests=retry_tests,
         )
         result = None
     elif args.action == "reintake":
@@ -572,13 +585,9 @@ def _dispatch_packets_checks(args: argparse.Namespace, ledger: Ledger) -> tuple[
             "revision": args.revision,
         }
         if args.action == "read-packet":
-            result = ledger.read_packet(
-                args.node, bootstrap, args.chunk, args.ack, recipient=args.recipient
-            )
+            result = ledger.issue_file(args.node, bootstrap, recipient=args.recipient)
         else:
-            ledger.confirm_packet(
-                args.node, bootstrap, args.ack, args.materials, recipient=args.recipient
-            )
+            ledger.confirm_file(args.node, bootstrap, args.ack, recipient=args.recipient)
             result = None
     elif args.action == "bind":
         ledger.bind(args.node, args.handle, args.model, expected_dispatch=args.dispatch)
@@ -695,8 +704,41 @@ def _result(value: object) -> None:
 
 
 def run(args: argparse.Namespace, p: argparse.ArgumentParser) -> None:
+    bound_project_locations(args.workspace)
     dry_run = getattr(args, "dry_run", False)
     as_json = getattr(args, "json", False)
+    if args.action in {"verify", "request-approval", "resume-approved"}:
+        require(
+            not os.environ.get("FACTORY_PILOT_REPORT_SOCKET"),
+            "Engine verification belongs to the receiver",
+        )
+    if args.action == "run-check" and (channel := os.environ.get("FACTORY_PILOT_REPORT_SOCKET")):
+        from factory.runtime.implement_runtime import execute_worker_check
+
+        require(
+            args.node == os.environ.get("FACTORY_PILOT_NODE")
+            and args.dispatch == os.environ.get("FACTORY_PILOT_DISPATCH"),
+            "Pilot check differs from the assigned node or dispatch",
+        )
+        require(not dry_run, "Pilot check ingress requires an execution request")
+        _result(
+            execute_worker_check(
+                Path(channel), args.node, args.dispatch, args.check_id, args.request
+            )
+        )
+        return
+    if args.action == "prepare-report" and (
+        channel := os.environ.get("FACTORY_PILOT_REPORT_SOCKET")
+    ):
+        from factory.runtime.implement_runtime import submit_worker_draft
+
+        require(args.report == "-", "Pilot report ingress requires a draft on stdin")
+        require(
+            args.node == os.environ.get("FACTORY_PILOT_NODE"),
+            "Pilot report node differs from the assignment",
+        )
+        _result(submit_worker_draft(Path(channel), json.load(sys.stdin), args.execution_ids))
+        return
     if args.action == "prepare-workspace":
         try:
             if dry_run:

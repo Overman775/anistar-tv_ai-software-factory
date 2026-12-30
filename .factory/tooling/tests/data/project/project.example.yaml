@@ -1,7 +1,8 @@
 # Учебный web/API-профиль. Замените пути и требования на проектные.
 # Переносите вместе с объявленными gate_files, decision_files и rules.file.
-# Подключение в .factory/factory.yaml: project: project/project.example.yaml
+# Для Local разместите как .factory/project.yaml вместе с файлами профиля.
 # Runtime, модели и права остаются в factory.yaml.
+factory: current
 id: example-project
 
 # Гейты и decisions: точные пути от этого YAML, без glob.
@@ -11,6 +12,29 @@ gate_files:
   - examples/gates/roles/authors.yaml
   - examples/gates/roles/judge.yaml
   - examples/gates/skills/code-review.yaml
+
+# Примеры проверок для добавления в checks применимого implement.verify gate.
+# Пути и команды указаны для проекта со штатным checker Lab в factories/current.
+# - id: focused-regression
+#   kind: tests
+#   level: slice
+#   method: Проверить конкретный сценарий до полной приёмки
+#   execution:
+#     argv: [make, test, JOBS=1, "TARGET=src/.factory/tooling/tests/factory/runtime/commands/test_selection_evidence.py::test_filtered_file_receipt_survives_short_handoff_and_restart"]
+#     cwd: factories/current
+#     timeout_seconds: 60
+#     mode: filtered
+#     selection_files: true
+#     inputs: [factories/current/src/.factory/tooling/tests/factory/runtime/commands/test_selection_evidence.py]
+# - id: delivery-checker
+#   kind: tests
+#   level: final
+#   method: Выполнить полный checker итогового снимка
+#   execution:
+#     argv: [make, all]
+#     cwd: factories/current
+#     timeout_seconds: 3600
+#     runner: factory-check
 
 # Только определения вопросов; типизированные ответы принадлежат задаче.
 # Нет ответа — UNKNOWN; контракт: .factory/contracts/common/decisions.md.
@@ -120,21 +144,21 @@ rules:
     - id: development-conventions
       for:
         processes: [implement]
-        roles: [implementer, tester]
+        roles: [implementer]
         stages: [work]
       documents: [development-guide]
 
     - id: backend-context
       for:
         processes: [implement, code-review]
-        roles: [implementer, tester, judge, reviewer]
+        roles: [implementer, judge, reviewer]
         paths_any: ["services/api/**"]
       documents: [backend-design, api-contract]
 
     - id: frontend-context
       for:
         processes: [implement, code-review]
-        roles: [implementer, tester, judge, reviewer]
+        roles: [implementer, judge, reviewer]
         paths_any: ["apps/web/**"]
       documents: [frontend-design, api-contract]
 
@@ -161,7 +185,7 @@ rules:
     - id: verification-guidance
       for:
         processes: [implement]
-        roles: [implementer, tester, judge]
+        roles: [implementer, judge]
         stages: [work, verify, review]
       documents: [testing-guide]
 

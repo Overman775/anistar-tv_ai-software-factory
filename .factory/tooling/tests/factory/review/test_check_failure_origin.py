@@ -14,11 +14,15 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 from factory.project.project import review_snapshot
 from factory.review import check_failure_origin, command_execution, local_snapshot
+from factory.review.path_policy import PathPolicy, Patterns
 from factory.review.protocol.plan import prepare
+from factory.review.protocol.shapes import CommandResult
+from factory.review.run_tool_checks import run_command
 from factory.runtime.command_worker import project_check_resource
 from factory.runtime.workflow_core import read_json
 from tests.factory.review.cycle_fixture import ReviewCycleFixture
@@ -29,12 +33,16 @@ import json
 import os
 import sys
 
-log, rule, name = sys.argv[1:]
-current = Path(os.environ["PWD"]) if rule == "pwd" else Path.cwd()
+rule, name = sys.argv[1:]
+current = Path.cwd()
 content = (current / "lib/example.dart").read_text(encoding="utf-8").strip()
+if rule == "pwd":
+    if content == "before":
+        assert Path(os.environ["PWD"]).resolve() == Path(os.environ["OLDPWD"]).resolve() == current
+    else:
+        assert "PWD" not in os.environ and "OLDPWD" not in os.environ
 state = Path(".factory/memory/fixture-state").is_file()
-with Path(log).open("a", encoding="utf-8") as stream:
-    stream.write(json.dumps([name, content, state]) + "\\n")
+print("fixture check: " + json.dumps([name, content, state]), flush=True)
 if name == "unit":
     scenario = "another operation" if rule == "selection-change" and content == "before" else "return history"
     print("FACTORY_TEST_SELECTION " + json.dumps(
@@ -48,7 +56,7 @@ if name == "unit":
 class FailureFixture:
     def __init__(self, folder: Path, rule: str = "normal") -> None:
         self.root = folder / "project"
-        self.log = folder / "executions.jsonl"
+        self.observed_runs: list[list[Any]] = []
         profile = self.root / ".factory/project/project.yaml"
         profile.parent.mkdir(parents=True)
         memory = self.root / ".factory/memory/fixture-state"
@@ -92,7 +100,6 @@ class FailureFixture:
                                                 sys.executable,
                                                 "-c",
                                                 _CHECK,
-                                                str(self.log),
                                                 rule,
                                                 name,
                                             ],
@@ -123,7 +130,25 @@ class FailureFixture:
                 "candidate-only fixture input\n", encoding="utf-8"
             )
         self.base_sha = self.fixture.base_sha
-        self.local = local_snapshot.capture(self.root, base=self.base_sha, scope=self.fixture.scope)
+        if rule in {"clean-start", "local-start"}:
+            self.fixture._git("restore", "--", self.fixture.edited_path, self.fixture.deleted_path)
+            (self.root / self.fixture.added_path).unlink()
+            if rule == "local-start":
+                (self.root / self.fixture.edited_path).write_bytes(b"already failing\n")
+            start = self.fixture.improvement_start(self.fixture.scope)
+            self.fixture.write_candidate()
+            self.local = local_snapshot.capture_filtered(
+                self.root,
+                head=self.base_sha,
+                base=self.base_sha,
+                scope=self.fixture.scope,
+                policy=PathPolicy(Patterns(), Patterns()),
+                improvement_start=start,
+            )
+        else:
+            self.local = local_snapshot.capture(
+                self.root, base=self.base_sha, scope=self.fixture.scope
+            )
         self.manifest = prepare(
             {
                 "review_id": "check-origin-fixture",
@@ -134,6 +159,7 @@ class FailureFixture:
                 "head_sha": self.local["head_sha"],
                 "snapshot_id": self.local["id"],
                 "local_snapshot": self.local,
+                **({"selection": self.local["selection"]} if "selection" in self.local else {}),
                 "scope_files": sorted(self.local["files"]),
                 "diff_sha256": self.local["diff_sha256"],
                 "project_policy": review_snapshot(self.root, self.base_sha),
@@ -164,15 +190,45 @@ class FailureFixture:
             )
 
     def runs(self) -> list[list[Any]]:
-        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        return self.observed_runs
 
 
 class FailureComparisonTests(unittest.TestCase):
     def case(self, rule: str = "normal") -> FailureFixture:
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        return FailureFixture(Path(temporary.name).resolve(), rule)
+        fixture = FailureFixture(Path(temporary.name).resolve(), rule)
 
+        def record_stdout(*args: Any, **kwargs: Any) -> CommandResult:
+            result = run_command(*args, **kwargs)
+            fixture.observed_runs.extend(
+                json.loads(line.removeprefix("fixture check: "))
+                for line in result["stdout_excerpt"].splitlines()
+                if line.startswith("fixture check: ")
+            )
+            return result
+
+        observer = patch.object(command_execution, "run_command", side_effect=record_stdout)
+        observer.start()
+        self.addCleanup(observer.stop)
+        return fixture
+
+    @pytest.mark.level("integration")
+    def test_git_can_only_attribute_failure_for_a_matching_child_start(self) -> None:
+        for rule, status, action, expected in (
+            ("clean-start", "PASS", "repair_candidate", ["prepare", "unit", "unit"]),
+            ("local-start", "UNAVAILABLE", "diagnose_failure", ["prepare", "unit"]),
+        ):
+            with self.subTest(rule=rule):
+                fixture = self.case(rule)
+                result = check_failure_origin.compare(
+                    fixture.root, fixture.manifest, "check", fixture.fail()
+                )
+                self.assertEqual(result["baseline_status"], status)
+                self.assertEqual(result["next_action"], action)
+                self.assertEqual([run[0] for run in fixture.runs()], expected)
+
+    @pytest.mark.level("integration")
     def test_green_baseline_confirms_candidate_regression_once(self) -> None:
         fixture = self.case()
         git = fixture.fixture.git_read_only() if os.name == "posix" else nullcontext()
@@ -208,6 +264,7 @@ class FailureComparisonTests(unittest.TestCase):
         self.assertEqual(fixture.fixture.head_sha(), fixture.base_sha)
         self.assertTrue(local_snapshot.matches_checkout(fixture.local, fixture.root))
 
+    @pytest.mark.level("integration")
     def test_red_baseline_and_incomparable_green_stay_in_diagnosis(self) -> None:
         for case, status in (("both-red", "FAIL"), ("selection-change", "PASS")):
             with self.subTest(case=case):
@@ -220,6 +277,7 @@ class FailureComparisonTests(unittest.TestCase):
                 self.assertEqual(result["next_action"], "diagnose_failure")
                 self.assertEqual([run[0] for run in fixture.runs()], ["prepare", "unit", "unit"])
 
+    @pytest.mark.level("integration")
     def test_missing_accepted_declared_input_fails_closed(self) -> None:
         fixture = self.case("missing-input")
         candidate = fixture.fail()
@@ -229,6 +287,7 @@ class FailureComparisonTests(unittest.TestCase):
         self.assertIsNone(result["baseline_stage_id"])
         self.assertEqual([run[0] for run in fixture.runs()], ["prepare", "unit"])
 
+    @pytest.mark.level("integration")
     def test_stale_snapshot_and_different_command_are_rejected(self) -> None:
         fixture = self.case()
         candidate = fixture.fail()
@@ -243,6 +302,7 @@ class FailureComparisonTests(unittest.TestCase):
             check_failure_origin.compare(fixture.root, fixture.manifest, "check", candidate)
         self.assertEqual([run[0] for run in fixture.runs()], ["prepare", "unit"])
 
+    @pytest.mark.level("integration")
     def test_competing_resource_does_not_consume_baseline_attempt(self) -> None:
         fixture = self.case()
         candidate = fixture.fail()
@@ -259,6 +319,7 @@ class FailureComparisonTests(unittest.TestCase):
         self.assertEqual("repair_candidate", recovered["next_action"])
         self.assertEqual([run[0] for run in fixture.runs()], ["prepare", "unit", "unit"])
 
+    @pytest.mark.level("integration")
     def test_checkout_bound_working_environment_is_relocated(self) -> None:
         fixture = self.case("pwd")
         with patch.dict(os.environ, {"PWD": str(fixture.root), "OLDPWD": str(fixture.root)}):
@@ -269,6 +330,7 @@ class FailureComparisonTests(unittest.TestCase):
         self.assertEqual("repair_candidate", result["next_action"])
         self.assertEqual(fixture.runs()[-1], ["unit", "before", False])
 
+    @pytest.mark.level("integration")
     def test_baseline_prelaunch_failure_releases_resource(self) -> None:
         fixture = self.case()
         candidate = fixture.fail()
@@ -287,6 +349,7 @@ class FailureComparisonTests(unittest.TestCase):
         with project_check_resource(fixture.root, "next-project-check"):
             pass
 
+    @pytest.mark.level("integration")
     def test_lost_baseline_result_does_not_launch_another_physical_attempt(self) -> None:
         fixture = self.case()
         candidate = fixture.fail()
@@ -305,6 +368,7 @@ class FailureComparisonTests(unittest.TestCase):
         self.assertEqual(result["next_action"], "diagnose_failure")
         self.assertEqual([run[0] for run in fixture.runs()], ["prepare", "unit", "unit"])
 
+    @pytest.mark.level("integration")
     def test_missing_scratch_requires_confirmed_stop_before_releasing_resource(self) -> None:
         fixture = self.case()
         candidate = fixture.fail()

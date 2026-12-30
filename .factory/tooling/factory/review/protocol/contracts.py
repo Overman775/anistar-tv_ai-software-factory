@@ -132,6 +132,10 @@ def canonical_scope_hash(manifest: dict[str, Any] | Manifest) -> str:
         payload["selection_error"] = manifest.get("selection_error")
     if manifest.get("mode") == "feature":
         payload["source_sha256"] = manifest.get("source_sha256")
+    if "policy_base_sha" in manifest:
+        payload["policy_base_sha"] = manifest["policy_base_sha"]
+    if "implement_verified_checks" in manifest:
+        payload["implement_verified_checks"] = manifest["implement_verified_checks"]
     if local := manifest.get("local_snapshot"):
         payload["observed"] = local["observed"]
         payload["entire_checkout"] = local["entire_checkout"]
@@ -216,9 +220,12 @@ def validate_manifest(raw: object) -> list[str]:
         if profile is None:
             profile = validate_snapshot(manifest.get("project_policy"))
         gates_for_profile(manifest.get("scope_files", []), profile)
-        if manifest.get("mode") in {"branch", "pr", "local"} and manifest["project_policy"][
+        policy_base = manifest.get("policy_base_sha", manifest["base_sha"])
+        if "policy_base_sha" in manifest and manifest["mode"] != "local":
+            errors.append("manifest: a separate policy base requires Local Review")
+        if manifest["mode"] in {"branch", "pr", "local"} and manifest["project_policy"][
             "source"
-        ] != "git:" + str(manifest.get("base_sha")):
+        ] != "git:" + str(policy_base):
             errors.append("manifest: project policy must come from the pinned base SHA")
     except (ValueError, TypeError) as exc:
         errors.append(str(exc))
@@ -260,9 +267,23 @@ def local_snapshot_errors(manifest: Manifest) -> list[str]:
     local = manifest.get("local_snapshot")
     if local is None:
         return ["manifest: local review requires a captured snapshot"]
-    expected = {
+    expected: dict[str, object] = {
         key: local[key] for key in ("workspace", "base_sha", "head_sha", "files", "diff_sha256")
     }
+    if start := local.get("improvement_start"):
+        expected["improvement_start"] = start
+        expected["selection"] = local.get("selection")
+        if (
+            local["entire_checkout"]
+            or "selection" not in local
+            or local["head_sha"] != local["base_sha"]
+            or start["files"].keys() != local["observed"].keys()
+            or any(
+                (local["files"][p]["old"] if p in local["files"] else local["observed"][p]) != old
+                for p, old in start["files"].items()
+            )
+        ):
+            return ["manifest: self-improvement start differs from the captured files"]
     rows: list[SelectedOperation] | None = local.get("selection")
     expected_scope = sorted(local["files"])
     if rows is not None:

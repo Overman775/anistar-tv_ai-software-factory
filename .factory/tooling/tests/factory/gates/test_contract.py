@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import unittest
 
+import pytest
+
 from factory.gates.gate_contract import GateResult, conclude, evidence, require_pass
 
 
+@pytest.mark.level("unit")
 class GateContractTest(unittest.TestCase):
     def result(self, records: list[object]) -> GateResult:
         return conclude(

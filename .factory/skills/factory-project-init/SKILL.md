@@ -10,7 +10,21 @@ installation belongs to [Factory Install](../factory-install/SKILL.md).
 Read [editing contract](../factory-project-configure/references/editing.md).
 No workflow graph or valid pre-existing project profile required for discovery.
 
-## Inputs and result
+## Installed Factory Local
+
+From the Git project root, run `factory project init --preview`. Use the
+installed launcher path when it is outside PATH. Review the selected profiles,
+policy, commands, inputs and discovery results. For a missing profile, ask for
+the unresolved project choices in one batch. Use `--preview --id ID` to show the
+minimal proposed profile and `--id ID` to create it. Use `.factory/project.yaml`
+and the `current` factory for installed Local.
+
+Present the exact project policy and command inputs for owner review. The owner
+commits the reviewed files and approves the displayed policy hash with
+`factory project init --trust SHA256`. Report any skill collision. Do not stage
+or commit project files, approve an unreviewed hash, or change account settings.
+
+## Source checkout profile editing
 
 Use the requested application root, existing factory.yaml/project selection,
 project instructions, documentation and real command definitions. Discover missing
@@ -35,32 +49,15 @@ Load only needed authoring details:
 - Judgment definitions: [decisions](../../contracts/common/decisions.md).
 
 Validate through [shared verification](../factory-project-configure/references/verification.md).
-After YAML edits, when the prepared development tools are available, run the
-registered public stages (REPORT_DIR must be outside the candidate workspace):
+After YAML edits, load the selected profile and linked definitions through the
+shared verification commands. For changes to a factory distribution, run
+`make yaml` from its development checkout to check all owned YAML and contracts.
+For a bounded write scope, verify the actual candidate with its linked inputs
+in a disposable copy as shared verification requires.
 
-```sh
-.factory/tooling/bin/cli tooling check --stage yaml-lint --stage yaml-contracts --report-dir "$REPORT_DIR" --json
-```
-
-Choose a fresh external report directory. For a bounded target write scope, run
-this command from a disposable external copy of the actual candidate with its
-prepared dependencies, selected profile and linked inputs, as shared verification
-requires. Read both stage results and logs. Standalone yamllint on selected files,
-private `_check_files` calls, or a two-file subset do not replace either full stage.
-A missing tool or stage failure stays explicit; do not silently omit the stage.
-
-The stages inspect the checker's owned YAML discovery set, not only edited files.
-`yaml-contracts` loads factory.yaml's selected profile and its linked definitions;
-a profile under project/ is also discovered by its ID regardless of filename.
-An alternate selected filename does not justify skipping the public stages.
-Do not claim that a stage validates undiscovered files or recipient delivery:
-add the selected-profile loading and real target/contrast preview from shared
-verification. Report unrelated existing stage failures without changing their
-files outside scope or presenting a private subset as full-stage PASS.
 Report selected profile, sources, changed files, verified configuration and remaining
 setup. For each relevant check state executed PASS, executed failure with its
-command/exit and cause, or not run with reason. Missing dev tools and failed
-invocations must remain explicit even when profile loading or preview succeeds.
+command/exit and cause, or not run with reason.
 State separately profile readiness, application check results and whether live
 workflow acceptance was observed.
 Do not install application dependencies, start development, or create a run merely

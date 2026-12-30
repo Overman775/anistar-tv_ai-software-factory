@@ -1,6 +1,6 @@
 # Worker usage and cost
 
-Attach a UTF-8 JSON list of measurements when the coordinator submits the report of
+In a prepared source checkout, for standalone or authorized manual report submission, attach a UTF-8 JSON list of measurements when the coordinator submits the report of
 a bound native worker. Read amounts from the same session and identify each
 provider request or bounded worker turn once. One of `usage`, legacy `tokens`,
 or observed `cost` must carry a measurement. Keep a known zero as zero and omit
@@ -117,56 +117,67 @@ must allow collection throughout each run. The exported spans contain
 numeric measurements and scope identifiers. Raw receipt files and estimated
 costs stay local.
 
-## Query and estimate cost
+## Query and estimate usage
 
-From the checkout containing the workflow database, open SQLite read-only:
+Use the scoped calculation for authoritative billing scope and coverage:
+
+```sh
+factory runs usage RUN_ID --json
+```
+
+It selects the accepted run and exact applicable evidence, counts one physical
+measurement once across session/attempt links, and reports token coverage gaps
+and separate currencies. A session total cannot be attributed to individual
+attempts without a measured allocation. Do not infer totals or coverage from
+raw SQL rows.
+
+SQL exposes the retained Implement, ACPX, and standalone source rows. In a
+source checkout, open the project database read-only and load the view:
 
 ```sh
 sqlite3 -readonly .factory/memory/workflow.sqlite3
 ```
 
-From its prompt load the query, then select your run ID. The views and the
-rates table live only in this connection. The view includes archived Implement
-and committed standalone/cycle receipts. Set rates for the real serving
-provider and model. The values below are fictional placeholders.
-
 ```sql
 .read .factory/tooling/examples/usage.sql
 .headers on
-SELECT process, request_id, scope, uncached_input_tokens, cache_read_input_tokens,
-       cache_creation_input_tokens, reported_cache_read_input_tokens,
-       reported_cache_creation_input_tokens, output_tokens, reported_total_tokens,
-       derived_total_tokens
-FROM factory_usage WHERE run_id = 'YOUR_RUN_ID';
+SELECT process, transport, request_id, scope, uncached_input_tokens,
+       cache_read_input_tokens, cache_creation_input_tokens,
+       reported_cache_read_input_tokens, reported_cache_creation_input_tokens,
+       output_tokens, reported_total_tokens, derived_total_tokens
+FROM factory_usage WHERE run_id = 'RUN_ID';
 
 INSERT INTO factory_usage_rates
-VALUES ('your-provider', 'your-model', 'USD', 3.0, 0.4, 4.0, 12.0);
+VALUES ('serving-provider', 'serving-model', 'USD', 3.0, 0.4, 4.0, 12.0);
 
-SELECT process, request_id, scope, amount, currency, source
-FROM factory_usage_costs WHERE run_id = 'YOUR_RUN_ID';
+SELECT process, transport, request_id, scope, amount, currency, source
+FROM factory_usage_costs WHERE run_id = 'RUN_ID';
 ```
 
-The `reported_cache_*` columns include raw ACPX counters when a bridge's
-ordinary input is unknown. The cost query uses the normalized columns.
+The example builds connection-local views over current closed run artifacts,
+ACPX session records, and standalone `usage_archive` documents. Raw counters
+and row-level observed or optional tariff estimates help inspect individual
+evidence. They are not authoritative scoped totals or coverage. A measured
+amount takes precedence for its row; rows with missing provider/model or
+ambiguous tariff stay unavailable. `NULL` means unmeasured. A session-level
+charge is not allocated to each attempt, and joins can repeat it. Installed
+projects should use `factory runs usage`, which resolves the selected project
+store and applies the authoritative de-duplication and coverage rules.
 
-Rates are money per million tokens, in order: ordinary input, cache reads,
-cache writes and inclusive output. Use a `NULL` write rate only when the
-supplied tariff charges writes at the ordinary input rate. Use a numerical
-write rate only when it applies to every recorded write token. If write
-classes (such as different TTLs), output classes or pricing tiers have
-different rates and the given counters do not distinguish them, omit the
-tariff for that measurement. The estimate stays unavailable. A measured
-amount wins over an estimate at the same scope. Where ACPX reported a
-session charge, the query exposes that charge once and suppresses estimated
-cost for its prompts. Group only comparable amounts in a single currency.
-
-ACPX does not identify every serving model. For a prompt with normalized
-counters and an independently confirmed common tariff for all its calls,
-bind the exact row before running the cost query:
+For ACPX prompts, SQL does not infer the serving model. An optional tariff
+estimate requires an independently confirmed common provider and model for
+every call represented by that prompt. Bind only the exact prompt row:
 
 ```sql
 SELECT session_key, request_id FROM factory_usage
-WHERE run_id = 'YOUR_RUN_ID' AND transport = 'acpx';
+WHERE run_id = 'RUN_ID' AND transport = 'acpx';
 INSERT INTO factory_usage_acpx_models
-VALUES ('YOUR_RUN_ID', 'SESSION_KEY_FROM_QUERY', 'PROMPT_ID', 'your-provider', 'your-model');
+VALUES ('RUN_ID', 'SESSION_KEY_FROM_QUERY', 'PROMPT_ID', 'serving-provider', 'serving-model');
 ```
+
+Rates are money per million tokens, in order: ordinary input, cache reads,
+cache writes, inclusive output. Use a `NULL` write rate only when the tariff
+charges writes at the ordinary input rate. Do not estimate when token classes
+or pricing tiers are not distinguished by retained counters. Group only
+comparable amounts in a single currency. The scoped CLI remains the source for
+run totals and coverage.

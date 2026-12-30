@@ -10,7 +10,7 @@ observed: An approved task edited a required testing guide that also served as a
   reviewed and accepted the edited candidate in an isolated reproduction.
 roles:
 - orchestrator
-- developer
+- implementer
 tags:
 - scope-drift
 - pinned-document
@@ -23,7 +23,7 @@ tags:
 allowed_case: An approved edit may target a pinned normative document. Its edited
   text can become policy at the next intake.
 implementation: '[Project policy boundary](../../../contracts/common/project-policy.md#checks-and-change-control)
-  · [Document deliverable regression](../../../tooling/tests/factory/project/test_project.py#L1304)'
+  · [Document deliverable regression](../../../tooling/tests/factory/project/test_project.py#L1140)'
 sources:
   retro/2026-11-14-anistar-tv-golden-screen-profiles/README.md:
   - user:chat/2026-11-21/перенеси-все-уроки#63bcd756edc1d97f11ace1dc942dc9537598d1d0e1215cfed19d1fc10e092241

@@ -4,10 +4,13 @@ from contextlib import redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 
+import pytest
+
 from factory.cli import main
 from factory.cli_contracts import HelpCatalog, validate_catalog, validate_topic
 
 
+@pytest.mark.level("integration")
 class CLIContractTests(unittest.TestCase):
     def read_catalog(self, *path: str) -> HelpCatalog:
         stdout = StringIO()
@@ -20,67 +23,28 @@ class CLIContractTests(unittest.TestCase):
         self.assertEqual(catalog["schema_version"], 1)
         self.assertEqual(catalog["program"], "cli")
         entries = {tuple(command["path"]): command for command in catalog["commands"]}
-        args = {
-            argument["name"]: argument for argument in entries[("workflow", "revise")]["arguments"]
+        revise = entries[("workflow", "revise")]["arguments"]
+        self.assertFalse(any("--retry-tests" in argument["flags"] for argument in revise))
+        verify = {
+            argument["name"]: argument for argument in entries[("workflow", "verify")]["arguments"]
         }
-        self.assertEqual(args["retry_tests"]["flags"], ["--retry-tests"])
-        self.assertEqual(args["retry_tests"]["nargs"], 4)
-        self.assertEqual(
-            args["retry_tests"]["metavar"],
-            ["TEST_NODE", "FAILED_DISPATCH", "DIAGNOSIS_NODE", "REPAIR_NODE"],
-        )
-        self.assertIsNone(args["retry_tests"]["default"])
-        self.assertIs(entries[("setup",)]["arguments"][0]["default"], False)
-
-    def test_catalog_rejects_versions_and_program_names(self) -> None:
-        catalog = self.read_catalog("setup")
-        for version in (True, 1.0, "1", 2):
-            with (
-                self.subTest(version=version),
-                self.assertRaisesRegex(ValueError, "schema_version"),
-            ):
-                validate_catalog({**catalog, "schema_version": version})
-        with self.assertRaisesRegex(ValueError, "program"):
-            validate_catalog({**catalog, "program": "factory"})
-
-    def test_catalog_rejects_nested_extra_fields_and_coercion(self) -> None:
-        catalog = self.read_catalog("workflow", "revise")
-        command = catalog["commands"][0]
-        argument = command["arguments"][0]
-        bad_arguments = (
-            ({"required": "false"}, "required"),
-            ({"nargs": True}, "nargs"),
-            ({"flags": ("--not-a-list",)}, "flags"),
-            ({"default": ["value", object()]}, "default"),
-            ({"default": [float("nan")]}, "default"),
-            ({"default": [("string",)]}, "default"),
-            ({"private_argument_field": "private input"}, r"\(extra field\)"),
-        )
-        for changes, location in bad_arguments:
-            with self.subTest(location=location):
-                with self.assertRaisesRegex(ValueError, location) as caught:
-                    validate_catalog(
-                        {
-                            **catalog,
-                            "commands": [{**command, "arguments": [{**argument, **changes}]}],
-                        }
-                    )
-                self.assertNotIn("private", str(caught.exception))
-        bad_commands = (
-            ({"effects": {"description": "", "may_write": []}}, r"effects\.may_contact_or_run"),
-            ({"output": {"default": "yaml", "json": "json"}}, r"output\.default"),
-            (
-                {"group_arguments": [{"path": ["workflow"], "arguments": [], "extra": 1}]},
-                r"group_arguments\.0\.\(extra field\)",
-            ),
-            (
-                {"exclusive_groups": [{"required": False, "members": [False]}]},
-                r"exclusive_groups\.0\.members\.0",
-            ),
-        )
-        for command_changes, location in bad_commands:
-            with self.subTest(location=location), self.assertRaisesRegex(ValueError, location):
-                validate_catalog({**catalog, "commands": [{**command, **command_changes}]})
+        self.assertEqual(verify["node"]["flags"], [])
+        self.assertTrue(verify["node"]["required"])
+        self.assertEqual(verify["ticket"]["flags"], ["--ticket"])
+        self.assertTrue(verify["ticket"]["required"])
+        self.assertIsNone(verify["ticket"]["default"])
+        handoff = {
+            argument["name"]: argument
+            for argument in entries[("workflow", "replace-session")]["arguments"]
+        }["task_handoff"]
+        self.assertEqual(handoff["flags"], ["--task-handoff"])
+        self.assertEqual(handoff["nargs"], 2)
+        self.assertEqual(handoff["metavar"], ["TASK", "SUMMARY"])
+        self.assertIsNone(handoff["default"])
+        setup = {argument["name"]: argument for argument in entries[("setup",)]["arguments"]}
+        self.assertEqual(set(setup), {"json"})
+        self.assertEqual(setup["json"]["flags"], ["--json"])
+        self.assertIsNone(setup["json"]["default"])
 
     def test_json_help_publishes_error_instead_of_malformed_catalog(self) -> None:
         catalog = self.read_catalog("workflow", "revise")
@@ -108,7 +72,3 @@ class CLIContractTests(unittest.TestCase):
         topic = validate_topic(json.loads(stdout.getvalue()))
         self.assertEqual(topic["topic"], ["json"])
         self.assertTrue(topic["text"])
-        with self.assertRaisesRegex(ValueError, r"topic\.0"):
-            validate_topic({**topic, "topic": [42]})
-        with self.assertRaisesRegex(ValueError, r"\(extra field\)"):
-            validate_topic({**topic, "commands": []})

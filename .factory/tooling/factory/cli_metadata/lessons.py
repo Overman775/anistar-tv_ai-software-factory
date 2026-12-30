@@ -20,7 +20,7 @@ LESSONS_HELP = (
     ),
     details(
         "lessons search",
-        "Search active lessons and accepted historical evidence.",
+        "Search project and method lessons. Add --include-history for accepted cases from this project.",
         "A query; use --run and --dispatch for an active assignment.",
         "Reads lesson data and can refresh the index and record search evidence.",
         "'retry project checks'",
@@ -109,7 +109,7 @@ LESSONS_HELP = (
     details(
         "lessons user",
         "Enqueue an owner-requested lesson operation.",
-        "The owner request and source evidence.",
+        "The owner request and source evidence. Approve an exact proposal using --capture or --edit with --proposal EVENT_ID PROPOSAL_ID.",
         "Enqueues the selected Teacher operation.",
         "INCIDENT owner-message.txt 'Capture this recurring outcome' --capture",
         writes=("teacher-queue", "diagnostics"),
@@ -128,6 +128,14 @@ LESSONS_HELP = (
         TEACHER_WRITE,
         "Records the outcome and closes the job.",
         "EVENT --reason 'No reusable lesson found' --dispatch DISPATCH",
+        writes=("teacher-queue", "diagnostics"),
+    ),
+    details(
+        "lessons propose",
+        "Save a project lesson proposal from an accepted incident.",
+        TEACHER_WRITE + " Select the tested base revision when proposing an edit.",
+        "Records proposal evidence in the controlling project's queue.",
+        "EVENT LESSON_ID --dispatch DISPATCH --incident INCIDENT",
         writes=("teacher-queue", "diagnostics"),
     ),
     details(

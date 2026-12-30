@@ -1,20 +1,26 @@
 """Receiver-side assertions on the production bridge with a disposable workflow and local HTTP."""
 
+import hashlib
 import json
 import os
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
-from contextlib import closing, redirect_stderr, redirect_stdout
+from collections.abc import Callable
+from contextlib import AbstractContextManager, closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import StringIO
+from itertools import product
 from pathlib import Path
 from threading import Thread
 from typing import Any
 from unittest.mock import Mock, call, patch
 
+import pytest
 import yaml
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceRequest,
@@ -30,7 +36,7 @@ from opentelemetry.proto.trace.v1.trace_pb2 import Span
 from factory.adapters.acpx_adapter import install_connection, prepare_prompt, run_operation
 from factory.cli import main as cli_main
 from factory.database.sqlite import sqlite_diagnostic_journal as journal
-from factory.database.sqlite import sqlite_export_feed, workflow_db
+from factory.database.sqlite import sqlite_export_feed, sqlite_lesson_trace_repository, workflow_db
 from factory.diagnostics.diagnostic_journal import LogRow
 from factory.diagnostics.events import event
 from factory.environment import use_environment
@@ -38,18 +44,20 @@ from factory.logging_config import diagnostic_operation
 from factory.runtime import command_worker, teacher
 from factory.runtime.contracts import ExecutionReceipt
 from factory.runtime.lessons import Lesson, search_lessons
-from factory.runtime.observability import export_policy
-from factory.runtime.observability.acp_tools import summarize_tools
+from factory.runtime.observability import export_policy, otlp_bridge
 from factory.runtime.observability.acpx_usage import Attempt
 from factory.runtime.observability.cli import main
-from factory.runtime.observability.export_feed import RunObservation
+from factory.runtime.observability.export_feed import RunObservation, TraceCursor
+from factory.runtime.observability.journal_logs import JournalLog, project_log
 from factory.runtime.observability.observations import ident
-from factory.runtime.observability.otlp_bridge import Receiver, drain, retry_after_seconds
+from factory.runtime.observability.otlp_bridge import Receiver, drain
 from factory.runtime.observability.otlp_projection import project
 from factory.runtime.state_io import parse_state
+from factory.runtime.workflow_core import Invalid
 from factory.secret_reader import SecretReader
-from tests import CLI
+from tests import CLI, CLI_TIMEOUT
 from tests.factory.runtime.workflow_fixture import WorkflowFixture, bound_teacher
+from tests.factory.test_locations import git
 
 
 class OtlpTests(unittest.TestCase):
@@ -57,6 +65,9 @@ class OtlpTests(unittest.TestCase):
         self.f = WorkflowFixture(self.addCleanup)
         self.config = self.f.root / ".factory/factory.yaml"
         self.config.parent.mkdir(exist_ok=True)
+        self.profile = self.config.with_name(self.f.fixture_profile.name)
+        self.profile.write_bytes(self.f.fixture_profile.read_bytes())
+        git(self.f.root, "init", "-q", "-b", "main")
         from shutil import copytree
 
         copytree(Path(self.f.config["_path"]).parent / "graphs", self.config.parent / "graphs")
@@ -66,6 +77,7 @@ class OtlpTests(unittest.TestCase):
         )
         self.enterContext(patch.object(command_worker, "launch", self.launch_check))
         self.spans: list[Span] = []
+        self.trace_payloads: list[bytes] = []
         self.logs: list[LogRecord] = []
         self.requests: list[tuple[str, str | None, str | None]] = []
         self.responses: list[int] = []
@@ -92,6 +104,7 @@ class OtlpTests(unittest.TestCase):
                         log_reply.partial_success.rejected_log_records = fixture.rejected
                     data = log_reply.SerializeToString()
                 else:
+                    fixture.trace_payloads.append(raw)
                     fixture.spans.extend(
                         ExportTraceServiceRequest.FromString(raw)
                         .resource_spans[0]
@@ -113,14 +126,12 @@ class OtlpTests(unittest.TestCase):
                 self.wfile.write(data)
 
         server = HTTPServer(("127.0.0.1", 0), Sink)
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         self.addCleanup(server.server_close)
         self.addCleanup(thread.join)
         self.addCleanup(server.shutdown)
         self.url = f"http://127.0.0.1:{server.server_port}"
-        self.sink = Receiver(self.url + "/v1/traces", {"Authorization": "local-only"})
-
         self.configure()
 
     def launch_check(
@@ -153,13 +164,14 @@ class OtlpTests(unittest.TestCase):
         self.config.write_text(
             yaml.safe_dump(
                 {
+                    "project": self.profile.name,
                     "telemetry": {
                         "enabled": True,
                         "endpoint": self.url + path,
                         "headers": {"Authorization": "${env:TEST_TOKEN}"}
                         if headers is None
                         else headers,
-                    }
+                    },
                 }
             ),
             encoding="utf-8",
@@ -176,7 +188,9 @@ class OtlpTests(unittest.TestCase):
         }
         self.config.write_text(yaml.safe_dump(config))
 
-    def bridge(self, *options: str) -> subprocess.CompletedProcess[str]:
+    def bridge(
+        self, *options: str, secrets: SecretReader | None = None
+    ) -> subprocess.CompletedProcess[str]:
         args = ["telemetry", "--workspace", str(self.f.root), *options]
         errors = StringIO()
         with (
@@ -188,8 +202,15 @@ class OtlpTests(unittest.TestCase):
             patch.object(sys, "argv", args),
             redirect_stderr(errors),
         ):
-            code = main()
+            code = main(secrets=secrets)
         return subprocess.CompletedProcess(args, code, "", errors.getvalue())
+
+    def trace_cursor(self, consumer: str) -> TraceCursor:
+        key = hashlib.sha256((self.url + "/v1/traces\x00" + consumer).encode()).hexdigest()
+        return sqlite_export_feed.checkpoint(self.f.root, key)[0]
+
+    def project_spans(self, spans: list[Span]) -> AbstractContextManager[Mock]:
+        return patch.object(otlp_bridge, "project", side_effect=lambda _source: iter(spans))
 
     def show(self, run: str, *options: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -207,7 +228,7 @@ class OtlpTests(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
-            timeout=10,
+            timeout=CLI_TIMEOUT,
         )
 
     def local(self, run: str, *options: str) -> list[dict[str, Any]]:
@@ -219,6 +240,7 @@ class OtlpTests(unittest.TestCase):
         assert isinstance(records, list)
         return records
 
+    @pytest.mark.level("integration")
     def test_separate_receivers_and_credentials_resume_independently(self) -> None:
         self.configure_logs()
         run, dispatch = "run-112233445566", "a" * 32
@@ -254,6 +276,7 @@ class OtlpTests(unittest.TestCase):
         self.assertEqual(self.bridge("--consumer", "second").returncode, 0)
         self.assertEqual(self.logs[:2], self.logs[2:])
 
+    @pytest.mark.level("integration")
     def test_log_eligibility_at_emission_and_logs_only_receiver(self) -> None:
         def complete() -> None:
             with diagnostic_operation(self.f.root, "context"):
@@ -276,6 +299,7 @@ class OtlpTests(unittest.TestCase):
         self.assertEqual([log.event_name for log in self.logs], ["operation_completed"])
         self.assertEqual([r[0] for r in self.requests], ["/v1/logs"])
 
+    @pytest.mark.level("integration")
     def test_independent_switches_with_both_receivers_configured(self) -> None:
         self.configure_logs()
         options = yaml.safe_load(self.config.read_text())
@@ -297,6 +321,7 @@ class OtlpTests(unittest.TestCase):
         self.assertEqual(len(self.spans), 2)
         self.assertEqual(len(self.logs), 2)
 
+    @pytest.mark.level("integration")
     def test_log_batch_retry_partial_response_and_retention_gap(self) -> None:
         self.configure_logs(logs_only=True)
         (self.config.parent / ".env").write_text("LOG_TOKEN=value\n")
@@ -304,7 +329,7 @@ class OtlpTests(unittest.TestCase):
             pass
         (payload,) = journal.snapshot(self.f.root)
         journal.append(self.f.root, "test", [LogRow(payload, None, None, True)] * 129, 1)
-        self.responses = [200, 503]
+        self.responses = [200, 408]
         self.assertEqual(self.bridge().returncode, 1)
         self.assertEqual(len(self.logs), 130)
         self.missing_bytes = 1
@@ -329,6 +354,7 @@ class OtlpTests(unittest.TestCase):
         self.assertNotIn("expired", self.bridge().stderr)
         self.assertEqual(len(self.logs), 136)
 
+    @pytest.mark.level("integration")
     def test_local_view_before_archive_and_without_export(self) -> None:
         self.assertNotEqual(self.show("unknown").returncode, 0)
         self.assertFalse((self.f.root / workflow_db.DATABASE).exists())
@@ -337,7 +363,13 @@ class OtlpTests(unittest.TestCase):
         self.f.start("write-label")
         dispatch = self.f.ledger.read()["nodes"]["write-label"]["dispatch_id"]
         search_lessons(self.f.root, "private lookup", run_id=run, dispatch_id=dispatch)
-        self.config.write_text("invalid: [", encoding="utf-8")
+        self.config.write_text(
+            yaml.safe_dump({"project": self.profile.name, "telemetry": {"enabled": ["invalid"]}}),
+            encoding="utf-8",
+        )
+        with patch.object(export_policy, "development_install", return_value=False):
+            with self.assertRaises(ValueError):
+                export_policy.active_settings(self.f.root)
         records = {s["name"]: s for s in self.local(run, "--dispatch", dispatch)}
         self.assertEqual(set(records), {"factory.run", "factory.attempt", "factory.lesson.search"})
         root, attempt, search = (
@@ -353,6 +385,18 @@ class OtlpTests(unittest.TestCase):
         self.assertNotIn("private lookup", str(search))
         self.assertNotEqual(self.show(run, "--dispatch", "unknown").returncode, 0)
         self.assertNotEqual(self.show("unknown").returncode, 0)
+        self.config.write_text("project: [SYNTHETIC-PRIVATE-MALFORMED-YAML", encoding="utf-8")
+        denied = self.show(run)
+        self.assertEqual(denied.returncode, 1)
+        self.assertEqual(denied.stdout, "")
+        self.assertEqual(denied.stderr, "Could not read workflow observations\n")
+        denied_json = self.show(run, "--json")
+        self.assertEqual(denied_json.returncode, 1)
+        self.assertEqual(denied_json.stderr, "")
+        self.assertEqual(
+            json.loads(denied_json.stdout)["error"]["code"], "observations_unavailable"
+        )
+        self.assertNotIn("SYNTHETIC-PRIVATE-MALFORMED-YAML", denied_json.stdout)
         self.configure()
         self.f.ledger.finish("write-label", self.f.report("write-label"))
         self.f.ledger.archive("cancelled", "fixture")
@@ -366,6 +410,7 @@ class OtlpTests(unittest.TestCase):
                 self.assertEqual(db.execute(f"SELECT count(*) FROM {table}").fetchone(), (0,))
         self.assertFalse(self.requests)
 
+    @pytest.mark.level("integration")
     def test_timeline_distinguishes_replaced_pass_and_acceptance(self) -> None:
         run = self.f.init()["run_id"]
         node = "write-label"
@@ -391,8 +436,12 @@ class OtlpTests(unittest.TestCase):
         self.assertEqual(
             milestones[0]["attributes"], {"factory.node.id": node, "factory.retry.stage": "tests"}
         )
-        attempts = [item for item in records if item["name"] == "factory.attempt"]
-        self.assertEqual(len(attempts), 3)
+        attempts = [
+            item
+            for item in records
+            if item["name"] == "factory.attempt" and item["attributes"]["factory.node.id"] == node
+        ]
+        self.assertEqual(len(attempts), 2)
         for item in attempts:
             fields = item["attributes"]
             self.assertEqual(fields["factory.outcome"], "PASS")
@@ -407,8 +456,13 @@ class OtlpTests(unittest.TestCase):
             [(e.name, e.time_unix_nano) for e in root.events],
             [(e["name"], e["time_ns"]) for e in milestones],
         )
-        self.assertNotIn("private-", str(self.spans))
+        self.assertEqual(
+            [{attr.key for attr in event.attributes} for event in root.events],
+            [{"factory.node.id", "factory.retry.stage"}, set(), {"factory.node.id"}],
+        )
+        self.assertTrue(all(b"private-" not in raw for raw in self.trace_payloads))
 
+    @pytest.mark.level("integration")
     def test_dev_and_disabled_work_is_never_replayed(self) -> None:
         self.development.return_value = True
         search_lessons(self.f.root, "development")
@@ -428,6 +482,37 @@ class OtlpTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM lesson_searches").fetchone(), (4,))
             self.assertEqual(db.execute("SELECT count(*) FROM telemetry_feed").fetchone(), (1,))
 
+    @pytest.mark.level("integration")
+    def test_search_without_verified_dispatch_is_local_even_when_unattributed(self) -> None:
+        root = self.f.root
+        with use_environment({"OTEL_SDK_DISABLED": "true"}):
+            search_lessons(root, "standalone while disabled")
+        run = self.f.init()["run_id"]
+        self.f.ledger.archive("cancelled", "Fixture stopped")
+        search_lessons(root, "closed or wrong dispatch", run_id=run, dispatch_id="stale")
+        with self.assertRaisesRegex(Invalid, "Supply run and dispatch together"):
+            search_lessons(root, "partial command", run_id=run)
+        sqlite_lesson_trace_repository.record_search(
+            root, run, None, "missing dispatch", 0, [], None
+        )
+        sqlite_lesson_trace_repository.record_search(
+            root, None, "partial", "dispatch without run", 0, [], None
+        )
+        with patch.object(workflow_db, "enqueue_trace", side_effect=Invalid("Rollback search")):
+            search_lessons(root, "rolled back standalone")
+        search_lessons(root, "truly standalone")
+        with workflow_db.database(root) as db:
+            searches = db.execute(
+                "SELECT id,run_id,dispatch_id FROM lesson_searches ORDER BY id"
+            ).fetchall()
+            self.assertEqual(len(searches), 5)
+            self.assertTrue(all(row[1:] == (None, None) for row in searches))
+            self.assertEqual(
+                db.execute("SELECT ref FROM telemetry_feed WHERE kind='search'").fetchall(),
+                [(str(searches[-1][0]),)],
+            )
+
+    @pytest.mark.level("integration")
     def test_mixed_run_and_dev_teacher_stay_local_when_finished_in_production(self) -> None:
         self.f.init()
         self.development.return_value = True
@@ -442,6 +527,7 @@ class OtlpTests(unittest.TestCase):
         self.assertEqual(self.bridge().returncode, 0)
         self.assertFalse(self.requests)
 
+    @pytest.mark.level("integration")
     def test_default_env_file_and_process_override(self) -> None:
         self.configure(
             "/custom/traces", {"Authorization": "Bearer ${env:TEST_TOKEN}-${env:SUFFIX}"}
@@ -466,6 +552,7 @@ class OtlpTests(unittest.TestCase):
             self.requests, [("/custom/traces", "application/x-protobuf", "Bearer raw,%20=foo-file")]
         )
 
+    @pytest.mark.level("integration")
     def test_disabled_follow_exits_before_loading_secrets_or_connecting(self) -> None:
         result = subprocess.run(
             [
@@ -485,28 +572,14 @@ class OtlpTests(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
-            timeout=5,
+            timeout=CLI_TIMEOUT,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("OTLP disabled", result.stderr)
         self.assertFalse(self.requests)
         self.assertFalse((self.f.root / workflow_db.DATABASE).exists())
 
-    def test_historical_workflow_schema_is_left_untouched(self) -> None:
-        with workflow_db.database(self.f.root):
-            pass
-        path = self.f.root / workflow_db.DATABASE
-        for version in (1, 2):
-            with closing(sqlite3.connect(path)) as db, db:
-                db.execute(f"PRAGMA user_version={version}")
-            before = path.read_bytes()
-            with (
-                self.assertRaisesRegex(ValueError, "Unsupported workflow database"),
-                workflow_db.database(self.f.root),
-            ):
-                self.fail("opened a historical workflow schema")
-            self.assertEqual(path.read_bytes(), before)
-
+    @pytest.mark.level("integration")
     def test_delivery_after_clean_includes_late_teacher_but_no_source_text(self) -> None:
         f = self.f
         key = teacher.enqueue(
@@ -549,8 +622,9 @@ class OtlpTests(unittest.TestCase):
                 ],
             ),
         )
-        f.start("verify-label")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        verification = f.verify()
+        assert verification["outcome"] == "PASS"
+        verify_dispatch = f.ledger.read()["nodes"]["verify-label"]["dispatch_id"]
         f.ledger.accept("accept-label")
         acpx = {
             "run_id": run,
@@ -561,10 +635,21 @@ class OtlpTests(unittest.TestCase):
                     "cwd": "private-path",
                     "connection": "test",
                     "collection": "ok",
-                    "attempts": [],
+                    "acpx_record_id": "private-external-record",
+                    "acp_session_id": "private-external-session",
+                    "agent_session_id": "private-external-agent",
+                    "attempts": [
+                        Attempt(
+                            node_id="write-label",
+                            dispatch_id=dispatch,
+                            agent="author",
+                            role="implementer",
+                            transport="acp",
+                        ).model_dump()
+                    ],
                     "cumulative_cost": {"amount": 0.25, "currency": "USD"},
                     "request_token_usage": {
-                        "req": {
+                        "private-external-request": {
                             "input_tokens": 9,
                             "output_tokens": 0,
                             "cache_read_input_tokens": 0,
@@ -592,6 +677,11 @@ class OtlpTests(unittest.TestCase):
         )
         check = by_name["factory.check"]
         check_attrs = {a.key: a.value for a in check.attributes}
+        self.assertEqual(check_attrs["factory.dispatch.id"].string_value, verify_dispatch)
+        self.assertEqual(
+            check_attrs["factory.execution.id"].string_value, verification["receipts"]["behavior"]
+        )
+        self.assertEqual(check.parent_span_id, root.span_id)
         self.assertEqual(check_attrs["factory.check.id"].string_value, "behavior")
         self.assertEqual(check_attrs["factory.outcome"].string_value, "PASS")
         self.assertEqual(check_attrs["factory.check.exit_code"].int_value, 0)
@@ -607,7 +697,11 @@ class OtlpTests(unittest.TestCase):
         self.assertNotIn("gen_ai.usage.input_tokens", attempt_fields)
         self.assertNotIn("factory.cost.amount", attempt_fields)
         usage = by_name["factory.acpx.request.usage"]
-        self.assertEqual(usage.parent_span_id, by_name["factory.acpx.session"].span_id)
+        self.assertEqual(usage.parent_span_id, write.span_id)
+        self.assertEqual(
+            [(link.trace_id, link.span_id) for link in usage.links],
+            [(root.trace_id, write.span_id)],
+        )
         values = {a.key: a.value for a in usage.attributes}
         self.assertEqual(values["factory.acpx.reported_input_tokens"].int_value, 9)
         self.assertEqual(values["factory.acpx.reported_output_tokens"].int_value, 0)
@@ -618,6 +712,7 @@ class OtlpTests(unittest.TestCase):
         self.assertNotIn("factory.acpx.total_tokens", values)
         self.assertNotIn("factory.acpx.thought_tokens", values)
         self.assertEqual(usage.dropped_attributes_count, 1)
+        self.assertTrue(all(b"private-" not in raw for raw in self.trace_payloads))
         self.assertEqual(self.bridge().returncode, 0)
         before = len(self.spans)
         (job,) = teacher.pending(f.root)
@@ -679,6 +774,7 @@ class OtlpTests(unittest.TestCase):
         for secret in ("private", "local-only", "personal-message", str(f.root)):
             self.assertNotIn(secret, str(self.spans))
 
+    @pytest.mark.level("integration")
     def test_bridge_uses_selected_secret_provider_with_file_settings(self) -> None:
         search_lessons(self.f.root, "example")
         config = self.f.root / ".env"
@@ -704,6 +800,7 @@ class OtlpTests(unittest.TestCase):
             self.assertNotIn("sensitive provider detail", errors.getvalue())
             self.assertEqual(len(self.requests), 1)
 
+    @pytest.mark.level("integration")
     def test_failed_post_retries_stable_span_and_partial_success_is_not_replayed(self) -> None:
         search_lessons(self.f.root, "undisclosed")
         self.status = 503
@@ -719,13 +816,18 @@ class OtlpTests(unittest.TestCase):
         self.assertEqual(self.bridge().returncode, 0)
         self.assertEqual(len(self.spans), 2)
 
+    @pytest.mark.level("integration")
     def test_reservations_use_only_graph_event_attributes(self) -> None:
+        self.f.require_fixture_review()
         run = self.f.init()["run_id"]
         self.f.start("write-label")
         dispatch = self.f.ledger.read()["nodes"]["write-label"]["dispatch_id"]
         self.f.ledger.finish("write-label", self.f.report("write-label"))
-        self.f.start("verify-label")
-        self.f.ledger.finish("verify-label", self.f.report("verify-label"))
+        assert self.f.verify()["outcome"] == "PASS"
+        self.f.start("review-label", "independent-judge")
+        self.f.ledger.finish(
+            "review-label", self.f.report("review-label", verdict="APPROVE", findings=[])
+        )
         attempt = Attempt(
             node_id="write-label",
             dispatch_id=dispatch,
@@ -748,9 +850,9 @@ class OtlpTests(unittest.TestCase):
         }
         with patch("factory.runtime.workflow.telemetry.collect", return_value=archive):
             self.f.ledger.archive("cancelled", "fixture")
-        item = sqlite_export_feed.next_observation(self.f.root, 0, 1)
-        assert item is not None and isinstance(item[1], RunObservation)
-        record = item[1]
+        item = sqlite_export_feed.next_event(self.f.root, 0, 1)
+        assert item is not None and isinstance(item.observation, RunObservation)
+        record = item.observation
         missing_attributes = replace(
             record, events=[e._replace(role=None, harness=None) for e in record.events]
         )
@@ -759,40 +861,382 @@ class OtlpTests(unittest.TestCase):
             for s in project(missing_attributes)
             if s.name == "factory.attempt"
         ]
-        self.assertEqual(len(spans), 2)
-        self.assertNotIn("factory.role", spans[0])
-        self.assertNotIn("factory.harness", spans[0])
-        self.assertNotIn("factory.role", spans[1])
-        self.assertNotIn("factory.harness", spans[1])
+        model_spans = [s for s in spans if s["factory.node.id"] in {"write-label", "review-label"}]
+        self.assertEqual(
+            {"write-label", "review-label"}, {s["factory.node.id"] for s in model_spans}
+        )
+        for fields in model_spans:
+            self.assertNotIn("factory.role", fields)
+            self.assertNotIn("factory.harness", fields)
 
+    @pytest.mark.level("integration")
     def test_reopen_resumes_at_first_unacknowledged_span_of_large_archive(self) -> None:
         run = self.f.init()["run_id"]
+        self.f.start("write-label")
+        dispatch = self.f.ledger.read()["nodes"]["write-label"]["dispatch_id"]
+        assignment = Attempt(
+            node_id="write-label",
+            dispatch_id=dispatch,
+            agent="author",
+            role="implementer",
+            transport="acp",
+        ).model_dump()
+        self.f.ledger.finish("write-label", self.f.report("write-label"))
         sessions = [
             {
                 "name": name,
                 "cwd": "private-path",
                 "connection": "test",
-                "request_token_usage": {str(i): {"input_tokens": i} for i in range(90)},
+                "attempts": [assignment],
+                "collection": "ok",
+                "usage_basis": "opencode-acp-usage-v1",
+                "request_token_usage": {
+                    str(i): {"input_tokens": i, "output_tokens": 0, "total_tokens": i}
+                    for i in range(90)
+                },
             }
             for name in ("second", "first")
         ]
         archive = {"run_id": run, "project_id": "unit-fixture", "sessions": sessions}
         with patch("factory.runtime.workflow.telemetry.collect", return_value=archive):
             self.f.ledger.archive("cancelled", "fixture")
-        self.responses = [200, 503]
-        self.assertEqual(self.bridge().returncode, 1)
-        first, retried = self.spans[:128], self.spans[128:]
-        self.assertEqual((len(first), len(retried)), (128, 55))
-        self.assertEqual(len({s.span_id for s in self.spans}), 183)
-        self.spans.clear()
-        self.assertEqual(self.bridge().returncode, 0)
-        self.assertEqual(self.spans, retried)
-        self.spans.clear()
-        self.assertEqual(self.bridge().returncode, 0)
-        self.assertEqual(self.spans, [])
+        script = (
+            "from unittest.mock import patch\n"
+            "from factory.runtime.observability import export_policy\n"
+            "from factory.runtime.observability.cli import main\n"
+            "with patch.object(export_policy, 'development_install', return_value=False):\n"
+            "    raise SystemExit(main())"
+        )
 
+        def reopen(seed: str) -> int:
+            child = subprocess.run(
+                [sys.executable, "-s", "-B", "-c", script, "--workspace", str(self.f.root)],
+                env={
+                    **os.environ,
+                    "PYTHONHASHSEED": seed,
+                    "OTEL_SDK_DISABLED": "false",
+                    "TEST_TOKEN": "local-only",
+                },
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            return child.returncode
+
+        self.missing_bytes = 1
+        self.assertEqual(reopen("7"), 1)
+        pending = self.trace_cursor("default")
+        self.assertEqual((pending.sequence, pending.span_offset), (0, 0))
+        self.assertRegex(pending.pending_digest or "", "^[0-9a-f]{64}$")
+        first_request = self.trace_payloads[0]
+        self.assertEqual(len(self.spans), 128)
+        self.spans.clear()
+        self.missing_bytes = 0
+        self.responses = [200, 503]
+        self.assertEqual(reopen("67"), 1)
+        first, retried = self.spans[:128], self.spans[128:]
+        self.assertEqual((len(first), len(retried)), (128, 59))
+        self.assertEqual(len({s.span_id for s in self.spans}), 187)
+        self.assertEqual(len(self.trace_payloads), 3)
+        self.assertEqual(self.trace_payloads[1], first_request)
+        self.assertEqual(self.trace_cursor("default"), pending._replace(span_offset=128))
+        details = [item for item in self.spans if item.name == "factory.acpx.request.usage"]
+        self.assertEqual(len(details), 180)
+        self.assertEqual(
+            sum(
+                attr.value.int_value
+                for item in details
+                for attr in item.attributes
+                if attr.key == "factory.usage.total_tokens"
+            ),
+            8010,
+        )
+        self.spans.clear()
+        self.assertEqual(reopen("301"), 0)
+        self.assertEqual(self.spans, retried)
+        self.assertEqual(self.trace_payloads[2], self.trace_payloads[3])
+        self.assertEqual(self.trace_cursor("default"), TraceCursor(1))
+        self.spans.clear()
+        self.assertEqual(reopen("777"), 0)
+        self.assertEqual(self.spans, [])
+        self.assertEqual(len(self.trace_payloads), 4)
+
+    @pytest.mark.level("integration")
+    def test_pending_trace_rejects_changes_even_after_a_lost_first_ack(self) -> None:
+        search_lessons(self.f.root, "cursor source")
+        root = self.f.root
+        source = sqlite_export_feed.next_event(root, 0, 1)
+        assert source is not None
+        spans = [Span(name=f"span-{i}") for i in range(129)]
+        reordered = [*spans[:127], spans[128], spans[127]]
+        changed_tail = [*spans[:-1], Span(name="changed-tail")]
+        for offset in (0, 128):
+            consumer = f"pending-{offset}"
+            args = ("--consumer", consumer)
+            self.missing_bytes = int(offset == 0)
+            self.rejected = int(offset == 128)
+            with self.project_spans(spans):
+                self.assertEqual(self.bridge(*args).returncode, 1)
+            self.missing_bytes = self.rejected = 0
+            pending = self.trace_cursor(consumer)
+            self.assertEqual((pending.sequence, pending.span_offset), (0, offset))
+            self.assertIsNotNone(pending.pending_digest)
+            sent = len(self.requests)
+
+            for changed in (spans[1:], reordered, changed_tail, []):
+                with (
+                    self.subTest(offset=offset, count=len(changed)),
+                    self.project_spans(changed),
+                ):
+                    failure = self.bridge(*args)
+                    self.assertEqual(failure.returncode, 1)
+                    self.assertIn("Pending telemetry projection changed", failure.stderr)
+                    self.assertEqual(self.trace_cursor(consumer), pending)
+                    self.assertEqual(len(self.requests), sent)
+
+            with self.project_spans(spans):
+                with workflow_db.database(root) as db:
+                    db.execute("UPDATE telemetry_feed SET event_id='different'")
+                self.assertIn("Pending telemetry projection changed", self.bridge(*args).stderr)
+                self.assertEqual(self.trace_cursor(consumer), pending)
+                with workflow_db.database(root) as db:
+                    db.execute("UPDATE telemetry_feed SET eligible=0")
+                self.assertIn("Pending telemetry event is missing", self.bridge(*args).stderr)
+                self.assertEqual(self.trace_cursor(consumer), pending)
+                with workflow_db.database(root) as db:
+                    db.execute(
+                        "UPDATE telemetry_feed SET event_id=?,eligible=1", (source.event_id,)
+                    )
+                self.assertEqual(len(self.requests), sent)
+
+                self.spans.clear()
+                self.assertEqual(self.bridge(*args).returncode, 0)
+                self.assertEqual(self.spans, spans[offset:])
+            self.assertEqual(self.trace_cursor(consumer), TraceCursor(source.sequence))
+
+    @pytest.mark.level("integration")
+    def test_invalid_trace_offsets_cannot_advance_or_restart(self) -> None:
+        search_lessons(self.f.root, "invalid cursor source")
+        root = self.f.root
+        spans = [Span(name=f"span-{i}") for i in range(129)]
+        with self.project_spans(spans):
+            self.status = 503
+            self.assertEqual(self.bridge().returncode, 1)
+            self.status = 200
+            pending = self.trace_cursor("default")
+            with workflow_db.database(root) as db:
+                for invalid in (-1, 128):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        db.execute(
+                            "UPDATE telemetry_offsets SET span_offset=?,pending_digest=NULL",
+                            (invalid,),
+                        )
+            for invalid in (1, 256):
+                with workflow_db.database(root) as db:
+                    db.execute("UPDATE telemetry_offsets SET span_offset=?", (invalid,))
+                failure = self.bridge()
+                self.assertEqual(failure.returncode, 1)
+                self.assertIn("Invalid telemetry cursor", failure.stderr)
+                self.assertEqual(
+                    self.trace_cursor("default"), pending._replace(span_offset=invalid)
+                )
+            self.assertEqual(len(self.requests), 1)
+
+    @pytest.mark.level("integration")
+    def test_missing_trace_source_preserves_pending_cursor_and_drains_logs(self) -> None:
+        root = self.f.root
+        search_lessons(root, "standalone synthetic lookup")
+        with workflow_db.database(root) as db:
+            (source,) = db.execute(
+                "SELECT ref FROM telemetry_feed WHERE kind='search' AND eligible=1"
+            ).fetchone()
+            self.assertEqual(
+                db.execute("SELECT run_id FROM lesson_searches WHERE id=?", (source,)).fetchone(),
+                (None,),
+            )
+
+        self.missing_bytes = 1
+        lost = self.bridge()
+        self.assertEqual(lost.returncode, 1, lost.stderr)
+        self.assertIn("Incomplete OTLP response", lost.stderr)
+        self.assertEqual(len(self.trace_payloads), 1)
+        pending = self.trace_cursor("default")
+        self.assertEqual((pending.sequence, pending.span_offset), (0, 0))
+        self.assertIsNotNone(pending.pending_digest)
+
+        self.missing_bytes = 0
+        with workflow_db.database(root) as db:
+            db.execute("DELETE FROM lesson_searches WHERE id=?", (source,))
+            self.assertEqual(
+                db.execute(
+                    "SELECT seq,eligible FROM telemetry_feed WHERE kind='search' AND ref=?",
+                    (source,),
+                ).fetchall(),
+                [(1, 1)],
+            )
+        self.configure_logs()
+        with diagnostic_operation(root, "context"):
+            pass
+
+        provider = Mock(spec_set=SecretReader)
+        provider.read_secret.return_value = "synthetic"
+        failure = self.bridge(secrets=provider)
+        self.assertEqual(failure.returncode, 1, failure.stderr)
+        self.assertEqual(failure.stderr.splitlines()[-1], "Telemetry event source is unavailable")
+        self.assertEqual(self.trace_cursor("default"), pending)
+        self.assertEqual(len(self.trace_payloads), 1)
+        self.assertEqual([record.event_name for record in self.logs], ["operation_completed"])
+        self.assertEqual(provider.read_secret.call_args_list, [call("LOG_TOKEN")])
+
+        # A subsequent invocation still reports the trace error and has no log to retry.
+        self.assertEqual(self.bridge(secrets=provider).returncode, 1)
+        self.assertEqual(self.trace_cursor("default"), pending)
+        self.assertEqual((len(self.trace_payloads), len(self.logs)), (1, 1))
+
+    @pytest.mark.level("integration")
+    def test_trace_policy_change_during_pending_write_stops_before_first_post(self) -> None:
+        search_lessons(self.f.root, "pending policy source")
+        save = sqlite_export_feed.save_cursor
+
+        def save_and_change_policy(root: Path, key: str, cursor: TraceCursor) -> None:
+            save(root, key, cursor)
+            self.configure("/different/traces")
+
+        provider = Mock(spec_set=SecretReader)
+        provider.read_secret.return_value = "synthetic"
+        with patch.object(sqlite_export_feed, "save_cursor", save_and_change_policy):
+            stopped = self.bridge(secrets=provider)
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertEqual(len(self.requests), 0)
+        provider.read_secret.assert_not_called()
+        pending = self.trace_cursor("default")
+        self.assertEqual((pending.sequence, pending.span_offset), (0, 0))
+        self.assertIsNotNone(pending.pending_digest)
+
+        self.configure()
+        resumed = self.bridge(secrets=provider)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(len(self.spans), 1)
+        self.assertEqual(self.trace_cursor("default"), TraceCursor(1))
+
+    @pytest.mark.level("integration")
+    def test_log_policy_change_during_projection_stops_before_post(self) -> None:
+        self.configure_logs(logs_only=True)
+        original_config = self.config.read_text()
+        with diagnostic_operation(self.f.root, "context"):
+            pass
+
+        def project_and_change_policy(payload: str) -> JournalLog | None:
+            self.config.write_text("logs: {enabled: false}\n")
+            return project_log(payload)
+
+        provider = Mock(spec_set=SecretReader)
+        provider.read_secret.return_value = "synthetic"
+        with patch.object(otlp_bridge, "project_log", project_and_change_policy):
+            stopped = self.bridge(secrets=provider)
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertEqual(len(self.requests), 0)
+        provider.read_secret.assert_not_called()
+
+        self.config.write_text(original_config)
+        resumed = self.bridge(secrets=provider)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(len(self.logs), 1)
+
+    @pytest.mark.level("integration")
+    def test_each_signal_rechecks_policy_before_record_129(self) -> None:
+        self.config.write_text("telemetry: {enabled: false}\n")
+        search_lessons(self.f.root, "excluded lookup")
+        self.configure()
+        search_lessons(self.f.root, "eligible lookup")
+        self.configure_logs()
+        root = self.f.root
+        with diagnostic_operation(root, "context"):
+            pass
+        (payload,) = journal.snapshot(root)
+        journal.append(root, "bulk", [LogRow(payload, None, None, True)] * 256, 1)
+        original_config = self.config.read_text()
+        spans = [Span(name=f"span-{i}") for i in range(257)]
+        replacements: dict[str, bool | str | dict[str, str]] = {
+            "enabled": False,
+            "endpoint": self.url + "/changed",
+            "headers": {"Authorization": "${env:DIFFERENT_TOKEN}"},
+        }
+        for signal, field in product(("telemetry", "logs"), replacements):
+            with self.subTest(signal=signal, field=field):
+                self.check_policy_change(original_config, spans, signal, field, replacements[field])
+
+    def check_policy_change(
+        self,
+        original_config: str,
+        spans: list[Span],
+        signal: str,
+        field: str,
+        replacement: bool | str | dict[str, str],
+    ) -> None:
+        consumer = f"{signal}-{field}"
+        args = ("--consumer", consumer)
+        options = yaml.safe_load(original_config)
+        endpoint = options[signal]["endpoint"]
+        counts: list[int] = []
+        original_post = Receiver._post
+
+        def post(
+            receiver: Receiver,
+            body: bytes,
+            count: int,
+            parse: Callable[[bytes], tuple[int, str]],
+        ) -> int:
+            if receiver.url == endpoint and signal == "telemetry" and not counts:
+                cursor = self.trace_cursor(consumer)
+                self.assertEqual((cursor.sequence, cursor.span_offset), (0, 0))
+                self.assertIsNotNone(cursor.pending_digest)
+            rejected = original_post(receiver, body, count, parse)
+            if receiver.url == endpoint:
+                counts.append(count)
+                options[signal][field] = replacement
+                self.config.write_text(yaml.safe_dump(options))
+            return rejected
+
+        self.config.write_text(original_config)
+        self.spans.clear()
+        self.logs.clear()
+        self.requests.clear()
+        provider = Mock(spec_set=SecretReader)
+        provider.read_secret.return_value = "initial"
+        with self.project_spans(spans), patch.object(Receiver, "_post", post):
+            first = self.bridge(*args, secrets=provider)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(counts, [128])
+        self.assertEqual(len(self.spans), 128 if signal == "telemetry" else 257)
+        self.assertEqual(len(self.logs), 128 if signal == "logs" else 257)
+        changed_token = "TEST_TOKEN" if signal == "telemetry" else "LOG_TOKEN"
+        self.assertEqual(provider.read_secret.call_args_list.count(call(changed_token)), 1)
+
+        self.config.write_text(original_config)
+        self.spans.clear()
+        self.logs.clear()
+        self.requests.clear()
+        provider.read_secret.return_value = "rotated"
+        with self.project_spans(spans):
+            new = self.bridge("--consumer", consumer + "-new", secrets=provider)
+            self.assertEqual(new.returncode, 0, new.stderr)
+            self.assertEqual(self.spans, spans)
+            self.assertEqual(len(self.logs), 257)
+            self.spans.clear()
+            self.logs.clear()
+            self.requests.clear()
+            resumed = self.bridge(*args, secrets=provider)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertEqual(self.spans, spans[128:] if signal == "telemetry" else [])
+        self.assertEqual(len(self.logs), 129 if signal == "logs" else 0)
+        self.assertEqual(len(self.requests), 2)
+        authorization = "rotated" if signal == "telemetry" else "Logs rotated"
+        self.assertEqual({request[2] for request in self.requests}, {authorization})
+
+    @pytest.mark.level("integration")
     def test_follow_waits_for_retry_after_and_retries_same_data(self) -> None:
-        self.responses = [429, 200]
+        self.responses = [408, 429, 502, 503, 504, 200]
         self.retry_after = "17"
         search_lessons(self.f.root, "throttle")
         args = ["telemetry", "--workspace", str(self.f.root), "--follow", "--json"]
@@ -802,12 +1246,14 @@ class OtlpTests(unittest.TestCase):
         def wait(delay: float) -> None:
             self.assertEqual(output.getvalue(), "")
             waits.append(delay)
-            if len(waits) == 2:
+            if len(waits) == 6:
                 self.config.write_text("telemetry: {enabled: false}\n", encoding="utf-8")
 
         with (
             use_environment({"TEST_TOKEN": "private"}),
-            patch("factory.runtime.observability.otlp_bridge.time.sleep", side_effect=wait),
+            # The SQLite helper's subprocess.wait also sleeps in this interpreter.
+            patch.object(otlp_bridge, "time", wraps=time, sleep=wait),
+            patch.object(otlp_bridge, "random", uniform=Mock(return_value=1.0)),
             redirect_stderr(StringIO()),
             redirect_stdout(output),
         ):
@@ -816,16 +1262,11 @@ class OtlpTests(unittest.TestCase):
             json.loads(output.getvalue()),
             {"status": "stopped", "consumer": "default", "follow": True},
         )
-        self.assertEqual(waits, [17.0, 1.0])
-        self.assertEqual(len(self.spans), 2)
-        self.assertEqual(self.spans[0], self.spans[1])
+        self.assertEqual(waits, [17.0] * 5 + [1.0])
+        self.assertEqual(len(self.trace_payloads), 6)
+        self.assertEqual(len(set(self.trace_payloads)), 1)
 
-    def test_retry_after_date_and_malformed_hint(self) -> None:
-        with patch("factory.runtime.observability.otlp_bridge.time.time", return_value=10):
-            self.assertEqual(retry_after_seconds("Thu, 01 Jan 1970 00:00:30 GMT"), 20)
-            self.assertEqual(retry_after_seconds("Thu, 01 Jan 1970 00:00:01 GMT"), 0)
-        self.assertIsNone(retry_after_seconds("invalid"))
-
+    @pytest.mark.level("integration")
     def test_incomplete_response_or_impossible_rejection_does_not_acknowledge(self) -> None:
         search_lessons(self.f.root, "private")
         self.missing_bytes = 12
@@ -841,6 +1282,7 @@ class OtlpTests(unittest.TestCase):
         self.assertEqual(self.bridge().returncode, 0)
         self.assertEqual(len(self.spans), 4)
 
+    @pytest.mark.level("integration")
     def test_prompt_tools_and_interrupted_poll_belong_to_original_dispatch(self) -> None:
         f = self.f
         f.fake_acp()
@@ -901,25 +1343,7 @@ class OtlpTests(unittest.TestCase):
         self.assertEqual(binding.links[0].span_id, session.span_id)
         self.assertNotIn("private", str(self.spans))
 
-    def test_partial_tool_output_recovers_after_an_oversized_or_invalid_line(self) -> None:
-        update = {
-            "sessionUpdate": "tool_call_update",
-            "toolCallId": "x",
-            "status": "failed",
-            "kind": "private-kind",
-        }
-        good = json.dumps(
-            {
-                "jsonrpc": "2.0",
-                "method": "session/update",
-                "params": {"sessionId": "s", "update": update},
-            }
-        ).encode()
-        summary = summarize_tools([b"x" * (1024 * 1024), b"xxx\n{broken}\n" + good[:10], good[10:]])
-        self.assertTrue(summary.partial)
-        self.assertEqual(summary.counts, {("unknown", "failed"): 1})
-        self.assertNotIn("private-kind", str(summary))
-
+    @pytest.mark.level("integration")
     def test_invalid_route_and_templates_fail_before_secret_access(self) -> None:
         reader = Mock(spec_set=SecretReader)
         args = ["telemetry", "--workspace", str(self.f.root)]
@@ -939,6 +1363,7 @@ class OtlpTests(unittest.TestCase):
         reader.read_secret.assert_not_called()
         self.assertFalse(self.requests)
 
+    @pytest.mark.level("integration")
     def test_missing_blank_or_invalid_value_never_advances_delivery(self) -> None:
         search_lessons(self.f.root, "fixture")
         reader = Mock(spec_set=SecretReader)
@@ -954,22 +1379,48 @@ class OtlpTests(unittest.TestCase):
         self.assertEqual(self.bridge().returncode, 0)
         self.assertEqual(len(self.spans), 1)
 
-    def test_only_current_receiver_settings_are_readable(self) -> None:
-        state = self.f.init()
-        for settings in ({"otlp_enabled": True}, {"enabled": True, "logs": {"endpoint": self.url}}):
-            with self.subTest(settings=settings):
-                raw = {**state, "config": {**state["config"], "telemetry": settings}}
-                with self.assertRaisesRegex(ValueError, "Invalid persisted state"):
-                    parse_state(raw)
-        self.assertEqual(parse_state(state), state)
-
+    @pytest.mark.level("integration")
     def test_delivery_from_current_schema(self) -> None:
         run = self.f.init()["run_id"]
         self.f.ledger.archive("cancelled", "old")
         search_lessons(self.f.root, "old lookup")
-        self.assertEqual(drain(self.f.root, self.sink, "old"), 0)
+        self.configure(headers={})
+        self.assertEqual(drain(self.f.root, Receiver(self.url + "/v1/traces", {}), "old"), 0)
         with workflow_db.database(self.f.root) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (0,))
             self.assertEqual(db.execute("SELECT count(*) FROM telemetry_feed").fetchone(), (2,))
         self.assertEqual({s.name for s in self.spans}, {"factory.run", "factory.lesson.search"})
         self.assertIn(run, str(self.spans))
+
+
+class BridgeStorageTests(unittest.TestCase):
+    @pytest.mark.level("integration")
+    def test_historical_workflow_schema_is_left_untouched(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with workflow_db.database(root):
+            pass
+        path = root / workflow_db.DATABASE
+        for version in (1, 2):
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute(f"PRAGMA user_version={version}")
+            before = path.read_bytes()
+            with (
+                self.assertRaisesRegex(ValueError, "Unsupported workflow database"),
+                workflow_db.database(root),
+            ):
+                self.fail("opened a historical workflow schema")
+            self.assertEqual(path.read_bytes(), before)
+
+    @pytest.mark.level("integration")
+    def test_only_current_receiver_settings_are_readable(self) -> None:
+        f = WorkflowFixture(self.addCleanup)
+        state = f.init()
+        for settings in (
+            {"otlp_enabled": True},
+            {"enabled": True, "logs": {"endpoint": "http://127.0.0.1:4318"}},
+        ):
+            with self.subTest(settings=settings):
+                raw = {**state, "config": {**state["config"], "telemetry": settings}}
+                with self.assertRaisesRegex(ValueError, "Invalid persisted state"):
+                    parse_state(raw)
+        self.assertEqual(parse_state(state), state)

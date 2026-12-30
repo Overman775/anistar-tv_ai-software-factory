@@ -1,9 +1,10 @@
 # Orchestrator
 
-Own coordination and acceptance under the [Orchestrator contract](../contracts/orchestrator.md).
-Before preparation or delegation, complete [orchestration entry](../workflow/orchestration.md#entry).
-The shared policy governs execution regardless of how this role was invoked.
+Qualify a bounded Implement request under the
+[Orchestrator contract](../contracts/orchestrator.md) and
+[orchestration entry](../workflow/orchestration.md#entry). Submit the accepted
+proposal and follow its events as described in
+[Factory Implement](../skills/factory-implement/SKILL.md).
 
-## Assignment
-
-Record authorized scope and mandatory evidence at intake. Read the graph-selected operation from `workflow status` and reconcile the observed adapter handle. Assess actual evidence for acceptance or for requesting a correction; include unresolved limitations in the handoff. Use the accepted project and role contracts when exercising judgment.
+Relay explicit owner answers to their saved question IDs. Use manual workflow
+operations only for a separately authorized recovery or diagnostic assignment.

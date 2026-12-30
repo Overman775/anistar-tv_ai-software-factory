@@ -17,15 +17,18 @@ from typing_extensions import TypedDict
 
 from factory.database.provider import current_database
 from factory.review import local_snapshot
-from factory.review.protocol.shapes import ReviewReportRef
-from factory.review.report_versions import read_report, versioned_report
+from factory.review.protocol.shapes import Evidence, Positive, ReviewReportRef, Severity
+from factory.review.report_versions import read_report, required_repair_paths, versioned_report
 from factory.runtime import verifier
 from factory.runtime.contracts import (
     Agent,
     CorrectionRecord,
+    EngineVerification,
     EscalationStop,
+    ExecutionReceipt,
     Node,
     Nonblank,
+    RepairIntent,
     Report,
     ReportRef,
     ReportSummary,
@@ -35,9 +38,10 @@ from factory.runtime.contracts import State as State
 from factory.runtime.contracts import agent_key as agent_key
 from factory.runtime.history import report_history
 from factory.runtime.history.history_repository import HistoryRepository
+from factory.runtime.reports import finish_requirements
 from factory.runtime.reports import review_findings as review_findings
 from factory.runtime.reports.acceptance import ensure as ensure
-from factory.runtime.reports.acceptance import has_failed_observation
+from factory.runtime.reports.acceptance import has_failed_observation, has_failure_evidence
 from factory.runtime.reports.summary import (
     REPORT_SUMMARY,
     compact_tester_report,
@@ -45,15 +49,25 @@ from factory.runtime.reports.summary import (
 )
 from factory.runtime.scheduling.attempt_graph import invalidate
 from factory.runtime.scheduling.escalation_policy import CAUSES as CAUSES
-from factory.runtime.scheduling.escalation_policy import RetryBudget, correction_decision
+from factory.runtime.scheduling.escalation_policy import (
+    REPAIR_SETTINGS as REPAIR_SETTINGS,
+)
+from factory.runtime.scheduling.escalation_policy import (
+    RecoveryBudget,
+    RepairBudget,
+    correction_decision,
+)
 from factory.runtime.scheduling.escalation_policy import configure as configure
 from factory.runtime.scheduling.escalation_policy import guard as guard
-from factory.runtime.scheduling.escalation_policy import limits as limits
 from factory.runtime.scheduling.escalation_policy import routing as routing
-from factory.runtime.workflow_core import graph_identity
+from factory.runtime.workflow_core import Invalid, graph_identity
 from factory.runtime.workflow_core import snapshot as snapshot
 from factory.runtime.workflow_graph import ancestors as ancestors
-from factory.runtime.workflow_graph import execution_graph, validate_assignment_lineage
+from factory.runtime.workflow_graph import (
+    execution_graph,
+    settled_investigations,
+    validate_assignment_lineage,
+)
 from factory.runtime.workflow_graph import validate_graph as validate_graph
 from factory.tasks.contracts import Task
 from factory.validation import validation_message
@@ -64,6 +78,9 @@ class CorrectionLedger(Protocol):
     history: HistoryRepository
 
     def check_sources(self, state: State, task: Task) -> None: ...
+    def check_engine_failure(self, state: State, node: Node) -> EngineVerification: ...
+    def check_engine_verification(self, state: State, node: Node) -> None: ...
+    def check_diagnostic_evidence(self, state: State, diagnostic: Node) -> None: ...
     def save(self, state: State, event: str, **details: object) -> None: ...
 
 
@@ -82,6 +99,7 @@ class CorrectionRequest(TypedDict):
     reason: Nonblank
     terminal_evidence: Nonblank
     handoff: Nonblank
+    diagnosis_dispatch_id: NotRequired[Nonblank]
 
 
 CORRECTION_REQUEST = TypeAdapter[CorrectionRequest](CorrectionRequest)
@@ -94,17 +112,19 @@ class CorrectionEvidence:
     task_id: str
     assignment: Agent
     profile_id: str
-    policy: EscalationPolicy
+    policy: EscalationPolicy | None
     report: Report | None
     review: ReviewReportRef | None = None
+    checks: tuple[str, ...] = ()
+    diagnosis: ReportRef | None = None
 
 
 @dataclass(frozen=True)
 class CorrectionDecision:
     baseline_repair: bool
     failures: int
-    budget_cause: Literal["static", "tests", "docs", "review", "recovery"]
-    budget: RetryBudget
+    budget_cause: Literal["repair", "recovery"]
+    budget: RepairBudget | RecoveryBudget
     target: str
     decision: Literal["blocked", "human", "retry", "escalate"]
 
@@ -152,6 +172,177 @@ def repair_owners(state: State, node: Node, reference: ReportRef) -> set[str]:
     return task_writers or {node["id"]}
 
 
+def engine_defect(state: State, node: Node) -> ExecutionReceipt | None:
+    """Find a confirmed registered failure before trying to attribute it."""
+    current = state["nodes"][node["id"]]
+    engine = current.get("engine_verification")
+    if (
+        node["stage"] != "verify"
+        or "diagnostic_probe_for" in node
+        or current["status"] != "blocked"
+        or engine is None
+        or engine["outcome"] != "FAIL"
+    ):
+        return None
+    receipts = state["executions"]
+    protected = finish_requirements.controlled_failures(state, node)
+    return next(
+        (
+            receipt
+            for cid, key in engine["receipts"].items()
+            if cid not in protected
+            and (receipt := receipts[key])["status"] == "FAIL"
+            and not any(
+                stage["spec"]["id"] in protected for stage in receipt.get("composite_stages", [])
+            )
+        ),
+        None,
+    )
+
+
+def _engine_failure_identity(receipt: ExecutionReceipt) -> str:
+    observations = [
+        [row["suite"], row["phase"], row["failures"], row["diagnostics"]]
+        for row in receipt.get("verification", [])
+        if row["result"] == "FAIL"
+    ]
+    return graph_identity(
+        [
+            receipt["source_hash"],
+            receipt["spec"],
+            receipt["input_scope"],
+            receipt["files"],
+            receipt["environment"],
+            receipt.get("selection"),
+            receipt.get("result", {}).get("exit_code"),
+            [stage["spec"] for stage in receipt.get("composite_stages", [])],
+            observations,
+        ]
+    )
+
+
+def engine_repair(state: State, node: Node) -> tuple[str, CorrectionRequest] | None:
+    """Route confirmed defects only when a unique assigned author owns the task."""
+    if node["task"] in state.get("escalation_stops", {}) or not (
+        first := engine_defect(state, node)
+    ):
+        return None
+    current = state["nodes"][node["id"]]
+    graph = {item["id"]: item for item in state["graph"]["nodes"]}
+    upstream = ancestors(graph, node["id"])
+    owners = [
+        candidate
+        for candidate in graph.values()
+        if candidate["id"] in upstream
+        and candidate["task"] == node["task"]
+        and candidate.get("owns")
+    ]
+    if len(owners) != 1:
+        return None
+    owner = owners[0]
+    author = state["nodes"][owner["id"]]
+    agent = state["graph"]["agents"][agent_key(owner)]
+    if author["status"] != "done" or agent["role"] != "implementer":
+        return None
+    receipts = state["executions"]
+    if any(
+        _engine_failure_identity(old) == _engine_failure_identity(first)
+        for correction in state.get("corrections", [])
+        if correction["node_id"] == owner["id"] and correction["identity"][2] == node["id"]
+        for key in correction.get("check_receipts", [])
+        if (old := receipts[key])["status"] == "FAIL"
+    ):
+        return None
+    check = first["spec"]["id"]
+    cause: Literal["static", "tests", "docs"] = (
+        "static"
+        if first["spec"]["kind"] == "static"
+        else "docs"
+        if first["spec"]["kind"] == "docs"
+        else "tests"
+    )
+    return owner["id"], {
+        "author_dispatch_id": author["dispatch_id"],
+        "evidence_node": node["id"],
+        "evidence_dispatch_id": current["dispatch_id"],
+        "cause": cause,
+        "kind": "quality",
+        "reason": f"Registered check {check} failed",
+        "terminal_evidence": graph_identity(current["engine_verification"]),
+        "handoff": (
+            f"Repair the confirmed failure of {check}. "
+            f"Command: {first['result']['command']}. Exit: {first['result']['exit_code']}. "
+            f"Log: {first['output']}."
+        ),
+    }
+
+
+def unresolved_symptom(state: State, node: Node) -> ReportRef | None:
+    attempt = state["nodes"][node["id"]]
+    report = attempt.get("report")
+    if (
+        node["stage"] == "work"
+        and attempt.get("role") == "implementer"
+        and attempt["status"] == "blocked"
+        and report is not None
+        and report["terminal"]
+        and report["outcome"] == "BLOCKED"
+        and report["stage_result"] == "UNKNOWN_CAUSE"
+        and bool(report.get("evidence", "").strip())
+        and not report.get("observed_source_drift")
+    ):
+        return attempt.get("report_ref")
+    return None
+
+
+class StaleDiagnosticEvidence(Invalid):
+    """A probe used to establish the diagnosis no longer matches its evidence."""
+
+
+def symptom_repair(
+    ledger: CorrectionLedger, state: State, node: Node, symptom: ReportRef, diagnostic: Node
+) -> ReportRef | None:
+    """Return the exact completed diagnosis only when it identifies this writer's defect."""
+    attempt = state["nodes"][diagnostic["id"]]
+    reference = attempt.get("report_ref")
+    if (
+        unresolved_symptom(state, node) != symptom
+        or diagnostic.get("diagnosis_for") != symptom
+        or diagnostic["task"] != node["task"]
+        or attempt["status"] != "done"
+        or reference is None
+    ):
+        return None
+    report = report_history.read(ledger.root, reference, history=ledger.history)["report"]
+    original = state["nodes"][node["id"]]["report"]
+    if (
+        report != attempt.get("report")
+        or report["outcome"] != "PASS"
+        or report["stage_result"] != "ROOT_CAUSE_FOUND"
+        or report["files"] != original["files"]
+        or report["source_hash"] != original["source_hash"]
+    ):
+        return None
+    paths = {
+        path
+        for row in [
+            *report.get("role_material", []),
+            *(item["material"] for item in attempt.get("role_records", [])),
+        ]
+        if row["kind"] == "cause"
+        for path in row["paths"]
+    }
+    owners = {
+        writer["id"]
+        for writer in state["graph"]["nodes"]
+        if writer["task"] == node["task"] and paths.intersection(writer.get("owns", []))
+    }
+    if not paths or not paths <= set(node.get("owns", [])) or owners != {node["id"]}:
+        return None
+    ledger.check_diagnostic_evidence(state, diagnostic)
+    return reference
+
+
 def correct(ledger: CorrectionLedger, state: State, node_id: str, raw: object) -> CorrectionRecord:
     # Called under the ledger lock. All changes are committed in one save.
     try:
@@ -173,14 +364,25 @@ def correct(ledger: CorrectionLedger, state: State, node_id: str, raw: object) -
             "Conflicting decision for the same evidence",
         )
         return copy(existing)  # Replay never spends budget or replaces a session.
+    writer = next((node for node in state["graph"]["nodes"] if node["id"] == node_id), None)
+    if writer is not None and (symptom := unresolved_symptom(state, writer)) is not None:
+        ensure(
+            request["evidence_node"] == node_id
+            and request["evidence_dispatch_id"] == symptom["dispatch_id"]
+            and request["kind"] == "quality"
+            and "diagnosis_dispatch_id" in request,
+            "The witnessed symptom needs its bound BugHunter diagnosis",
+        )
     binding = state.get("review_bindings", {}).get(request["evidence_node"])
     reference = binding.get("report") if binding is not None else None
-    evidence = (
-        validate_review_correction(ledger, state, node_id, request, reference)
-        if reference and reference["sha256"] == request["evidence_dispatch_id"]
-        else validate_correction(ledger, state, node_id, request, identity)
-    )
-    decision = choose_correction(state, request, evidence)
+    if reference and reference["sha256"] == request["evidence_dispatch_id"]:
+        ensure("diagnosis_dispatch_id" not in request, "Review is already the confirmed evidence")
+        evidence = validate_review_correction(ledger, state, node_id, request, reference)
+    else:
+        evidence = validate_correction(ledger, state, node_id, request, identity)
+    if request["kind"] == "quality":
+        guard_repair_selection(state, evidence.task_id, node_id)
+    decision = choose_correction(ledger, state, request, evidence)
     return apply_correction(ledger, state, node_id, request, identity, evidence, decision)
 
 
@@ -198,10 +400,7 @@ def validate_review_correction(
     assignment = state["graph"]["agents"][agent_key(node)]
     profile_id = assignment["profile"]
     policy = state["config"]["profiles"][profile_id].get("escalation")
-    ensure(
-        policy is not None and assignment["role"] == "implementer", "Unsupported correction profile"
-    )
-    assert policy is not None
+    ensure(assignment["role"] == "implementer", "Unsupported correction profile")
     task_id = node["task"]
     guard(state, task_id, profile_id, node_id)
     ensure(
@@ -233,15 +432,21 @@ def validate_review_correction(
     ensure(
         report.get("next_action") == "repair_candidate", "Review has no confirmed candidate repair"
     )
-    paths = {
-        finding["path"]
-        for finding in report.get("findings", [])
-        if finding["finding_id"] in report.get("blocking_finding_ids", []) and finding.get("path")
-    }
-    if not paths:
-        paths = set(candidate["files"])
+    paths = required_repair_paths(report)
     owns = set(node.get("owns", []))
-    ensure(bool(owns & paths), "Review repair evidence does not point to this author's files")
+    ensure(
+        paths is not None and paths <= owns,
+        "Review repair evidence does not identify this author's files",
+    )
+    assert paths is not None
+    ensure(
+        all(
+            [item for item in ancestors(nodes, gate_id) if path in nodes[item].get("owns", [])]
+            == [node_id]
+            for path in paths
+        ),
+        "Review repair ownership is ambiguous",
+    )
     ledger.check_sources(state, state["graph"]["tasks"][task_id])
     ledger.check_sources(state, state["graph"]["tasks"][gate["task"]])
     return CorrectionEvidence(nodes, node, task_id, assignment, profile_id, policy, None, reference)
@@ -262,8 +467,6 @@ def validate_correction(
     profile_id = assignment["profile"]
     profile = state["config"]["profiles"][profile_id]
     policy = profile.get("escalation")
-    if not policy:
-        raise ValueError("Profile has no escalation policy")
     ensure(assignment["role"] in {"implementer"}, "Unsupported correction specialty")
     guard(state, task_id, profile_id, node_id)
     ensure(
@@ -276,6 +479,36 @@ def validate_correction(
         and current.get("profile") == profile_id,
         "Stale author assignment",
     )
+    if evidence_node["stage"] == "verify" and evidence_node["agent"] is None:
+        ensure("diagnosis_dispatch_id" not in request, "A registered failure has its own receipt")
+        route = engine_repair(state, evidence_node)
+        ensure(
+            route is not None
+            and route[0] == node_id
+            and all(
+                route[1][key] == request[key]
+                for key in (
+                    "author_dispatch_id",
+                    "evidence_dispatch_id",
+                    "terminal_evidence",
+                    "cause",
+                    "kind",
+                )
+            ),
+            "Engine correction needs current confirmed evidence for the assigned author",
+        )
+        ledger.check_sources(state, state["graph"]["tasks"][task_id])
+        result = ledger.check_engine_failure(state, evidence_node)
+        return CorrectionEvidence(
+            nodes,
+            node,
+            task_id,
+            assignment,
+            profile_id,
+            policy,
+            None,
+            checks=tuple(result["receipts"].values()),
+        )
     historical = report_history.historical(
         ledger.root,
         state,
@@ -295,10 +528,9 @@ def validate_correction(
     integration_evidence = evidence_node["task"] != task_id
     if integration_evidence:
         evidence_role = state["graph"]["agents"][agent_key(evidence_node)]["role"]
-        expected_role = "tester" if evidence_node["stage"] == "verify" else "judge"
         ensure(
-            evidence_node["stage"] in {"verify", "review"}
-            and (evidence_role == expected_role or final_verifier)
+            evidence_node["stage"] == "review"
+            and (evidence_role == "judge" or final_verifier)
             and task_id in review_findings.review_tasks(state, evidence_node["task"]),
             "Cross-task correction needs integration review evidence",
         )
@@ -370,6 +602,23 @@ def validate_correction(
         and report.get("source_hash") == state["graph"]["sources"][evidence_task["source"]]["hash"],
         "Source drift requires current evidence after re-intake",
     )
+    diagnosis = None
+    if "diagnosis_dispatch_id" in request:
+        diagnostic = next(
+            (
+                n
+                for n in nodes.values()
+                if state["nodes"][n["id"]].get("dispatch_id") == request["diagnosis_dispatch_id"]
+            ),
+            None,
+        )
+        symptom = unresolved_symptom(state, evidence_node)
+        if symptom is not None and diagnostic is not None and evidence_node["id"] == node_id:
+            diagnosis = symptom_repair(ledger, state, node, symptom, diagnostic)
+        ensure(
+            diagnosis is not None and request["kind"] == "quality" and request["cause"] == "tests",
+            "Diagnosis does not establish a current defect owned by this writer",
+        )
     if request["kind"] == "quality":
         ensure(
             report.get("stage_result")
@@ -385,41 +634,18 @@ def validate_correction(
             "Diagnose the real blocker first",
         )
     if request["kind"] == "quality":
-        static_failure = (
-            report.get("stage_result") == "BLOCKED_STATIC_FAILURE" and request["cause"] == "static"
-        )
         ensure(
-            report.get("outcome") == "FAIL"
-            or (static_failure and report.get("outcome") == "BLOCKED"),
+            diagnosis is not None or confirmed_report_failure(report, request["cause"]),
             "Quality failure needs FAIL or a diagnosed static failure, not a transport or planning blocker",
         )
         ensure(
-            report.get("stage_result")
-            not in {
-                "WRITES_READY",
-                "NEEDS_PLANNING",
-                "SOURCE_DRIFT",
-                "BLOCKED_TOOL_ERROR",
-                "BLOCKED_UNTESTABLE",
-            },
-            "Diagnose the real blocker first",
-        )
-        ensure(
             final_verifier
-            or report.get("unsuccessful_attempt")
-            or report.get("evidence")
+            or has_failure_evidence(report)
             or (
                 evidence_node["stage"] == "verify"
                 and has_failed_observation(
                     original["requirements"]["allowed_checks"], report.get("checks", [])
                 )
-            )
-            or any(
-                c.get("execution_id") and c.get("result") == "FAIL"
-                for c in report.get("checks", [])
-            )
-            or any(
-                item.get("blocking") and item.get("evidence") for item in report.get("findings", [])
             ),
             "Quality correction needs evidence of actual unsuccessful work",
         )
@@ -429,71 +655,127 @@ def validate_correction(
             ensure(assignment["role"] == "implementer", "FAIL_TEST belongs to Implementer")
     else:
         ensure(report.get("outcome") == "BLOCKED", "Non-quality diagnosis needs a BLOCKED report")
-    return CorrectionEvidence(nodes, node, task_id, assignment, profile_id, policy, report)
-
-
-def first_baseline_repair(
-    state: State, request: CorrectionRequest, evidence: CorrectionEvidence
-) -> bool:
-    """A supplemental repro on an untouched, previously verified candidate starts its first repair."""
-    report = evidence.report
-    if report is None:
-        return False
-    source = evidence.nodes[request["evidence_node"]]
-    author = state["nodes"][evidence.node["id"]]
-    baseline = author.get("initial_owned_files")
-    failed_checks = {
-        c["id"]
-        for c in report.get("checks", [])
-        if c.get("execution_id") and c.get("result") == "FAIL"
-    }
-    if (
-        request["kind"] != "quality"
-        or report["stage_result"] not in {"FAIL_CODE", "FAIL_TEST"}
-        or source["stage"] != "verify"
-        or not failed_checks.intersection(source.get("required_check_ids", []))
-        or source["task"] != evidence.task_id
-        or not baseline
-        or not unchanged_readiness(author)
-        or any(report["files"].get(path) != sha for path, sha in baseline.items())
-        or any(record["node_id"] == evidence.node["id"] for record in state.get("corrections", []))
-    ):
-        return False
-    return any(
-        node["task"] == source["task"]
-        and node["stage"] == "verify"
-        and "required_check_ids" not in node
-        and state["nodes"][node["id"]]["status"] == "done"
-        and (verified := state["nodes"][node["id"]].get("report")) is not None
-        and verified["outcome"] == "PASS"
-        and verified["source_hash"] == report["source_hash"]
-        and verified["files"] == report["files"]
-        for node in evidence.nodes.values()
+    return CorrectionEvidence(
+        nodes, node, task_id, assignment, profile_id, policy, report, diagnosis=diagnosis
     )
 
 
+def confirmed_report_failure(report: Report, cause: str) -> bool:
+    if not report["terminal"] or report["stage_result"] in {
+        "NEEDS_PLANNING",
+        "SOURCE_DRIFT",
+        "BLOCKED_TOOL_ERROR",
+        "BLOCKED_UNTESTABLE",
+        "GOLDEN_DIFF",
+        "APPROVAL_REQUIRED",
+        "BEHAVIOR_CHANGE",
+        "CHECKS_REQUESTED",
+        "WRITES_READY",
+    }:
+        return False
+    return report["outcome"] == "FAIL" or (
+        report["outcome"] == "BLOCKED"
+        and report["stage_result"] == "BLOCKED_STATIC_FAILURE"
+        and cause == "static"
+    )
+
+
+def first_baseline_repair(
+    ledger: CorrectionLedger, state: State, request: CorrectionRequest, evidence: CorrectionEvidence
+) -> bool:
+    """A supplemental repro on an untouched, previously verified candidate starts its first repair."""
+    source = evidence.nodes[request["evidence_node"]]
+    author = state["nodes"][evidence.node["id"]]
+    baseline = author.get("initial_owned_files")
+    checks = source.get("required_check_ids", [])
+    if (
+        request["kind"] != "quality"
+        or request["cause"] not in {"tests", "static"}
+        or source["stage"] != "verify"
+        or source["task"] != evidence.task_id
+        or not evidence.checks
+        or not baseline
+        or not unchanged_readiness(author)
+        or snapshot(ledger.root, list(baseline)) != baseline
+        or any(record["node_id"] == evidence.node["id"] for record in state.get("corrections", []))
+    ):
+        return False
+    failing = [
+        state["executions"][receipt]["spec"]
+        for receipt in evidence.checks
+        if state["executions"][receipt]["status"] == "FAIL"
+    ]
+    if not any(spec["id"] in checks for spec in failing):
+        return False
+    for node in evidence.nodes.values():
+        if (
+            node["task"] == source["task"]
+            and node["stage"] == "verify"
+            and "required_check_ids" not in node
+            and state["nodes"][node["id"]]["status"] == "done"
+        ):
+            try:
+                ledger.check_engine_verification(state, node)
+            except Invalid:
+                continue
+            return True
+    return False
+
+
 def choose_correction(
+    ledger: CorrectionLedger,
     state: State,
     request: CorrectionRequest,
     evidence: CorrectionEvidence,
 ) -> CorrectionDecision:
     task_id, profile_id, policy = evidence.task_id, evidence.profile_id, evidence.policy
-    baseline_repair = first_baseline_repair(state, request, evidence)
-    failures = sum(
-        r["task_id"] == task_id
-        and r["cause"] == request["cause"]
-        and r["from_profile"] == profile_id
-        and r["kind"] == "quality"
-        and not r.get("baseline_repair")
-        for r in state.get("corrections", [])
+    baseline_repair = first_baseline_repair(ledger, state, request, evidence)
+    rejected_attempts = {
+        record["identity"][1]
+        for record in state.get("corrections", [])
+        if record["task_id"] == task_id
+        and record["from_profile"] == profile_id
+        and record["kind"] == "quality"
+        and not record.get("baseline_repair")
+    }
+    if request["kind"] == "quality" and not baseline_repair:
+        rejected_attempts.add(request["author_dispatch_id"])
+    failures = len(rejected_attempts)
+    budget_cause: Literal["repair", "recovery"] = (
+        "recovery" if request["kind"] == "environment" else "repair"
     )
-    failures += request["kind"] == "quality" and not baseline_repair
-    budget_cause = "recovery" if request["kind"] == "environment" else request["cause"]
-    budget = RetryBudget.for_task(state, task_id, budget_cause)
+    budget = (
+        RecoveryBudget.for_task(state, task_id)
+        if budget_cause == "recovery"
+        else RepairBudget(state, task_id)
+    )
     target, decision = correction_decision(
         request["kind"], profile_id, policy, failures, budget.used, budget.limit
     )
     return CorrectionDecision(baseline_repair, failures, budget_cause, budget, target, decision)
+
+
+def guard_repair_selection(state: State, task_id: str, node_id: str) -> None:
+    ensure(
+        not any(
+            key != node_id
+            and attempt["status"] == "pending"
+            and attempt.get("repair", {}).get("task_id") == task_id
+            for key, attempt in state["nodes"].items()
+        ),
+        "Task already has a selected repair assignment",
+    )
+
+
+def repair_intent(
+    task_id: str, author_dispatch_id: str, evidence_node: str, evidence_dispatch_id: str
+) -> RepairIntent:
+    return {
+        "task_id": task_id,
+        "author_dispatch_id": author_dispatch_id,
+        "evidence_node": evidence_node,
+        "evidence_dispatch_id": evidence_dispatch_id,
+    }
 
 
 def apply_correction(
@@ -506,7 +788,7 @@ def apply_correction(
     choice: CorrectionDecision,
 ) -> CorrectionRecord:
     nodes, node, task_id = evidence.nodes, evidence.node, evidence.task_id
-    assignment, profile_id, report = evidence.assignment, evidence.profile_id, evidence.report
+    profile_id, report = evidence.profile_id, evidence.report
     failures, budget_cause, budget = choice.failures, choice.budget_cause, choice.budget
     target, decision = choice.target, choice.decision
     record: CorrectionRecord = dict(
@@ -530,6 +812,8 @@ def apply_correction(
     )
     if evidence.review is not None:
         record["review_report_ref"] = evidence.review
+    elif evidence.checks:
+        record["check_receipts"] = list(evidence.checks)
     else:
         assert report is not None
         summary = REPORT_SUMMARY.validate_python({k: v for k, v in report.items() if k != "files"})
@@ -542,6 +826,8 @@ def apply_correction(
         record["report_ref"] = state["report_index"][request["evidence_dispatch_id"]]
     if choice.baseline_repair:
         record["baseline_repair"] = True
+    if evidence.diagnosis is not None:
+        record["diagnosis_report_ref"] = evidence.diagnosis
     if decision in {"blocked", "human"}:
         state.setdefault("escalation_stops", {})[task_id] = dict(
             reason=request["reason"],
@@ -550,9 +836,10 @@ def apply_correction(
             kind=request["kind"],
             cause=request["cause"],
             budget_exhausted=budget.remaining <= 0,
+            terminal_evidence=request["terminal_evidence"],
         )
     else:
-        affected = execution_graph(nodes).affected_by({node_id})
+        affected = execution_graph(nodes).affected_by({node_id}) - settled_investigations(state)
         if target != profile_id:
             # Only the diagnosed author's affected assignments move. Independent
             # siblings keep their dispatch identity until diagnosed themselves.
@@ -561,7 +848,7 @@ def apply_correction(
             new_agent = old_agent + "-e" + str(len(state.get("corrections", [])) + 1)
             ensure(new_agent not in next_graph["agents"], "Correction agent identity collision")
             replacements = {old_agent: new_agent}
-            next_graph["agents"][new_agent] = dict(role=assignment["role"], profile=target)
+            next_graph["agents"][new_agent] = {**next_graph["agents"][old_agent], "profile": target}
             record["reassigned_nodes"] = []
             for n in next_graph["nodes"]:
                 if n["task"] == task_id and n["id"] in affected and n.get("agent") == old_agent:
@@ -590,9 +877,12 @@ def apply_correction(
                 dict(at=time.time(), event="invalidated", node=key, previous=old)
             )
             state["nodes"][key] = invalidate(old)
-        if request["kind"] == "quality" and not choice.baseline_repair:
-            budget.spend()
-    record["budget_remaining"] = budget.remaining
+        state["nodes"][node_id]["repair"] = repair_intent(
+            task_id,
+            request["author_dispatch_id"],
+            request["evidence_node"],
+            request["evidence_dispatch_id"],
+        )
     validated = CORRECTION_RECORD.validate_python(record)
     state.setdefault("corrections", []).append(validated)
     ledger.save(state, "correction_decided", node=node_id, decision=decision, target=target)
@@ -612,12 +902,30 @@ class BlockerResolution(TypedDict):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
-class RemainingRetries(TypedDict):
+class HistoricalRemainingRetries(TypedDict):
     static: int
     tests: int
     docs: int
     recovery: int
     review: int
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class RemainingRetries(TypedDict):
+    repair: int
+    recovery: int
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class CorrectionReviewFinding(TypedDict):
+    finding_id: Nonblank
+    path: Nonblank
+    line: NotRequired[Positive]
+    assessment: Nonblank
+    rule: Nonblank
+    severity: Severity
+    confidence: Literal["high", "medium", "low"]
+    evidence: list[Evidence]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -632,6 +940,9 @@ class WorkerCorrectionSummary(TypedDict):
     evidence: NotRequired[ReportSummary]
     report_ref: NotRequired[ReportRef]
     review_report_ref: NotRequired[ReviewReportRef]
+    review_findings: NotRequired[list[CorrectionReviewFinding]]
+    check_receipts: NotRequired[list[str]]
+    diagnosis_report_ref: NotRequired[ReportRef]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -647,7 +958,7 @@ class WorkerCorrection(TypedDict):
     verification_failures: NotRequired[list[VerificationFailureHandoff]]
     session_handoffs: list[SessionHandoff]
     blocker_resolutions: list[BlockerResolution]
-    remaining_retries: RemainingRetries
+    remaining_retries: RemainingRetries | HistoricalRemainingRetries
     instruction: Nonblank
 
 
@@ -672,11 +983,11 @@ def worker_context(state: State, task_id: str) -> WorkerCorrection:
             item["report_ref"] = record["report_ref"]
         if "review_report_ref" in record:
             item["review_report_ref"] = record["review_report_ref"]
+        if "check_receipts" in record:
+            item["check_receipts"] = record["check_receipts"]
+        if "diagnosis_report_ref" in record:
+            item["diagnosis_report_ref"] = record["diagnosis_report_ref"]
         history.append(item)
-    remaining = {
-        k: RetryBudget(f"{task_id}:{k}", v, state["counters"]).remaining
-        for k, v in limits(state, task_id).items()
-    }
     handoffs: list[SessionHandoff] = [
         {"agent": e["agent"], "handoff": e["task_handoffs"][task_id]}
         for e in state["events"]
@@ -692,11 +1003,8 @@ def worker_context(state: State, task_id: str) -> WorkerCorrection:
         "session_handoffs": handoffs,
         "blocker_resolutions": resolutions,
         "remaining_retries": {
-            "static": remaining["static"],
-            "tests": remaining["tests"],
-            "docs": remaining["docs"],
-            "recovery": remaining["recovery"],
-            "review": remaining["review"],
+            "repair": RepairBudget(state, task_id).remaining,
+            "recovery": RecoveryBudget.for_task(state, task_id).remaining,
         },
         "instruction": "Past reports are historical. Verify current files and source; do not retry or choose another worker yourself.",
     }

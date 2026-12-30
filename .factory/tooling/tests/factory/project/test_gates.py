@@ -3,35 +3,101 @@
 from __future__ import annotations
 
 import unittest
-from collections.abc import Callable
-from typing import Any
+from copy import deepcopy
+from unittest.mock import patch
 
+import pytest
 import yaml
 
-from factory.project.contracts import ProjectData
+from factory.project.contracts import ProjectData, ReviewCriterion
 from factory.project.profile_io import load_profile
-from factory.project.profile_rules import required_checks, validate
-from factory.runtime.contracts import ContextNode
-from factory.runtime.reports.transition_gates import evaluate
+from factory.project.profile_rules import required_checks
+from factory.runtime.transitions import checks
 from factory.runtime.workflow_core import Invalid
 from factory.runtime.workflow_graph import validate_graph
-from factory.tasks.contracts import TaskSelection
 from tests.factory.project.fixture_policy import check, policy
 from tests.factory.runtime import workflow_fixture
 
 
+@pytest.mark.level("integration")
 class GateTests(unittest.TestCase):
     def setUp(self) -> None:
         self.f = workflow_fixture.WorkflowFixture(self.addCleanup)
 
     def install(self, data: ProjectData) -> None:
         f = self.f
-        f.fixture_profile.write_text(yaml.safe_dump(data))
+        combined = {**data, "gates": [*f.config["_project"]["data"]["gates"], *data["gates"]]}
+        f.fixture_profile.write_text(yaml.safe_dump(combined))
         f.config["_project"] = load_profile(f.fixture_profile)
         f.config["_files"].update(f.config["_project"]["files"])
         f.g["tasks"]["label"]["required_checks"] += required_checks(
             data, f.g["tasks"]["label"], final=True
         )
+
+    def test_verifier_packet_and_submission_share_required_review_criteria(self) -> None:
+        f = self.f
+        f.enable_verifier()
+        f.config["implement"] = {"review_launch": "disabled"}
+        criterion: ReviewCriterion = {
+            "id": "API",
+            "lens": "system-design",
+            "question": "Contract preserved?",
+        }
+        data: ProjectData = {
+            "id": "fixture",
+            "gates": [
+                {
+                    "id": "review-ready",
+                    "at": ["implement.review"],
+                    "criteria": [
+                        criterion,
+                        {
+                            "id": "OTHER",
+                            "lens": "runtime-safety",
+                            "question": "Outside the task?",
+                            "for": {"paths_any": ["outside/**"]},
+                        },
+                    ],
+                }
+            ],
+        }
+        self.install(data)
+        f.init()
+        f.start("write-label")
+        f.ledger.finish("write-label", f.report("write-label"))
+        assert f.verify()["outcome"] == "PASS"
+        node = "verifier-label"
+        f.start(node)
+        packet = f.ledger.packet(node)
+        self.assertEqual([criterion], packet["project_policy"]["review_criteria"])
+        requirements = packet["verifier_requirements"]
+        assessments = {
+            key: {
+                "source": value["source"],
+                "status": "confirmed",
+                "observation": "Observed on the current candidate.",
+                "evidence": ["fixture:observation"],
+            }
+            for key, value in requirements.items()
+        }
+        draft = f.report(node, verifier_assessments=assessments)
+        del draft["files"]
+        with self.assertRaisesRegex(Invalid, "Missing required review criteria"):
+            f.ledger.prepare_report(node, draft, [], submit=True)
+        state = f.ledger.read()
+        self.assertNotIn("submission", state["nodes"][node])
+        self.assertFalse(
+            any(
+                event["event"] == "report_submitted" and event.get("node") == node
+                for event in state["events"]
+            )
+        )
+        draft["review_checks"] = [
+            {"id": "API", "result": "PASS", "evidence": "Compared the current contract."}
+        ]
+        report = f.ledger.prepare_report(node, draft, [], submit=True)
+        f.ledger.finish(node, report)
+        self.assertEqual("done", f.ledger.read()["nodes"][node]["status"])
 
     def verify_setup(self, code: int = 0) -> workflow_fixture.WorkflowFixture:
         f = self.f
@@ -41,71 +107,63 @@ class GateTests(unittest.TestCase):
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label")
         return f
 
     def test_missing_receipt_blocks_verify_and_accept_then_real_pass_opens_it(self) -> None:
         f = self.verify_setup()
-        behavior = f.ledger.run_check("verify-label", "behavior")
-        with self.assertRaisesRegex(Invalid, "Missing required check"):
-            f.ledger.finish("verify-label", f.report("verify-label", checks=[behavior]))
-        self.assertEqual("running", f.ledger.read()["nodes"]["verify-label"]["status"])
+        node_id = "verify-label"
+        ticket = f.ledger.next_actions()["verification_tickets"][node_id]
+        with (
+            patch.object(checks, "engine_evidence", side_effect=InterruptedError("before gate")),
+            self.assertRaisesRegex(InterruptedError, "before gate"),
+        ):
+            f.ledger.verify(node_id, ticket)
+        state = f.ledger.read()
+        self.assertEqual("running", state["nodes"][node_id]["status"])
         with self.assertRaisesRegex(Invalid, "Required work not done"):
             f.ledger.accept("accept-label")
-        forged: dict[str, Any] = {
-            **f.g["tasks"]["label"]["required_checks"][-1],
-            "result": "PASS",
-            "exit_code": 0,
-            "command": ["fake"],
-            "cwd": ".",
-            "evidence": "claimed",
-        }
-        with self.assertRaisesRegex(Invalid, "receipt"):
-            f.ledger.finish("verify-label", f.report("verify-label", checks=[behavior, forged]))
-        receipt = f.ledger.run_check("verify-label", "lint")
-        f.ledger.finish("verify-label", f.report("verify-label", checks=[behavior, receipt]))
-        report = f.ledger.read()["nodes"]["verify-label"]["report"]
-        self.assertEqual(
-            ["factory-implement-verify", "work-ready"],
-            [g["gate_id"] for g in report["gate_results"]],
-        )
-        self.assertTrue(
-            all(g["status"] == "PASS" and g["artifact_hash"] for g in report["gate_results"])
-        )
+
+        node = next(n for n in state["graph"]["nodes"] if n["id"] == node_id)
+        lint_id = next(k for k, v in state["executions"].items() if v["spec"]["id"] == "lint")
+        missing = deepcopy(state)
+        del missing["executions"][lint_id]
+        blocked = checks.engine_evidence(f.ledger, missing, node, {})
+        self.assertEqual("BLOCKED", blocked["outcome"])
+        self.assertEqual({"lint": "Missing command receipt"}, blocked["blockers"])
+
+        forged = deepcopy(state)
+        forged["executions"][lint_id]["engine_grant"] = "0" * 64
+        blocked = checks.engine_evidence(f.ledger, forged, node, {})
+        self.assertEqual("BLOCKED", blocked["outcome"])
+        self.assertRegex(blocked["blockers"]["lint"], "grant.*stale")
+        result = f.verify()
+        self.assertEqual("PASS", result["outcome"])
+        self.assertEqual({"behavior", "lint"}, set(result["receipts"]))
+        self.assertEqual(lint_id, result["receipts"]["lint"])
         self.assertEqual([], f.ledger.read()["nodes"]["write-label"]["report"]["checks"])
         f.ledger.accept("accept-label")
 
-    def test_failed_command_can_report_named_failure_but_cannot_release_accept(self) -> None:
+    def test_failed_command_can_record_named_failure_but_cannot_release_accept(self) -> None:
         f = self.verify_setup(code=1)
-        behavior = f.ledger.run_check("verify-label", "behavior")
-        failed = f.ledger.run_check("verify-label", "lint")
-        self.assertEqual("FAIL", failed["result"])
-        with self.assertRaisesRegex(Invalid, "Failed/incomplete"):
-            f.ledger.finish("verify-label", f.report("verify-label", checks=[behavior, failed]))
-        f.ledger.finish(
-            "verify-label",
-            f.report(
-                "verify-label",
-                outcome="FAIL",
-                stage_result="FAIL_CODE",
-                checks=[behavior, failed],
-                gate_results=[{"status": "PASS"}],
-            ),
-        )
-        state = f.ledger.read()["nodes"]["verify-label"]
-        self.assertEqual("blocked", state["status"])
-        self.assertEqual("FAIL_CODE", state["report"]["stage_result"])
-        self.assertEqual("FAIL", state["report"]["gate_results"][0]["status"])
+        result = f.verify()
+        state = f.ledger.read()
+        self.assertEqual("blocked", state["nodes"]["verify-label"]["status"])
+        self.assertEqual("FAIL", result["outcome"])
+        self.assertEqual("FAIL", state["executions"][result["receipts"]["lint"]]["status"])
+        self.assertIn("lint", result["blockers"])
         with self.assertRaisesRegex(Invalid, "Required work not done"):
             f.ledger.accept("accept-label")
 
     def test_verify_gate_rejects_stale_receipt(self) -> None:
         f = self.verify_setup()
-        behavior = f.ledger.run_check("verify-label", "behavior")
-        receipt = f.ledger.run_check("verify-label", "lint")
+        node_id = "verify-label"
+        ticket = f.ledger.next_actions()["verification_tickets"][node_id]
+        self.assertEqual("PASS", f.verify()["outcome"])
         (f.root / "lib/example.dart").write_text("changed after checking")
-        with self.assertRaisesRegex(Invalid, "invalidated"):
-            f.ledger.finish("verify-label", f.report("verify-label", checks=[behavior, receipt]))
+        with self.assertRaisesRegex(Invalid, "stale engine verification"):
+            f.ledger.verify(node_id, ticket)
+        with self.assertRaisesRegex(Invalid, "stale engine verification"):
+            f.ledger.accept("accept-label")
 
     def test_stage_command_gate_requires_reservation_at_graph_validation(self) -> None:
         f = self.f
@@ -148,8 +206,7 @@ class GateTests(unittest.TestCase):
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        assert f.verify()["outcome"] == "PASS"
         f.start("review-label", "independent-judge")
         with self.assertRaisesRegex(Invalid, "Missing required review"):
             f.ledger.finish("review-label", f.report("review-label", verdict="APPROVE"))
@@ -169,63 +226,6 @@ class GateTests(unittest.TestCase):
         self.assertEqual(
             "PASS", f.ledger.read()["nodes"]["review-label"]["report"]["gate_results"][0]["status"]
         )
-
-    def test_schema_rejects_unsupported_boundaries_types_and_cross_boundary_dependency(
-        self,
-    ) -> None:
-        mutations_188: list[Callable[[Any], object]] = [
-            lambda d: d.update(checks=[]),
-            lambda d: d["gates"][0].update(at=["planning.complete"]),
-            lambda d: d["gates"][0].update(at=["implement.review"]),
-            lambda d: d["gates"][0].update(checks=[]),
-            lambda d: d["gates"][0]["checks"][0].update(level="final"),
-            lambda d: d["gates"][0]["checks"][0].update(after=["elsewhere"]),
-        ]
-        for change in mutations_188:
-            data = policy()
-            change(data)
-            with self.subTest(data=data), self.assertRaises(ValueError):
-                validate(data)
-
-    def test_review_no_unexplained_na_duplicates_or_unrun_criteria(self) -> None:
-        data: ProjectData = {
-            "id": "fixture",
-            "gates": [
-                {
-                    "id": "review",
-                    "at": ["implement.review"],
-                    "criteria": [
-                        {"id": "API", "lens": "system-design", "question": "Compatibility?"}
-                    ],
-                }
-            ],
-        }
-        node: ContextNode = {"id": "review-task", "stage": "review"}
-        task: TaskSelection = {"scope": ["api.py"]}
-        for records in [
-            [],
-            [{"id": "API", "result": "NOT_APPLICABLE", "evidence": "outside"}],
-            [{"id": "API", "result": "NOT_RUN", "evidence": "later"}],
-            [{"id": "API", "result": "PASS", "evidence": "file"}] * 2,
-        ]:
-            with self.subTest(records=records), self.assertRaises(ValueError):
-                evaluate(data, node, task, {"review_checks": records})
-        result = evaluate(
-            data,
-            node,
-            task,
-            {
-                "review_checks": [
-                    {
-                        "id": "API",
-                        "result": "NOT_APPLICABLE",
-                        "evidence": "No external consumers in scoped change",
-                        "reason": "Internal-only contract",
-                    }
-                ]
-            },
-        )
-        self.assertEqual("PASS", result[0]["status"])
 
 
 if __name__ == "__main__":

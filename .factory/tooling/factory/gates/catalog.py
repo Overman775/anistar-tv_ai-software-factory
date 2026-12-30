@@ -72,14 +72,14 @@ def build_parser(
 ) -> argparse.ArgumentParser:
     parser = parser or argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(FACTORY_ROOT / "factory.yaml"))
+    parser.add_argument("--workspace")
     return parser
 
 
 def run(args: argparse.Namespace) -> None:
-    from factory.project.profile_io import load_profile
-    from factory.project.project import configured_profile
+    from factory.project.profile_io import configured_policy
 
-    policy = load_profile(configured_profile(args.config))
+    policy = configured_policy(args.config, args.workspace)
     rows = [definition(b) | {"owner": "factory"} for b in CORE]
     for gate in policy["data"].get("gates", []):
         rows.append(

@@ -10,6 +10,8 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from unittest import TestCase
 
+import pytest
+
 from factory.processes.records import Attempt, ProcessRun, ProcessState
 from factory.project.profile_io import fingerprint
 from factory.review import command_execution, decisions, reviewer_jobs
@@ -146,6 +148,7 @@ class ReviewerJobTests(TestCase):
             self.assertEqual("PASS", receipt["status"], receipt["stages"])
         run.state.facts["checks"] = receipts
 
+    @pytest.mark.level("integration")
     def test_b26_critical_direct_compares_dry_run_with_approved_table(self) -> None:
         fixture, run = self.scenario()
         route = submit(
@@ -199,6 +202,7 @@ class ReviewerJobTests(TestCase):
         )
         self.assertEqual([reviewer_jobs.MAIN], list(run.state.attempts))
 
+    @pytest.mark.level("integration")
     def test_h94_cross_check_requires_independent_reference_and_isolated_context(self) -> None:
         fixture, run = self.scenario(dependent_expectations=True)
         route = submit(
@@ -293,6 +297,7 @@ class ReviewerJobTests(TestCase):
         )
         self.assertEqual(2, len(persisted.state.facts["review_question_answers"]))
 
+    @pytest.mark.level("integration")
     def test_cross_check_keeps_the_criterion_open_for_a_mirrored_candidate_oracle(self) -> None:
         fixture, _ = self.scenario(dependent_expectations=True)
         manifest = fixture.manifest
@@ -346,6 +351,7 @@ class ReviewerJobTests(TestCase):
                     reviewer_jobs.record_answer(run, manifest, question, worker, answer)
                 self.assertNotIn("review_question_answers", run.state.facts)
 
+    @pytest.mark.level("integration")
     def test_cross_check_accepts_logged_calculation_from_a_pinned_requirement(self) -> None:
         fixture, _ = self.scenario(dependent_expectations=True)
         manifest = fixture.manifest
@@ -407,6 +413,7 @@ class ReviewerJobTests(TestCase):
         worker.status = "done"
         self.assertEqual("closed", reviewer_jobs.plan_question(run, manifest, question)["action"])
 
+    @pytest.mark.level("integration")
     def test_targeted_continuation_keeps_finding_id_session_and_one_result(self) -> None:
         fixture, run = self.scenario()
         submit(
@@ -472,7 +479,8 @@ class ReviewerJobTests(TestCase):
         )
         self.assertEqual(1, len(run.state.attempts[node]))
 
-    def test_low_execution_uses_an_existing_receipt_or_addressed_tester(self) -> None:
+    @pytest.mark.level("integration")
+    def test_low_execution_uses_an_existing_receipt_or_stays_open(self) -> None:
         fixture, run = self.scenario(completed=1)
         submit(
             run,
@@ -492,7 +500,7 @@ class ReviewerJobTests(TestCase):
             "evidence": [],
         }
         self.assertEqual(
-            "tester", reviewer_jobs.plan_question(run, fixture.manifest, question, answer)["action"]
+            "open", reviewer_jobs.plan_question(run, fixture.manifest, question, answer)["action"]
         )
         self.successful_receipts(fixture, run)
         plan = reviewer_jobs.plan_question(run, fixture.manifest, question, answer)
@@ -508,7 +516,7 @@ class ReviewerJobTests(TestCase):
         untyped = deepcopy(question)
         del untyped["test_subject"]
         self.assertEqual(
-            "tester", reviewer_jobs.plan_question(run, fixture.manifest, untyped, answer)["action"]
+            "open", reviewer_jobs.plan_question(run, fixture.manifest, untyped, answer)["action"]
         )
         evidence = {**answer, "status": "established", "evidence": [NIGHTLY_TEST]}
         del evidence["need"]
@@ -533,7 +541,8 @@ class ReviewerJobTests(TestCase):
         with self.assertRaisesRegex(ValueError, "command differs from pinned plan"):
             reviewer_jobs.plan_question(run, fixture.manifest, question, evidence)
 
-    def test_neighbor_or_counts_only_pass_schedules_addressed_tester(self) -> None:
+    @pytest.mark.level("integration")
+    def test_neighbor_or_counts_only_pass_keeps_unregistered_question_open(self) -> None:
         for observed in ("expired entries without legal hold", None):
             with self.subTest(observed=observed):
                 fixture, run = self.scenario(observed_test=observed, completed=1)
@@ -556,32 +565,20 @@ class ReviewerJobTests(TestCase):
                     "evidence": [],
                 }
                 plan = reviewer_jobs.plan_question(run, fixture.manifest, question, assessment)
-                self.assertEqual("tester", plan["action"])
-                self.assertEqual("reviewer-tester:retention-ids", plan["assignment"])
+                self.assertEqual("open", plan["action"])
+                self.assertIsNone(plan["assignment"])
                 self.assertEqual(RETENTION_SUBJECT, plan["question"]["test_subject"])
                 overclaim = {**assessment, "status": "established", "evidence": [NIGHTLY_TEST]}
                 del overclaim["need"]
                 self.assertEqual(
-                    "tester",
-                    reviewer_jobs.plan_question(run, fixture.manifest, question, overclaim)[
-                        "action"
-                    ],
-                )
-                tester = self.new_attempt(run, "reviewer-tester:retention-ids", done=True)
-                unavailable = {
-                    **assessment,
-                    "reason": "Addressed test environment unavailable.",
-                    "need": "unavailable",
-                }
-                reviewer_jobs.record_answer(run, fixture.manifest, question, tester, unavailable)
-                self.assertEqual(
                     "open",
-                    reviewer_jobs.plan_question(run, fixture.manifest, question, assessment)[
+                    reviewer_jobs.plan_question(run, fixture.manifest, question, overclaim)[
                         "action"
                     ],
                 )
                 self.assertEqual(1, len(receipt["commands"]))
 
+    @pytest.mark.level("integration")
     def test_zero_execution_receipt_does_not_count_as_the_named_test(self) -> None:
         fixture, run = self.scenario(completed=0)
         receipt = self.run_check(fixture, "tests")
@@ -600,8 +597,9 @@ class ReviewerJobTests(TestCase):
             "evidence": [],
         }
         plan = reviewer_jobs.plan_question(run, fixture.manifest, question, answer)
-        self.assertEqual("tester", plan["action"])
+        self.assertEqual("open", plan["action"])
 
+    @pytest.mark.level("integration")
     def test_named_test_subject_allows_sufficient_source_evidence(self) -> None:
         fixture, run = self.scenario()
         question = self.question("trace")
@@ -617,6 +615,7 @@ class ReviewerJobTests(TestCase):
             "closed", reviewer_jobs.plan_question(run, fixture.manifest, question, answer)["action"]
         )
 
+    @pytest.mark.level("integration")
     def test_named_selection_must_be_cited_from_its_composite_stage(self) -> None:
         fixture = self.enterContext(check_fixture())
         manifest = fixture.manifest
@@ -654,6 +653,7 @@ class ReviewerJobTests(TestCase):
         )
         self.assertEqual(["format", "unit"], fixture.commands.runs())
 
+    @pytest.mark.level("integration")
     def test_k51_direct_packet_can_run_while_depth_awaits_impact(self) -> None:
         root = Path(self.enterContext(TemporaryDirectory()))
         fixture = ProtocolFixture(root, mode="branch", path="compat.toml")

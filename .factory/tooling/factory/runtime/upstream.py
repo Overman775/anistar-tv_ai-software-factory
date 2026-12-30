@@ -3,6 +3,7 @@
 import re
 from collections.abc import Collection
 from pathlib import Path
+from typing import NamedTuple
 
 from pydantic import TypeAdapter
 
@@ -21,6 +22,12 @@ from factory.runtime.workflow_core import (
 )
 from factory.tasks.contracts import Task
 from factory.tasks.criteria import plan_criteria
+
+
+class PublishedDecomposition(NamedTuple):
+    path: str
+    checksum: str
+    tasks: dict[str, UpstreamTask]
 
 
 def approved_plan(root: Path, path: str, scope: str | list[str] = "all") -> Source:
@@ -112,6 +119,10 @@ def pending_prerequisites(state: State, task_id: str) -> dict[str, str]:
 
 
 def decomposition(root: Path, plan: str, run_id: str) -> dict[str, UpstreamTask]:
+    return decomposition_publication(root, plan, run_id).tasks
+
+
+def decomposition_publication(root: Path, plan: str, run_id: str) -> PublishedDecomposition:
     run = current_database().processes.get(root, run_id)
     require(
         run.process == "decompose" and run.state.terminal == "completed",
@@ -123,11 +134,16 @@ def decomposition(root: Path, plan: str, run_id: str) -> dict[str, UpstreamTask]
         "Decomposition belongs to a different plan revision",
     )
     publication = run.state.facts["publication"]
+    path = str(publication["destination"])
+    package = relative(root, path)
+    actual = identity(package)
     require(
-        identity(relative(root, publication["destination"])) == publication["owned"],
+        package.is_dir() and actual is not None and actual == publication["owned"],
         "Published task bundle changed; new intake required",
     )
-    return TypeAdapter(dict[str, UpstreamTask]).validate_python(run.state.facts["gate"]["tasks"])
+    assert actual is not None
+    tasks = TypeAdapter(dict[str, UpstreamTask]).validate_python(run.state.facts["gate"]["tasks"])
+    return PublishedDecomposition(path, str(actual["digest"]), tasks)
 
 
 def check_tasks(sources: dict[str, Source], tasks: dict[str, Task], root: Path) -> None:

@@ -22,6 +22,9 @@ def census(root: Path, project: str) -> Overview:
             WHERE r.project_id=? AND (r.workspace=? OR EXISTS (
                 SELECT 1 FROM history_bindings b WHERE b.run_id=r.run_id
                    AND b.source=r.workspace AND b.target=?))
+              AND (EXISTS (SELECT 1 FROM closed_runs c WHERE c.run_id=r.run_id)
+                   OR r.current=1 AND r.status='active' AND r.sha256 IS NULL
+                      AND k.value<>'archived')
               AND (k.value IN ('archived','approval_resumed','source_prerequisite_resolved',
                  'task_resumed')
                 OR k.value='correction_decided' AND d.value IN ('human','blocked')

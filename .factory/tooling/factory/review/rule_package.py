@@ -6,19 +6,27 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal
 
-from factory.ocr import OcrError, resolve_ocr
+from factory.ocr import OcrError, OcrInstallation, resolve_ocr
 from factory.processes.records import ProcessRun
 from factory.project.profile_io import fingerprint
 from factory.review import local_snapshot
-from factory.review.path_policy import PathPolicy, Patterns, disk_reader, load_policy
-from factory.review.review_policy import factory_reader, map_locations, project_reader
+from factory.review.path_policy import PathPolicy, Patterns, load_policy
+from factory.review.review_policy import (
+    factory_reader,
+    installed_profile,
+    map_locations,
+    project_reader,
+)
 from factory.review.rule_selection import Entry, FileSide, Layer, RuleMap, load_map, resolve
 from factory.runtime.contracts import ReviewGrouping
 from factory.runtime.workflow_core import require
 
 
-def _identity(root: Path) -> dict[str, str]:
-    binary = resolve_ocr(root)
+def accepted_ocr(root: Path) -> OcrInstallation:
+    return resolve_ocr(root)
+
+
+def _identity(binary: OcrInstallation) -> dict[str, str]:
     return {
         "platform": binary.platform,
         "version": binary.version,
@@ -36,10 +44,9 @@ def accepted(
     has_scope: bool,
     grouping: ReviewGrouping,
 ) -> dict[str, Any]:
-    factory = (
-        factory_reader(root, factory_root, revision) if revision else disk_reader(factory_root)
-    )
-    project = project_reader(root, revision) if revision else disk_reader(root)
+    installed_profile(root, profile)
+    factory = factory_reader(root, factory_root, revision)
+    project = project_reader(root, revision)
     access = load_policy(factory, project, profile)
     factory_map, project_map = map_locations(profile)
 
@@ -66,7 +73,7 @@ def accepted(
     binary = None
     if has_scope:
         try:
-            binary = _identity(root)
+            binary = _identity(accepted_ocr(root))
         except OcrError as exc:
             errors["ocr"] = str(exc)
     filters = {
@@ -125,6 +132,8 @@ def _sides(run: ProcessRun, root: Path, manifest: dict[str, Any]) -> list[FileSi
                             f"Feature source drift: {path}",
                         )
                     content = blob.content
+                elif local and (start := local.get("improvement_start")):
+                    content = local_snapshot.saved_blob(root, start, path).content
                 else:
                     revision = old_revision if side == "old" else head
                     require(isinstance(revision, str), "Missing pinned Git revision")
@@ -165,11 +174,12 @@ def prepare(run: ProcessRun, root: Path, manifest: dict[str, Any]) -> dict[str, 
                 "errors": {},
             }
         else:
+            binary = accepted_ocr(root)
             require(
-                _identity(root) == pinned["binary"], "OCR release changed; capture a new Review"
+                _identity(binary) == pinned["binary"], "OCR release changed; capture a new Review"
             )
             package = resolve(
-                resolve_ocr(root),
+                binary,
                 _sides(run, root, manifest),
                 [
                     ("ocr", lambda: _map(pinned, "ocr")),

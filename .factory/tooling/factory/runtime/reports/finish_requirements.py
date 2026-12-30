@@ -1,15 +1,21 @@
 """Compute and apply the same evidence obligations at dispatch and handoff."""
 
+from collections.abc import Mapping
+
+from factory.checks.contracts import CheckSpec, ExecutableCheck
 from factory.project.contracts import ProjectData
 from factory.project.profile_rules import (
     boundary_gates,
     check_definition,
+    project_check_graph,
     project_checks,
     registered_check,
 )
 from factory.runtime.contracts import (
     CheckApprovalPolicy,
     CheckResult,
+    ExecutionReceipt,
+    GraphTopology,
     Node,
     Report,
     State,
@@ -21,14 +27,31 @@ from factory.runtime.workflow_core import acceptance_guard
 from factory.tasks.contracts import Task
 
 
+def supplemental_nodes(graph: GraphTopology) -> dict[str, Node]:
+    """Identify focused nodes that need explicit authorization beyond the task plan."""
+    return {
+        node["id"]: node
+        for node in graph["nodes"]
+        if node["stage"] == "verify"
+        and (task := graph["tasks"].get(node["task"])) is not None
+        and set(node.get("required_check_ids", []))
+        - {check["id"] for check in task["required_checks"]}
+    }
+
+
 def requirements(
-    profile: ProjectData, node: Node, task: Task, role: str | None
+    profile: ProjectData,
+    node: Node,
+    task: Task,
+    role: str | None,
+    *,
+    registered_only: bool = False,
 ) -> FinishRequirements:
     stage = node["stage"]
     gates = boundary_gates(profile, "implement." + stage, task)
     all_checks = list(task["required_checks"])
     selected = node.get("required_check_ids")
-    if selected is not None and role == "tester" and stage == "verify":
+    if selected is not None and role == "engine" and stage == "verify":
         declared = {check["id"] for check in all_checks}
         all_checks.extend(
             registered_check(profile, cid, task["scope"]) for cid in selected if cid not in declared
@@ -38,16 +61,17 @@ def requirements(
             for gate in gates
         ]
     by_id = {c["id"]: c for c in all_checks}
-    gated = {cid for gate in gates for cid in gate.get("checks", [])}
+    gated = {
+        cid
+        for gate in gates
+        for cid in gate.get("checks", [])
+        if role != "engine" or by_id[cid]["kind"] != "observation"
+    }
     full = stage == "verify" and selected is None
     verification_ids = {
         check["id"]
         for check in all_checks
-        if (
-            check.get("assessor") != "judge"
-            if check["kind"] == "observation"
-            else not check["execution"].get("outputs")
-        )
+        if (check["kind"] != "observation" and not check["execution"].get("outputs"))
     }
     required = gated | (verification_ids if full else set(selected or []))
     if selected is not None:
@@ -57,7 +81,7 @@ def requirements(
         required.update(
             check["id"]
             for check in all_checks
-            if check["kind"] == "observation" and check.get("assessor") == "judge"
+            if check["kind"] == "observation" and check.get("assessor") == role
         )
     commands = "project-checks" in node.get("resources", [])
     if selected is not None:
@@ -71,14 +95,15 @@ def requirements(
         and (
             (
                 check["kind"] == "observation"
-                and check.get("assessor") in {None, "judge" if role == "verifier" else role}
+                and role in {"judge", "verifier"}
+                and check.get("assessor") == role
             )
             or (
                 check["kind"] != "observation"
                 and commands
                 and (
                     (
-                        role == "tester"
+                        role == "engine"
                         and check["kind"] != "codegen"
                         and not check["execution"].get("outputs")
                     )
@@ -106,7 +131,7 @@ def requirements(
     approval_policies: dict[str, CheckApprovalPolicy] = {}
     for entry in project_checks(profile):
         if (
-            role == "tester"
+            role == "engine"
             and stage == "verify"
             and entry["id"] in available
             and (action := entry.get("approval_action"))
@@ -138,19 +163,20 @@ def requirements(
                 ),
                 "Composite requires registered, assigned direct read-only stages declared full",
             )
-    test_receipt = False
-    kinds = ["static", "tests", "docs"] if full else []
+    if registered_only:
+        ordered_commands(profile, [check for check in allowed if check["kind"] != "observation"])
+    test_receipt = role == "engine" and full and task["risk"] == "high"
+    if test_receipt:
+        acceptance.ensure(
+            any(check["kind"] == "tests" and check["id"] in required for check in allowed),
+            "High-risk full verification requires a registered test command",
+        )
     result: FinishRequirements = {
         "allowed_checks": allowed,
         "required_checks": [check for check in all_checks if check["id"] in required],
         "gates": gates,
-        "evidence_kinds": kinds,
-        "not_applicable_allowed": [
-            kind
-            for kind in kinds
-            if (kind != "tests" or task["risk"] != "high")
-            and not any(c["kind"] == kind for c in all_checks)
-        ],
+        "evidence_kinds": [],
+        "not_applicable_allowed": [],
         "require_test_receipt": test_receipt,
         "require_approval": stage == "review" and role != "verifier",
         "require_writes_ready": role == "implementer"
@@ -163,45 +189,143 @@ def requirements(
     return result
 
 
-def validate_selection(obligations: FinishRequirements, checks: list[CheckResult]) -> None:
-    allowed = {check["id"] for check in obligations["allowed_checks"]}
-    for check in checks:
-        acceptance.ensure(
-            (
-                check.get("category") == "additional"
-                and (check.get("kind") == "observation" or bool(obligations["evidence_kinds"]))
+def independent_approval_checks(
+    profile: ProjectData, node: Node, task: Task, check_id: str
+) -> set[str]:
+    """Derive the approval evidence from the full task gate."""
+    full = node.copy()
+    full.pop("required_check_ids", None)
+    obligations = requirements(profile, full, task, "engine", registered_only=True)
+    deferred = project_check_graph(profile, all_processes=False).affected_by({check_id})
+    return {check["id"] for check in obligations["required_checks"]} - deferred
+
+
+def controlled_failures(state: State, node: Node) -> dict[str, ExecutionReceipt]:
+    """Project-configured failures must wait for the owner approval path."""
+    dispatch = state["nodes"][node["id"]]
+    result = dispatch.get("engine_verification")
+    if result is None or dispatch["status"] != "blocked":
+        return {}
+    policies = {
+        entry["id"]
+        for entry in project_checks(state["config"]["_project"]["data"], all_processes=False)
+        if entry.get("approval_action")
+    }
+    return {
+        cid: record
+        for cid, key in result["receipts"].items()
+        if cid in policies and (record := state["executions"][key])["status"] == "FAIL"
+    }
+
+
+def command_priority(profile: ProjectData, command: ExecutableCheck) -> int:
+    if any(
+        entry["id"] == command["id"] and entry["level"] == "final"
+        for entry in project_checks(profile, all_processes=False)
+    ):
+        return 3
+    if command["kind"] == "static":
+        return 0
+    return 1 if command["execution"].get("mode") == "filtered" else 2
+
+
+def ordered_commands(
+    profile: ProjectData, commands: list[ExecutableCheck]
+) -> list[ExecutableCheck]:
+    """Order command roots by dependency and cost, retaining registered composite stages."""
+    parents = project_check_graph(profile, all_processes=False).parents
+    by_id = {command["id"]: command for command in commands}
+    owners: dict[str, str] = {}
+    for cid, command in by_id.items():
+        for child in command["execution"].get("stages", []):
+            acceptance.ensure(
+                child in by_id and child not in owners and child != cid,
+                "Composite child needs one registered command owner: " + child,
             )
-            or check.get("id") in allowed,
-            f"Check not assigned to this node: {check.get('id')}",
-        )
+            owners[child] = cid
+    remaining: dict[str, set[str]] = {}
+    priority: dict[str, int] = {}
+    for cid, command in by_id.items():
+        if cid in owners:
+            continue
+        after: set[str] = set()
+        earlier: set[str] = set()
+        for stage in (cid, *command["execution"].get("stages", [])):
+            acceptance.ensure(stage in parents, "Unregistered Implement command: " + stage)
+            for dep in parents[stage]:
+                acceptance.ensure(dep in by_id, "Missing registered prerequisite: " + dep)
+                owner = owners.get(dep, dep)
+                if owner == cid:
+                    acceptance.ensure(dep in earlier, "Composite stage out of order: " + stage)
+                else:
+                    after.add(owner)
+            earlier.add(stage)
+        remaining[cid] = after
+        priority[cid] = command_priority(profile, command)
+    ordered: list[ExecutableCheck] = []
+    while remaining:
+        ready = [cid for cid, after in remaining.items() if not after]
+        acceptance.ensure(ready, "Registered command dependency cycle")
+        cid = min(ready, key=priority.__getitem__)
+        ordered.append(by_id[cid])
+        del remaining[cid]
+        for after in remaining.values():
+            after.discard(cid)
+    return ordered
 
 
-def validate_tester_outcome(
-    state: State, node: Node, obligations: FinishRequirements, report: Report
-) -> None:
-    if node["stage"] != "verify" or report["stage_result"] not in {"FAIL_CODE", "FAIL_TEST"}:
-        return
-    assigned = {
-        check["id"] for check in obligations["required_checks"] if check["kind"] != "observation"
-    }
-    latest = {
-        record["spec"]["id"]: record["status"]
-        for record in state.get("executions", {}).values()
-        if record["node_id"] == node["id"] and record["dispatch_id"] == report["dispatch_id"]
-    }
-    if not assigned or not all(latest.get(cid) == "PASS" for cid in assigned):
-        return
-    checks = report.get("checks", [])
-    acceptance.ensure(
-        acceptance.has_failed_observation(obligations["allowed_checks"], checks)
-        or any(
-            check.get("result") == "FAIL"
-            and bool(check.get("evidence", "").strip())
-            and latest.get(check["id"]) == "FAIL"
+def first_unassigned_check(
+    obligations: FinishRequirements, checks: list[CheckResult]
+) -> CheckResult | None:
+    allowed = {check["id"] for check in obligations["allowed_checks"]}
+    return next(
+        (
+            check
             for check in checks
+            if not (
+                (
+                    check.get("category") == "additional"
+                    and (check.get("kind") == "observation" or bool(obligations["evidence_kinds"]))
+                )
+                or check.get("id") in allowed
+            )
         ),
-        "Assigned commands passed. Return VERIFIED with coverage_notes for Judge, or include an assigned failed observation.",
+        None,
     )
+
+
+def validate_selection(obligations: FinishRequirements, checks: list[CheckResult]) -> None:
+    check = first_unassigned_check(obligations, checks)
+    if check is not None:
+        raise ValueError(f"Check not assigned to this node: {check.get('id')}")
+
+
+def observation_feedback(spec: CheckSpec, checks: list[CheckResult]) -> list[str]:
+    """Explain a rejected observation using only assigned IDs and field names."""
+    try:
+        acceptance.verify_results([spec], checks)
+    except ValueError:
+        if not checks:
+            return ["checks"]
+        if len(checks) != 1:
+            return ["id"]
+        check = checks[0]
+        actual: Mapping[str, object] = check
+        expected: Mapping[str, object] = spec
+        differences = [
+            name
+            for name in ("category", "kind", "assessor", "method")
+            if actual.get(name) != expected.get(name)
+        ]
+        criteria = check.get("criteria")
+        if (
+            criteria is None
+            or len(criteria) != len(set(criteria))
+            or set(criteria) != set(spec["criteria"])
+        ):
+            differences.append("criteria")
+        return differences or ["result or evidence"]
+    return []
 
 
 def validate_pass(obligations: FinishRequirements, report: Report) -> None:
@@ -248,11 +372,13 @@ def validate_pass(obligations: FinishRequirements, report: Report) -> None:
         acceptance.ensure(report.get("verdict") == "APPROVE", "Missing independent APPROVE")
 
 
-def for_node(state: State, node: Node) -> FinishRequirements:
+def for_node(state: State, node: Node, *, engine: bool = False) -> FinishRequirements:
+    engine = engine or (node["stage"] == "verify" and node["agent"] is None)
     return acceptance_guard(
         requirements,
         state["config"]["_project"]["data"],
         node,
         state["graph"]["tasks"][node["task"]],
-        state["graph"]["agents"][agent_key(node)]["role"],
+        "engine" if engine else state["graph"]["agents"][agent_key(node)]["role"],
+        registered_only=engine or "source" in state["config"],
     )

@@ -114,6 +114,15 @@ class LocalFile(TypedDict):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
+class ImprovementStart(TypedDict):
+    """Exact files sealed by the parent before the shared child starts."""
+
+    parent: Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]*$")]
+    source_sha256: Hash
+    files: dict[Nonblank, LocalFile | None]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
 class LocalFileSides(TypedDict):
     old: LocalFile | None
     new: LocalFile | None
@@ -153,6 +162,7 @@ class LocalSnapshotBasis(TypedDict):
     workspace: Nonblank
     base_sha: GitHash
     head_sha: GitHash
+    improvement_start: NotRequired[ImprovementStart]
     files: dict[str, LocalFileSides]
     diff_sha256: Hash
 
@@ -175,9 +185,11 @@ class ReviewReportRef(TypedDict):
     sha256: Hash
 
 
-@with_config(ConfigDict(strict=True, extra="forbid"))
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class Manifest(Identity):
     target: Nonblank
+    policy_base_sha: NotRequired[GitHash]
+    implement_verified_checks: NotRequired[list[Nonblank]]
     candidate_checkout: NotRequired[Nonblank]
     scope_files: list[Nonblank]
     selection: NotRequired[list[SelectedOperation]]

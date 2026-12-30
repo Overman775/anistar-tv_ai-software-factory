@@ -37,7 +37,7 @@ coordinator before applying any candidate. Ordinary failures follow correction.
 
 Summarize consequential decisions and reasons, constraints, unverified behavior and
 open questions; distinguish facts from hypotheses. Preserve exact paths, interfaces
-and evidence references in existing fields without repeating checks. Keep full logs in artifacts. Tester returns all required checks in the canonical
+and evidence references in existing fields without repeating checks. Keep full logs in artifacts. The engine records the required checks in the canonical
 result. The assignment packet carries a short verification summary with failure
 details and the immutable `report_ref`. Preserve actionable findings, their IDs,
 known limitations and incomplete work in the existing structured report fields.
@@ -55,3 +55,6 @@ An actual unsuccessful attempt without a usable artifact may return FAIL with
 FAIL_CODE or FAIL_TEST and `unsuccessful_attempt` containing nonempty
 `attempted_work`, `unmet_requirement` and `evidence`. Describe what was attempted
 and what remains unfulfilled. Use actual observations or artifact references.
+An Implementer work report with either failure must include actual failure evidence.
+Without a usable artifact, supply all three `unsuccessful_attempt` fields. A rejected
+draft can be corrected and resubmitted on the same dispatch.

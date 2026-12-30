@@ -11,6 +11,8 @@ Nonblank = Annotated[str, StringConstraints(pattern=r"\S")]
 
 
 CheckId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")]
+IndependentObservationAssessor = Literal["judge", "verifier"]
+ObservationAssessor = Literal["tester"] | IndependentObservationAssessor
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -24,7 +26,16 @@ class CheckDeclaration(TypedDict):
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class ObservationCheck(CheckDeclaration):
     kind: Literal["observation"]
-    assessor: NotRequired[Literal["tester", "judge"]]
+    # The persisted contract includes the old implicit and Tester assignments.
+    assessor: NotRequired[ObservationAssessor]
+
+
+def independent_observation_assessor(check: ObservationCheck) -> IndependentObservationAssessor:
+    """Resolve a declaration for independent routing, without granting dispatch authority."""
+    assessor = check.get("assessor")
+    if assessor == "judge" or assessor == "verifier":
+        return assessor
+    raise ValueError(f"Observation {check['id']} needs an explicit Judge or Verifier assessor")
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))

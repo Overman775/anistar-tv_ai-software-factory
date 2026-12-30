@@ -27,14 +27,14 @@ from factory.review.materials import CandidateMaterial
 from factory.review.protocol.evidence import validate_tool_results
 from factory.review.protocol.plan import questions
 from factory.review.protocol.shapes import Evidence
-from factory.review.receipt_view import receipt_map
+from factory.review.receipt_view import receipt_map, receipt_metadata
 from factory.runtime.workflow_core import require
 
-type Followup = Literal["targeted", "tester", "independent"]
-type QuestionAction = Followup | Literal["closed", "open"]
+type Followup = Literal["targeted", "independent"]
+type QuestionAction = Followup | Literal["closed", "open", "registered-check"]
 
 MAIN = "reviewer-main"
-FOLLOWUPS: tuple[Followup, ...] = ("targeted", "tester", "independent")
+FOLLOWUPS: tuple[Followup, ...] = ("targeted", "independent")
 EVIDENCE_TASKS: dict[Method, str] = {
     "direct": "Compare the claim or actual output with the identified requirement or reference. "
     "Identify the values or conditions compared and the outcome.",
@@ -312,8 +312,21 @@ def _followup(
     followup = test_subject.get("followup_check_id") if test_subject else None
     if receipt is None or followup is None:
         return None
-    namespace = followup_checks.request_key(run.run_id, question_job_id("tester", question))
-    return command_execution.validate_receipt(manifest, followup, namespace, receipt)
+    from factory.review.cycle_runtime import current_main
+
+    main = current_main(run)
+    saved = run.state.facts["cycle_questions"][question["id"]]
+    if main is None or saved.get("main_dispatch") != main.dispatch:
+        return None
+    bound, check, namespace = followup_checks.bound_request(run, manifest, question)
+    return command_execution.validate_current_receipt(
+        Path(run.subject["workspace"]),
+        bound,
+        check,
+        namespace,
+        run.subject["tool_revision"],
+        receipt,
+    )
 
 
 def _covered_test_command(
@@ -389,7 +402,7 @@ def plan_question(
         return {
             "action": action,
             "assignment": question_job_id(action, assigned)
-            if action in ("targeted", "tester", "independent")
+            if action in ("targeted", "independent")
             else None,
             "reason": reason,
             "question": deepcopy(assigned),
@@ -416,6 +429,10 @@ def plan_question(
     selected = _covered_test_command(run, manifest, assigned, test) if test else None
 
     def execution(reason: str) -> QuestionPlan:
+        if test and _followup(run, manifest, assigned):
+            return request(
+                "targeted", "Assess the registered command receipt and answer the question"
+            )
         if test and selected is not None:
             return result(
                 "open",
@@ -423,7 +440,9 @@ def plan_question(
                 f"{test['stage_id'] if selected[0] == test['check_id'] else selected[0]} "
                 f"for test {test['test']}",
             )
-        return request("tester", reason)
+        if test and test.get("followup_check_id"):
+            return result("registered-check", reason)
+        return result("open", "No registered check applies to this Review question")
 
     for answer in prior:
         if _enough(manifest, assigned, answer) and not _test_evidence_missing(
@@ -456,9 +475,11 @@ def _check_main(main: Attempt) -> None:
     )
 
 
-def validate_session(run: ProcessRun, attempt: Attempt, handle: str) -> None:
+def validate_session(
+    run: ProcessRun, attempt: Attempt, handle: str, *, isolated: bool = False
+) -> None:
     """Check the binding before dispatch or context delivery, including recovery."""
-    if attempt.node.startswith("reviewer-targeted:"):
+    if attempt.node.startswith("reviewer-targeted:") and not isolated:
         main = next(
             (
                 prior
@@ -481,7 +502,7 @@ def validate_session(run: ProcessRun, attempt: Attempt, handle: str) -> None:
             ),
             "Main Reviewer session already has an active assignment",
         )
-    elif attempt.node.startswith("reviewer-independent:"):
+    elif isolated or attempt.node.startswith("reviewer-independent:"):
         require(
             all(
                 prior.dispatch == attempt.dispatch or prior.handle != handle
@@ -499,16 +520,18 @@ def targeted_packet(
     question: object,
     main_attempt: Attempt,
     confirmed_findings: Sequence[dict[str, Any]],
+    *,
+    isolated: bool = False,
 ) -> dict[str, Any]:
     assigned = validate_question(run, manifest, question)
     require(attempt.node == question_job_id("targeted", assigned), "Wrong targeted Review ticket")
     _check_main(main_attempt)
     require(
-        not attempt.handle or attempt.handle == main_attempt.handle,
+        isolated or not attempt.handle or attempt.handle == main_attempt.handle,
         "Targeted Review must continue the main Reviewer session",
     )
     if attempt.handle:
-        validate_session(run, attempt, attempt.handle)
+        validate_session(run, attempt, attempt.handle, isolated=isolated)
     for finding in confirmed_findings:
         require(
             bool(finding.get("finding_id")) and bool(finding.get("evidence")),
@@ -519,8 +542,13 @@ def targeted_packet(
         {
             **_reader_input(run, manifest, attempt),
             "job": "targeted",
-            "session": {"mode": "continue", "handle": main_attempt.handle},
+            "session": {"mode": "isolated", "inherit_history": False, "include_memory": False}
+            if isolated
+            else {"mode": "continue", "handle": main_attempt.handle},
             "question": assigned,
+            "followup_check_receipt": receipt_metadata(receipt)
+            if (receipt := _followup(run, manifest, assigned))
+            else None,
             "confirmed_findings": list(confirmed_findings),
         }
     )

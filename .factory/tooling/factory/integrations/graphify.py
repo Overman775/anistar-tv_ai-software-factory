@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -50,6 +51,37 @@ def python_path(installed: Path) -> Path:
 
 def launcher_path(installed: Path) -> Path:
     return installed / "bin" / ("graphify.cmd" if os.name == "nt" else "graphify")
+
+
+def shared_python_path(installed: Path) -> Path:
+    return installed / "bin/python"
+
+
+def protect_launchers(stage: Path, shared: Path) -> None:
+    if os.name != "posix":
+        raise IntegrationError(
+            "graphify_platform", "Shared Graphify requires a POSIX installation."
+        )
+    home = shared.parents[2]
+    python = home / ".venv/bin/python"
+    engine = home / "engine"
+    program = (
+        "from pathlib import Path; import sys; sys.path.insert(0, sys.argv[1]); "
+        "from factory.maintenance import exec_graphify; "
+        "exec_graphify(Path(sys.argv[2]), sys.argv[3], sys.argv[4:])"
+    )
+    for target, launcher in (
+        ("graphify", launcher_path(stage)),
+        ("python", shared_python_path(stage)),
+    ):
+        call = shlex.join([str(python), "-I", "-B", "-c", program, str(engine), str(home), target])
+        launcher.write_text(
+            "#!/bin/sh\nunset PYTHONPATH PYTHONHOME\n"
+            "export PYTHONDONTWRITEBYTECODE=1 GRAPHIFY_NO_AUTO_REFRESH=1\n"
+            f'exec {call} "$@"\n',
+            encoding="utf-8",
+        )
+        launcher.chmod(0o755)
 
 
 def validate(card: Card) -> str:
@@ -167,10 +199,13 @@ def check(root: Path, card: Card, installed: Path) -> dict[str, str]:
     git_check(root, card, skill)
     cli = launcher_path(installed)
     python = python_path(installed)
+    raw_cli = python.with_name("graphify.exe" if os.name == "nt" else "graphify")
     with TemporaryDirectory(prefix="factory-graphify-check-") as directory:
         home = Path(directory)
         environment = isolated_environment(home)
-        version = run([str(cli), "--version"], home, environment, "--version")
+        environment.update(PYTHONDONTWRITEBYTECODE="1", GRAPHIFY_NO_AUTO_REFRESH="1")
+        # Maintenance validates the runtime while it already owns component admission.
+        version = run([str(raw_cli), "--version"], home, environment, "--version")
         identity = run(
             [
                 str(python),

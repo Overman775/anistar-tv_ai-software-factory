@@ -117,12 +117,11 @@ snapshot and structured result hash. Publish `APPROVE`, `NEEDS_WORK` or
 separately and can publish an incomplete result without a verdict when an
 entry check stops the run.
 
-For the owner, summarize in the dialogue language. Lead with the observed
-effect, the failed route and next action, or the confirmed result. Cite the
+Lead the owner's summary with the observed effect, the failed route and next
+action, or the confirmed result. Cite the
 exact publication number and command to read its details. When citing an
 acceptance criterion, preserve its original wording, ID, and outcome. Keep
-worker reports in English. Keep related baseline defects in an informational
-line with their evidence.
+related baseline defects in an informational line with their evidence.
 
 Validator checks:
 

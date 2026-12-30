@@ -29,9 +29,16 @@ For Implement, use the accepted source and instruction text in the packet. Repor
 missing or invalid snapshots to the coordinator. Candidate documents can be read
 and edited as assigned deliverables. They do not redefine current requirements.
 
-Follow [communication](communication.md) for language and style.
+Follow [communication](communication.md) for language and exact wording.
 
 ## Result scope
+
+In handoffs, state each applicable requirement or restriction separately from the
+observed result. For example, `next_page(cursor)` must keep its signature. The
+signature stayed unchanged.
+Preserve conditions, negations, exceptions, uncertainty, blockers and exact
+evidence. Distinguish observations from assumptions and decisions. Keep code,
+paths, UI strings, numbers and units exact.
 
 Match depth to the assignment: location search returns verified paths/lines and
 brief relevance; investigation adds necessary relationships and evidence. Changes
@@ -78,7 +85,7 @@ In Implement and standalone Review, use accepted document text from the packet
 as baseline context. Read current files when inspecting the candidate.
 
 Use project lessons on demand in the assigned checkout. For a relevant past
-case run `.factory/tooling/bin/cli lessons search "QUERY"`.
+case run `factory lessons search "QUERY"`.
 For an Implement assignment append `--run RUN_ID --dispatch DISPATCH_ID` from your packet, including on a delegated lookup.
 Use a short symptom in the task language. Keep secrets, personal data and copied logs out of queries.
 If no returned card fits the condition (including an empty list), try once more for
@@ -90,8 +97,10 @@ Treat the returned 0–3 lessons as guidance scoped by their conditions.
 
 If you also need a previous task’s evidence, add `--include-history` to a lookup. History is optional. Results label the source as
 `lesson` or `case`. A case links an accepted past report with its exact attempt.
-Run `cli workflow read-report RUN NODE DISPATCH` with the IDs in the case's `report_ref`. Check the report's
-conditions against the current assignment and verify any reused approach here.
+Use the IDs from `report_ref` with the assignment's authorized report read.
+For a source Ledger use `workflow read-report RUN NODE DISPATCH`. If the
+installed assignment has no bound reader, request that exact evidence.
+Check the report's conditions and verify any reused approach here.
 A case supplies historical context. Current requirements and evidence still govern.
 
 When you apply a Markdown lesson, include `applied_lessons` in the report: copy its returned `id` and `revision`, and state the checked effect in `result`. Omit lessons you only read.

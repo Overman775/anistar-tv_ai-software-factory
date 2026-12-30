@@ -8,6 +8,7 @@ from subprocess import TimeoutExpired
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
+from factory.database.sqlite.adapter import project_store, storage_file, storage_lock
 from factory.processes.improvement_patch import optional_git
 from factory.processes.records import ProcessRun
 from factory.runtime.retro.models import Attempt
@@ -318,11 +319,23 @@ def _is_pr_url(url: str, target: str) -> bool:
     )
 
 
+def _publication_eligible(
+    *,
+    allow_pr: bool,
+    base: str | None,
+    branch: str | None,
+    fetch: str | None,
+    push: str | None,
+) -> bool:
+    same_destination = bool(fetch and fetch.casefold() == (push or "").casefold())
+    return all((allow_pr, base, branch, same_destination))
+
+
 def advance(root: Path, run: ProcessRun, payload: dict[str, Any]) -> dict[str, Any]:
     from factory.database.provider import current_database
     from factory.processes.improvement_patch import capture
     from factory.runtime.retro.models import AttemptUpdate
-    from factory.runtime.workflow_core import digest, graph_identity, relative
+    from factory.runtime.workflow_core import digest, graph_identity
 
     require(
         payload in ({"action": "local"}, {"action": "publish"}),
@@ -338,7 +351,8 @@ def advance(root: Path, run: ProcessRun, payload: dict[str, Any]) -> dict[str, A
         all(current[key] == pin[key] for key in current if key not in {"base", "head"}),
         "Repository, target or base changed; recheck before delivery",
     )
-    patch_file = relative(repo, effect["patch"])
+    state_root = root if project_store(root) is not None else repo
+    patch_file = storage_file(state_root, effect["patch"])
     patch = patch_file.read_bytes()
     require(digest(patch) == effect["sha256"], "Verified patch changed; recheck before delivery")
 
@@ -371,10 +385,13 @@ def advance(root: Path, run: ProcessRun, payload: dict[str, Any]) -> dict[str, A
         update.status == "delivered" and update.reference == str(patch_file)
         for update in _delivery_attempt(root, run).updates
     )
-    same_destination = (
-        bool(pin["github"]) and pin["github"].casefold() == (pin["push_github"] or "").casefold()
+    can_publish = _publication_eligible(
+        allow_pr=intake["allow_pr"],
+        base=pin["base"],
+        branch=pin["branch"],
+        fetch=pin["github"],
+        push=pin["push_github"],
     )
-    can_publish = all((intake["allow_pr"], pin["base"], pin["branch"], same_destination))
     if already_local:
         result["reason"] = "Verified local handoff already recorded"
     elif payload["action"] == "publish" and can_publish:
@@ -520,7 +537,7 @@ def closed_prs(root: Path, variant: str, source: str, project: str) -> list[dict
 
 def reconcile_pr(root: Path, run: ProcessRun) -> dict[str, Any]:
     """Observe a previously delivered PR without publishing or inferring deployment."""
-    from factory.runtime.workflow_core import graph_identity, lock, relative
+    from factory.runtime.workflow_core import graph_identity
 
     handoff = run.state.facts.get("delivery", {})
     require(handoff.get("method") == "pr", "Run has no verified PR delivery")
@@ -528,8 +545,9 @@ def reconcile_pr(root: Path, run: ProcessRun) -> dict[str, Any]:
     repo = Path(pin["root"])
     ref = handoff["pr"]
     require(_is_pr_url(ref, pin["github"]), "PR outside the verified repository")
-    with lock(
-        relative(root, ".factory/memory/pr-status/" + graph_identity(run.run_id) + ".lock"),
+    with storage_lock(
+        root,
+        ".factory/memory/pr-status/" + graph_identity(run.run_id) + ".lock",
         wait=True,
     ):
         view = json.loads(

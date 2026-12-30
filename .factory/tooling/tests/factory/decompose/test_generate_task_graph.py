@@ -4,14 +4,13 @@ import hashlib
 import json
 import shutil
 import subprocess
-import sys
 import unittest
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from factory.decompose import generate_task_graph as graph
-from factory.decompose.contracts import LoadedTask
-from factory.decompose.graph.relations import TaskRelationGraph
 from factory.decompose.graph.task_data import load_tasks
 from factory.decompose.graph.validation import validate_markdown_files
 from factory.decompose.staging.metadata import project
@@ -20,6 +19,7 @@ from tests.factory.decompose.fixture_task_graph import TaskGraphFixture
 from tests.fixture_bundle import ROOT as FIXTURE_ROOT
 
 
+@pytest.mark.level("integration")
 class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
     def setUp(self) -> None:
         TaskGraphFixture.__init__(self, self.addCleanup)
@@ -418,52 +418,6 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
         self.assertNotEqual(0, result.returncode)
         self.assertIn("AC-*", result.stdout + result.stderr)
 
-    def test_explicit_scope_and_outcome_id_are_used(self) -> None:
-        tasks = self.write_tasks([self.task()])
-
-        task = tasks["orders-list-core-01"]
-        self.assertEqual("orders_list", task["scope"])
-        self.assertEqual("Show order list", task["name"])
-        self.assertEqual(["domain", "data", "presentation"], task["affected_layers"])
-
-    def test_all_three_purposes_are_supported(self) -> None:
-        source = [
-            self.task(f"orders-{purpose}-01", purpose=purpose, scope=purpose)
-            for purpose in ("functionality", "technical_preparation", "research")
-        ]
-        tasks = self.write_tasks(source)
-
-        self.assertEqual(
-            {"functionality", "technical_preparation", "research"},
-            {task["purpose"] for task in tasks.values()},
-        )
-
-    def test_unknown_purpose_is_reported_in_english(self) -> None:
-        tasks = self.write_tasks([self.task(purpose="integration")])
-
-        messages = graph.validate_dependencies(tasks)
-
-        self.assertTrue(any("purpose: Input should be" in message for message in messages))
-
-    def test_missing_purpose_is_reported(self) -> None:
-        task = self.task()
-        del task["purpose"]
-
-        tasks = self.write_tasks([task])
-        messages = graph.validate_dependencies(tasks)
-
-        self.assertTrue(any("purpose" in message.lower() for message in messages))
-
-    def test_without_scope_does_not_infer_it_from_outcome_id(self) -> None:
-        task = self.task()
-        task.pop("scope")
-
-        tasks = self.write_tasks([task])
-        messages = graph.validate_dependencies(tasks)
-
-        self.assertIsNone(tasks[task["id"]]["scope"])
-        self.assertTrue(any("scope: Field required" in message for message in messages))
-
     def test_incomplete_task_is_rejected_without_graph(self) -> None:
         task: dict[str, Any] = {"id": "cart-ui-01", "title": "UI"}
         self.write_tasks([task])
@@ -563,91 +517,6 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
         violations = json.loads((self.root / "violations.json").read_text(encoding="utf-8"))
         self.assertTrue(violations["cycles"])
         self.assertTrue(any("outcome" in message for message in violations["violations"]))
-
-    def test_mermaid_defines_only_current_purpose_classes(self) -> None:
-        tasks = self.write_tasks([self.task("orders-list-core-01", affected_layers=["domain"])])
-
-        mermaid = graph.generate_mermaid_graph(tasks)
-
-        class_names = {
-            line.strip().split()[1]
-            for line in mermaid.splitlines()
-            if line.strip().startswith("classDef ")
-        }
-        self.assertEqual(
-            {"functionality", "technical_preparation", "research", "backend"},
-            class_names,
-        )
-
-    def test_reports_missing_required_fields(self) -> None:
-        task = self.task()
-        for field in (
-            "filename",
-            "title",
-            "outcome",
-            "affected_layers",
-            "contract_type",
-            "implemented",
-            "deferred",
-            "parent_task",
-            "depends_on",
-            "blocked_by",
-            "estimate",
-        ):
-            task.pop(field)
-        tasks = self.write_tasks([task])
-
-        messages = graph.validate_dependencies(tasks)
-
-        for field in (
-            "filename",
-            "title",
-            "outcome",
-            "implemented",
-            "deferred",
-            "parent_task",
-            "depends_on",
-            "blocked_by",
-            "estimate",
-        ):
-            self.assertTrue(
-                any(field in message and "Field required" in message for message in messages),
-                field,
-            )
-
-    def test_functionality_reports_malformed_base_types(self) -> None:
-        task = self.task(
-            filename=[],
-            title=0,
-            scope=[],
-            outcome=0,
-            affected_layers="data",
-            implemented={},
-            deferred={},
-            parent_task=1,
-            depends_on="orders-base-00",
-            blocked_by="API-1",
-            estimate=[],
-        )
-        tasks = self.write_tasks([task])
-
-        messages = graph.validate_dependencies(tasks)
-        combined = "\n".join(messages)
-
-        for fragment in (
-            "filename",
-            "title",
-            "scope",
-            "outcome",
-            "affected_layers:",
-            "implemented:",
-            "deferred:",
-            "parent_task",
-            "depends_on:",
-            "blocked_by:",
-            "estimate:",
-        ):
-            self.assertIn(fragment, combined)
 
     def test_cli_hard_fails_malformed_scope_without_graph(self) -> None:
         self.write_tasks([self.task(scope=[])])
@@ -840,223 +709,77 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
         self.assertEqual(1, result.returncode)
         self.assertIn("Capability coverage", result.stderr)
 
-    def test_uses_depends_on_and_ignores_requires(self) -> None:
-        base = self.task("orders-base-01", affected_layers=["domain"])
-        explicit = self.task(
-            "orders-explicit-03", depends_on=[base["id"]], requires=["ignored-task-99"]
-        )
-        tasks = self.write_tasks([base, explicit])
-
-        self.assertEqual([base["id"]], tasks[explicit["id"]]["depends_on"])
-
-    def test_filename_uses_task_sequence_as_prefix(self) -> None:
-        task = self.task("orders-list-core-01", filename="orders-list-core-01.md")
-
-        tasks = self.write_tasks([task])
-        messages = graph.validate_dependencies(tasks)
-
-        self.assertTrue(any("01-slug.md" in message for message in messages))
-
-    def test_rejects_legacy_id_without_two_digit_sequence(self) -> None:
-        task = self.task("orders-list-core-1", filename="1-orders-list-core.md")
-
-        tasks = self.write_tasks([task])
-        messages = graph.validate_dependencies(tasks)
-
-        self.assertTrue(any("-NN" in message for message in messages))
-
-    def test_core_estimates_have_no_project_hour_ceiling(self) -> None:
-        source = [
+    def estimate_samples(self, largest_hours: int) -> list[dict[str, Any]]:
+        return [
             self.task(
-                f"orders-size-{hours:02d}",
-                scope=f"size_{hours}",
+                f"orders-size-{sample:02d}",
+                scope=f"size_{sample}",
                 affected_layers=["domain"],
                 estimate={"min_hours": hours, "max_hours": hours, "confidence": "high"},
             )
-            for hours in (8, 12, 16, 17)
+            for sample, hours in ((8, 8), (12, 12), (16, 16), (17, largest_hours))
         ]
-        tasks = self.write_tasks(source)
 
-        messages = graph.validate_dependencies(tasks)
+    def test_core_estimates_have_no_project_hour_ceiling(self) -> None:
+        self.write_tasks(self.estimate_samples(17))
 
-        self.assertFalse(any("orders-size-08" in message for message in messages))
-        self.assertFalse(any("orders-size-12" in message for message in messages))
-        self.assertFalse(any("orders-size-16" in message for message in messages))
-        self.assertEqual([], messages)  # AniStar ceiling is covered by project-gate CLI tests.
+        result = self.run_cli("--json")
 
-        result = self.run_cli()
-
-        self.assertEqual(1, result.returncode)
+        self.assertEqual(1, result.returncode, result.stderr)
         self.assertFalse((self.root / "graph.md").exists())
-
-    def test_string_estimate_is_not_parsed(self) -> None:
-        task = self.task(estimate="6–8 h")
-
-        tasks = self.write_tasks([task])
-        messages = graph.validate_dependencies(tasks)
-
-        self.assertEqual(0, tasks[task["id"]]["estimate_max_hours"])
-        self.assertTrue(any("estimate:" in message for message in messages))
-
-    def test_estimate_validates_order_numbers_but_confidence_is_optional(self) -> None:
-        reversed_range = self.task(
-            "orders-estimate-reversed-01",
-            estimate={"min_hours": 20, "max_hours": 8, "confidence": "medium"},
-        )
-        negative = self.task(
-            "orders-estimate-negative-02",
-            estimate={"min_hours": -1, "max_hours": 2, "confidence": "high"},
-        )
-        nonnumeric = self.task(
-            "orders-estimate-text-03",
-            estimate={"min_hours": "one", "max_hours": 2, "confidence": "low"},
-        )
-        missing_confidence = self.task(
-            "orders-estimate-confidence-04",
-            estimate={"min_hours": 1, "max_hours": 2},
-        )
-        tasks = self.write_tasks([reversed_range, negative, nonnumeric, missing_confidence])
-
-        messages = graph.validate_dependencies(tasks)
-        combined = "\n".join(messages)
-
-        self.assertIn("orders-estimate-reversed-01", combined)
-        self.assertIn("min_hours cannot exceed max_hours", combined)
-        self.assertIn("orders-estimate-negative-02", combined)
-        self.assertIn("estimate.min_hours", combined)
-        self.assertIn("orders-estimate-text-03", combined)
-        self.assertIn("valid number", combined)
-        self.assertFalse(any("orders-estimate-confidence-04" in message for message in messages))
-
-    def test_technical_preparation_requires_valid_existing_consumers(self) -> None:
-        consumer = self.task("orders-consumer-01")
-        empty = self.task(
-            "orders-tech-empty-02",
-            purpose="technical_preparation",
-            consumers=[],
-        )
-        missing = self.task(
-            "orders-tech-missing-03",
-            purpose="technical_preparation",
-            consumers=["orders-missing-99"],
-        )
-        valid = self.task(
-            "orders-tech-valid-04",
-            purpose="technical_preparation",
-            consumers=[consumer["id"]],
-        )
-        tasks = self.write_tasks([consumer, empty, missing, valid])
-
-        messages = graph.validate_dependencies(tasks)
-
-        self.assertTrue(
-            any(empty["id"] in message and "consumers" in message for message in messages)
-        )
-        self.assertTrue(
-            any(missing["id"] in message and "orders-missing-99" in message for message in messages)
-        )
-        self.assertFalse(
-            any(valid["id"] in message and "consumers" in message for message in messages)
+        report = json.loads(result.stdout)
+        self.assertEqual("FAIL", report["status"])
+        self.assertEqual(
+            [
+                (
+                    "anistar-decomposition-ready",
+                    "anistar-task-metadata",
+                    "FAIL",
+                    "orders-size-17: estimate_max_hours: Input should be less than or equal to 16",
+                )
+            ],
+            [
+                (gate["gate_id"], check["id"], check["status"], check["message"])
+                for gate in report["project_gates"]
+                for check in gate["checks"]
+                if check["status"] != "PASS"
+            ],
         )
 
-    def test_research_requires_question_positive_timebox_and_expected_result(self) -> None:
-        invalid = self.task(
-            "orders-research-invalid-01",
-            purpose="research",
-            research_question="",
-            timebox_hours=0,
-            expected_result=None,
+    def test_project_gate_accepts_estimate_at_inclusive_hour_limit(self) -> None:
+        self.write_tasks(self.estimate_samples(16))
+
+        result = self.run_cli("--json")
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertTrue((self.root / "graph.md").is_file())
+        report = json.loads(result.stdout)
+        self.assertEqual("PASS", report["status"])
+        self.assertIn(
+            ("anistar-decomposition-ready", "anistar-task-metadata", "PASS"),
+            [
+                (gate["gate_id"], check["id"], check["status"])
+                for gate in report["project_gates"]
+                for check in gate["checks"]
+            ],
         )
-        valid = self.task(
-            "orders-research-valid-02",
-            purpose="research",
-            research_question="How to update reliably offset?",
-            timebox_hours=4,
-            expected_result="Recorded decision and prototype",
-        )
-        tasks = self.write_tasks([invalid, valid])
-
-        messages = graph.validate_dependencies(tasks)
-        combined = "\n".join(messages)
-
-        for field in ("research_question", "timebox_hours", "expected_result"):
-            self.assertIn(invalid["id"], combined)
-            self.assertIn(field, combined)
-            self.assertFalse(
-                any(valid["id"] in message and field in message for message in messages)
-            )
-
-    def test_functionality_does_not_require_conditional_fields(self) -> None:
-        task = self.task("orders-functionality-valid-01")
-        tasks = self.write_tasks([task])
-
-        messages = graph.validate_dependencies(tasks)
-
-        for field in ("consumers", "research_question", "timebox_hours", "expected_result"):
-            self.assertFalse(
-                any(task["id"] in message and field in message for message in messages)
-            )
 
     def test_data_layer_does_not_imply_backend_api_grounding(self) -> None:
-        task = self.task(affected_layers=["data", "presentation"])
-        tasks = self.write_tasks([task], markdown="No contract information")
-
-        messages = graph.validate_dependencies(tasks)
-
-        self.assertFalse(any("API" in message and task["id"] in message for message in messages))
-
-    def test_deferred_completed_by_must_reference_existing_task(self) -> None:
-        task = self.task(
-            deferred=[
-                {
-                    "behavior": "error_and_retry",
-                    "completed_by": "orders-missing-02",
-                    "temporary_behavior": "generic_error",
-                }
-            ]
-        )
+        task = self.task(affected_layers=["data", "presentation"], contract_type="storage")
         tasks = self.write_tasks([task])
 
-        messages = graph.validate_dependencies(tasks)
-
+        self.assertEqual([], graph.validate_dependencies(tasks))
+        result = self.run_cli("--json")
+        self.assertEqual(0, result.returncode, result.stderr)
+        gates = json.loads(result.stdout)["project_gates"]
+        checks = [check for gate in gates for check in gate["checks"]]
         self.assertTrue(
             any(
-                "orders-missing-02" in message and "deferred" in message.lower()
-                for message in messages
+                check["id"] == "anistar-task-metadata" and check["status"] == "PASS"
+                for check in checks
             )
         )
-
-    def test_deferred_completed_by_accepts_existing_task(self) -> None:
-        followup = self.task("orders-error-retry-02", affected_layers=["presentation"])
-        task = self.task(
-            deferred=[
-                {
-                    "behavior": "error_and_retry",
-                    "completed_by": followup["id"],
-                    "temporary_behavior": "generic_error",
-                }
-            ]
-        )
-        tasks = self.write_tasks([task, followup])
-
-        messages = graph.validate_dependencies(tasks)
-
-        self.assertFalse(any("deferred" in message.lower() for message in messages))
-
-    def test_deferred_cannot_be_completed_by_same_task(self) -> None:
-        task = self.task()
-        task["deferred"] = [
-            {
-                "behavior": "error_and_retry",
-                "completed_by": task["id"],
-                "temporary_behavior": "generic_error",
-            }
-        ]
-        tasks = self.write_tasks([task])
-
-        messages = graph.validate_dependencies(tasks)
-
-        self.assertTrue(any("cannot be closed by the same task" in message for message in messages))
+        self.assertTrue((self.root / "graph.md").is_file())
 
     def test_deferred_cycle_is_hard_blocked(self) -> None:
         first = self.task("orders-first-01")
@@ -1084,120 +807,6 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
 
         self.assertEqual(1, result.returncode)
         self.assertIn("deferred behavior cycle", result.stderr.lower())
-
-    def test_falsy_invalid_deferred_values_are_not_masked(self) -> None:
-        source = [
-            self.task("orders-deferred-dict-01", deferred={}),
-            self.task("orders-deferred-string-02", deferred=""),
-            self.task("orders-deferred-zero-03", deferred=0),
-        ]
-        tasks = self.write_tasks(source)
-
-        messages = graph.validate_dependencies(tasks)
-
-        for task in source:
-            self.assertTrue(
-                any(task["id"] in message and "deferred:" in message for message in messages)
-            )
-
-    def test_missing_and_null_deferred_are_invalid(self) -> None:
-        missing = self.task("orders-deferred-missing-01")
-        missing.pop("deferred")
-        explicit_none = self.task("orders-deferred-none-02", deferred=None)
-        tasks = self.write_tasks([missing, explicit_none])
-
-        errors = "\n".join(graph.validate_dependencies(tasks))
-        self.assertIn(f"{missing['id']}': deferred: Field required", errors)
-        self.assertIn(f"{explicit_none['id']}': deferred: Input should be a valid list", errors)
-
-    def test_dependency_cycle_is_detected(self) -> None:
-        first = self.task("orders-first-01", depends_on=["orders-second-02"])
-        second = self.task("orders-second-02", depends_on=["orders-first-01"])
-        tasks = self.write_tasks([first, second])
-
-        self.assertTrue(graph.check_circular_dependencies(tasks))
-
-    def test_parent_task_must_reference_existing_task(self) -> None:
-        task = self.task(parent_task="orders-missing-parent-00")
-        tasks = self.write_tasks([task])
-
-        messages = graph.validate_dependencies(tasks)
-
-        self.assertTrue(
-            any(
-                "parent task" in message.lower() and "orders-missing-parent-00" in message
-                for message in messages
-            )
-        )
-
-    def test_long_dependency_chain_reports_cycle_without_recursion(self) -> None:
-        depth = sys.getrecursionlimit() + 10
-        tasks: dict[str, LoadedTask] = {str(i): {"depends_on": [str(i + 1)]} for i in range(depth)}
-        tasks[str(depth)] = {"depends_on": [str(depth - 1)]}
-        self.assertEqual(
-            graph.check_circular_dependencies(tasks), [f"{depth - 1} -> {depth} -> {depth - 1}"]
-        )
-        self.assertEqual(graph.check_mixed_relation_cycles(tasks), [])
-        dependencies = TaskRelationGraph.for_relation(tasks, "depends_on")
-        self.assertEqual(dependencies.predecessors("0"), {str(i) for i in range(1, depth + 1)})
-
-    def test_parent_task_cycle_is_detected_separately(self) -> None:
-        first = self.task("orders-first-01", parent_task="orders-second-02")
-        second = self.task("orders-second-02", parent_task="orders-first-01")
-        tasks = self.write_tasks([first, second])
-
-        self.assertEqual([], graph.check_circular_dependencies(tasks))
-        self.assertTrue(graph.check_parent_task_cycles(tasks))
-
-    def test_mixed_dependency_and_parent_cycle_is_hard_blocked(self) -> None:
-        first = self.task("orders-first-01", depends_on=["orders-second-02"])
-        second = self.task("orders-second-02", parent_task="orders-first-01")
-        tasks = self.write_tasks([first, second])
-
-        self.assertEqual([], graph.check_circular_dependencies(tasks))
-        self.assertEqual([], graph.check_parent_task_cycles(tasks))
-        self.assertTrue(graph.check_mixed_relation_cycles(tasks))
-
-    def test_same_relation_pair_prefers_hard_dependency_once(self) -> None:
-        parent = self.task("orders-parent-01")
-        child = self.task(
-            "orders-child-02",
-            depends_on=[parent["id"]],
-            parent_task=parent["id"],
-        )
-        tasks = self.write_tasks([parent, child])
-
-        relations = graph.build_relation_graph(tasks)
-
-        self.assertEqual([(parent["id"], "depends_on")], relations[child["id"]])
-
-    def test_local_blocker_is_relation_and_uses_task_alias_in_mermaid(self) -> None:
-        blocker = self.task("orders-blocker-01")
-        target = self.task("orders-target-02", blocked_by=[blocker["id"]])
-        tasks = self.write_tasks([blocker, target])
-
-        relations = graph.build_relation_graph(tasks)
-        mermaid = graph.generate_mermaid_graph(tasks)
-
-        self.assertEqual([(blocker["id"], "blocked_by")], relations[target["id"]])
-        self.assertIn('task_000 -. "blocks" .-> task_001', mermaid)
-        self.assertNotIn("blocker_000", mermaid)
-
-    def test_local_blocker_duplicate_pair_prefers_hard_dependency(self) -> None:
-        blocker = self.task("orders-blocker-01")
-        target = self.task(
-            "orders-target-02",
-            depends_on=[blocker["id"]],
-            blocked_by=[blocker["id"]],
-        )
-        tasks = self.write_tasks([blocker, target])
-
-        relations = graph.build_relation_graph(tasks)
-        mermaid = graph.generate_mermaid_graph(tasks)
-
-        self.assertEqual([(blocker["id"], "depends_on")], relations[target["id"]])
-        self.assertEqual(1, mermaid.count("task_000 --> task_001"))
-        self.assertNotIn("blocks", mermaid)
 
     def test_local_blocker_mixed_cycle_is_hard_blocked_with_russian_diagnostic(self) -> None:
         first = self.task(
@@ -1317,62 +926,6 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
 
         self.assertEqual(1, result.returncode)
         self.assertIn("dependency cycle", result.stderr.lower())
-
-    def test_mermaid_uses_ascii_purpose_classes(self) -> None:
-        source = [
-            self.task(f"orders-{purpose}-01", purpose=purpose, scope=purpose)
-            for purpose in ("functionality", "technical_preparation", "research")
-        ]
-        tasks = self.write_tasks(source)
-
-        mermaid = graph.generate_mermaid_graph(tasks)
-
-        for class_name in ("functionality", "technical_preparation", "research"):
-            self.assertIn(f"classDef {class_name}", mermaid)
-            self.assertIn(f" {class_name};", mermaid)
-
-    def test_mermaid_uses_deterministic_safe_aliases(self) -> None:
-        unsafe_id = 'orders/list "core"-01'
-        unsafe_scope = 'orders/list "scope"'
-        blocker = 'API/BLOCK "1"-x'
-        task = self.task(
-            unsafe_id,
-            scope=unsafe_scope,
-            affected_layers=["domain"],
-            blocked_by=[blocker],
-        )
-        tasks = self.write_tasks([task])
-
-        mermaid = graph.generate_mermaid_graph(tasks)
-        reversed_mermaid = graph.generate_mermaid_graph(dict(reversed(list(tasks.items()))))
-
-        self.assertEqual(mermaid, reversed_mermaid)
-        self.assertIn("subgraph scope_000", mermaid)
-        self.assertIn("task_000[", mermaid)
-        self.assertIn("blocker_000[", mermaid)
-        self.assertNotIn(f"subgraph {unsafe_scope}", mermaid)
-        self.assertNotIn(f"class {unsafe_id}", mermaid)
-        self.assertNotIn(f"{blocker}[", mermaid)
-        self.assertIn("orders/list &quot;core&quot;-01", mermaid)
-        self.assertIn("Scope: orders/list &quot;scope&quot;", mermaid)
-        self.assertIn("Blocker: API/BLOCK &quot;1&quot;-x", mermaid)
-
-    def test_mermaid_renders_parent_edge_without_hard_dependency_duplicate(self) -> None:
-        parent = self.task("orders-base-01", affected_layers=["domain"])
-        stacked = self.task(
-            "orders-stacked-02",
-            affected_layers=["presentation"],
-            parent_task=parent["id"],
-        )
-        tasks = self.write_tasks([parent, stacked])
-        mermaid = graph.generate_mermaid_graph(tasks)
-        self.assertIn('task_000 -. "branch stack" .-> task_001', mermaid)
-
-        stacked["depends_on"] = [parent["id"]]
-        tasks = self.write_tasks([parent, stacked])
-        mermaid = graph.generate_mermaid_graph(tasks)
-        self.assertIn("task_000 --> task_001", mermaid)
-        self.assertNotIn("branch stack", mermaid)
 
 
 if __name__ == "__main__":

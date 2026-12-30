@@ -28,6 +28,22 @@ SOURCE = TypeAdapter[Source](Source)
 LOCKED_SOURCE = TypeAdapter[LockedSource](LockedSource)
 
 
+def require_programmatic_source(source: LockedSource) -> None:
+    """Keep an accepted plan from entering as ordinary text or a local task."""
+    if source["kind"] == "approved_plan":
+        return
+    path = Path(source.get("path", ""))
+    header = re.split(r"(?m)^## ", source["snapshot"], maxsplit=1)[0]
+    require(
+        not (
+            path.parts[:2] == ("docs", "plans")
+            and len(path.parts) == 3
+            or re.search(r"(?m)^(?:plan_id|approved_revision|plan_state)\s*:", header)
+        ),
+        "BLOCKED_NO_APPROVED_PLAN: submit the plan with its approval evidence",
+    )
+
+
 def lock_source(root: str | Path, raw: object, check_expected: bool = True) -> LockedSource:
     try:
         src = SOURCE.validate_python(raw)

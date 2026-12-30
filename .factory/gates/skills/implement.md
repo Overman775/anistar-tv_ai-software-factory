@@ -24,7 +24,7 @@ handoff, never invented facts or missing external approvals.
 
 ## Author checks and integration
 
-Implementer writes production code and tests. Tester executes verification.
+Implementer writes production code and tests. The engine executes registered verification.
 The coordinator validates receipts and serializes shared commands. Tests express locked
 behavior, mock dependencies rather than the subject, and cover success, failure,
 boundary and no-op where applicable. Untestable code returns to its owner for an
@@ -59,7 +59,8 @@ setup or mock changes are allowed but cannot redefine behavior.
 
 ## Review and docs
 
-Use one final integrated Judge for every task requiring independent review.
+Use one final integrated Judge for every task requiring independent review; a
+multi-task integration always requires it and covers all selected source criteria.
 Optional scoped reviewers contribute findings; their reports do not replace the
 final source/correctness/architecture/tests/docs pass. Reviewer is a distinct
 logical and physical agent from every author. Code, tests, docs and formatting
@@ -67,8 +68,8 @@ are read-only. Missing required passing tests prevent APPROVE; diagnostic review
 of failed tests is allowed only when requested and never establishes acceptance.
 
 Stable findings include severity, path/line, source, violated rule, impact and
-bounded fix. Initial IDs are `REV-1` etc.; re-review marks each as FIXED,
-NOT_FIXED or REGRESSION and checks new defects. A new finding gets a new ID.
+bounded fix. Follow the [finding contract](../../contracts/common/review-findings.md)
+for stable IDs, rechecks and reasoned dismissal. Check for new defects.
 `RETHINK` signals a possible semantic gap; the parent decides whether it is an
 in-scope technical fix or a Planning handoff.
 
@@ -80,10 +81,12 @@ docs and review evidence against final bytes before acceptance.
 
 ## Limits and continuation
 
-Initial pass plus at most: static retries 2; test-fix 2; review-fix feature 2,
-task/refactor/fix/docs 1; docs revision 2. Integrated feature acceptance uses its
-stable integration task with review-fix 2. Explicit runtime failure recovery 1
-is separate. Preserve task+stage counters across agents/sessions/graph revisions.
+Use `execution.max_repairs` for the shared task repair budget and the separate
+`execution.retry_budgets.recovery` for technical recovery.
+Reserve a repair only for a confirmed defect with authorized owner and current
+evidence; debit occurs on reservation, not correction decision. Preserve budgets
+across causes, profiles, sessions and graph revisions. Replaying the same decision
+or delivery is idempotent. Preserve findings, dependencies and independent gates.
 Do not count silence, polling or mere unavailable optional capabilities as a
 failure. On exhaustion preserve resumable work and report the exact cause.
 
@@ -93,7 +96,7 @@ Apply [the shared acceptance contract](../common/verification-rules.md).
 The source AC registry is a mandatory minimum, not an exhaustive test inventory.
 All gates in this file remain applicable independently of AC coverage. Populate
 required_checks with both concrete acceptance scenarios and applicable project gates.
-Implementer may add negative, boundary and regression tests. Tester may request additional diagnostics
+Implementer may add negative, boundary and regression tests. The coordinator may schedule additional registered diagnostics
 without changing agreed behavior. Classify and resolve discovered failures; optional
 execution never makes a blocking product defect optional. Unknown/incomplete mandatory
 results block acceptance. Independent review checks semantic coverage and the actual

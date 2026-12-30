@@ -1,7 +1,8 @@
 """Transitions local to a single workflow dispatch."""
 
-from factory.runtime.contracts import Dispatch
-from factory.runtime.scheduling.attempt_graph import Action, advance
+from factory.runtime.contracts import Dispatch, Node, RepairIntent, State
+from factory.runtime.scheduling.attempt_graph import Action, advance, invalidate
+from factory.runtime.scheduling.escalation_policy import RepairBudget
 from factory.runtime.workflow_core import Invalid, require
 
 
@@ -36,3 +37,21 @@ def reconcile(dispatch: Dispatch, status: str, evidence: str) -> None:
         "blocked": "recover_blocked",
     }
     dispatch["status"] = advance(dispatch, recovery[status])
+
+
+def repair_reservation(state: State, node: Node) -> RepairIntent | None:
+    """Authorize an intent without writing. The reservation event records the debit."""
+    intent = state["nodes"][node["id"]].get("repair")
+    if intent is not None:
+        require(intent["task_id"] == node["task"], "Repair intent belongs to another task")
+        RepairBudget(state, node["task"]).require_assignment(intent)
+    return intent
+
+
+def invalidate_for_revision(attempt: Dispatch, *, rejected: bool) -> Dispatch:
+    """A graph edit can neither authorize a rejected writer nor drop a selected repair."""
+    if (attempt["status"] == "done" and rejected) or (
+        attempt["status"] == "pending" and "repair" in attempt
+    ):
+        return attempt
+    return invalidate(attempt)

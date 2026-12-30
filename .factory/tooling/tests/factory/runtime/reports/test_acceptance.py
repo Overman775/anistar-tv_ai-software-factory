@@ -7,6 +7,10 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from factory.project.contracts import ProjectData
+from factory.project.profile_rules import required_checks
 from factory.runtime.reports.acceptance import plan_criteria
 from factory.runtime.workflow_core import Invalid
 from factory.runtime.workflow_graph import validate_graph
@@ -20,36 +24,49 @@ class AcceptanceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
 
-    def verifying(self) -> tuple[workflow_fixture.WorkflowFixture, dict[str, Any]]:
+    def verifying(self) -> workflow_fixture.WorkflowFixture:
         f = self.fixture
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label")
-        return f, f.report("verify-label")
+        return f
 
-    def test_task_guard_blocks_each_weakened_obligation(self) -> None:
-        from copy import deepcopy
-
-        from factory.runtime.workflow import preserve_task_guards
-        from tests.factory.runtime import workflow_fixture
-
-        fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
-        before = fixture.g["tasks"]["label"]
-        before["independent_review"] = True
-        before["risk"] = "high"
-        changes: tuple[tuple[str, object, str], ...] = (
-            ("required_checks", [], "required checks"),
-            ("scope", [], "verification scope"),
-            ("risk", "low", "risk assessment"),
-            ("independent_review", False, "independent review"),
+    def judging(self) -> tuple[workflow_fixture.WorkflowFixture, dict[str, Any]]:
+        f = self.fixture
+        (behavior,) = f.g["tasks"]["label"]["required_checks"]
+        f.g["tasks"]["label"]["required_checks"].append(
+            {
+                "id": "view",
+                "kind": "observation",
+                "category": "acceptance",
+                "method": "Inspect the displayed label",
+                "assessor": "judge",
+                "criteria": list(behavior["criteria"]),
+            }
         )
-        for key, value, message in changes:
-            after = deepcopy(before)
-            after[key] = value
-            with self.subTest(key=key), self.assertRaisesRegex(Invalid, message):
-                preserve_task_guards(before, after)
+        f.require_fixture_review()
+        self.verifying()
+        self.assertEqual("PASS", f.verify()["outcome"])
+        f.start("review-label")
+        return f, f.report("review-label", verdict="APPROVE")
 
+    def register_static_gate(self, check_id: str, scope_path: str) -> ProjectData:
+        f = self.fixture
+        (behavior,) = f.verification_commands
+        f.register_checks(
+            behavior,
+            {
+                "id": check_id,
+                "kind": "static",
+                "method": "Project static gate",
+                "level": "slice",
+                "for": {"paths_any": [scope_path]},
+                "execution": deepcopy(behavior["execution"]),
+            },
+        )
+        return f.config["_project"]["data"]
+
+    @pytest.mark.level("integration")
     def test_unassigned_criterion_blocks_graph(self) -> None:
         f = self.fixture
         c = deepcopy(f.g["sources"]["request"]["acceptance"][0])
@@ -58,6 +75,7 @@ class AcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, "Unassigned"):
             f.init()
 
+    @pytest.mark.level("integration")
     def test_canonical_plan_criteria_are_verified_against_actual_source(self) -> None:
         from tests.factory.planning import fixture_plan as module
 
@@ -78,6 +96,7 @@ class AcceptanceTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, "differs from approved plan"):
             lock_source(f.root, src)
 
+    @pytest.mark.level("integration")
     def test_cli_imports_decomposition_and_rejects_lost_source_edges(self) -> None:
         import json
         import subprocess
@@ -88,6 +107,7 @@ class AcceptanceTests(unittest.TestCase):
         from factory.runtime import graph_inputs
         from factory.runtime.workflow_core import digest
         from tests import CLI
+        from tests.factory.cli_invocation import invoke_cli
         from tests.factory.decompose.fixture_task_graph import TaskGraphFixture
         from tests.factory.planning.fixture_plan import PLAN
 
@@ -189,7 +209,10 @@ class AcceptanceTests(unittest.TestCase):
         self.assertNotIn("write-second", f.ledger.next_actions()["runnable"])
 
         def status() -> dict[str, Any]:
-            result = json.loads(subprocess.check_output([*command, "status"]))["result"]
+            run = invoke_cli([*command[len(CLI) :], "status"], cwd=Path.cwd())
+            self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
+            self.assertEqual(run.stderr, "")
+            result = json.loads(run.stdout)["result"]
             assert isinstance(result, dict)
             return result
 
@@ -245,6 +268,7 @@ class AcceptanceTests(unittest.TestCase):
         original = f.ledger.read()["nodes"]["write-label"]["assignment"]["source"]["upstream_tasks"]
         self.assertEqual(set(original), {"label", "second"})
 
+    @pytest.mark.level("integration")
     def test_explicit_partial_scope_retains_unselected_criteria_without_claiming_pass(self) -> None:
         f = self.fixture
         src = f.g["sources"]["request"]
@@ -256,6 +280,7 @@ class AcceptanceTests(unittest.TestCase):
         f.complete()
         self.assertEqual(2, len(f.ledger.read()["graph"]["sources"]["request"]["acceptance"]))
 
+    @pytest.mark.level("integration")
     def test_integration_rechecks_other_sources_without_colliding_ac_ids(self) -> None:
         f = self.fixture
         f.batch()
@@ -268,6 +293,7 @@ class AcceptanceTests(unittest.TestCase):
         task["required_checks"][0]["criteria"].append("other:AC-01")
         validate_graph(f.g, f.config)
 
+    @pytest.mark.level("integration")
     def test_preparatory_task_keeps_local_and_parent_acceptance_distinct(self) -> None:
         f = self.fixture
         (f.root / "task.md").write_text(
@@ -283,6 +309,7 @@ class AcceptanceTests(unittest.TestCase):
         source.update(acceptance_origin="task_local", parent_plan_ref="plan/CAP-01")
         self.assertEqual("task_local", lock_source(f.root, source)["acceptance_origin"])
 
+    @pytest.mark.level("integration")
     def test_functional_contributor_accepts_local_goal_before_parent_closer(self) -> None:
         f = self.fixture
         f.batch()
@@ -305,22 +332,20 @@ class AcceptanceTests(unittest.TestCase):
         f.complete()
         f.start("write-second")
         f.ledger.finish("write-second", f.report("write-second"))
-        f.start("verify-second")
-        f.ledger.finish("verify-second", f.report("verify-second"))
+        self.assertEqual("PASS", f.verify("verify-second")["outcome"])
         f.ledger.accept("accept-second")
-        f.start("verify-all")
-        f.ledger.finish("verify-all", f.report("verify-all"))
+        self.assertEqual("PASS", f.verify("verify-all")["outcome"])
         f.start("review-all", "integration-judge")
         f.ledger.finish("review-all", f.report("review-all", verdict="APPROVE", findings=[]))
         f.ledger.accept("accept-all")
         f.ledger.archive("completed", "Local contributor then parent closer")
         state = f.ledger.read()
         self.assertEqual([], state["graph"]["tasks"]["label"]["acceptance_ids"])
-        self.assertEqual(
-            ["local:AC-01"], state["nodes"]["verify-label"]["report"]["checks"][0]["criteria"]
-        )
-        self.assertEqual(["AC-01"], state["nodes"]["verify-all"]["report"]["checks"][0]["criteria"])
+        for node, expected in (("verify-label", ["local:AC-01"]), ("verify-all", ["AC-01"])):
+            receipt = state["nodes"][node]["engine_verification"]["receipts"]["behavior"]
+            self.assertEqual(expected, state["executions"][receipt]["result"]["criteria"])
 
+    @pytest.mark.level("integration")
     def test_local_and_parent_check_ids_do_not_alias(self) -> None:
         f = self.fixture
         task = f.g["tasks"]["label"]
@@ -338,96 +363,63 @@ class AcceptanceTests(unittest.TestCase):
         f.init()
         f.complete()
 
-    def test_contributor_needs_local_checks_known_parent_and_provenance(self) -> None:
-        f = self.fixture
-        base = deepcopy(f.g["tasks"]["label"])
-        invalid_inputs: list[tuple[dict[str, Any], str]] = [
-            (
-                dict(acceptance_ids=[], contributes_to_acceptance_ids=["AC-01"]),
-                "local contribution",
-            ),
-            (
-                dict(contributes_to_acceptance_ids=["AC-99"], parent_plan_ref="plan/CAP-01"),
-                "Unknown",
-            ),
-            (dict(contributes_to_acceptance_ids=["AC-01"]), "provenance"),
-        ]
-        for fields, expected in invalid_inputs:
-            f.g["tasks"]["label"] = {**deepcopy(base), **fields}
-            with self.subTest(fields=fields), self.assertRaisesRegex(Invalid, expected):
-                f.init()
-
+    @pytest.mark.level("integration")
     def test_criterion_without_check_blocks_graph(self) -> None:
         f = self.fixture
         f.g["tasks"]["label"]["required_checks"][0].update(category="project", criteria=[])
         with self.assertRaisesRegex(Invalid, "no required check"):
             f.init()
 
-    def test_missing_required_result_blocks_even_with_other_green_tests(self) -> None:
-        f, report = self.verifying()
-        report["checks"][0].update(id="unrelated", category="additional")
-        with self.assertRaisesRegex(Invalid, "Missing required check"):
-            f.ledger.finish("verify-label", report)
-
-    def test_required_cannot_be_downgraded_to_additional(self) -> None:
-        f, report = self.verifying()
-        report["checks"][0].update(
-            category="additional", resolution={"disposition": "out_of_scope", "reason": "skip"}
-        )
-        with self.assertRaisesRegex(Invalid, "category changed"):
-            f.ledger.finish("verify-label", report)
-
-    def test_result_cannot_claim_other_criteria_or_method(self) -> None:
-        f, report = self.verifying()
-        for field, value in [
-            ("criteria", ["AC-99"]),
-            ("method", "unrelated test"),
-            ("evidence", ""),
-        ]:
-            modified = deepcopy(report)
-            modified["checks"][0][field] = value
-            with self.subTest(field=field), self.assertRaises(Invalid):
-                f.ledger.finish("verify-label", modified)
-
-    def test_additional_pass_is_allowed_without_plan_revision(self) -> None:
-        f, report = self.verifying()
-        report["checks"].append(
-            dict(
-                id="edge",
-                category="additional",
-                kind="tests",
-                command="edge-test",
-                cwd=".",
-                exit_code=0,
-                evidence="edge log",
-            )
-        )
-        f.ledger.finish("verify-label", report)
-        f.ledger.accept("accept-label")
-
-    def test_additional_failure_requires_resolution(self) -> None:
-        f, report = self.verifying()
+    @pytest.mark.level("integration")
+    def test_additional_observation_cannot_replace_required_judge_assessment(self) -> None:
+        f, report = self.judging()
         extra = dict(
-            id="edge", category="additional", kind="tests", command="probe", cwd=".", exit_code=1
+            id="edge",
+            category="additional",
+            kind="observation",
+            result="PASS",
+            evidence="Observed an additional edge",
         )
-        report["checks"].append(extra)
-        with self.assertRaises(Invalid):
-            f.ledger.finish("verify-label", report)
-        extra["resolution"] = {
-            "disposition": "not_run",
-            "reason": "Cannot rename an actual failure",
-        }
-        with self.assertRaises(Invalid):
-            f.ledger.finish("verify-label", report)
+        before = f.ledger.read()
+        with self.assertRaisesRegex(Invalid, "Missing required check results: view"):
+            f.ledger.finish("review-label", {**report, "checks": [extra]})
+        self.assertEqual(f.ledger.read(), before)
+        check = f.g["tasks"]["label"]["required_checks"][-1]
+        report["checks"] = [{**check, "result": "PASS", "evidence": "Verified the label"}, extra]
+        f.ledger.finish("review-label", report)
+        f.ledger.accept("accept-label")
+        self.assertEqual(f.ledger.read()["revision"], before["revision"])
+
+    @pytest.mark.level("integration")
+    def test_additional_failure_requires_resolution(self) -> None:
+        f, report = self.judging()
+        check = f.g["tasks"]["label"]["required_checks"][-1]
+        extra: dict[str, Any] = dict(
+            id="edge",
+            category="additional",
+            kind="observation",
+            result="FAIL",
+            evidence="Inspected an unrelated probe",
+        )
+        report["checks"] = [{**check, "result": "PASS", "evidence": "Verified the label"}, extra]
+        before = f.ledger.read()
+        with self.assertRaisesRegex(
+            Invalid, "Failed/incomplete command evidence|explicit resolution"
+        ):
+            f.ledger.finish("review-label", report)
+        self.assertEqual(f.ledger.read(), before)
         extra["resolution"] = {
             "disposition": "invalid_check",
-            "reason": "Probe used a nonexistent fixture; mandatory checks remain valid",
+            "reason": "Probe used an unrelated fixture",
         }
-        f.ledger.finish("verify-label", report)
+        f.ledger.finish("review-label", report)
         f.ledger.accept("accept-label")
 
-    def test_additional_failure_cannot_hide_blocking_finding(self) -> None:
-        f, report = self.verifying()
+    @pytest.mark.level("integration")
+    def test_additional_observation_cannot_hide_blocking_finding(self) -> None:
+        f, report = self.judging()
+        check = f.g["tasks"]["label"]["required_checks"][-1]
+        report["checks"] = [{**check, "result": "PASS", "evidence": "Verified the label"}]
         report["findings"] = [
             dict(
                 id="REV-01",
@@ -435,86 +427,69 @@ class AcceptanceTests(unittest.TestCase):
                 status="open",
                 owner_role="implementer",
                 summary="Regression",
-                evidence="The observed result contradicts the locked acceptance criterion",
+                evidence="Observed behavior violates the acceptance criterion",
             )
         ]
         with self.assertRaisesRegex(Invalid, "Unresolved or omitted blocking review finding"):
-            f.ledger.finish("verify-label", report)
+            f.ledger.finish("review-label", report)
 
+    @pytest.mark.level("integration")
     def test_required_project_gate_cannot_be_replaced_by_acceptance_tests(self) -> None:
         f = self.fixture
-        f.g["tasks"]["label"]["required_checks"].append(
-            dict(
-                id="project-static",
-                category="project",
-                kind="static",
-                criteria=[],
-                method="Project static gate",
-                execution=deepcopy(f.g["tasks"]["label"]["required_checks"][0]["execution"]),
-            )
-        )
-        f, report = self.verifying()
-        with self.assertRaisesRegex(Invalid, "Missing required check"):
-            f.ledger.finish("verify-label", report)
-        report["checks"].append(f.ledger.run_check("verify-label", "project-static"))
-        f.ledger.finish("verify-label", report)
+        self.register_static_gate("project-static", "lib/example.dart")
+        original = deepcopy(f.g)
+        original["tasks"]["label"]["required_checks"] = [
+            c for c in original["tasks"]["label"]["required_checks"] if c["id"] != "project-static"
+        ]
+        with self.assertRaisesRegex(Invalid, "missing/changed mandatory check: project-static"):
+            f.ledger.init(original, f.config)
+        self.verifying()
+        verified = f.verify()
+        self.assertEqual("PASS", verified["outcome"])
+        self.assertEqual({"behavior", "project-static"}, set(verified["receipts"]))
         f.ledger.accept("accept-label")
 
+    @pytest.mark.level("integration")
     def test_revision_may_add_but_not_remove_required_checks(self) -> None:
         f = self.fixture
+        extra = "lib/additional.dart"
+        (f.root / extra).write_text("Additional verification input")
+        profile = self.register_static_gate("extra-project", extra)
         f.init()
         g = deepcopy(f.ledger.read()["graph"])
-        g["tasks"]["label"]["required_checks"].append(
-            dict(
-                id="extra-project",
-                category="project",
-                kind="static",
-                criteria=[],
-                method="Extra project gate",
-                execution=deepcopy(f.g["tasks"]["label"]["required_checks"][0]["execution"]),
-            )
+        task = g["tasks"]["label"]
+        task["scope"].append(extra)
+        task["required_checks"].extend(
+            c for c in required_checks(profile, task, final=True) if c["id"] == "extra-project"
         )
         f.ledger.revise(g, "Additional applicable gate")
-        del g["tasks"]["label"]["required_checks"][1]
+        del task["required_checks"][1]
+        with self.assertRaisesRegex(Invalid, "missing/changed mandatory check: extra-project"):
+            f.ledger.revise(g, "Drop gate from retained scope")
+        task["scope"].remove(extra)
         with self.assertRaisesRegex(Invalid, "weaken required checks"):
-            f.ledger.revise(g, "Drop gate")
+            f.ledger.revise(g, "Drop gate and verification scope")
 
+    @pytest.mark.level("integration")
     def test_observation_can_confirm_criterion_without_fake_shell_command(self) -> None:
-        spec = self.fixture.g["tasks"]["label"]["required_checks"][0]
-        spec["kind"] = "observation"
-        del spec["execution"]
-        f, report = self.verifying()
-        command = report["checks"][0]
-        report["checks"] = [
-            {
-                **command,
-                "kind": "observation",
-                "command": None,
-                "exit_code": None,
-                "result": "PASS",
-                "evidence": "screenshots with comparison notes",
-            },
-            {
-                **command,
-                "id": "regression",
-                "category": "additional",
-                "kind": "tests",
-                "command": "fixture",
-                "cwd": ".",
-                "exit_code": 0,
-            },
-        ]
-        f.ledger.finish("verify-label", report)
+        f, report = self.judging()
+        check = f.g["tasks"]["label"]["required_checks"][-1]
+        report["checks"] = [{**check, "result": "PASS", "evidence": "Comparison notes"}]
+        f.ledger.finish("review-label", report)
         f.ledger.accept("accept-label")
+        accepted = f.ledger.read()
+        observed = accepted["nodes"]["review-label"]["report"]["checks"][0]
+        self.assertEqual("Comparison notes", observed["evidence"])
+        self.assertIsNone(observed.get("command"))
+        self.assertIsNone(observed.get("exit_code"))
 
-    def test_required_observation_without_evidence_cannot_finish_verify(self) -> None:
-        spec = self.fixture.g["tasks"]["label"]["required_checks"][0]
-        spec["kind"] = "observation"
-        del spec["execution"]
-        f, report = self.verifying()
-        report["checks"][0].update(kind="observation", result="PASS", evidence="")
-        with self.assertRaisesRegex(Invalid, "Failed/incomplete command evidence"):
-            f.ledger.finish("verify-label", report)
+    @pytest.mark.level("integration")
+    def test_required_observation_without_evidence_cannot_finish_judge(self) -> None:
+        f, report = self.judging()
+        check = f.g["tasks"]["label"]["required_checks"][-1]
+        report["checks"] = [{**check, "result": "PASS", "evidence": ""}]
+        with self.assertRaisesRegex(Invalid, "Failed/incomplete command evidence|not passed"):
+            f.ledger.finish("review-label", report)
 
 
 if __name__ == "__main__":

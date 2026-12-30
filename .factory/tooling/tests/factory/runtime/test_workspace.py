@@ -9,19 +9,28 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 from factory.isolated_runs.binding import CONTROL, Binding
-from factory.isolated_runs.contracts import Request
+from factory.isolated_runs.contracts import Request, TerminalAuthority
 from factory.isolated_runs.project import submit
 from factory.isolated_runs.worktree import create
+from factory.review import local_snapshot
+from factory.runtime import graph_inputs, workspace
 from factory.runtime.workflow_config import load_config
 from factory.runtime.workflow_core import Invalid, atomic_json
-from factory.runtime.workspace import prepare_workspace
+from factory.runtime.workspace import (
+    commit_managed_candidate,
+    plan_managed_terminal,
+    prepare_workspace,
+)
 from tests import CLI
+from tests.factory.runtime.workflow_fixture import WorkflowFixture
 from tests.fixture_bundle import ROOT
 
 
+@pytest.mark.level("integration")
 class WorkspaceTests(unittest.TestCase):
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory(prefix="factory-workspace-test-")
@@ -91,6 +100,10 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_worktree_uses_committed_checkout_and_reuses_prepared_directory(self) -> None:
         self.mode("worktree")
+        fixture = WorkflowFixture(self.addCleanup)
+        project = self.config.parent / "project/project.yaml"
+        project.write_text(fixture.profile_text(), encoding="utf-8")
+        shutil.copyfile(fixture.root / "AGENTS.md", self.root / "AGENTS.md")
         self.git("init", "-q")
         (self.root / ".gitignore").write_text(
             "local-data\n/.factory/diagnostics/\n/.factory/memory/workflow.sqlite3*\n",
@@ -105,7 +118,9 @@ class WorkspaceTests(unittest.TestCase):
         original = self.git("rev-parse", "HEAD")
         original_branch = self.git("rev-parse", "--abbrev-ref", "HEAD")
 
-        request = Request(key="owner-key", task="Worktree fixture")
+        fixture.g["agents"]["author"]["profile"] = "middle-implementer"
+        proposal = graph_inputs.propose(self.root, graph_inputs.PROPOSAL.validate_python(fixture.g))
+        request = Request(accept_local_commit=True, key="owner-key", task=proposal)
         source.write_text("uncommitted", encoding="utf-8")
         with self.assertRaisesRegex(Invalid, "require a clean checkout"):
             submit(self.root, str(self.config), request)
@@ -143,3 +158,154 @@ class WorkspaceTests(unittest.TestCase):
         self.mode("sandbox")
         with self.assertRaisesRegex(Invalid, r"execution.workspace"):
             load_config(self.config)
+
+    def test_shared_terminal_grant_and_exact_output_scope(self) -> None:
+        self.git("init", "-q", "-b", "main")
+        target = self.root / "target.txt"
+        outside = self.root / "read-only.txt"
+        target.write_text("previous")
+        outside.write_text("read-only baseline")
+        self.git("add", ".")
+        self.git("commit", "-qm", "Fixture")
+        original = self.git("rev-parse", "HEAD")
+        control = self.root.parent / "receiver"
+        binding = Binding(
+            run_id="run-123456789abc",
+            workspace=str(self.root),
+            config_path=".factory/factory.yaml",
+            task="fixture",
+            mode="shared",
+            source_branch="main",
+            base_sha=original,
+            terminal_authority=TerminalAuthority(
+                request_sha256="a" * 64, accept_local_commit=False
+            ),
+        )
+        plan = plan_managed_terminal(self.root, control, binding, frozenset(), "Read-only verified")
+        accepted = commit_managed_candidate(self.root, control, binding, plan)
+        self.assertEqual(original, accepted.sha)
+        self.assertEqual(original, self.git("rev-parse", "refs/heads/main"))
+        self.assertEqual(1, int(self.git("rev-list", "--count", "HEAD")))
+        control = self.root.parent / "second-receiver"
+        scope = frozenset({"target.txt"})
+        with self.assertRaisesRegex(Invalid, "requires --accept-local-commit"):
+            plan_managed_terminal(self.root, control, binding, scope, "Writing verified")
+        binding = binding.model_copy(
+            update={
+                "terminal_authority": TerminalAuthority(
+                    request_sha256="b" * 64,
+                    accept_local_commit=True,
+                )
+            }
+        )
+        with self.assertRaisesRegex(Invalid, "no changes"):
+            plan_managed_terminal(self.root, control, binding, scope, "Writing verified")
+        target.write_text("owned update")
+        outside.write_text("reader edit")
+        self.git("add", "--", outside.name)
+        with self.assertRaisesRegex(Invalid, "outside owned output"):
+            plan_managed_terminal(self.root, control, binding, scope, "Writing verified")
+        self.assertFalse(control.exists())
+        self.assertEqual(original, self.git("rev-parse", "HEAD"))
+        self.assertEqual(outside.name, self.git("diff", "--cached", "--name-only"))
+
+    def test_terminal_output_checks_one_ordered_batch_and_keeps_first_error(self) -> None:
+        self.git("init", "-q", "-b", "main")
+        names = ["-file", "name with spaces", "same[1]", "данные"]
+        if os.name != "nt":
+            names.extend(["same[*]", "tabs\tand\nlines"])
+        for name in names:
+            (self.root / name).write_bytes(b"same" if name in names[:2] else name.encode())
+        executable = self.root / names[0]
+        if os.name != "nt":
+            executable.chmod(0o755)
+        self.git("--literal-pathspecs", "add", "--", *names)
+        tree = self.git("write-tree")
+        paths = frozenset([*names, "deleted"])
+        ordered = [name for name in paths if name != "deleted"]
+        with patch.object(workspace, "_run_git", wraps=workspace._run_git) as git:
+            workspace._check_output_bytes(self.root, tree, paths)
+        self.assertEqual(
+            [call.args[1:] for call in git.call_args_list if call.args[1] == "hash-object"],
+            [("hash-object", "--no-filters", "--", *ordered)],
+        )
+        if os.name != "nt":
+            executable.chmod(0o644)
+            with self.assertRaisesRegex(Invalid, "Terminal output differs: -file"):
+                workspace._check_output_bytes(self.root, tree, paths)
+            executable.chmod(0o755)
+        with (
+            patch.object(
+                workspace, "_run_git", return_value=subprocess.CompletedProcess(["git"], 0, "", "")
+            ),
+            self.assertRaisesRegex(Invalid, "Incomplete terminal output hash list"),
+        ):
+            workspace._check_output_blobs(self.root, {}, {"file": "100644"})
+        first, last = (self.root / ordered[0], self.root / ordered[-1])
+        original = first.read_bytes()
+        last.unlink()
+        first.write_bytes(b"changed")
+        with self.assertRaises(Invalid) as error:
+            workspace._check_output_bytes(self.root, tree, paths)
+        self.assertEqual(str(error.exception), f"Terminal output differs: {first.name}")
+        first.write_bytes(original)
+        with self.assertRaises(Invalid) as error:
+            workspace._check_output_bytes(self.root, tree, paths)
+        self.assertEqual(str(error.exception), f"Terminal deletion differs: {last.name}")
+        last.symlink_to(first)
+        with self.assertRaisesRegex(Invalid, "Symlink path"):
+            workspace._check_output_bytes(self.root, tree, paths)
+        last.unlink()
+        last.hardlink_to(first)
+        with self.assertRaisesRegex(Invalid, "Hardlinked scope"):
+            workspace._check_output_bytes(self.root, tree, paths)
+
+    def test_terminal_output_reports_a_mismatch_before_a_later_git_read_error(self) -> None:
+        self.git("init", "-q", "-b", "main")
+        first = self.root / "first"
+        first.write_bytes(b"original")
+        entries = {"first": ["100644", "blob", self.git("hash-object", "--", "first")]}
+        # The second file disappeared after its mode was checked.
+        modes = {"first": "100644", "missing": "100644"}
+        with self.assertRaisesRegex(Invalid, "Git workspace preparation failed"):
+            workspace._check_output_blobs(self.root, entries, modes)
+        first.write_bytes(b"changed")
+        with self.assertRaisesRegex(Invalid, "Terminal output differs: first"):
+            workspace._check_output_blobs(self.root, entries, modes)
+
+    def test_shared_terminal_includes_new_ignored_output_and_checks_its_bytes_before_ref(
+        self,
+    ) -> None:
+        self.git("init", "-q", "-b", "main")
+        ignores = self.root / ".gitignore"
+        ignores.write_text(".factory/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "Fixture")
+        base = self.git("rev-parse", "HEAD")
+        control = self.root.parent / "receiver"
+        binding = Binding(
+            run_id="run-123456789abc",
+            workspace=str(self.root),
+            config_path=".factory/factory.yaml",
+            task="fixture",
+            mode="shared",
+            source_branch="main",
+            base_sha=base,
+            terminal_authority=TerminalAuthority(request_sha256="a" * 64, accept_local_commit=True),
+        )
+        ignores.write_text(".factory/\ngenerated.txt\n")
+        generated = self.root / "generated.txt"
+        generated.write_text("reviewed")
+        scope = frozenset({ignores.name, generated.name})
+        review = local_snapshot.capture(self.root, base=base, scope=sorted(scope))
+        plan = plan_managed_terminal(self.root, control, binding, scope, "Writing verified")
+        self.assertEqual(set(plan.paths), scope)
+        generated.write_text("changed after Review")
+        with self.assertRaisesRegex(Invalid, "Terminal output differs: generated.txt"):
+            commit_managed_candidate(self.root, control, binding, plan)
+        self.assertEqual(base, self.git("rev-parse", "refs/heads/main"))
+        self.assertEqual("", self.git("diff", "--cached", "--name-only"))
+        generated.write_text("reviewed")
+        result = commit_managed_candidate(self.root, control, binding, plan)
+        self.assertEqual("reviewed", self.git("show", f"{result.sha}:{generated.name}"))
+        self.assertTrue(local_snapshot.matches_checkout(review, self.root, managed_commit=result))

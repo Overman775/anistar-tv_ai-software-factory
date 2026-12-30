@@ -9,12 +9,12 @@ The imported source-project handshake reported Dart `analyze_files`, `dtd`,
 `get_runtime_errors`, `hot_restart`, and `hot_reload`; DCM `dcm_analyze` and
 `dcm_format`; Context7 `resolve-library-id` and `query-docs`.
 
-Implementer may query Context7. Tester owns verification and can consult the
-configured Dart/DCM analysis tools. Judge reads the final diff and verification
-evidence. CodeExplorer may analyze and query Context7. BugHunter may additionally
-connect tooling, inspect runtime errors and reload/restart. Architect, doc-writer and
-decomposition roles gain no additional MCP categories. Server inheritance does
-not expand a persona's write ownership.
+Implementer may query Context7. The engine runs registered checks in Verify.
+Judge reads the final diff and verification evidence. CodeExplorer may analyze
+and query Context7. BugHunter may also connect tooling, inspect runtime errors
+and reload/restart. Architect, doc-writer and decomposition roles gain no
+additional MCP categories. Server inheritance does not expand a persona's
+write ownership.
 
 Codex uses server ID `dart-mcp-server`; Claude uses `dart-fvm` and explicit
 `mcp__dart-fvm__…` allowlists. DCM and Context7 use IDs `dcm` and `context7`

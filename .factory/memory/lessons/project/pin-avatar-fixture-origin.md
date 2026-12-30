@@ -10,7 +10,6 @@ observed: После перехода с .bz на .pw три проверки а
   прошли все 6 тестов аватара и полный набор из 922 тестов.
 roles:
 - implementer
-- tester
 - judge
 tags:
 - avatar

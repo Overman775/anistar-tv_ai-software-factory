@@ -8,9 +8,19 @@ from typing import Annotated, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StringConstraints
 
+from factory.runtime.workflow_core import digest
+
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 Count = Annotated[int, Field(ge=0)]
-type Basis = Literal["unknown", "codex", "claude", "otel", "opencode-acp-usage-v1"]
+type Basis = Literal[
+    "unknown",
+    "codex",
+    "claude",
+    "otel",
+    "openrouter-v1",
+    "opencode-acp-usage-v1",
+    "codex-acp-usage-v1",
+]
 
 
 class Usage(BaseModel):
@@ -65,10 +75,29 @@ class Measurement(BaseModel):
         )
 
 
+class DirectRequest(BaseModel):
+    """Content-free evidence for a direct HTTP send or a Claude Agent turn."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+    harness: Literal["coder", "freehand"]
+    started: float
+    ended: float | None = None
+    status: Literal["unsent", "unknown", "rejected", "invalid", "ok"] = "unknown"
+    http_status: int | None = None
+    body_bytes: Count | None = None
+    downstream_provider: (
+        Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][-A-Za-z0-9. _/]{0,63}$")] | None
+    ) = None
+    response_id: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")] | None = None
+    tools: Count
+    receipt: Measurement
+
+
 class NativeObservation(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     dispatch: str
     node: str
+    direct: DirectRequest | None = None
     receipt: Measurement
     counters: dict[str, int | None]
 
@@ -80,6 +109,33 @@ class NativeObservation(BaseModel):
             receipt=receipt,
             counters=counters(receipt.scoped(), receipt.basis),
         )
+
+
+class ProcessUsageRow(BaseModel):
+    """Local SQL projection of one measured standalone receipt."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+    dispatch: str | None
+    session: str
+    request: str
+    scope: Literal["request", "turn"]
+    basis: Basis
+    provider: str | None
+    model: str | None
+    cost: Charge | None
+    counters: dict[str, int | None]
+    raw: Usage | None
+    baseline: Usage | None
+
+
+def receipt_source_key(receipt: Measurement) -> tuple[str, str, str]:
+    """Resolve report metadata for a measured standalone line by its source identity."""
+    return digest(receipt.session.encode()), receipt.scope, digest(receipt.request.encode())
+
+
+def agreed[T](items: list[T]) -> T | None:
+    first = items[0]
+    return first if all(item == first for item in items) else None
 
 
 def counters(usage: Usage, basis: Basis) -> dict[str, int | None]:
@@ -107,13 +163,13 @@ def counters(usage: Usage, basis: Basis) -> dict[str, int | None]:
         # This exact bridge omits zero-valued optional counters.
         thought, read, write = thought or 0, read or 0, write or 0
         output += thought
-    if basis in {"claude", "opencode-acp-usage-v1"}:
+    if basis in {"claude", "opencode-acp-usage-v1", "codex-acp-usage-v1"}:
         ordinary = incoming
         if incoming is not None and write is not None:
             non_read = incoming + write
             if read is not None:
                 inclusive = non_read + read
-    elif basis in {"codex", "otel"}:
+    elif basis in {"codex", "otel", "openrouter-v1"}:
         inclusive = incoming
         if incoming is not None and read is not None and read + (write or 0) <= incoming:
             non_read = incoming - read
@@ -153,7 +209,7 @@ def validated_receipts(data: object) -> list[Measurement]:
             raise ValueError("Cumulative snapshots need a counter basis and a delimited turn")
         detail = row.scoped()
         if (
-            row.basis in {"codex", "otel"}
+            row.basis in {"codex", "otel", "openrouter-v1"}
             and detail.input_tokens is not None
             and (
                 (detail.cache_read_input_tokens or 0) + (detail.cache_creation_input_tokens or 0)
@@ -187,10 +243,24 @@ def _precedes(end: Usage | None, start: Usage | None) -> bool:
     return comparable and all(left <= right for left, right in shared.values())
 
 
+def disjoint_turns(left: Measurement, right: Measurement) -> bool:
+    if left.previous_usage is None and right.previous_usage is None:
+        return True
+    return (
+        left.basis == right.basis
+        and left.previous_usage is not None
+        and right.previous_usage is not None
+        and (
+            _precedes(left.usage, right.previous_usage)
+            or _precedes(right.usage, left.previous_usage)
+        )
+    )
+
+
 def new_receipts(
     handle: str | None, known: Iterable[Measurement], incoming: Iterable[Measurement]
 ) -> list[Measurement]:
-    """Accept each identity once and prevent mixed-granularity totals for a session."""
+    """Validate and deduplicate reports from one bound dispatch."""
     previous = {(row.session, row.request): row for row in known}
     scopes = {row.session: row.scope for row in previous.values()}
     result = []
@@ -204,25 +274,28 @@ def new_receipts(
         if scopes.setdefault(row.session, row.scope) != row.scope:
             raise ValueError("Do not mix request and turn totals for a session")
         if existing is None:
-            if row.scope == "turn":
-                for other in previous.values():
-                    if row.session != other.session:
-                        continue
-                    if not (row.previous_usage or other.previous_usage):
-                        continue
-                    if (
-                        row.basis != other.basis
-                        or row.previous_usage is None
-                        or other.previous_usage is None
-                        or not (
-                            _precedes(other.usage, row.previous_usage)
-                            or _precedes(row.usage, other.previous_usage)
-                        )
-                    ):
-                        raise ValueError("Cannot confirm disjoint cumulative usage windows")
+            if row.scope == "turn" and any(
+                row.session == other.session and not disjoint_turns(row, other)
+                for other in previous.values()
+            ):
+                raise ValueError("Cannot confirm disjoint cumulative usage windows")
             result.append(row)
             previous[key] = row
     return result
+
+
+def archived_receipts(rows: Iterable[NativeObservation]) -> list[NativeObservation]:
+    """Keep the existing SQL and span projections until their switches to measured rows."""
+    first: dict[tuple[str, str], NativeObservation] = {}
+    for row in rows:
+        first.setdefault((row.receipt.session, row.receipt.request), row)
+    return list(first.values())
+
+
+def token_total(fields: dict[str, int | None]) -> int | None:
+    """A normalized receipt contributes its one reported or exactly derived total."""
+    reported = fields.get("total_tokens")
+    return fields.get("derived_total_tokens") if reported is None else reported
 
 
 def coverage(rows: Iterable[dict[str, int | None]]) -> dict[str, dict[str, int]]:

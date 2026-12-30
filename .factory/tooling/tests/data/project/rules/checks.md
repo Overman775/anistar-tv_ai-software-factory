@@ -2,7 +2,7 @@
 
 Use `docs/melos_tooling.md` and `docs/05_development_and_testing.md` for
 commands, selector syntax and coverage. The coordinator assigns every
-verification command to Tester. Serialize shared Flutter, Gradle and generator
+verification command to registered Verify. Serialize shared Flutter, Gradle and generator
 resources. A writer can run an explicitly assigned generation step for its
 owned outputs. Judge reads check evidence and requests additional execution
 through the coordinator.
@@ -14,7 +14,7 @@ needs the navigation, tab switching and pull-to-refresh widget tests. A widget
 test does not establish native IME behavior, and fixture results do not establish
 live behavior. Live tests require their authorized scope.
 
-For applicable application changes Tester runs the following registered Melos
+For applicable application changes the engine runs the following registered Melos
 commands in order after all writers finish on the integrated tree:
 
 1. `fvm dart run melos run check`
@@ -26,20 +26,20 @@ standalone workspace-wide `analyze`, `dcm`, `format:check` when Dart/Flutter
 changes require these checks outside that aggregate, or when an earlier check
 is explicitly required. Package `--scope` does not narrow these three commands.
 Record why each project gate applies. Focused results do not discharge a full
-gate. Single-task runs use one final Tester assignment when it can cover all
+gate. Single-task runs use one final Verify node when it can cover all
 requirements. Diagnose a failure with the smallest relevant scenario before a
 full rerun on corrected bytes.
 
 Владелец AniStar TV разрешил обновлять затронутые golden-эталоны, если изменение
-соответствует ожидаемому результату задачи. Tester запускает сравнение и
+соответствует ожидаемому результату задачи. движок запускает сравнение и
 возвращает диагностические PNG. Implementer проверяет наблюдаемое поведение,
 diff и точные пути и применяет разрешённое изображение в своей области записи.
-После этого Tester повторяет сравнение. Для полупрозрачного элемента проверить
+После этого движок повторяет сравнение. Для полупрозрачного элемента проверить
 видимость контура и фона на стабильном изображении во всех затронутых профилях
 TV и mobile. Увеличение задержек и числа нажатий требует установленной причины.
 
 Если для единственного расхождения `anistar-check` требуется расширить область
-на новые эталоны, Tester возвращает `APPROVAL_REQUIRED` с действием
+на новые эталоны, движок возвращает `APPROVAL_REQUIRED` с действием
 `update-golden-baselines`, точными путями и SHA-256 просмотренных кандидатов.
 Координатор после согласования применяет одобренные PNG, вызывает
 `resume-approved` и назначает новую проверку и требуемое ревью. Ошибка приложения

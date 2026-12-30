@@ -2,24 +2,33 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Annotated, Literal, NotRequired, Required
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, with_config
+from pydantic_core import PydanticCustomError
 from typing_extensions import TypedDict
 
 from factory.checks.command import CommandExecution
-from factory.checks.contracts import CheckId, CheckSpec, ExecutableCheck
+from factory.checks.contracts import CheckId, CheckSpec, ExecutableCheck, ObservationAssessor
 from factory.gates.gate_contract import GateResult
 from factory.project.contracts import BoundaryGate, Policy
-from factory.review.protocol.shapes import ReviewReportRef
+from factory.review.protocol.shapes import ImprovementStart, ReviewReportRef
 from factory.runtime.commands.verification import Verification
-from factory.runtime.observability.configuration import TelemetrySettings
 from factory.tasks.contracts import Criterion, Task
 
 Nonblank = Annotated[str, StringConstraints(pattern=r"\S")]
 Alias = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*$")]
 Positive = Annotated[int, Field(gt=0)]
 Budget = Annotated[int, Field(ge=0)]
+
+
+@dataclass(frozen=True)
+class WorkerTransportCapabilities:
+    continued_identity: bool
+    context_retention: bool
+    ordered_delivery: bool
+    stop: bool
 
 
 def terminal_true(value: bool) -> bool:
@@ -40,7 +49,7 @@ class CheckEvidence(TypedDict, total=False):
     category: str
     criteria: list[str]
     method: str
-    assessor: Literal["tester", "judge"]
+    assessor: ObservationAssessor
     execution: CommandExecution
     result: str
     evidence: str
@@ -72,7 +81,22 @@ class CommandResult(ExecutableCheck):
     reported_runtime: NotRequired[ReportedCheckRuntime]
 
 
-CheckResult = CommandResult | CheckEvidence
+def separate_check_evidence(check: CommandResult | CheckEvidence) -> CommandResult | CheckEvidence:
+    # Old reports may include null command or exit-code fields on an observation.
+    data = dict(check)
+    runner_fields = ("command", "cwd", "execution", "execution_id", "exit_code", "receipt")
+    if data.get("kind") == "observation":
+        if any(data.get(field) is not None for field in runner_fields):
+            raise PydanticCustomError(
+                "observation_command_fields",
+                "Observation cannot contain a runner receipt or command fields",
+            )
+    elif "assessor" in data:
+        raise PydanticCustomError("command_assessor", "Only an observation can name an assessor")
+    return check
+
+
+CheckResult = Annotated[CommandResult | CheckEvidence, AfterValidator(separate_check_evidence)]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -158,6 +182,7 @@ class LockedSource(SourceFields):
 class Agent(TypedDict):
     role: str
     profile: str
+    specialization: NotRequired[Nonblank]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -182,6 +207,8 @@ class Node(NodeMaterials):
     agent: str | None
     depends_on: list[str]
     required_check_ids: NotRequired[list[str]]
+    diagnosis_for: NotRequired[ReportRef]
+    diagnostic_probe_for: NotRequired[Nonblank]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -192,7 +219,7 @@ class GraphTopology(TypedDict):
     nodes: list[Node]
 
 
-@with_config(ConfigDict(strict=True, extra="forbid"))
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class Graph(GraphTopology):
     sources: dict[str, Source]
 
@@ -222,7 +249,7 @@ class FinishRequirements(TypedDict):
     require_evidence: bool
 
 
-@with_config(ConfigDict(strict=True, extra="forbid"))
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class Assignment(TypedDict):
     task: Task
     source: LockedSource
@@ -246,13 +273,27 @@ class Capabilities(TypedDict):
     web: bool
 
 
+WorkerRunner = Literal["native", "acpx", "pydantic"]
+
+
 @with_config(ConfigDict(strict=True, extra="forbid"))
-class Adapter(TypedDict):
+class ModelLimits(TypedDict, total=False):
+    """Optional per-assignment limits for subscription models."""
+
+    max_plan_tokens: Positive
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class AdapterRoute(TypedDict):
+    harness: Alias
+    runner: WorkerRunner
+    connection: NotRequired[Alias]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class Adapter(AdapterRoute):
     instructions: Nonblank
     worker_instructions: Nonblank
-    harness: Alias
-    runner: Literal["native", "acpx"]
-    connection: NotRequired[Alias]
 
 
 ProfileEnforcement = Literal["instructions", "required"]
@@ -283,7 +324,7 @@ class Profile(ProfileCommon, ProfileChoice):
     adapter: Alias
     worker_instructions: NotRequired[Nonblank]
     harness: NotRequired[Alias]
-    runner: NotRequired[Literal["native", "acpx"]]
+    runner: NotRequired[WorkerRunner]
     connection: NotRequired[Alias]
 
 
@@ -291,6 +332,7 @@ class Profile(ProfileCommon, ProfileChoice):
 class Model(TypedDict):
     id: Nonblank | None
     effort: NotRequired[Nonblank]
+    limits: NotRequired[ModelLimits]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -300,11 +342,15 @@ class ReviewBudgets(TypedDict):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
-class RetryBudgets(TypedDict):
+class RecoveryAllowance(TypedDict):
+    recovery: Budget
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class HistoricalRetryBudgets(RecoveryAllowance):
     static: Budget
     tests: Budget
     docs: Budget
-    recovery: Budget
     review: ReviewBudgets
 
 
@@ -316,18 +362,30 @@ class ContainerExecution(TypedDict):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
-class ExecutionPolicy(TypedDict):
+class ExecutionOptions(TypedDict):
     workspace: NotRequired[Literal["shared", "worktree", "container"]]
     max_parallel_runs: NotRequired[Positive]
+    answer_timeout: NotRequired[Positive]
     container: NotRequired[ContainerExecution]
-    retry_budgets: RetryBudgets
     on_budget_exhausted: Literal["human"]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class ExecutionPolicy(ExecutionOptions):
+    max_repairs: Budget
+    retry_budgets: RecoveryAllowance
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class HistoricalExecutionPolicy(ExecutionOptions):
+    retry_budgets: HistoricalRetryBudgets
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class Connection(TypedDict):
     command: Nonblank
     args: NotRequired[list[Nonblank]]
+    continuing_session: NotRequired[bool]
     usage_basis: NotRequired[Literal["opencode-acp-usage-v1"]]
     max_parallel_agents: Positive
     permissions: NotRequired[Literal["approve-reads", "approve-all", "deny-all"]]
@@ -367,6 +425,7 @@ ReviewMode = Literal["auto", "low", "medium", "high"]
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class ImplementSettings(TypedDict, total=False):
     review_launch: ReviewLaunch
+    pilot_bundle_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -390,6 +449,7 @@ class ReviewSettings(TypedDict, total=False):
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class FinalReview(TypedDict):
     base_sha: Nonblank | None
+    policy_base_sha: NotRequired[Nonblank]
     launch: ReviewLaunch
     mode: ReviewMode
     grouping: NotRequired[ReviewGrouping]
@@ -400,9 +460,26 @@ class ReviewBinding(TypedDict):
     key: Nonblank
     snapshot_id: Nonblank
     obligations: Nonblank
+    intake_receipts: NotRequired[dict[str, dict[str, str]]]
     review_id: NotRequired[Nonblank]
     report: NotRequired[ReviewReportRef]
     previous_report: NotRequired[ReviewReportRef]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class DirectorySource(TypedDict):
+    kind: Literal["local"]
+    path: Nonblank
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class GitSource(TypedDict):
+    kind: Literal["git"]
+    repository: Nonblank
+    revision: Annotated[str, Field(pattern=r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")]
+
+
+InstalledSource = Annotated[DirectorySource | GitSource, Field(discriminator="kind")]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -410,21 +487,25 @@ class Settings(TypedDict):
     self_improvement: NotRequired[SelfImprovementProfiles]
     implement: NotRequired[ImplementSettings]
     review: NotRequired[ReviewSettings]
-    project: Nonblank
     router: Nonblank
     orchestration: Nonblank
     orchestrator: NotRequired[Orchestrator]
-    execution: ExecutionPolicy
-    adapters: Annotated[dict[Alias, Adapter], Field(min_length=1)]
     native: Native
     acpx: NotRequired[Acpx]
 
 
-@with_config(ConfigDict(strict=True, extra="forbid"))
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class Config(Settings):
+    adapters: Annotated[dict[Alias, Adapter], Field(min_length=1)]
+    # Saved snapshots retain the execution policy they were created with.
+    execution: ExecutionPolicy | HistoricalExecutionPolicy
+    # Source-only and installed runs retain their own configuration provenance.
+    project: NotRequired[Nonblank]
+    source: NotRequired[InstalledSource]
+    _engine: NotRequired[str]
+    _settings_without_model_values: NotRequired[str]
+    _absent_project_documents: NotRequired[list[str]]
     models: Annotated[dict[Alias, Model], Field(min_length=1)]
-    telemetry: NotRequired[TelemetrySettings]
-    logs: NotRequired[TelemetrySettings]
     profiles: dict[Alias, Profile]
     routing: Routing
     _path: str
@@ -694,21 +775,21 @@ class ReportCore(ReportEvidence):
     stage_result: Nonblank
 
 
-@with_config(ConfigDict(strict=True, extra="forbid"))
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class ReportDraft(ReportCore):
     task_id: NotRequired[Nonblank]
     slice_id: NotRequired[Nonblank]
     checks: NotRequired[list[CheckResult]]
 
 
-@with_config(ConfigDict(strict=True, extra="forbid"))
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class ReportSummary(ReportCore):
     task_id: Nonblank
     slice_id: Nonblank
     checks: list[CheckResult]
 
 
-@with_config(ConfigDict(strict=True, extra="forbid"))
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class Report(ReportSummary):
     files: dict[str, str]
 
@@ -728,18 +809,44 @@ type DispatchStatus = Literal["pending", "reserved", "running", "unknown", "done
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
+class PilotReportBinding(TypedDict):
+    operation_key: Nonblank
+    handle: Nonblank
+    generation: int
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
 class ReportSubmission(TypedDict):
     request_id: str
     report_id: str
+    pilot_prompt: NotRequired[PilotReportBinding]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class EngineVerification(TypedDict):
+    outcome: Literal["PASS", "FAIL", "BLOCKED"]
+    receipts: dict[str, str]
+    blockers: dict[str, str]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class RepairIntent(TypedDict):
+    task_id: Nonblank
+    author_dispatch_id: Nonblank
+    evidence_node: Nonblank
+    evidence_dispatch_id: Nonblank
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class Dispatch(TypedDict, total=False):
+    repair: RepairIntent
     document_baseline: dict[str, str]
     initial_owned_files: dict[str, str]
     role_records: list[RoleRecord]
     write_deliveries: list[WriteDelivery]
     terminal_input: Nonblank
+    engine_verification: EngineVerification
+    engine_approval: ApprovalRequest
     status: Required[DispatchStatus]
     attempt: Required[Budget]
     dispatch_id: str
@@ -756,6 +863,7 @@ class Dispatch(TypedDict, total=False):
     packet_file: PacketRef
     packet_receipt: str
     confirmed_packet_sha256: str
+    acpx_session_sha256: str
     prompt_submitted: bool
     prompt_hash: str
     gate_result: GateResult
@@ -772,6 +880,8 @@ class TestSelection(TypedDict):
     completed: Positive
     skipped: NotRequired[Budget]
     files: NotRequired[Annotated[list[Nonblank], Field(min_length=1)]]
+    tests: NotRequired[Annotated[list[Nonblank], Field(min_length=1)]]
+    skipped_tests: NotRequired[list[Nonblank]]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -790,6 +900,7 @@ class ProcessOwner(TypedDict):
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class StageFacts(TypedDict):
+    output_hash: NotRequired[str]
     input_scope: list[str]
     files: dict[str, str]
     after_files: dict[str, str]
@@ -819,6 +930,7 @@ class ExecutionReceipt(TypedDict, total=False):
     files: Required[dict[str, str]]
     status: Required[str]
     started_at: Required[float]
+    engine_grant: str
     runner_pid: int
     owner: ProcessOwner
     process_facts: ProcessFacts
@@ -842,6 +954,8 @@ class ExecutionReceipt(TypedDict, total=False):
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class TestRetry(TypedDict):
+    """Recorded retry provenance retained even when the active retry graph changes."""
+
     node: Nonblank
     attempt: Positive
     failed_dispatch: Nonblank
@@ -856,7 +970,18 @@ class RetroNote(TypedDict):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
+class DeliveryVolume(TypedDict):
+    """One confirmed transfer. Units describe the transport, not model reads."""
+
+    bytes: Positive
+    delivery_bytes: Positive
+    chunks: Positive
+    retained_instruction_bytes: Budget
+
+
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class LedgerEvent(TypedDict):
+    repair: NotRequired[RepairIntent]
     route: NotRequired[list[str]]
     lesson_retro: NotRequired[RetroNote]
     lesson_incident: NotRequired[str]
@@ -872,6 +997,7 @@ class LedgerEvent(TypedDict):
     task: NotRequired[Nonblank]
     dispatch_id: NotRequired[Nonblank]
     execution_id: NotRequired[Nonblank]
+    delivery: NotRequired[DeliveryVolume]
     result: NotRequired[str]
     outcome: NotRequired[Literal["PASS", "FAIL", "BLOCKED"]]
     sha256: NotRequired[str]
@@ -901,12 +1027,26 @@ class LedgerEvent(TypedDict):
     added_scope: NotRequired[list[str]]
     session: NotRequired[str]
     operation: NotRequired[str]
+    operation_key: NotRequired[str]
+    generation: NotRequired[int]
     usage: NotRequired[list[dict[str, object]]]
+    pydantic_requests: NotRequired[list[dict[str, object]]]
+    managed_acpx_usage: NotRequired[dict[str, object]]
+    review_revision: NotRequired[Annotated[int, Field(gt=0)]]
+    review_state_id: NotRequired[Nonblank]
+    review_origin_id: NotRequired[Nonblank]
+    review_report: NotRequired[ReviewReportRef]
+    review_snapshot_id: NotRequired[str]
+    review_obligations: NotRequired[str]
+    connection: NotRequired[str]
+    effort: NotRequired[str]
     argv: NotRequired[list[str]]
     effort_argv: NotRequired[list[str]]
     exit_code: NotRequired[int]
     stdout: NotRequired[str]
     stderr: NotRequired[str]
+    recovered_stdout: NotRequired[str]
+    recovered_stderr: NotRequired[str]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -921,9 +1061,11 @@ class CorrectionSummary(TypedDict):
     evidence: NotRequired[ReportSummary]
     report_ref: NotRequired[ReportRef]
     review_report_ref: NotRequired[ReviewReportRef]
+    check_receipts: NotRequired[list[Nonblank]]
+    diagnosis_report_ref: NotRequired[ReportRef]
 
 
-@with_config(ConfigDict(strict=True, extra="forbid"))
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class CorrectionRecord(CorrectionSummary):
     baseline_repair: NotRequired[bool]
     request_hash: Nonblank
@@ -934,7 +1076,7 @@ class CorrectionRecord(CorrectionSummary):
     failure_count: Budget
     decision: Literal["blocked", "human", "retry", "escalate"]
     at: float
-    budget_cause: Literal["static", "tests", "docs", "review", "recovery"]
+    budget_cause: Literal["static", "tests", "docs", "review", "recovery", "repair"]
     budget_remaining: int
     reassigned_nodes: NotRequired[list[Nonblank]]
     agents: NotRequired[dict[str, str]]
@@ -942,6 +1084,7 @@ class CorrectionRecord(CorrectionSummary):
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class EscalationStop(TypedDict):
+    terminal_evidence: NotRequired[Nonblank]
     reason: Nonblank
     decision: Literal["blocked", "human"]
     node_id: Nonblank
@@ -967,16 +1110,44 @@ class IsolatedQuestion(TypedDict):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
+class PilotQuestion(TypedDict):
+    id: str
+    worker_request_id: NotRequired[Nonblank]
+    node_id: str
+    task_id: NotRequired[str]
+    dispatch_id: str
+    agent_id: str
+    epoch: int
+    handle: NotRequired[str]
+    waiting_generation: NotRequired[str]
+    text: str
+    opened_at: NotRequired[float]
+    final_failure: bool
+    delivery: Literal["open", "saved", "unknown", "accepted", "closed"]
+    command_id: NotRequired[str]
+    answer: NotRequired[str]
+    authorize_failure: NotRequired[bool]
+    receipt_hash: NotRequired[str]
+    receipt_path: NotRequired[str]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class State(TypedDict):
+    pilot_questions: NotRequired[dict[str, PilotQuestion]]
     route_holds: NotRequired[dict[str, str]]
     final_review: NotRequired[FinalReview]
+    improvement_start: NotRequired[ImprovementStart]
     review_bindings: NotRequired[dict[str, ReviewBinding]]
     verifier_owner: NotRequired[dict[str, dict[str, VerifierOwnerRecord]]]
     definitions: dict[str, Nonblank]
     contract_baseline: dict[str, str]
     lesson_run_checkout: str | None
     final_teacher_event: NotRequired[str]
+    teacher_seed_id: NotRequired[str]
+    origin: Literal["direct", "managed"]
     run_id: str
+    pilot_bundle_sha256: NotRequired[str]
+    managed_intake_sha256: NotRequired[str]
     revision: Positive
     status: Literal["active", "completed", "cancelled"]
     workspace: Nonblank
@@ -1009,6 +1180,7 @@ class State(TypedDict):
     isolated_question: NotRequired[IsolatedQuestion]
     isolated_answers: NotRequired[dict[str, str]]
     isolated_workers: NotRequired[bool]
+    parallel_worktree: NotRequired[bool]
     processed_results: NotRequired[list[str]]
 
 

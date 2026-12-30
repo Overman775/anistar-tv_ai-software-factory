@@ -79,6 +79,14 @@ WORKFLOW_HELP = (
         writes=("diagnostics",),
     ),
     details(
+        "workflow verify",
+        "Continue a scheduled registered verification.",
+        RUN + " A current verification ticket from workflow status.",
+        "Returns the engine result or retains the running command for reconciliation.",
+        "NODE --ticket TICKET",
+        writes=("workflow-state", "check-receipts"),
+    ),
+    details(
         "workflow explain",
         "Explain one node and dispatch.",
         "A node and matching dispatch ID. Reads the current run unless --run selects a specific current or archived run.",
@@ -126,6 +134,14 @@ WORKFLOW_HELP = (
         + " Current stop ID from task_stops or source_stops and evidence resolving that specific prerequisite.",
         "Updates task readiness.",
         "TASK 'The owner resolved the recorded blocker' --stop STOP_ID",
+        writes=("workflow-state",),
+    ),
+    details(
+        "workflow request-approval",
+        "Record a proposed candidate for a blocked approval-controlled check.",
+        RUN + " The verification dispatch and an approval request JSON on standard input.",
+        "Binds candidate hashes and preimages to the original failed receipt without applying changes.",
+        "NODE --dispatch DISPATCH",
         writes=("workflow-state",),
     ),
     details(
@@ -226,18 +242,19 @@ WORKFLOW_HELP = (
     ),
     details(
         "workflow read-packet",
-        "Read a chunk from the identified assignment packet.",
+        "Issue the frozen assignment file to its bound recipient.",
         PACKET,
-        "Returns packet bytes and tracks ordered chunk delivery.",
+        "Returns the path, SHA-256, byte and line counts and a single receipt. Read the whole file before confirming.",
         "NODE PATH SHA256 RUN DISPATCH SOURCE_HASH REVISION --recipient RECIPIENT",
         writes=("workflow-state",),
     ),
     details(
         "workflow confirm-packet",
         "Confirm delivery of the packet and required materials.",
-        PACKET + " Take --ack and --materials from the final successful read response.",
-        "Records the recipient confirmation.",
-        "NODE PATH SHA256 RUN DISPATCH SOURCE_HASH REVISION --recipient RECIPIENT --ack ACK --materials MATERIALS",
+        PACKET
+        + " After reading the complete snapshot, use its read-packet acknowledgement for --ack.",
+        "Rechecks the file and records readiness for this assignment and its mandatory materials.",
+        "NODE PATH SHA256 RUN DISPATCH SOURCE_HASH REVISION --recipient RECIPIENT --ack ACK",
         writes=("workflow-state",),
     ),
     details(
@@ -267,7 +284,7 @@ WORKFLOW_HELP = (
         "workflow authorize-check",
         "Authorize a requested diagnostic check.",
         RUN + " The active investigation dispatch and its saved check request.",
-        "Returns one focused Tester node; repeated grants use the same assignment.",
+        "Returns one focused verification node; repeated grants return the same node.",
         "NODE --dispatch DISPATCH --request REQUEST",
         writes=("workflow-state", "diagnostics"),
     ),
@@ -329,15 +346,19 @@ WORKFLOW_HELP = (
         "Archive a terminal workflow run.",
         RUN
         + " Quiescent work, outcome completed or cancelled, and a nonempty summary. Completed requires current acceptance evidence.",
-        "Persists accepted run history and original artifacts.",
+        "Persists run history and original artifacts. For direct runs, confirm terminal status "
+        "and ID with workflow status, then use workflow verify-history RUN_ID. Stop on failure. "
+        "On completion, use after_archive.event_id from that status for the Teacher handoff "
+        "(lessons teacher-launch when ready). Record the outcome before workflow clean.",
         "completed 'All acceptance evidence recorded'",
         writes=("history", "teacher-queue"),
     ),
     details(
         "workflow clean",
         "Clean current terminal workflow state.",
-        "A run eligible for cleanup.",
-        "Removes the current run pointer or transient workflow state.",
+        "A verified terminal archive of a direct run with all workers stopped. "
+        "For completed runs, handle the Teacher assignment from workflow status first.",
+        "Removes verified working copies and releases the current slot. Keeps archived history.",
         "",
         writes=("workflow-state",),
     ),

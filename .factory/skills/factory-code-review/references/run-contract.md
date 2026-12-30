@@ -76,7 +76,7 @@ commands from the reviewed workspace and use its returned run ID on resume.
 | `packet` | Use `--run RUN --id ASSIGNMENT --dispatch TICKET --handle HANDLE` to read the bound packet. Deliver that packet to the worker with its output contract. |
 | `submit` | Supply the same run, assignment, dispatch and handle, plus `--input FILE --request KEY`. The main Reviewer sends the direction results. A follow-up Reviewer sends the [question answer](../../../contracts/reviewer.md#assignment-and-output). |
 | `question` | `--run RUN --input FILE --request KEY` names a follow-up criterion and concrete observation. For an executed test, identify the check, physical stage and test in `question.test_subject`. |
-| `followup-check` | The bound Tester uses `--run RUN --id ASSIGNMENT --dispatch TICKET --handle HANDLE` to execute the accepted command linked to the question. A repeat reads the same receipt. Use `--evidence CONFIRMED_STOP` only after reconciling the original process. |
+| `followup-check` | The engine uses `--run RUN --id QUESTION` to execute the accepted command linked to the question. A repeat reads the same receipt. Use `--evidence CONFIRMED_STOP` only after reconciling the original process. |
 | `finish` | `--run RUN --input QA_FILE --request KEY` publishes the [QA result](qa-and-reporting.md) and returns its `report_ref`. |
 | `report` | `--run RUN --version VERSION` reads that version's reference, result and Markdown. Omit `--version` to examine the latest publication. A Verifier packet includes the exact command with `--workspace` for reading from another directory. |
 | `cancel` | Supply the reason with `--evidence` after reconciling checks and workers. Use `--actor` for the recorded cancellation author when it differs from the coordinator. |
@@ -123,7 +123,7 @@ against its actual host handle before retrying. Capture changed candidate bytes,
 scope, requirements or accepted policy as a new review.
 
 
-Declare optional Tester commands in the accepted project policy at
+Declare optional follow-up commands in the accepted project policy at
 `code-review.followup`. Each declaration is a read-only filtered test.
 A question's `test_subject.followup_check_id` selects one applicable
 declaration. Review records its receipt under the question ID in
@@ -149,7 +149,7 @@ role, matches and rule text for one candidate side. It makes no OCR calls.
 After green receipts, prepare-rules records the selected rule texts and their
 links in SQLite. Reviewers load the package from their ticket. `project_policy`
 identifies the accepted profile and its hash. Decision receives its selected
-`coordinator_rules`. Reviewer and Tester receive their own `worker_rules`.
+`coordinator_rules`. Reviewer receives its own `worker_rules`.
 Review command responses, replay, history and reports expose structured
 receipts. Raw process output remains in the command's internal record.
 File paths and check IDs remain intact in packets, history and reports.

@@ -2,8 +2,47 @@
 
 from dataclasses import dataclass
 
-from factory.runtime.contracts import Session, State
+from factory.runtime.contracts import PilotQuestion, Session, State
 from factory.runtime.workflow_core import require
+
+
+def same_question_session(state: State, question: PilotQuestion) -> bool:
+    attempt = state["nodes"].get(question["node_id"])
+    session = state["sessions"].get(question["agent_id"])
+    return bool(
+        attempt
+        and attempt.get("dispatch_id") == question["dispatch_id"]
+        and session
+        and session["handle"] == question.get("handle")
+        and state.get("epochs", {}).get(question["agent_id"], 0) == question["epoch"]
+    )
+
+
+def question_is_current(state: State, question: PilotQuestion) -> bool:
+    if state["status"] != "active":
+        return False
+    if generation := question.get("waiting_generation"):
+        from factory.runtime.scheduling.orchestrator_graph import stop_identity
+
+        task = question.get("task_id")
+        stop = state.get("escalation_stops", {}).get(task or "")
+        if task is None or stop is None or stop["node_id"] != question["node_id"]:
+            return False
+        return (
+            state["nodes"][stop["node_id"]].get("dispatch_id") == question["dispatch_id"]
+            and stop_identity(state, task) == generation
+        )
+    return (
+        same_question_session(state, question)
+        and state["nodes"][question["node_id"]]["status"] in {"running", "unknown"}
+        and not any(
+            event["event"] == "pilot_worker_stopped"
+            and event.get("dispatch_id") == question["dispatch_id"]
+            and event.get("generation") == question["epoch"]
+            and event.get("handle") == question.get("handle")
+            for event in state["events"]
+        )
+    )
 
 
 @dataclass

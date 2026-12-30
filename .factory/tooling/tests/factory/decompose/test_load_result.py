@@ -8,11 +8,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from factory.decompose.graph.task_data import load_tasks
 from factory.decompose.staging.metadata import envelope_paths
 from tests.factory.decompose.fixture_task_graph import TaskGraphFixture
 
 
+@pytest.mark.level("integration")
 class LoadResultTests(unittest.TestCase):
     def test_empty_or_malformed_inputs_keep_fixed_result_and_diagnostics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

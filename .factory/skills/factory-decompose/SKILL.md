@@ -5,9 +5,11 @@ description: "Use when Codex must split an approved Factory Planning plan into r
 
 # Factory Plan Decomposition
 
-Turn an approved Planning revision into task Markdown and a dependency graph. The approved plan is immutable. Read [project policy](../../contracts/common/project-policy.md) and the material selected by `cli project context --process decompose --audience coordinator`. Read applicable architecture and project documents selected by the project profile in full. Write task and epic prose in the task/project language, otherwise the dialogue language. Preserve technical identity, template headings and machine values.
+Turn an approved Planning revision into task Markdown and a dependency graph. The approved plan is immutable. Read [project policy](../../contracts/common/project-policy.md) and the material selected by `factory project context --process decompose --audience coordinator`. Read applicable architecture and project documents selected by the project profile in full. Use the [communication contract](../../contracts/common/communication.md) to assign the artifact language for tasks and epics. Preserve technical identity, template headings and machine values.
 
 ## Entry
+
+Standalone Decompose lifecycle uses a prepared source checkout. Personal `factory` does not bind this route to project storage. Report the missing route on an installed-only project.
 
 ```sh
 .factory/tooling/bin/cli decompose run init --request REQUEST --plan docs/plans/PLAN.md --destination tasks/BUNDLE --authorization OWNER_REFERENCE

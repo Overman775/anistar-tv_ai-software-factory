@@ -1,4 +1,4 @@
-# Application profile: documents, rules and project gates.
+# Source-only checkout composition. The installed schema uses source instead.
 project: project/project.yaml
 
 # Coordinator instructions for selecting the team and workers.
@@ -9,13 +9,8 @@ orchestration: workflow/orchestration.md
 
 # Shared task retry budgets; changing the worker does not reset the counter.
 execution:
+  max_repairs: 5
   retry_budgets:
-    static: 2
-    tests: 2
-    docs: 2
-    review:
-      feature: 2
-      other: 1
     recovery: 1
   on_budget_exhausted: human
 
@@ -57,14 +52,6 @@ agent_workers:
         escalation:
           to: senior-implementer
           after_failed_attempts: 1
-
-  tester:
-    capabilities: {read: true, edit: false, commands: true, web: false}
-    enforcement: instructions
-    mcp:
-      - dart.analyze_files
-      - dcm.dcm_analyze
-    model: luna
 
   teacher:
     role: roles/teacher.md
@@ -174,21 +161,15 @@ models:
     id: builtin:zai-coding-plan\GLM-5.3
     adapter: zcode
 
-# Adapters: harness, transport and participant instructions.
+# Adapter routes select the instructions for each participant.
 adapters:
   codex:
-    instructions: adapters/codex.md
-    worker_instructions: adapters/worker/codex.md
     harness: codex
     runner: native
   claude:
-    instructions: adapters/claude.md
-    worker_instructions: adapters/worker/claude.md
     harness: claude
     runner: native
   zcode:
-    instructions: adapters/acpx.md
-    worker_instructions: adapters/worker/acpx.md
     harness: zcode
     runner: acpx
     connection: zcode

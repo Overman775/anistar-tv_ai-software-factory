@@ -4,11 +4,12 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+from factory.database.sqlite.adapter import checked_sqlite_file, storage_file
 from factory.database.sqlite.layout import check_layout, preflight_recovery
 from factory.diagnostics.events import event
 from factory.diagnostics.records import error_code
 from factory.runtime.knowledge.lesson_index import IndexDocument, LessonIndexError, fts_query
-from factory.runtime.workflow_core import digest, relative, require
+from factory.runtime.workflow_core import digest, require
 
 SCHEMA = """
 CREATE TABLE lesson_files(file_id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, revision TEXT NOT NULL);
@@ -59,9 +60,8 @@ def _sync_index(
 def search(
     root: Path, files: dict[str, bytes], terms: tuple[str, ...], describe: IndexDocument
 ) -> tuple[list[str], dict[str, str]]:
-    cache = relative(root, ".factory/memory/cache/lessons.sqlite3")
-    for suffix in ("-journal", "-wal", "-shm"):
-        relative(root, f".factory/memory/cache/lessons.sqlite3{suffix}")
+    cache = checked_sqlite_file(storage_file(root, ".factory/memory/cache/lessons.sqlite3"))
+    cache.parent.mkdir(parents=True, exist_ok=True)
     try:
         preflight_recovery(cache, SCHEMA, "lesson index", 5)
         with closing(sqlite3.connect(cache)) as db, db:

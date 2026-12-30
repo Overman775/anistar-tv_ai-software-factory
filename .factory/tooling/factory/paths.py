@@ -10,3 +10,16 @@ PACKAGE = TOOLING_ROOT / "factory"
 TESTS = TOOLING_ROOT / "tests"
 
 MEMORY = ".factory/memory"
+ISOLATED_RUN_MEMORY = f"{MEMORY}/isolated-runs"
+
+# Container locations shared by Control and the receiver.
+WORKSPACE = "/workspace"
+SCRATCH = "/factory-run"
+RUNTIME = "/factory-runtime"
+RUNTIME_PYTHON = "/opt/factory-runtime/bin/python"
+DOCKER_REVIEW_TOOLS = "/run/overfactory-review"
+
+# Relative locations inside the launcher-selected personal installation.
+LOCAL_ENGINE = "engine"
+LOCAL_METHOD = Path("factories") / "current"
+LOCAL_PROJECTS = "projects"

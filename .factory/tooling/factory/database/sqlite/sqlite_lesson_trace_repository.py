@@ -16,7 +16,19 @@ from factory.runtime.knowledge.lesson_trace_repository import (
     SearchRow,
     TeacherRow,
 )
-from factory.runtime.workflow_core import digest, relative, require
+from factory.runtime.workflow_core import digest, require
+
+SEARCH_FIELDS = (
+    "id",
+    "at",
+    "run_id",
+    "node_id",
+    "dispatch_id",
+    "elapsed_ms",
+    "status",
+    "query_sha256",
+    "error_type",
+)
 
 
 def record_search(
@@ -30,28 +42,35 @@ def record_search(
     catalog_sha256: str | None = None,
 ) -> None:
     try:
-        with workflow_db.database(root, timeout=0.2) as db:
+        # Allow a cold header reader to start without extending the SQLite lock wait.
+        with workflow_db.database(root, timeout=0.2, header_timeout=1) as db:
             db.execute("BEGIN IMMEDIATE")
+            standalone = run_id is None and dispatch_id is None
             node = None
-            if run_id is not None:
+            direct = False
+            source = False
+            if not standalone:
                 owner = db.execute(
-                    """SELECT n.node_id FROM runs r JOIN graph_attempts n ON n.run_id=r.run_id
+                    """SELECT n.node_id,r.origin='direct' AND r.otlp_eligible,
+                              r.source_collection AND p.source_allowed AND p.run_id=r.run_id
+                              AND p.profile_id=r.project_id AND p.binding_id=r.collection_binding
+                       FROM runs r JOIN graph_attempts n ON n.run_id=r.run_id
+                       CROSS JOIN otlp_policy p
                        WHERE r.run_id=? AND r.current=1 AND r.sha256 IS NULL
-                       AND n.status IN ('reserved','running')
-                       AND n.dispatch_id=? LIMIT 1""",
+                       AND n.status IN ('reserved','running') AND n.dispatch_id=? LIMIT 1""",
                     (run_id, dispatch_id),
                 ).fetchone()
                 if owner:
-                    node = owner[0]
+                    node, direct, source = owner
                 else:
                     print(
                         "Unknown lesson-search assignment; recorded without attribution",
                         file=sys.stderr,
                     )
                     run_id = dispatch_id = None
-            search = db.execute(
+            search, at = db.execute(
                 """INSERT INTO lesson_searches(run_id,node_id,dispatch_id,elapsed_ms,status,
-                   query_sha256,error_type) VALUES (?,?,?,?,?,?,?)""",
+                   query_sha256,error_type,source_collection) VALUES (?,?,?,?,?,?,?,?) RETURNING id,at""",
                 (
                     run_id,
                     node,
@@ -60,12 +79,15 @@ def record_search(
                     "error" if error else "hit" if matches else "miss",
                     digest(query.strip().encode()),
                     error,
+                    bool(source),
                 ),
-            )
+            ).fetchone()
+            if (standalone or direct) and workflow_db.direct_collection(db):
+                workflow_db.enqueue_trace(db, "search", search, at=at)
             db.executemany(
                 "INSERT INTO lesson_hits VALUES (?,?,?,?,?)",
                 [
-                    (search.lastrowid, i, hit["id"], hit["scope"], hit["revision"])
+                    (search, i, hit["id"], hit["scope"], hit["revision"])
                     for i, hit in enumerate(matches)
                 ],
             )
@@ -78,7 +100,7 @@ def record_search(
             ):
                 db.execute(
                     "INSERT INTO lesson_search_evidence(search_id,query,catalog_sha256) VALUES (?,?,?)",
-                    (search.lastrowid, wording, catalog_sha256),
+                    (search, wording, catalog_sha256),
                 )
         event(
             "lesson_search_recorded",
@@ -95,10 +117,15 @@ def record_search(
 def read_trace(root: Path, run: str | None, limit: int) -> LessonTrace:
     require(1 <= limit <= 200, "Limit must be between 1 and 200")
     result = LessonTrace(run_id=run)
-    if not relative(root, workflow_db.DATABASE).is_file():
+    if not workflow_db.database_path(root).is_file():
         require(run is None, "Unknown run")
         return result
-    where = " WHERE run_id=?" if run else ""
+    where = """ WHERE (run_id IS NULL OR run_id IN (
+        SELECT run_id FROM closed_runs
+        UNION ALL SELECT run_id FROM runs WHERE current=1 AND status='active' AND sha256 IS NULL
+    ))"""
+    if run:
+        where += " AND run_id=?"
     args = (run,) if run else ()
     with workflow_db.database(root) as db:
         db.execute("BEGIN")
@@ -111,7 +138,10 @@ def read_trace(root: Path, run: str | None, limit: int) -> LessonTrace:
             )
         )
         for row in db.execute(
-            "SELECT * FROM lesson_searches" + where + " ORDER BY id DESC LIMIT ?", (*args, limit)
+            f"SELECT {','.join(SEARCH_FIELDS)} FROM lesson_searches"
+            + where
+            + " ORDER BY id DESC LIMIT ?",
+            (*args, limit),
         ):
             result.searches.append(
                 SearchRow.model_validate({**dict(row), "matches": read_hits(db, row["id"])})

@@ -2,10 +2,13 @@
 
 import unittest
 
+import pytest
+
 from factory.decompose.contracts import LoadedTask
 from factory.decompose.staging.metadata import markdown_path, render_metadata
 
 
+@pytest.mark.level("unit")
 class MetadataTests(unittest.TestCase):
     def test_windows_separator_is_converted_for_markdown(self) -> None:
         self.assertEqual("../../../plans/plan.md", markdown_path(r"..\..\..\plans\plan.md", "\\"))

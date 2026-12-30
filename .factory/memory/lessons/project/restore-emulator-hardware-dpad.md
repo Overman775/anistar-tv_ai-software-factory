@@ -10,7 +10,6 @@ observed: В `anistar_e2e` при `hw.dPad=yes` и `hw.keyboard=no` команд
   в панели.
 roles:
 - implementer
-- tester
 - judge
 tags:
 - android-tv

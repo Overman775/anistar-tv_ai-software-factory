@@ -8,6 +8,8 @@ import subprocess
 import unittest
 from pathlib import Path
 
+import pytest
+
 from factory.decompose.graph.task_data import load_source_lock
 from factory.gates.gate_contract import digest
 from factory.project.profile_io import load_profile
@@ -17,6 +19,7 @@ from tests.factory.planning import fixture_plan as planning
 from tests.fixture_bundle import ROOT as FIXTURE_ROOT
 
 
+@pytest.mark.level("integration")
 class AssemblyTest(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = fixtures.TaskGraphFixture(self.addCleanup)

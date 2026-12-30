@@ -7,36 +7,30 @@ import sys
 import unittest
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal
+
+import pytest
+import yaml
 
 from factory.adapters.acpx_adapter import prepare_prompt
-from factory.runtime.contracts import Report, agent_key
+from factory.project.contracts import ProjectData
+from factory.project.profile_io import load_profile
+from factory.project.profile_rules import required_checks
+from factory.runtime.contracts import agent_key
 from factory.runtime.reports import review_findings
+from factory.runtime.scheduling.escalation_policy import RepairBudget
 from factory.runtime.workflow_core import Invalid, snapshot
+from factory.runtime.workflow_query import explain
 from tests.factory.runtime import workflow_fixture
 from tests.factory.runtime.store_fixture import overwrite
 
 _TOOLS = Path(__file__).resolve().parents[4] / "bin"
 
 
-class ReviewFindingTests(unittest.TestCase):
+class FindingScenario(unittest.TestCase):
+    f: workflow_fixture.WorkflowFixture
+
     def setUp(self) -> None:
-        self.f = f = workflow_fixture.WorkflowFixture(self.addCleanup)
-        f.g["tasks"]["label"].update(independent_review=True, risk="moderate", kind="feature")
-        f.g["agents"]["reviewer"] = dict(role="judge", profile="judge")
-        f.g["nodes"].append(
-            dict(
-                id="review-label",
-                task="label",
-                stage="review",
-                agent="reviewer",
-                depends_on=["verify-label"],
-                owns=[],
-                resources=["project-checks"],
-            )
-        )
-        f.g["nodes"][2]["depends_on"] = ["review-label"]
-        f.init()
         self.finding = dict(
             id="REV-1",
             status="open",
@@ -50,8 +44,7 @@ class ReviewFindingTests(unittest.TestCase):
         f = self.f
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label", finding_updates=updates or []))
-        f.start("verify-label")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        self.assertEqual("PASS", f.verify("verify-label")["outcome"])
 
     def review(
         self,
@@ -70,10 +63,32 @@ class ReviewFindingTests(unittest.TestCase):
         self.work()
         self.review([self.finding])
 
-    def retry_work(self, ready: bool = True) -> None:
+    def retry_work(self) -> None:
         self.f.ledger.retry("write-label", "review", "Correct finding", "All workers stopped")
-        self.work([dict(id="REV-1", status="ready", evidence="Changed label")] if ready else [])
+        self.work([dict(id="REV-1", status="ready", evidence="Changed label")])
 
+
+class ReviewFindingTests(FindingScenario):
+    def setUp(self) -> None:
+        super().setUp()
+        self.f = f = workflow_fixture.WorkflowFixture(self.addCleanup)
+        f.g["tasks"]["label"].update(independent_review=True, risk="moderate", kind="feature")
+        f.g["agents"]["reviewer"] = dict(role="judge", profile="judge")
+        f.g["nodes"].append(
+            dict(
+                id="review-label",
+                task="label",
+                stage="review",
+                agent="reviewer",
+                depends_on=["verify-label"],
+                owns=[],
+                resources=["project-checks"],
+            )
+        )
+        f.g["nodes"][2]["depends_on"] = ["review-label"]
+        f.init()
+
+    @pytest.mark.level("integration")
     def test_full_lifecycle_accept_and_history(self) -> None:
         self.discovered()
         self.retry_work()
@@ -88,21 +103,107 @@ class ReviewFindingTests(unittest.TestCase):
         self.f.ledger.archive("completed", "done")
         self.f.ledger.clean()
 
-    def test_omission_in_next_report_does_not_close_finding(self) -> None:
+    @pytest.mark.level("integration")
+    def test_correction_requires_ready_before_verification(self) -> None:
+        f = self.f
+        self.finding["id"] = "REV-10"
         self.discovered()
-        self.retry_work(False)
-        with self.assertRaisesRegex(Invalid, "omitted"):
-            self.review([], "PASS", "APPROVE")
+        f.ledger.retry("write-label", "review", "Correct finding", "All workers stopped")
+        f.start("write-label")
+        before = f.ledger.read()
+        self.assertNotIn("verify-label", f.ledger.next_actions()["verification_tickets"])
+        for updates, error in (
+            (None, r"label:REV-10.*finding_updates.*ready"),
+            (
+                [{"id": "REV-10", "task_id": "other", "status": "ready", "evidence": "Proof"}],
+                "Finding task",
+            ),
+            ([{"id": "REV-10", "status": "ready"}], r"finding_updates.*evidence"),
+            (
+                [{"id": "REV-10", "status": "fixed", "evidence": "Proof"}],
+                r"finding_updates.*status",
+            ),
+            (
+                [dict(id="REV-10", status="ready", evidence="Proof")] * 2,
+                "Invalid/duplicate review finding ID",
+            ),
+        ):
+            with self.subTest(updates=updates):
+                report = f.report("write-label")
+                if updates is not None:
+                    report["finding_updates"] = updates
+                draft = {key: value for key, value in report.items() if key != "files"}
+                with self.assertRaisesRegex(Invalid, error):
+                    f.ledger.prepare_report("write-label", draft, [], submit=True)
+                with self.assertRaisesRegex(Invalid, error):
+                    f.ledger.finish("write-label", report)
+                self.assertEqual(before, f.ledger.read())
+                self.assertNotIn("verify-label", f.ledger.next_actions()["verification_tickets"])
+
+        report = f.report(
+            "write-label",
+            finding_updates=[dict(id="REV-10", status="ready", evidence="Changed label")],
+        )
+        draft = {key: value for key, value in report.items() if key != "files"}
+        prepared = f.ledger.prepare_report("write-label", draft, [], submit=True)
+        self.assertEqual(prepared, f.ledger.prepare_report("write-label", draft, [], submit=True))
+        self.assertEqual(before["review_findings"], f.ledger.read()["review_findings"])
+        f.ledger.finish("write-label", prepared)
+        f.ledger.finish("write-label", prepared)
+        after = f.ledger.read()
+        self.assertEqual(before["counters"], after["counters"])
+        item = after["review_findings"]["label"]["REV-10"]
+        self.assertEqual(["open", "ready"], [event["status"] for event in item["history"]])
+        self.assertIn("verify-label", f.ledger.next_actions()["verification_tickets"])
+        self.assertEqual("PASS", f.verify("verify-label")["outcome"])
+        self.review(
+            [dict(id="REV-10", status="fixed", evidence="Independent recheck passed")],
+            "PASS",
+            "APPROVE",
+        )
+        finished = f.ledger.read()
+        self.assertEqual("fixed", finished["review_findings"]["label"]["REV-10"]["status"])
         self.assertEqual(
-            "open", self.f.ledger.read()["review_findings"]["label"]["REV-1"]["status"]
+            before["nodes"]["verify-label"]["attempt"] + 1,
+            finished["nodes"]["verify-label"]["attempt"],
         )
 
+    @pytest.mark.level("integration")
+    def test_failed_repair_keeps_assigned_finding_on_next_retry(self) -> None:
+        f = self.f
+        self.finding["id"] = "REV-10"
+        self.discovered()
+        f.ledger.retry("write-label", "review", "Correct REV-10", "All workers stopped")
+        f.start("write-label")
+        f.ledger.finish("write-label", f.report("write-label", "FAIL", stage_result="FAIL_CODE"))
+        f.ledger.retry("write-label", "tests", "Retry failing repair", "All workers stopped")
+        f.start("write-label")
+
+        before = f.ledger.read()
+        report = f.report("write-label")
+        draft = {key: value for key, value in report.items() if key != "files"}
+        with self.assertRaisesRegex(Invalid, r"label:REV-10.*finding_updates.*ready"):
+            f.ledger.prepare_report("write-label", draft, [], submit=True)
+        with self.assertRaisesRegex(Invalid, r"label:REV-10.*finding_updates.*ready"):
+            f.ledger.finish("write-label", report)
+        self.assertEqual(before, f.ledger.read())
+        self.assertNotIn("verify-label", f.ledger.next_actions()["verification_tickets"])
+
+        report["finding_updates"] = [dict(id="REV-10", status="ready", evidence="Corrected label")]
+        f.ledger.finish("write-label", report)
+        after = f.ledger.read()
+        self.assertEqual(before["counters"], after["counters"])
+        self.assertEqual("ready", after["review_findings"]["label"]["REV-10"]["status"])
+        self.assertIn("verify-label", f.ledger.next_actions()["verification_tickets"])
+
+    @pytest.mark.level("integration")
     def test_ready_is_not_closed(self) -> None:
         self.discovered()
         self.retry_work()
         with self.assertRaisesRegex(Invalid, "omitted"):
             self.review([], "PASS", "APPROVE")
 
+    @pytest.mark.level("integration")
     def test_author_cannot_self_close(self) -> None:
         self.discovered()
         f = self.f
@@ -117,21 +218,26 @@ class ReviewFindingTests(unittest.TestCase):
                 ),
             )
 
+    @pytest.mark.level("integration")
     def test_reviewer_cannot_skip_fix_handoff(self) -> None:
         self.discovered()
-        self.retry_work(False)
+        self.f.ledger.retry("review-label", "review", "Reconsider the finding", "Reviewer stopped")
         with self.assertRaisesRegex(Invalid, "handed off"):
             self.review([dict(id="REV-1", status="fixed", evidence="fixed")], "PASS", "APPROVE")
 
+    @pytest.mark.level("integration")
     def test_dismissal_requires_evidence(self) -> None:
         self.discovered()
-        self.retry_work(False)
+        self.f.ledger.retry("review-label", "review", "Reconsider the finding", "Reviewer stopped")
+        before = self.f.ledger.read()["review_findings"]
         with self.assertRaisesRegex(Invalid, "needs evidence"):
             self.review([dict(id="REV-1", status="dismissed")], "PASS", "APPROVE")
+        self.assertEqual(self.f.ledger.read()["review_findings"], before)
 
+    @pytest.mark.level("integration")
     def test_reasoned_dismissal_is_allowed(self) -> None:
         self.discovered()
-        self.retry_work(False)
+        self.f.ledger.retry("review-label", "review", "Reconsider the finding", "Reviewer stopped")
         self.review(
             [
                 dict(
@@ -145,16 +251,20 @@ class ReviewFindingTests(unittest.TestCase):
         )
         self.f.ledger.accept("accept-label")
 
+    @pytest.mark.level("integration")
     def test_cannot_lower_severity(self) -> None:
         self.discovered()
-        self.retry_work(False)
+        self.f.ledger.retry("review-label", "review", "Reconsider the finding", "Reviewer stopped")
+        before = self.f.ledger.read()["review_findings"]
         with self.assertRaisesRegex(Invalid, "severity"):
             self.review(
                 [dict(id="REV-1", status="dismissed", blocking=False, evidence="skip")],
                 "PASS",
                 "APPROVE",
             )
+        self.assertEqual(self.f.ledger.read()["review_findings"], before)
 
+    @pytest.mark.level("integration")
     def test_session_change_preserves_packet_findings(self) -> None:
         self.discovered()
         f = self.f
@@ -174,12 +284,7 @@ class ReviewFindingTests(unittest.TestCase):
                 finding_updates=[dict(id="REV-1", status="ready", evidence="Changed")],
             ),
         )
-        f.start("verify-label")
-        verification = f.ledger.packet("verify-label")
-        self.assertIn(
-            "review-findings.md", {Path(item["path"]).name for item in verification["instructions"]}
-        )
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        self.assertEqual("PASS", f.verify()["outcome"])
         f.claim("review-label")
         packet = f.ledger.packet("review-label")
         self.assertEqual("ready", packet["review_findings"]["REV-1"]["status"])
@@ -193,6 +298,7 @@ class ReviewFindingTests(unittest.TestCase):
                 "review-label", f.report("review-label", verdict="APPROVE", findings=[])
             )
 
+    @pytest.mark.level("integration")
     def test_revision_preserves_findings(self) -> None:
         self.discovered()
         f = self.f
@@ -201,22 +307,25 @@ class ReviewFindingTests(unittest.TestCase):
         f.ledger.revise(g, "diagnosis")
         self.assertEqual("open", f.ledger.read()["review_findings"]["label"]["REV-1"]["status"])
 
+    @pytest.mark.level("integration")
     def test_contradictory_report_rejected(self) -> None:
         f = self.f
         f.start("write-label")
-        for fields in [
-            dict(stage_result="FAIL_CODE"),
-            dict(stage_result="BLOCKED_TOOL_ERROR"),
-            dict(verdict="NEEDS_WORK"),
-        ]:
-            with self.subTest(fields=fields), self.assertRaisesRegex(Invalid, "Contradictory"):
-                f.ledger.finish("write-label", f.report("write-label", **fields))
+        report = f.report("write-label", stage_result="FAIL_CODE")
+        before = f.ledger.read()
+        with self.assertRaisesRegex(Invalid, "Contradictory stage_result/outcome"):
+            f.ledger.finish("write-label", report)
+        self.assertEqual(f.ledger.read(), before)
 
+    @pytest.mark.level("integration")
     def test_duplicate_id_rejected_even_on_failed_review(self) -> None:
         self.work()
+        before = self.f.ledger.read().get("review_findings", {})
         with self.assertRaisesRegex(Invalid, "duplicate"):
             self.review([self.finding, self.finding])
+        self.assertEqual(self.f.ledger.read().get("review_findings", {}), before)
 
+    @pytest.mark.level("integration")
     def test_closed_resolution_is_bound_to_files_source_and_revision(self) -> None:
         self.discovered()
         self.retry_work()
@@ -235,6 +344,7 @@ class ReviewFindingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Stale"):
                 review_findings.gate(changed, "label", changed_files, changed_source)
 
+    @pytest.mark.level("integration")
     def test_reintake_retains_open_findings(self) -> None:
         self.discovered()
         f = self.f
@@ -243,12 +353,16 @@ class ReviewFindingTests(unittest.TestCase):
         f.ledger.reintake(g, "changed source", "user request")
         self.assertEqual("open", f.ledger.read()["review_findings"]["label"]["REV-1"]["status"])
 
+    @pytest.mark.level("integration")
     def test_new_finding_cannot_arrive_already_closed(self) -> None:
         self.work()
+        before = self.f.ledger.read().get("review_findings", {})
         self.finding["status"] = "fixed"
         with self.assertRaisesRegex(Invalid, "start open"):
             self.review([self.finding], "PASS", "APPROVE")
+        self.assertEqual(self.f.ledger.read().get("review_findings", {}), before)
 
+    @pytest.mark.level("integration")
     def test_reopened_finding_is_not_lost(self) -> None:
         self.discovered()
         self.retry_work()
@@ -258,6 +372,7 @@ class ReviewFindingTests(unittest.TestCase):
         self.review([dict(id="REV-1", status="open", evidence="reproduces again")])
         self.assertEqual("open", f.ledger.read()["review_findings"]["label"]["REV-1"]["status"])
 
+    @pytest.mark.level("integration")
     def test_acp_packet_gets_task_findings_without_history(self) -> None:
         self.discovered()
         other = workflow_fixture.WorkflowFixture(self.addCleanup)
@@ -283,90 +398,80 @@ class ReviewFindingTests(unittest.TestCase):
             )
         )
 
-    def test_low_risk_tester_failure_returns_to_author_and_closes_without_judge(self) -> None:
+    @pytest.mark.level("integration")
+    def test_engine_recheck_does_not_acquire_judge_closure_authority(self) -> None:
+        self.discovered()
+        self.retry_work()
+        f = self.f
+        self.assertEqual(
+            "PASS", f.ledger.read()["nodes"]["verify-label"]["engine_verification"]["outcome"]
+        )
+        item = f.ledger.read()["review_findings"]["label"]["REV-1"]
+        self.assertEqual("ready", item["status"])
+        self.assertEqual("review-label", item["reviewed"]["node_id"])
+        with self.assertRaisesRegex(Invalid, "Required work not done"):
+            f.ledger.accept("accept-label")
+
+    @pytest.mark.level("integration")
+    def test_nonblocking_note_does_not_block(self) -> None:
+        self.work()
+        self.finding["blocking"] = False
+        self.review([self.finding], "PASS", "APPROVE")
+        self.f.ledger.accept("accept-label")
+
+
+class SupplementalFindingTests(FindingScenario):
+    @pytest.mark.level("integration")
+    def test_low_risk_command_failure_returns_to_author_without_fabricated_finding(self) -> None:
         f = workflow_fixture.WorkflowFixture(self.addCleanup)
-        f.g["tasks"]["label"]["required_checks"][0]["execution"]["argv"] = [
-            sys.executable,
-            "-c",
-            "from pathlib import Path; raise SystemExit(Path('lib/example.dart').read_text() == 'before')",
-        ]
+        f.config["_defaults"]["implementer"] = "middle-implementer"
+        f.g["agents"]["author"]["profile"] = "middle-implementer"
+        (registered,) = f.verification_commands
+        f.register_checks(
+            {
+                **registered,
+                "execution": {
+                    **registered["execution"],
+                    "argv": [
+                        sys.executable,
+                        "-c",
+                        "from pathlib import Path; assert Path('lib/example.dart').read_text() != 'before'; "
+                        + workflow_fixture.REPORT_FULL_TEST,
+                    ],
+                },
+            }
+        )
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label")
-        f.ledger.finish(
-            "verify-label",
-            f.report(
-                "verify-label",
-                "FAIL",
-                stage_result="FAIL_CODE",
-                findings=[self.finding],
-            ),
-        )
-        f.ledger.retry(
-            "write-label", "tests", "Tester reproduced code defect", "All workers terminal"
-        )
+        red = f.verify()
+        self.assertEqual("FAIL", red["outcome"])
+        route = f.ledger.next_actions()["verification_repairs"]["verify-label"]
+        f.ledger.correct(route["node_id"], route["request"])
         f.start("write-label")
         (f.root / "lib/example.dart").write_text("after")
-        f.ledger.finish(
-            "write-label",
-            f.report(
-                "write-label",
-                finding_updates=[dict(id="REV-1", status="ready", evidence="Corrected label")],
-            ),
-        )
-        f.start("verify-label")
-        f.ledger.finish(
-            "verify-label",
-            f.report(
-                "verify-label",
-                findings=[
-                    dict(id="REV-1", status="fixed", evidence="Registered regression now passes")
-                ],
-            ),
-        )
+        f.ledger.finish("write-label", f.report("write-label"))
+        green = f.verify()
+        self.assertEqual("PASS", green["outcome"])
+        self.assertNotEqual(red["receipts"]["behavior"], green["receipts"]["behavior"])
         f.ledger.accept("accept-label")
         state = f.ledger.read()
         self.assertEqual("done", state["nodes"]["accept-label"]["status"])
-        self.assertEqual({"label:tests": 1}, state["counters"])
-        self.assertEqual(
-            ["open", "ready", "fixed"],
-            [event["status"] for event in state["review_findings"]["label"]["REV-1"]["history"]],
-        )
+        self.assertFalse(state.get("review_findings"))
+        self.assertFalse(any(event.get("role") == "judge" for event in state["events"]))
 
-    def test_tester_reopening_does_not_acquire_judge_closure_authority(self) -> None:
-        self.discovered()
-        state = self.f.ledger.read()
-        node = next(n for n in state["graph"]["nodes"] if n["id"] == "verify-label")
-        reopened = dict(self.finding, evidence="Tester confirms existing semantic finding")
-        report = cast(Report, self.f.report("verify-label", "FAIL", findings=[reopened], checks=[]))
-        review_findings.apply(state, node, report)
-        item = state["review_findings"]["label"]["REV-1"]
-        self.assertEqual("verify-label", item["reviewed"]["node_id"])
-        before = deepcopy(state)
-        with self.assertRaisesRegex(ValueError, "Tester cannot close Judge findings"):
-            review_findings.apply(
-                state,
-                node,
-                cast(
-                    Report,
-                    {
-                        **report,
-                        "findings": [dict(id="REV-1", status="dismissed", evidence="Dismissed")],
-                    },
-                ),
-            )
-        self.assertEqual(before, state)
-
+    @pytest.mark.level("integration")
     def test_first_supplemental_failure_on_untouched_candidate_reopens_original_author(
         self,
     ) -> None:
-        self.test_judge_requested_existing_check_keeps_author_and_final_receipts(
-            baseline_failure=True
-        )
+        self._run_supplemental_check(baseline_failure=True)
 
-    def test_judge_requested_existing_check_keeps_author_and_final_receipts(
-        self, known_defect: bool = False, baseline_failure: bool = False
+    @pytest.mark.level("integration")
+    def test_judge_requested_existing_check_keeps_author_and_final_receipts(self) -> None:
+        self._run_supplemental_check()
+
+    def _run_supplemental_check(
+        self, *, known_defect: bool = False, baseline_failure: bool = False
     ) -> None:
         from factory.project.profile_io import load_profile
 
@@ -407,7 +512,9 @@ gates:
             f.config["_defaults"]["implementer"] = "middle-implementer"
         f.fixture_policy = f.fixture_policy.replace('"{python}"', json.dumps(sys.executable))
         (f.root / "extra-input.txt").write_text("original input")
-        f.fixture_profile.write_text(f.fixture_policy)
+        project = yaml.safe_load(f.fixture_policy)
+        project["gates"][0]["checks"].extend(f.verification_commands)
+        f.fixture_profile.write_text(yaml.safe_dump(project))
         f.config["_project"] = load_profile(f.fixture_profile)
         f.config["_files"].update(f.config["_project"]["files"])
         f.g["tasks"]["label"]["policy_decisions"] = {
@@ -450,10 +557,14 @@ gates:
         )
         draft["criterion_assessments"] = assessments
         f.ledger.finish("review-label", draft)
-        handoff = f.ledger.next_actions()["handoffs"]["review-label"][0]
+        review_evidence = explain(f.ledger, "review-label", draft["dispatch_id"], None)
+        self.assertEqual(assessments, review_evidence["report"]["report"]["criterion_assessments"])
+        status = f.ledger.next_actions()
+        [handoff] = status["handoffs"]["review-label"]
+        self.assertEqual("engine", handoff["role"])
         self.assertEqual(assessments, handoff["criteria"])
         before = f.ledger.read()
-        self.assertEqual(["revise"], f.ledger.next_actions()["corrections"]["review-label"])
+        self.assertEqual(["revise"], status["corrections"]["review-label"])
         self.assertEqual(
             "CHECKS_REQUESTED", before["nodes"]["review-label"]["report"]["stage_result"]
         )
@@ -464,7 +575,7 @@ gates:
                 id="requested-behavior",
                 task="label",
                 stage="verify",
-                agent="tester",
+                agent=None,
                 depends_on=["verify-label"],
                 owns=[],
                 resources=["project-checks"],
@@ -474,6 +585,17 @@ gates:
         next(n for n in graph["nodes"] if n["id"] == "review-label")["depends_on"].append(
             "requested-behavior"
         )
+        unrequested = deepcopy(graph)
+        unrequested["nodes"][-1]["required_check_ids"] = ["behavior"]
+        with self.assertRaisesRegex(Invalid, "must match the Judge's requested checks"):
+            f.ledger.revise(unrequested, "Substituted a registered but unrequested check")
+        rewritten = deepcopy(graph)
+        check = rewritten["tasks"]["label"]["required_checks"][0]
+        assert check["kind"] != "observation"
+        check["execution"]["argv"] = ["false"]
+        with self.assertRaisesRegex(Invalid, "cannot change task obligations|missing/changed"):
+            f.ledger.revise(rewritten, "Changed the project command")
+        self.assertEqual(before, f.ledger.read())
         changed = deepcopy(graph)
         changed["tasks"]["label"]["reason"] = "Unrelated task edit"
         with self.assertRaisesRegex(Invalid, "cannot change task obligations"):
@@ -489,23 +611,17 @@ gates:
         for node in ["write-label", "verify-label"]:
             self.assertEqual(before["nodes"][node], revised["nodes"][node])
         self.assertEqual("pending", revised["nodes"]["review-label"]["status"])
-        f.start("requested-behavior")
-        focused = f.report("requested-behavior")
+        focused = f.verify("requested-behavior")
         if baseline_failure:
-            self.assertEqual("FAIL", focused["checks"][0]["result"])
-            focused.update(outcome="FAIL", stage_result="FAIL_CODE")
-            f.ledger.finish("requested-behavior", focused)
-            request = {
-                "author_dispatch_id": before["nodes"]["write-label"]["dispatch_id"],
-                "evidence_node": "requested-behavior",
-                "evidence_dispatch_id": focused["dispatch_id"],
-                "cause": "tests",
-                "kind": "quality",
-                "reason": "Current consumer fails.",
-                "terminal_evidence": "Supplemental verification returned.",
-                "handoff": "Repair the rejected candidate.",
-            }
+            self.assertEqual("FAIL", focused["outcome"])
+            route = f.ledger.next_actions()["verification_repairs"]["requested-behavior"]
+            request = route["request"]
+            self.assertEqual(
+                before["nodes"]["write-label"]["dispatch_id"], request["author_dispatch_id"]
+            )
             decision = f.ledger.correct("write-label", request)
+            self.assertEqual(decision, f.ledger.correct("write-label", request))
+            self.assertEqual(list(focused["receipts"].values()), decision["check_receipts"])
             self.assertEqual(
                 (True, 0, "retry", "middle-implementer"),
                 (
@@ -515,17 +631,10 @@ gates:
                     decision["to_profile"],
                 ),
             )
-            self.assertEqual(decision, f.ledger.correct("write-label", request))
             self.assertEqual(before["counters"], f.ledger.read()["counters"])
             self.assertIn("write-label", f.ledger.next_actions()["runnable"])
             return
-        forged = deepcopy(focused)
-        forged["checks"][0]["execution_id"] = "forged"
-        before_forged = f.ledger.read()
-        with self.assertRaisesRegex(Invalid, "Required command has no runner receipt"):
-            f.ledger.finish("requested-behavior", forged)
-        self.assertEqual(before_forged, f.ledger.read())
-        f.ledger.finish("requested-behavior", focused)
+        self.assertEqual("PASS", focused["outcome"])
         old_dispatch = draft["dispatch_id"]
         if known_defect:
             finding = f.ledger.read()["review_findings"]["label"]["REV-1"]
@@ -548,8 +657,7 @@ gates:
                 f.report("review-label", "FAIL", verdict="NEEDS_WORK", findings=[self.finding]),
             )
             self.retry_work()
-            f.start("requested-behavior")
-            f.ledger.finish("requested-behavior", f.report("requested-behavior"))
+            self.assertEqual("PASS", f.verify("requested-behavior")["outcome"])
             self.review(
                 [dict(id="REV-1", status="fixed", evidence="Fresh checks and repaired assertion")],
                 "PASS",
@@ -563,7 +671,7 @@ gates:
         final_assessments = deepcopy(assessments)
         final_assessments["AC-03"] = {
             "conclusion": "Focused verification passed",
-            "receipts": [focused["checks"][0]["execution_id"]],
+            "receipts": [focused["receipts"]["focused-extra"]],
         }
         f.ledger.finish(
             "review-label",
@@ -575,7 +683,9 @@ gates:
             ),
         )
         (f.root / "extra-input.txt").write_text("changed after focused receipt")
-        with self.assertRaisesRegex(Invalid, "Runner evidence invalidated by later write"):
+        with self.assertRaisesRegex(
+            Invalid, "stale engine verification|Runner evidence invalidated by later write"
+        ):
             f.ledger.accept("accept-label")
         (f.root / "extra-input.txt").write_text("original input")
         f.ledger.accept("accept-label")
@@ -590,14 +700,9 @@ gates:
             [execution["spec"]["id"] for execution in final["executions"].values()],
         )
 
+    @pytest.mark.level("integration")
     def test_known_defect_records_judge_finding_before_requested_verification(self) -> None:
-        self.test_judge_requested_existing_check_keeps_author_and_final_receipts(known_defect=True)
-
-    def test_nonblocking_note_does_not_block(self) -> None:
-        self.work()
-        self.finding["blocking"] = False
-        self.review([self.finding], "PASS", "APPROVE")
-        self.f.ledger.accept("accept-label")
+        self._run_supplemental_check(known_defect=True)
 
 
 class IntegrationFindingTests(unittest.TestCase):
@@ -619,8 +724,6 @@ class IntegrationFindingTests(unittest.TestCase):
             )
         )
         f.g["nodes"][2]["depends_on"] = ["review-label"]
-        final_verify = next(n for n in f.g["nodes"] if n["id"] == "verify-all")
-        final_verify["agent"] = "tester"
         f.g["nodes"].append(
             dict(
                 id="review-second",
@@ -646,8 +749,7 @@ class IntegrationFindingTests(unittest.TestCase):
             else []
         )
         f.ledger.finish("write-label", f.report("write-label", finding_updates=updates))
-        f.start("verify-label")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        self.assertEqual("PASS", f.verify("verify-label")["outcome"])
         self.review("review-label", findings or [])
         f.ledger.accept("accept-label")
 
@@ -659,22 +761,22 @@ class IntegrationFindingTests(unittest.TestCase):
         session = state["sessions"].get(key)
         return session["handle"] if session else key + "-session"
 
-    def second(self, content: str = "Final authorized outcome") -> None:
+    def second(
+        self,
+        content: str = "Final authorized outcome",
+        *,
+        findings: list[dict[str, Any]] | None = None,
+    ) -> None:
         f = self.f
         f.start("write-second", self.author_handle())
         (f.root / "lib/example.dart").write_text(content)
         f.ledger.finish("write-second", f.report("write-second"))
-        f.start("verify-second")
-        f.ledger.finish("verify-second", f.report("verify-second"))
-        self.review("review-second", [])
+        self.assertEqual("PASS", f.verify("verify-second")["outcome"])
+        self.review("review-second", findings or [])
         f.ledger.accept("accept-second")
 
-    def verify_all(
-        self, outcome: str = "PASS", findings: list[dict[str, Any]] | None = None
-    ) -> None:
-        f = self.f
-        f.start("verify-all")
-        f.ledger.finish("verify-all", f.report("verify-all", outcome, findings=findings or []))
+    def verify_all(self, outcome: str = "PASS") -> None:
+        self.assertEqual(outcome, self.f.verify("verify-all")["outcome"])
 
     def review(self, node: str, findings: list[dict[str, Any]], outcome: str = "PASS") -> None:
         f = self.f
@@ -702,42 +804,66 @@ class IntegrationFindingTests(unittest.TestCase):
             evidence="Current failing scenario",
         )
 
-    def test_tester_runs_final_gates_before_independent_judge_reviews(self) -> None:
+    @pytest.mark.level("integration")
+    def test_engine_runs_final_gates_before_independent_judge_reviews(self) -> None:
         f = self.f
-        for kind in ["static", "build"]:
-            spec = deepcopy(f.g["tasks"]["integrated"]["required_checks"][0])
-            spec.update(id="final-" + kind, kind=kind, category="project", criteria=[])
-            f.g["tasks"]["integrated"]["required_checks"].append(spec)
+        task = f.g["tasks"]["integrated"]
+        kinds: tuple[Literal["static", "build"], ...] = ("static", "build")
+        profile: ProjectData = {
+            "id": "unit-fixture",
+            "gates": [
+                {
+                    "id": "integration-gates",
+                    "at": ["implement.verify"],
+                    "checks": [
+                        {
+                            "id": "final-" + kind,
+                            "kind": kind,
+                            "level": "final",
+                            "method": f"Run the final {kind} check",
+                            "execution": deepcopy(task["required_checks"][0]["execution"]),
+                        }
+                        for kind in kinds
+                    ],
+                }
+            ],
+        }
+        profile["gates"][0]["checks"].extend(f.verification_commands)
+        f.fixture_profile.write_text(yaml.safe_dump(profile))
+        f.config["_project"] = load_profile(f.fixture_profile)
+        f.config["_files"].update(f.config["_project"]["files"])
+        task["required_checks"].extend(
+            check
+            for check in required_checks(f.config["_project"]["data"], task, final=True)
+            if check["id"] != "behavior"
+        )
         f.init()
         self.first()
         self.second()
-        f.start("verify-all")
-        report = f.report("verify-all")
-        report["checks"] += [
-            f.ledger.run_check("verify-all", "final-" + kind) for kind in ["static", "build"]
-        ]
-        f.ledger.finish("verify-all", report)
+        verified = f.verify("verify-all")
+        self.assertEqual("PASS", verified["outcome"])
         self.review("review-all", [])
         f.ledger.accept("accept-all")
         f.ledger.archive(
-            "completed", "Tester ran tests, static analysis and build; Judge reviewed the results"
+            "completed", "Engine ran tests, static analysis and build. Judge reviewed the results."
         )
         state = f.ledger.read()
-        self.assertEqual({"tests", "static", "build"}, {c["kind"] for c in report["checks"]})
-        self.assertNotEqual(
-            state["nodes"]["verify-all"]["handle"], state["nodes"]["review-all"]["handle"]
+        self.assertEqual(
+            {"tests", "static", "build"},
+            {state["executions"][key]["spec"]["kind"] for key in verified["receipts"].values()},
         )
+        self.assertNotIn("handle", state["nodes"]["verify-all"])
         self.assertNotEqual(
             state["nodes"]["write-label"]["handle"], state["nodes"]["review-all"]["handle"]
         )
 
+    @pytest.mark.level("integration")
     def test_final_review_refreshes_prior_closure_after_later_shared_file_write(self) -> None:
         f = self.f
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        self.assertEqual("PASS", f.verify("verify-label")["outcome"])
         self.review("review-label", [self.finding()], "FAIL")
         f.ledger.retry("write-label", "review", "Fix original finding", "All workers terminal")
         self.first([dict(id="REV-1", status="fixed", evidence="Slice recheck")], ready=True)
@@ -794,6 +920,7 @@ class IntegrationFindingTests(unittest.TestCase):
                 state["graph"]["sources"]["request"]["hash"],
             )
 
+    @pytest.mark.level("integration")
     def test_integration_findings_are_task_qualified_and_owner_is_explicit(self) -> None:
         f = self.f
         f.init()
@@ -824,6 +951,7 @@ class IntegrationFindingTests(unittest.TestCase):
         self.assertEqual("open", state["review_findings"]["label"]["REV-1"]["status"])
         self.assertEqual("open", state["review_findings"]["second"]["REV-1"]["status"])
 
+    @pytest.mark.level("integration")
     def test_failed_integration_verification_routes_to_predecessor_then_rechecks(self) -> None:
         f = self.f
         f.g["agents"]["author"] = dict(role="implementer", profile="middle-implementer")
@@ -832,20 +960,16 @@ class IntegrationFindingTests(unittest.TestCase):
             "to": "senior-implementer",
             "after_failed_attempts": 2,
         }
-        f.g["tasks"]["integrated"]["required_checks"][0]["execution"]["argv"] = [
-            sys.executable,
-            "-c",
-            "from pathlib import Path; raise SystemExit(0 if Path('lib/example.dart').read_text() == 'Final corrected shared result' else 1)",
-        ]
         f.init()
         self.first()
         self.second()
-        self.verify_all("FAIL", [self.finding()])
+        self.verify_all()
+        self.review("review-all", [self.finding()], "FAIL")
         state = f.ledger.read()
         request = dict(
             author_dispatch_id=state["nodes"]["write-label"]["dispatch_id"],
-            evidence_node="verify-all",
-            evidence_dispatch_id=state["nodes"]["verify-all"]["dispatch_id"],
+            evidence_node="review-all",
+            evidence_dispatch_id=state["nodes"]["review-all"]["dispatch_id"],
             cause="review",
             kind="quality",
             reason="Judge reproduced predecessor defect",
@@ -854,22 +978,14 @@ class IntegrationFindingTests(unittest.TestCase):
         )
         self.assertEqual("retry", f.ledger.correct("write-label", request)["decision"])
         state = f.ledger.read()
-        self.assertEqual({"label:review": 1}, state["counters"])
+        self.assertEqual(0, RepairBudget(state, "label").used)
         self.assertTrue(all(v["status"] == "pending" for v in state["nodes"].values()))
         self.first([dict(id="REV-1", status="fixed", evidence="Slice recheck")], ready=True)
+        self.assertEqual(1, RepairBudget(f.ledger.read(), "label").used)
         # A real project fixture is repaired; the declared gate remains unchanged.
         # The initial command uses a project input that the author may repair.
         self.second("Final corrected shared result")
-        self.verify_all(
-            findings=[
-                dict(
-                    task_id="label",
-                    id="REV-1",
-                    status="fixed",
-                    evidence="Integration regression now passes",
-                )
-            ]
-        )
+        self.verify_all()
         self.review(
             "review-all",
             [dict(task_id="label", id="REV-1", status="fixed", evidence="Final regression gone")],
@@ -877,10 +993,11 @@ class IntegrationFindingTests(unittest.TestCase):
         f.ledger.accept("accept-all")
         f.ledger.archive("completed", "Corrected integration finding")
         self.assertEqual(
-            ["open", "ready", "fixed", "fixed", "fixed"],
+            ["open", "ready", "fixed", "fixed"],
             [e["status"] for e in f.ledger.read()["review_findings"]["label"]["REV-1"]["history"]],
         )
 
+    @pytest.mark.level("integration")
     def test_cross_source_integration_correction_checks_exact_owner_and_fresh_bytes(self) -> None:
         f = self.f
         f.g["agents"]["author"] = dict(role="implementer", profile="middle-implementer")
@@ -897,13 +1014,16 @@ class IntegrationFindingTests(unittest.TestCase):
         task["required_checks"][0]["criteria"].append("request:AC-01")
         f.init()
         self.first()
-        self.second()
-        self.verify_all("FAIL", [self.finding()])
+        self.second(
+            findings=[{**self.finding("second", "write-second"), "blocking": False}],
+        )
+        self.verify_all()
+        self.review("review-all", [self.finding()], "FAIL")
         state = f.ledger.read()
         request = dict(
             author_dispatch_id=state["nodes"]["write-second"]["dispatch_id"],
-            evidence_node="verify-all",
-            evidence_dispatch_id=state["nodes"]["verify-all"]["dispatch_id"],
+            evidence_node="review-all",
+            evidence_dispatch_id=state["nodes"]["review-all"]["dispatch_id"],
             cause="tests",
             kind="quality",
             reason="Integration failure",
@@ -929,19 +1049,43 @@ class IntegrationFindingTests(unittest.TestCase):
             state["graph"]["sources"]["other"]["hash"], item["reviewed"]["source_hash"]
         )
 
-    def test_tester_cannot_close_judge_findings_or_use_writer_session(self) -> None:
+        f.start("write-label", self.author_handle())
+        failure = f.report("write-label", "FAIL", stage_result="FAIL_CODE")
+        f.ledger.finish("write-label", failure)
+        request.update(
+            author_dispatch_id=failure["dispatch_id"],
+            evidence_node="write-label",
+            evidence_dispatch_id=failure["dispatch_id"],
+            reason="The first corrective attempt failed",
+        )
+        self.assertEqual("escalate", f.ledger.correct("write-label", request)["decision"])
+        f.start("write-label", "senior-session")
+        after_escalation = f.ledger.read()
+        self.assertEqual("senior-implementer", after_escalation["nodes"]["write-label"]["profile"])
+        report = f.report("write-label")
+        with self.assertRaisesRegex(Invalid, r"label:REV-1.*finding_updates.*ready"):
+            f.ledger.finish("write-label", report)
+        self.assertEqual(after_escalation, f.ledger.read())
+        report["finding_updates"] = [
+            dict(id="REV-1", status="ready", evidence="Corrected integration defect")
+        ]
+        f.ledger.finish("write-label", report)
+        registry = f.ledger.read()["review_findings"]
+        self.assertEqual("ready", registry["label"]["REV-1"]["status"])
+        self.assertEqual(after_escalation["review_findings"]["second"], registry["second"])
+
+    @pytest.mark.level("integration")
+    def test_engine_verification_cannot_claim_a_writer_session_or_finish_a_report(self) -> None:
         f = self.f
         f.init()
         self.first()
         self.second()
-        f.claim("verify-all")
-        with self.assertRaisesRegex(Invalid, "different logical agent"):
+        with self.assertRaisesRegex(Invalid, "Use workflow verify"):
+            f.claim("verify-all")
+        with self.assertRaisesRegex(Invalid, "Bind only a reserved dispatch"):
             f.ledger.bind("verify-all", self.author_handle(), "gpt-6.1-sol")
-        f.ledger.bind("verify-all", "handle-tester", "gpt-6-luna")
-        closed = self.finding()
-        closed["status"] = "dismissed"
-        with self.assertRaisesRegex(Invalid, "Tester cannot close Judge findings"):
-            f.ledger.finish("verify-all", f.report("verify-all", findings=[closed]))
+        self.verify_all()
+        self.assertNotIn("handle", f.ledger.read()["nodes"]["verify-all"])
 
 
 if __name__ == "__main__":

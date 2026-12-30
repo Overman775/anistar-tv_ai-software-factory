@@ -9,6 +9,8 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import pytest
+
 from factory.isolated_runs.opensandbox import (
     OpenSandboxAccessError,
     OpenSandboxAdapter,
@@ -19,6 +21,7 @@ _MARKER = "loopback-test-only-api-key"
 _LIST = b'{"items":[],"pagination":{"page":1,"pageSize":1,"totalItems":0,"totalPages":0,"hasNextPage":false}}'
 
 
+@pytest.mark.level("integration")
 @unittest.skipUnless(shutil.which("openssl"), "TLS fixture requires the openssl executable")
 class TransportTLSTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -7,24 +7,31 @@ import subprocess
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from pathlib import Path
+from typing import cast
 from unittest.mock import Mock, patch
+
+import pytest
 
 from factory.database.port import DatabaseBackend
 from factory.database.provider import current_database, use_database
 from factory.database.sqlite import artifacts, sqlite_history_repository
-from factory.runtime import teacher
+from factory.database.sqlite.isolated_run_registry import Registry
+from factory.isolated_runs.contracts import Request
+from factory.runtime import teacher, verification
+from factory.runtime.contracts import EngineVerification
 from factory.runtime.history import report_history
 from factory.runtime.history import task_records as memory
 from factory.runtime.knowledge import case_search
 from factory.runtime.lessons import Lesson, catalog
 from factory.runtime.packets.content import PACKET_REFERENCE, delivery_state
+from factory.runtime.transitions import checks
 from factory.runtime.workflow_core import Invalid
 from tests import CLI
 from tests.factory.runtime.workflow_fixture import WorkflowFixture, bound_teacher
 
 
 class HistoryStoreTests(unittest.TestCase):
+    @pytest.mark.level("integration")
     def test_journal_lifecycle(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         subprocess.run(["git", "-C", str(f.root), "init", "-q", "-b", "pilot"], check=True)
@@ -69,14 +76,13 @@ class HistoryStoreTests(unittest.TestCase):
             f.ledger.confirm_packet(node, meta, chunk["acknowledgement"], chunk["materials"])
         f.ledger.finish(node, f.report(node, evidence="verified iridium"))
         accepted_ref = f.ledger.read()["nodes"][node]["report_ref"]
-        f.start("verify-label")
-        dependency = f.ledger.packet("verify-label")["dependency_results"][node]["report_ref"]
+        assert f.verify()["outcome"] == "PASS"
+        f.start("review-label", "independent-judge")
+        dependency = f.ledger.packet("review-label")["dependency_results"][node]["report_ref"]
         self.assertEqual(accepted_ref, dependency)
         self.assertEqual(
             report_history.read(f.root, dependency)["report"]["evidence"], "verified iridium"
         )
-        f.ledger.finish("verify-label", f.report("verify-label"))
-        f.start("review-label", "independent-judge")
         f.ledger.finish("review-label", f.report("review-label", verdict="APPROVE", findings=[]))
         f.ledger.accept("accept-label")
         self.assertEqual(([], []), case_search.search_cases(f.root, "iridium"))
@@ -235,6 +241,7 @@ class HistoryStoreTests(unittest.TestCase):
             db.execute("UPDATE artifact_blobs SET body=? WHERE sha256=?", (b"wrong", hit.sha256))
         self.assertEqual(([], [run]), case_search.search_cases(restored, "iridium"))
 
+    @pytest.mark.level("integration")
     def test_large_attachments_share_bytes_and_rollback_with_closure(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         run = f.init()["run_id"]
@@ -288,6 +295,7 @@ class HistoryStoreTests(unittest.TestCase):
             sqlite_history_repository.member(f.root, run, first.relative_to(f.root).as_posix()),
         )
 
+    @pytest.mark.level("integration")
     def test_full_verification_checks_each_binding_and_each_distinct_body(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         run = f.init()["run_id"]
@@ -311,6 +319,7 @@ class HistoryStoreTests(unittest.TestCase):
             with self.assertRaisesRegex(Invalid, "digest mismatch"):
                 artifacts.verify_manifest(db, run, manifest)
 
+    @pytest.mark.level("integration")
     def test_completed_and_partially_accepted_cancelled_runs(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         f.init()
@@ -337,6 +346,53 @@ class HistoryStoreTests(unittest.TestCase):
         )
         self.assertEqual("PASS", report_history.read(f.root, accepted)["report"]["outcome"])
 
+    @pytest.mark.level("integration")
+    def test_archived_receipt_does_not_authorize_a_current_request(self) -> None:
+        f = WorkflowFixture(self.addCleanup)
+        f.init()
+        f.complete()
+        node_id = "verify-label"
+        original = f.ledger.read()
+        f.ledger.archive("completed", "accepted original")
+        f.ledger.clean()
+        archived = f.ledger.history.archived_state(f.root, original["run_id"])
+        self.assertEqual(original["executions"], archived["executions"])
+        [(receipt_id, receipt)] = archived["executions"].items()
+        self.assertEqual(
+            receipt_id, archived["nodes"][node_id]["engine_verification"]["receipts"]["behavior"]
+        )
+
+        current = f.init()["run_id"]
+        self.assertNotEqual(original["run_id"], current)
+        f.start("write-label")
+        f.ledger.finish("write-label", f.report("write-label"))
+        ticket = f.ledger.next_actions()["verification_tickets"][node_id]
+        with patch.object(verification, "prepare", side_effect=RuntimeError("coordinator lost")):
+            with self.assertRaisesRegex(RuntimeError, "coordinator lost"):
+                f.ledger.verify(node_id, ticket)
+
+        state = f.ledger.read()
+        self.assertFalse(state.get("executions"))
+        node = next(n for n in state["graph"]["nodes"] if n["id"] == node_id)
+        state["executions"] = {receipt_id: receipt}
+        self.assertEqual(
+            {
+                "outcome": "BLOCKED",
+                "receipts": {},
+                "blockers": {"behavior": "Missing command receipt"},
+            },
+            checks.engine_evidence(f.ledger, state, node, {}),
+        )
+        with self.assertRaisesRegex(Invalid, "Required work not done"):
+            f.ledger.accept("accept-label")
+        self.assertEqual(archived, f.ledger.history.archived_state(f.root, original["run_id"]))
+
+        fresh = cast(EngineVerification, f.ledger.verify(node_id, ticket))
+        self.assertEqual("PASS", fresh["outcome"])
+        self.assertNotEqual(receipt_id, fresh["receipts"]["behavior"])
+        f.ledger.accept("accept-label")
+
+    @pytest.mark.level("integration")
     def test_old_files_do_not_publish_state_jobs_or_cases(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         folder = f.root / ".factory/memory"
@@ -374,6 +430,7 @@ class HistoryStoreTests(unittest.TestCase):
         self.assertNotIn("obsolete", str(teacher.pending(f.root)))
         self.assertEqual(([], []), case_search.search_cases(f.root, "obsolete"))
 
+    @pytest.mark.level("integration")
     def test_rejecting_incompatible_wal_preserves_payload_and_pending_writes(self) -> None:
         fixture = WorkflowFixture(self.addCleanup)
         path = fixture.root / sqlite_history_repository.DATABASE
@@ -383,12 +440,58 @@ class HistoryStoreTests(unittest.TestCase):
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("CREATE TABLE old_state(value TEXT)")
             db.execute("INSERT INTO old_state VALUES ('pending')")
-        wal = Path(str(path) + "-wal")
-        before = path.read_bytes(), wal.read_bytes()
+        wal = path.with_suffix(".sqlite3-wal")
+        shm = path.with_suffix(".sqlite3-shm")
+        shm.unlink()
+        before = {
+            file.name: (file.stat().st_ino, file.read_bytes()) for file in path.parent.iterdir()
+        }
+        request = Request(key="new", task="fixture", mode="worktree")
+        with self.assertRaisesRegex(Invalid, "Unsupported workflow database"):
+            Registry(fixture.root).existing(request, ".factory/factory.yaml")
+        self.assertFalse(shm.exists())
         with self.assertRaisesRegex(Invalid, "Unsupported workflow database"):
             fixture.init()
-        self.assertEqual((path.read_bytes(), wal.read_bytes()), before)
+        self.assertIn(wal.name, before)
+        self.assertEqual(
+            {file.name: (file.stat().st_ino, file.read_bytes()) for file in path.parent.iterdir()},
+            before,
+        )
 
+    @pytest.mark.level("integration")
+    def test_wal_header_with_stray_rollback_journal_never_opens_original(self) -> None:
+        fixture = WorkflowFixture(self.addCleanup)
+        path = fixture.root / sqlite_history_repository.DATABASE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+            db.execute("CREATE TABLE old_state(value TEXT)")
+        journal = path.with_suffix(".sqlite3-journal")
+        journal.touch()
+        before = {
+            file.name: (file.stat().st_ino, file.read_bytes()) for file in path.parent.iterdir()
+        }
+        request = Request(key="new", task="fixture", mode="worktree")
+        with self.assertRaisesRegex(Invalid, "Conflicting SQLite sidecars"):
+            Registry(fixture.root).existing(request, ".factory/factory.yaml")
+        self.assertEqual(
+            {file.name: (file.stat().st_ino, file.read_bytes()) for file in path.parent.iterdir()},
+            before,
+        )
+
+    @pytest.mark.level("integration")
+    def test_source_activation_reads_active_and_quiet_current_wal(self) -> None:
+        fixture = WorkflowFixture(self.addCleanup)
+        fixture.init()
+        path = fixture.root / sqlite_history_repository.DATABASE
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+        backend = current_database()
+        self.assertTrue(backend.has_active_workflow(fixture.root / ".factory"))
+        fixture.ledger.archive("cancelled", "fixture closed")
+        self.assertFalse(backend.has_active_workflow(fixture.root / ".factory"))
+
+    @pytest.mark.level("integration")
     def test_unsupported_databases_are_left_intact(self) -> None:
         for version in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10):
             with self.subTest(version=version):

@@ -8,17 +8,22 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
-from factory.database.sqlite import sqlite_export_feed, workflow_db
+import pytest
+
+from factory.database.sqlite import graph_documents, sqlite_export_feed, workflow_db
+from factory.database.sqlite import sqlite_process_repository as processes
 from factory.paths import FACTORY_ROOT
+from factory.processes.records import Process, ProcessRun, ProcessState
 from factory.processes.retro_run import build_parser, operate
 from factory.runtime.observability.projection import observe
 from factory.runtime.observability.timeline import timeline
 from factory.runtime.workflow_core import Invalid
 
 
+@pytest.mark.level("integration")
 class RetroRunTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -38,6 +43,145 @@ class RetroRunTests(unittest.TestCase):
                 ]
             )
         )
+
+    def test_json_selectors_keep_text_identity_and_insertion_order(self) -> None:
+        scope = "scope.'\u2603"
+        cases: list[tuple[str, Process, object]] = [
+            ("cycle-z", "self-improvement", scope),
+            ("cycle-no", "self-improvement", [scope]),
+            ("retro-other", "meta-retro", scope),
+            ("cycle-a", "self-improvement", scope),
+        ]
+        for run_id, process, key in cases:
+            run = ProcessRun(
+                run_id=run_id,
+                process=process,
+                subject={
+                    "scope_key": key,
+                    "ignored": [],
+                    "arrivals": [],
+                    "since": None,
+                    "enumerated_sources": [],
+                    "enumerated": [],
+                    "source_gaps": [],
+                },
+                state=ProcessState(phase="intake"),
+                definitions={},
+                handlers={},
+                revision=0,
+            )
+            processes.create(self.root, run)
+            if run_id == "cycle-a":
+                run.state.terminal = "completed"
+                processes.save(self.root, run, "finish", "finish", "finish", {})
+        evidence = [
+            processes.add_review_evidence(
+                self.root, key, request, {"kind": "incident", "value": True}
+            )
+            for key, request in ((scope, "z"), ("other", "other"), (scope, "a"))
+        ]
+        self.assertEqual(
+            processes.add_review_evidence(
+                self.root, scope, "z", {"value": True, "kind": "incident"}
+            ),
+            evidence[0],
+        )
+        with self.assertRaisesRegex(Invalid, "another input"):
+            processes.add_review_evidence(self.root, scope, "z", {"value": 1, "kind": "incident"})
+        request = "request.'\u2603"
+        self.assertEqual(
+            processes.review_request(self.root, request, "owner", active_run="cycle-z"), "cycle-z"
+        )
+        self.assertEqual(processes.review_request(self.root, request, "owner"), "cycle-z")
+        with self.assertRaisesRegex(Invalid, "different authority"):
+            processes.review_request(self.root, request, "other", active_run="cycle-a")
+
+        with workflow_db.database(self.root) as db:
+            graph_documents.write(db, "review-evidence", {"scope": [scope]})
+            graph_documents.write(db, "review-request", {"request": [request]})
+
+            def ordered_documents(kind: str) -> list[tuple[str, Any]]:
+                return [
+                    (key, graph_documents.read(db, kind, key))
+                    for (key,) in db.execute(
+                        "SELECT id FROM graph_documents WHERE kind=? ORDER BY rowid", (kind,)
+                    )
+                ]
+
+            reference_cycles = [
+                run_id
+                for run_id, subject in db.execute(
+                    "SELECT run_id,subject_id FROM process_runs WHERE process='self-improvement' ORDER BY rowid"
+                )
+                if cast(dict[str, Any], graph_documents.read(db, "process-subject", subject))[
+                    "scope_key"
+                ]
+                == scope
+            ]
+            reference_evidence = [
+                key
+                for key, value in ordered_documents("review-evidence")
+                if value["scope"] == scope
+            ]
+            reference_request = [
+                value["run"]
+                for _, value in ordered_documents("review-request")
+                if value["request"] == request
+            ]
+        cycles = processes.review_cycles(self.root, scope)
+        self.assertEqual([r["run_id"] for r in cycles], reference_cycles)
+        self.assertEqual(reference_cycles, ["cycle-z", "cycle-a"])
+        self.assertEqual([r["busy"] for r in cycles], [True, False])
+        self.assertEqual(
+            [r["reference"] for r in processes.review_evidence(self.root, scope)],
+            reference_evidence,
+        )
+        self.assertEqual(reference_evidence, [evidence[0], evidence[2]])
+        self.assertEqual(reference_request, ["cycle-z"])
+        with workflow_db.database(self.root) as db:
+            graph_documents.write(
+                db, "review-request", {"request": request, "authority": "owner", "run": "cycle-a"}
+            )
+        with self.assertRaisesRegex(Invalid, "multiple Review bindings"):
+            processes.review_request(self.root, request, "owner", active_run="cycle-a")
+        with workflow_db.database(self.root) as db:
+            db.execute(
+                "UPDATE graph_documents SET payload=? WHERE id=?",
+                (json.dumps({"scope": scope, "about": "corrupted"}), evidence[0]),
+            )
+        with self.assertRaisesRegex(Invalid, "digest mismatch"):
+            processes.review_evidence(self.root, scope)
+
+    def test_receipt_and_history_reject_rebound_scalar_process_result(self) -> None:
+        run = processes.create(
+            self.root,
+            ProcessRun(
+                run_id="retro-result-shape",
+                process="meta-retro",
+                subject={},
+                definitions={},
+                handlers={},
+                state=ProcessState(phase="intake"),
+                revision=0,
+            ),
+        )
+        result = {"note": ["fixture", True, 1]}
+        processes.save(self.root, run, "request", "command", "event", result)
+        for _ in range(2):
+            self.assertEqual(processes.receipt(self.root, run.run_id, "request", "command"), result)
+        self.assertEqual(processes.history(self.root, run.run_id)[0]["result"], result)
+        with workflow_db.database(self.root) as db:
+            other = graph_documents.write(db, "process-result", 42)
+            self.assertEqual(graph_documents.read(db, "process-result", other), 42)
+            db.execute(
+                "UPDATE process_transitions SET result_id=? WHERE run_id=? AND revision=1",
+                (other, run.run_id),
+            )
+        with self.assertRaisesRegex(Invalid, "Process result must be an object"):
+            processes.receipt(self.root, run.run_id, "request", "command")
+        with self.assertRaisesRegex(Invalid, "Process result must be an object"):
+            processes.history(self.root, run.run_id)
+        self.assertEqual(processes.get(self.root, run.run_id).revision, 1)
 
     def test_only_bound_ticket_returns_scoped_report_and_stable_receipt(self) -> None:
         authorized = self.enterContext(
@@ -172,10 +316,10 @@ class RetroRunTests(unittest.TestCase):
                         ).fetchall(),
                         [("estimated", 0.00004, "TEST")],
                     )
-        _, exported = sqlite_export_feed.next_observation(self.root, 0, 100) or (None, None)
+        exported = sqlite_export_feed.next_event(self.root, 0, 100)
         assert exported is not None
         self.assertEqual(
-            [item.name for item in observe(exported)],
+            [item.name for item in observe(exported.observation)],
             [
                 "factory.process.usage",
                 "factory.native.usage",

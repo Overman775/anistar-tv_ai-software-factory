@@ -6,8 +6,8 @@ Claude runtime source files:
 
 - No project role wrappers; dispatch to built-in `general-purpose` with full profile instructions
 - Settings/hooks: `.claude/settings.json`
-- Canonical personas: `.factory/roles/*.md`
-- Skills symlink: `.claude/skills -> ../.factory/skills`
+- Canonical personas: `~/.factory/factories/current/roles/*.md`
+- Skills symlink: project-local `.claude/skills/` links registered by `factory project init`
 
 ## Tool Mapping
 
@@ -36,14 +36,14 @@ return. Missing progress/cancellation tools and silence are never failure.
 ## Rules
 
 - No `.claude/agents/` files are generated or required.
-- For native Implement, after claim use `cli workflow prepare-packet NODE --with-diagnostics`.
+- For native Implement, after claim use source-development `.factory/tooling/bin/cli workflow prepare-packet NODE --with-diagnostics`.
   Inspect diagnostics and spawn the intended worker with a wait-only instruction.
   Bind the returned actual handle/model, prepare the packet again and send its
   bound bootstrap to that worker in the same workspace. Use a supported
-  continuation mechanism when required. The worker reads every complete chunk
-  and confirms delivery. Wait for outstanding confirmations before coordinator checks.
-  Full inline `cli workflow packet NODE` remains an alternative.
-  Planning/Decompose/Code Review use their owning skill’s `cli context` route
+  continuation mechanism when required. The worker reads the [complete snapshot](worker/native-packet.md)
+  and confirms readiness once. Wait for outstanding confirmations before coordinator checks.
+  Full inline source-development `.factory/tooling/bin/cli workflow packet NODE` remains an alternative.
+  Planning/Decompose/Code Review use their owning skill’s source-development `cli context` route
   and staging, without Implement claim/ledger. Deliver the complete packet.
 - Read capability/MCP rules from the selected profile. Discover optional MCP tools
   through exposed `ToolSearch` and inspect their real schemas. Project servers
@@ -73,7 +73,7 @@ return. Missing progress/cancellation tools and silence are never failure.
 
 ## Dynamic profiles
 
-Read `.factory/factory.yaml` before dispatch. A profile selects instructions,
+Read the installed `~/.factory/factories/current/factory.yaml` before dispatch. A profile selects instructions,
 contract, model, capabilities and adapter; the adapter resolves native/ACP
 runner and runtime instructions. Use actual supported Agent/team parameters and
 confirm the assignment. If this host cannot select a configured model, report

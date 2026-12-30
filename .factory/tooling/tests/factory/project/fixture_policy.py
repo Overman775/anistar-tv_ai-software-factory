@@ -5,6 +5,34 @@ import sys
 from factory.project.contracts import ProjectCheck, ProjectData
 
 
+def fixture_profile() -> ProjectData:
+    return {
+        "id": "requests",
+        "rules": {
+            "coordinator": [{"id": "coord", "file": "coordinator.md"}],
+            "worker": [
+                {
+                    "id": "server",
+                    "for": {
+                        "roles": ["implementer", "judge"],
+                        "paths_any": ["services/api/**"],
+                    },
+                    "file": "backend.md",
+                },
+                {
+                    "id": "browser",
+                    "for": {
+                        "roles": ["implementer", "judge"],
+                        "paths_any": ["apps/web/**"],
+                    },
+                    "file": "frontend.md",
+                },
+            ],
+        },
+        "gates": [],
+    }
+
+
 def policy(checks: list[ProjectCheck] | None = None) -> ProjectData:
     return {
         "id": "gates",

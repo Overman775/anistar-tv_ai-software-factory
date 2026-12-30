@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import TypeAdapter, ValidationError
 
 from factory.database.provider import current_database
+from factory.database.sqlite.adapter import storage_directory, storage_lock
 from factory.diagnostics.events import event as log_event
 from factory.runtime.contracts import LedgerEvent, State
 from factory.runtime.history.artifact_ref import Artifact
@@ -18,7 +19,7 @@ from factory.runtime.knowledge.teacher_job_repository import TeacherJobRepositor
 from factory.runtime.packets.repository import PacketRepository
 from factory.runtime.run_repository import RunRepository
 from factory.runtime.state_io import parse_state
-from factory.runtime.workflow_core import Invalid, digest, lock, relative, require
+from factory.runtime.workflow_core import Invalid, digest, require
 from factory.tasks.contracts import Task
 from factory.validation import validation_message
 
@@ -42,9 +43,12 @@ class RunJournal:
         self.packets = current_database().packets if packets is None else packets
         self.runs = current_database().runs if runs is None else runs
         self.root = Path(workspace).resolve()
-        self.dir = self.root / ".factory/memory/state"
         self.diagnostic_state: dict[str, Any] | None = None
         self.diagnostic_attempt: tuple[str, str] | None = None
+
+    @property
+    def dir(self) -> Path:
+        return storage_directory(self.root, ".factory/memory/state")
 
     def failure_context(
         self, node_id: object, *, expected_run: str | None = None
@@ -60,7 +64,7 @@ class RunJournal:
         return fields
 
     def locked(self, *, wait: bool = False) -> AbstractContextManager[None]:
-        return lock(relative(self.root, ".factory/memory/state/workflow.lock"), wait=wait)
+        return storage_lock(self.root, ".factory/memory/state/workflow.lock", wait=wait)
 
     def worker_pool_available(self, pool: str, profile_limit: int) -> bool:
         return self.runs.worker_pool_available(self.root, pool, profile_limit)

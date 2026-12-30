@@ -1,7 +1,8 @@
 """Author-owned material can arrive in any order; the current candidate gates transfer."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import cast
 
@@ -11,6 +12,7 @@ from pydantic_graph.step import StepFunction
 from factory.dependency_graph import run_program
 from factory.graphs.definition import parse
 from factory.graphs.program import Operations, compile_program
+from factory.project.contracts import ProjectData
 from factory.runtime.contracts import (
     Dispatch,
     Node,
@@ -24,7 +26,30 @@ from factory.runtime.run_journal import RunJournal
 from factory.runtime.workflow_core import require, snapshot
 
 
-def capture(root: Path, state: State, node: Node, offer: WriteOffer) -> WriteProof:
+def validate_scope(offer: WriteOffer, owned: set[str], tests: set[str]) -> None:
+    """Validate assignment references before capturing files or binding a report."""
+    require(
+        not (offer.get("docs") and "docs_current" in offer),
+        "Choose updated documents or a current-document rationale",
+    )
+    require(
+        set(offer.get("code", [])) <= owned and set(offer.get("docs", [])) <= owned,
+        "Write evidence outside assignment ownership",
+    )
+    require(
+        set(offer.get("tests", [])) <= tests,
+        "Regression evidence needs a scoped test file or assigned check ID",
+    )
+
+
+def capture(
+    root: Path,
+    state: State,
+    node: Node,
+    offer: WriteOffer,
+    *,
+    read_snapshot: Callable[[Path, list[str]], dict[str, str]] = snapshot,
+) -> WriteProof:
     task = state["graph"]["tasks"][node["task"]]
     owned = set(node.get("owns", []))
     scope = set(task["scope"])
@@ -33,34 +58,50 @@ def capture(root: Path, state: State, node: Node, offer: WriteOffer) -> WritePro
         set(offer.get("tests", [])),
         set(offer.get("docs", [])),
     )
-    require(
-        not (docs and "docs_current" in offer),
-        "Choose updated documents or a current-document rationale",
-    )
-    require(code <= owned and docs <= owned, "Write evidence outside assignment ownership")
     checks = {check["id"] for check in task["required_checks"]}
+    validate_scope(offer, owned, scope | checks)
     test_files = tests - checks
-    require(
-        test_files <= scope, "Regression evidence needs a scoped test file or assigned check ID"
-    )
-    files = snapshot(root, sorted(code | test_files | docs))
+    files = read_snapshot(root, sorted(code | test_files | docs))
     require(
         all(files[path] != "DELETED" for path in docs | test_files),
         "Missing document or regression file",
     )
     interfaces = state["config"]["_project"]["data"].get("public_contracts", {})
     basis = (
-        snapshot(root, sorted(set(interfaces) & scope)) if docs or "docs_current" in offer else {}
+        read_snapshot(root, sorted(set(interfaces) & scope))
+        if docs or "docs_current" in offer
+        else {}
     )
     return {"offer": offer, "files": files, "basis": basis}
 
 
 def evidence_gaps(
-    root: Path, state: State, node: Node, dispatch: Dispatch, last: WriteProof | None = None
+    root: Path,
+    state: State,
+    node: Node,
+    dispatch: Dispatch,
+    last: WriteProof | None = None,
+    *,
+    read_snapshot: Callable[[Path, list[str]], dict[str, str]] = snapshot,
 ) -> dict[str, str]:
     proofs = [delivery["proof"] for delivery in dispatch.get("write_deliveries", [])]
     if last:
         proofs.append(last)
+    return compare_proofs(
+        proofs,
+        state["contract_baseline"],
+        state["config"]["_project"]["data"],
+        partial(read_snapshot, root),
+    )
+
+
+def compare_proofs(
+    proofs: list[WriteProof],
+    contract_baseline: dict[str, str],
+    project: ProjectData,
+    read_snapshot: Callable[[list[str]], dict[str, str]],
+) -> dict[str, str]:
+    """Compare delivery evidence using fresh snapshots of the paths it names."""
     code: dict[str, str] = {}
     tests: dict[str, str | None] = {}
     documentation = None
@@ -71,27 +112,27 @@ def evidence_gaps(
         if "docs_current" in offer or offer.get("docs"):
             documentation = proof
     gaps = {}
-    if not code or code != snapshot(root, list(code)):
+    if not code or code != read_snapshot(list(code)):
         gaps["code"] = "current code evidence"
     test_files = {k: v for k, v in tests.items() if v is not None}
-    if not tests or test_files != snapshot(root, list(test_files)):
+    if not tests or test_files != read_snapshot(list(test_files)):
         gaps["tests"] = "current regression file or assigned check ID"
     if documentation is None:
         return {**gaps, "docs": "documentation or applicability reason"}
     basis = documentation["basis"]
     docs = documentation["offer"].get("docs", [])
-    current = snapshot(root, list(basis))
+    current = read_snapshot(list(basis))
     required = {
         doc
         for path, value in current.items()
-        if state["contract_baseline"][path] != value
-        for doc in state["config"]["_project"]["data"]["public_contracts"][path]
+        if contract_baseline[path] != value
+        for doc in project["public_contracts"][path]
     }
-    doc_bytes = snapshot(root, docs)
+    doc_bytes = read_snapshot(docs)
     if (
         current != basis
         or not required.issubset(docs)
-        or any(doc_bytes[d] == state["contract_baseline"][d] for d in required if d in doc_bytes)
+        or any(doc_bytes[d] == contract_baseline[d] for d in required if d in doc_bytes)
         or any(doc_bytes[d] != documentation["files"][d] for d in docs)
     ):
         gaps["docs"] = "updated documentation for the current public contract"
@@ -141,9 +182,17 @@ def assignment_program(documents: tuple[tuple[str, str], ...]) -> Graph:
 
 
 def assess(
-    root: Path, state: State, node: Node, dispatch: Dispatch, last: WriteProof | None = None
+    root: Path,
+    state: State,
+    node: Node,
+    dispatch: Dispatch,
+    last: WriteProof | None = None,
+    *,
+    read_snapshot: Callable[[Path, list[str]], dict[str, str]] = snapshot,
 ) -> Assessment:
-    facts = Assessment(evidence_gaps(root, state, node, dispatch, last))
+    facts = Assessment(
+        evidence_gaps(root, state, node, dispatch, last, read_snapshot=read_snapshot)
+    )
     return cast(
         Assessment,
         run_program(assignment_program(tuple(sorted(state["definitions"].items()))), inputs=facts),

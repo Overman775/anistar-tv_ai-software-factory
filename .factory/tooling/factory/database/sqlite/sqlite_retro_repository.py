@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 
+from factory.database.sqlite.adapter import checked_sqlite_file, storage_file
 from factory.database.sqlite.layout import check_layout, preflight_recovery, read_snapshot
 from factory.database.sqlite.retro_schema import DATABASE, NAME, SCHEMA
 from factory.runtime.knowledge.lesson_index import fts_query, search_terms
@@ -34,17 +35,14 @@ from factory.runtime.retro.models import (
     RetroReport,
     VersionEvidence,
 )
-from factory.runtime.workflow_core import digest, relative
+from factory.runtime.workflow_core import digest
 
 TIMEOUT = 5
 SQLITE_INTEGER_MAX = 2**63 - 1
 
 
 def _database_path(root: Path) -> Path:
-    path = relative(root.resolve(), DATABASE)
-    for suffix in ("-journal", "-wal", "-shm"):
-        relative(root.resolve(), DATABASE + suffix)
-    return path
+    return checked_sqlite_file(storage_file(root, DATABASE))
 
 
 def _exists(path: Path) -> bool:
@@ -55,13 +53,19 @@ def _exists(path: Path) -> bool:
     return True
 
 
-def _layout(db: sqlite3.Connection, *, initialize: bool = False) -> None:
+@contextmanager
+def _schema_errors() -> Iterator[None]:
     try:
-        check_layout(db, SCHEMA, NAME, initialize=initialize)
+        yield
     except sqlite3.DatabaseError as exc:
         if str(exc) == f"Unsupported {NAME}":
             raise RetroError("database_schema", "Unsupported retro registry layout") from exc
         raise
+
+
+def _layout(db: sqlite3.Connection, *, initialize: bool = False) -> None:
+    with _schema_errors():
+        check_layout(db, SCHEMA, NAME, initialize=initialize)
 
 
 def _read[T](root: Path, operation: Callable[[sqlite3.Connection], T], empty: T) -> T:
@@ -82,7 +86,8 @@ def _write(root: Path, *, initialize: bool = False) -> Iterator[sqlite3.Connecti
     path = _database_path(root)
     if initialize:
         path.parent.mkdir(parents=True, exist_ok=True)
-    preflight_recovery(path, SCHEMA, NAME, TIMEOUT)
+    with _schema_errors():
+        preflight_recovery(path, SCHEMA, NAME, TIMEOUT)
     mode = "rwc" if initialize else "rw"
     with (
         closing(sqlite3.connect(f"{path.as_uri()}?mode={mode}", uri=True, timeout=TIMEOUT)) as db,

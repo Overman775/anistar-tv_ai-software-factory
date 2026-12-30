@@ -18,8 +18,12 @@ def save_receipt(root: Path, packet: PacketRef, recipient: str, progress: Packet
     with workflow_db.database(root) as db:
         saved = db.execute(
             """INSERT INTO packet_deliveries(artifact_id,recipient,source_hash,revision,served,acknowledged)
-               SELECT artifact_id,?,?,?,?,? FROM artifacts WHERE run_id=? AND path=? AND kind='packet'
-               AND node_id=? AND dispatch_id=? AND sha256=?
+               SELECT a.artifact_id,?,?,?,?,? FROM artifacts a JOIN runs r USING(run_id)
+               JOIN graph_attempts n ON n.run_id=a.run_id AND n.node_id=a.node_id
+               WHERE a.run_id=? AND a.path=? AND a.kind='packet' AND a.node_id=?
+               AND a.dispatch_id=? AND a.sha256=? AND r.current=1 AND r.status='active'
+               AND r.sha256 IS NULL AND n.dispatch_id=a.dispatch_id
+               AND n.status IN ('reserved','running')
                ON CONFLICT(artifact_id,recipient) DO UPDATE SET
                    served=max(served,excluded.served), acknowledged=max(acknowledged,excluded.acknowledged)
                WHERE source_hash=excluded.source_hash AND revision=excluded.revision""",

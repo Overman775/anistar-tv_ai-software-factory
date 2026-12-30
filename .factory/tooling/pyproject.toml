@@ -23,7 +23,7 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.ruff.lint.isort]
-known-first-party = ["factory", "bootstrap", "tests"]
+known-first-party = ["factory", "bootstrap", "devtools", "tests"]
 
 [tool.mypy]
 mypy_path = "$MYPY_CONFIG_FILE_DIR"

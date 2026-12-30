@@ -5,15 +5,18 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
 from factory.database.sqlite import graph_records
 from factory.runtime.contracts import State
-from factory.runtime.workflow_core import require
+from factory.runtime.workflow_core import graph_identity, require
 
-HEADER = ("revision", "status", "workspace", "summary")
+HEADER = ("revision", "status", "workspace", "summary", "origin", "teacher_seed_id")
 STEP = ("id", "task", "stage", "agent")
 ATTEMPT = ("status", "attempt", "dispatch_id", "profile", "pool", "handle", "role")
+_STEP_COLUMNS = "run_id,node_id,ordinal,task,stage,agent"
+_EDGE_COLUMNS = "run_id,node_id,ordinal,predecessor"
 
 
 def _topology(db: sqlite3.Connection, run: str, state: State) -> None:
@@ -29,11 +32,14 @@ def _topology(db: sqlite3.Connection, run: str, state: State) -> None:
     # Step identities and edges change together on a revision. Keep unchanged checkpoints cheap.
     if steps != [
         tuple(row)
-        for row in db.execute("SELECT * FROM graph_steps WHERE run_id=? ORDER BY ordinal", (run,))
+        for row in db.execute(
+            f"SELECT {_STEP_COLUMNS} FROM graph_steps WHERE run_id=? ORDER BY ordinal", (run,)
+        )
     ] or sorted(edges) != [
         tuple(row)
         for row in db.execute(
-            "SELECT * FROM graph_edges WHERE run_id=? ORDER BY node_id,ordinal", (run,)
+            f"SELECT {_EDGE_COLUMNS} FROM graph_edges WHERE run_id=? ORDER BY node_id,ordinal",
+            (run,),
         )
     ]:
         db.execute("DELETE FROM graph_edges WHERE run_id=?", (run,))
@@ -107,7 +113,8 @@ def write(db: sqlite3.Connection, state: State) -> None:
 
 def read(db: sqlite3.Connection, run: str) -> dict[str, Any]:
     row = db.execute(
-        "SELECT revision,status,workspace,summary FROM runs WHERE run_id=?", (run,)
+        "SELECT revision,status,workspace,summary,origin,teacher_seed_id FROM runs WHERE run_id=?",
+        (run,),
     ).fetchone()
     if row is None:
         raise FileNotFoundError(run)
@@ -148,15 +155,78 @@ def read(db: sqlite3.Connection, run: str) -> dict[str, Any]:
     return state
 
 
-def seal(db: sqlite3.Connection, run: str) -> str:
+@dataclass(frozen=True)
+class ClosedRows:
+    packets: list[tuple[object, ...]]
+    searches: list[tuple[object, ...]]
+    hits: list[tuple[object, ...]]
+    search_evidence: list[tuple[object, ...]]
+    applications: list[tuple[object, ...]]
+
+    def digests(self) -> tuple[str, str]:
+        return (
+            graph_identity([list(row) for row in self.packets]),
+            graph_identity(
+                [
+                    [list(row) for row in rows]
+                    for rows in (self.searches, self.hits, self.search_evidence, self.applications)
+                ]
+            ),
+        )
+
+
+def closed_rows(db: sqlite3.Connection, run: str) -> ClosedRows:
+    """Use run-local search order and logical paths, which survive import."""
+    packets = db.execute(
+        """SELECT a.path,d.recipient,d.source_hash,d.revision,d.served,d.acknowledged
+           FROM packet_deliveries d JOIN artifacts a USING(artifact_id)
+           WHERE a.run_id=? ORDER BY a.path,d.recipient""",
+        (run,),
+    ).fetchall()
+    searches = db.execute(
+        """SELECT id,at,node_id,dispatch_id,elapsed_ms,status,query_sha256,error_type,source_collection
+           FROM lesson_searches WHERE run_id=? ORDER BY id""",
+        (run,),
+    ).fetchall()
+    local = {row[0]: i for i, row in enumerate(searches)}
+    hits = db.execute(
+        """SELECT h.search_id,h.ordinal,h.lesson_id,h.scope,h.revision
+           FROM lesson_hits h JOIN lesson_searches s ON s.id=h.search_id
+           WHERE s.run_id=? ORDER BY h.search_id,h.ordinal""",
+        (run,),
+    )
+    evidence = db.execute(
+        """SELECT e.search_id,e.query,e.catalog_sha256
+           FROM lesson_search_evidence e JOIN lesson_searches s ON s.id=e.search_id
+           WHERE s.run_id=? ORDER BY e.search_id""",
+        (run,),
+    )
+    applications = db.execute(
+        """SELECT a.path,l.lesson_id,l.revision,l.result,l.outcome
+           FROM report_lessons l JOIN artifacts a ON a.artifact_id=l.report_id
+           WHERE a.run_id=? ORDER BY a.path,l.lesson_id,l.revision""",
+        (run,),
+    ).fetchall()
+    return ClosedRows(
+        packets,
+        [(i, *row[1:]) for i, row in enumerate(searches)],
+        [(local[key], *fields) for key, *fields in hits],
+        [(local[key], *fields) for key, *fields in evidence],
+        applications,
+    )
+
+
+def seal(db: sqlite3.Connection, run: str, rows: ClosedRows | None = None) -> str:
     """Bind archive identity to typed values, graph order and immutable artifact references."""
     checksum = hashlib.sha256()
     queries = (
-        "SELECT run_id,revision,status,workspace,summary,project_id FROM runs WHERE run_id=?",
-        "SELECT * FROM workflow_definitions WHERE run_id=? ORDER BY graph_id",
-        "SELECT * FROM graph_steps WHERE run_id=? ORDER BY ordinal",
-        "SELECT * FROM graph_edges WHERE run_id=? ORDER BY node_id,ordinal",
-        "SELECT * FROM graph_attempts WHERE run_id=? ORDER BY ordinal",
+        """SELECT run_id,revision,status,workspace,summary,project_id,origin,teacher_seed_id,
+        collection_binding,source_collection FROM runs WHERE run_id=?""",
+        "SELECT run_id,graph_id,yaml,sha256 FROM workflow_definitions WHERE run_id=? ORDER BY graph_id",
+        f"SELECT {_STEP_COLUMNS} FROM graph_steps WHERE run_id=? ORDER BY ordinal",
+        f"SELECT {_EDGE_COLUMNS} FROM graph_edges WHERE run_id=? ORDER BY node_id,ordinal",
+        """SELECT run_id,node_id,ordinal,status,attempt,dispatch_id,profile,pool,handle,role
+           FROM graph_attempts WHERE run_id=? ORDER BY ordinal""",
         "SELECT domain,name,shape FROM graph_collections WHERE run_id=? ORDER BY domain,name",
         """SELECT r.domain,r.collection,r.name,r.ordinal,f.ordinal,f.parent,f.name,f.kind,f.value
         FROM graph_records r LEFT JOIN graph_fields f ON f.record_id=r.id WHERE r.run_id=?
@@ -165,15 +235,19 @@ def seal(db: sqlite3.Connection, run: str) -> str:
     )
     for query in queries:
         checksum.update(b"T")
-        rows: Iterable[tuple[Any, ...]] = db.execute(query, (run,))
-        for row in rows:
+        fields: Iterable[tuple[Any, ...]] = db.execute(query, (run,))
+        for row in fields:
             checksum.update(b"R")
             for value in row:
                 data = (type(value).__name__ + ":" + str(value)).encode()
                 checksum.update(len(data).to_bytes(8))
                 checksum.update(data)
+    packet_digest, lessons_digest = (closed_rows(db, run) if rows is None else rows).digests()
+    checksum.update(f"packet_digest:{packet_digest}lessons_digest:{lessons_digest}".encode())
     return checksum.hexdigest()
 
 
-def verify_seal(db: sqlite3.Connection, run: str, expected: str) -> None:
-    require(seal(db, run) == expected, "Closed journal digest mismatch")
+def verify_seal(db: sqlite3.Connection, run: str, expected: str) -> ClosedRows:
+    rows = closed_rows(db, run)
+    require(seal(db, run, rows) == expected, "Closed journal digest mismatch")
+    return rows

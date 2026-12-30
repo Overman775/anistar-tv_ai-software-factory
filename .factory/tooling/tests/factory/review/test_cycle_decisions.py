@@ -7,6 +7,8 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from unittest import TestCase
 
+import pytest
+
 from factory.processes.records import ProcessRun, ProcessState
 from factory.review import decisions
 from factory.review.protocol.evidence import validate_tool_results
@@ -63,6 +65,7 @@ class ReviewDecisionTests(TestCase):
         directory = self.enterContext(TemporaryDirectory())
         return ProtocolFixture(Path(directory), mode="branch", path=path)
 
+    @pytest.mark.level("integration")
     def test_resolution_and_floor_across_project_shapes(self) -> None:
         examples = (
             ("lib/sample.dart", "minor", "direct", "low"),
@@ -85,6 +88,7 @@ class ReviewDecisionTests(TestCase):
                     method, route["verification"]["value"] if route["verification"] else ""
                 )
 
+    @pytest.mark.level("integration")
     def test_pinned_and_requested_floors_can_raise_depth(self) -> None:
         fixture = self.fixture("README-ops.md")
         for floor, requested, reason in [
@@ -102,6 +106,7 @@ class ReviewDecisionTests(TestCase):
                 self.assertEqual("high", route["depth"])
                 self.assertIn(reason, route["reason"])
 
+    @pytest.mark.level("integration")
     def test_k51_accepts_direct_and_keeps_unknown_impact_open(self) -> None:
         fixture = self.fixture("compat.toml")
         run = review_run(fixture)
@@ -135,6 +140,7 @@ class ReviewDecisionTests(TestCase):
         history = restored.state.facts["review_decisions"]["rounds"]
         self.assertEqual([submission], history[0]["submissions"])
 
+    @pytest.mark.level("integration")
     def test_tie_error_and_recovery_are_distinct(self) -> None:
         fixture = self.fixture("worker/retention.go")
         run = review_run(fixture)
@@ -174,6 +180,7 @@ class ReviewDecisionTests(TestCase):
         self.assertFalse(route["unresolved"])
         self.assertEqual(3, len(run.state.facts["review_decisions"]["rounds"][0]["submissions"]))
 
+    @pytest.mark.level("integration")
     def test_reintake_preserves_other_choice_history_and_replays_by_fact_id(self) -> None:
         fixture = self.fixture("src/selector.ts")
         client = "src/legacy-client.ts"

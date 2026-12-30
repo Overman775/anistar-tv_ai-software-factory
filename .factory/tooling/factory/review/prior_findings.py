@@ -35,10 +35,11 @@ def prior_reading(
         "Previous Review must concern the same task and workspace",
     )
     prior = dict(report.get("open_prior_findings", {}))
+    required = set(report.get("blocking_finding_ids", []))
     prior.update(
         (item["finding_id"], item)
         for item in report.get("findings", [])
-        if item["severity"] in {"critical", "high"}
+        if item["finding_id"] in required
     )
     old_policy = rule_package.pinned_policy(previous)
     new_policy = captured["rules_policy"]

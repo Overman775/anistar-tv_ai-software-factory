@@ -10,24 +10,20 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from bootstrap import _cli_args
 from factory.runtime import agent_commands
+from factory.runtime.scheduling.escalation_policy import RepairBudget
 from factory.runtime.workflow_core import digest
 from tests import CLI
-from tests.factory.runtime.workflow_fixture import WorkflowFixture
+from tests.factory.runtime.workflow_fixture import FULL_TEST_SELECTION, WorkflowFixture
 
 
+@pytest.mark.level("integration")
 class WorkflowAgentTests(unittest.TestCase):
     def setUp(self) -> None:
         self.f = WorkflowFixture(self.addCleanup)
-        self.check_marker = self.f.root / "check-executions"
-        execution = self.f.g["tasks"]["label"]["required_checks"][0]["execution"]
-        execution["argv"][-1] = (
-            "from pathlib import Path, PureWindowsPath\n"
-            "with Path('check-executions').open('a') as marker:\n"
-            "    marker.write('ran\\n')\n"
-            "print('fixture check')"
-        )
         self.run_id = self.f.init()["run_id"]
 
     def invoke(self, family: str, *args: str) -> subprocess.CompletedProcess[str]:
@@ -96,18 +92,24 @@ class WorkflowAgentTests(unittest.TestCase):
         self.assertIn("Cannot retry a live writer", rejected.stderr)
         self.assertEqual(self.memory(), before)
 
-        self.f.ledger.finish("write-label", self.f.report("write-label", "FAIL"))
+        self.f.ledger.finish(
+            "write-label", self.f.report("write-label", "FAIL", stage_result="FAIL_CODE")
+        )
         before = self.memory()
+        budget = RepairBudget(self.f.ledger.read(), "label")
         plan = self.result("workflow", *retry, "--dry-run")
-        self.assertEqual(plan["budget"]["used"], 0)
-        self.assertEqual(plan["budget"]["planned_used"], 1)
+        self.assertEqual(0, budget.used)
+        self.assertEqual({"remaining_repairs": budget.remaining}, plan["budget"])
+        self.assertIsNone(plan["planned_stop"])
         affected = plan["affected"]
         self.assertEqual(set(affected), {"write-label", "verify-label", "accept-label"})
         self.assertEqual(self.memory(), before)
         self.result("workflow", *retry)
         state = self.f.ledger.read()
-        self.assertEqual(state["counters"][plan["budget"]["key"]], 1)
+        self.assertEqual(0, RepairBudget(state, "label").used)
         self.assertTrue(all(state["nodes"][node]["status"] == "pending" for node in affected))
+        self.f.claim("write-label")
+        self.assertEqual(1, RepairBudget(self.f.ledger.read(), "label").used)
 
     def test_status_leads_to_same_report_after_retry_and_archive_cleanup(self) -> None:
         self.f.start("write-label")
@@ -141,59 +143,43 @@ class WorkflowAgentTests(unittest.TestCase):
         self.assertFalse(after["current"])
         self.assertEqual(after["run_status"], "cancelled")
 
-    def test_check_preview_and_lost_response_replay(self) -> None:
+    def test_status_navigation_and_lost_verification_response_replay(self) -> None:
         self.f.start("write-label")
         self.f.ledger.finish("write-label", self.f.report("write-label"))
-        self.f.start("verify-label")
-        attempt = self.f.ledger.packet("verify-label")["check_commands"][0]
-        for key in ("run_command", "results_command", "reconcile_command"):
-            self.assertIn("--json", attempt[key])
-        args = (
-            "run",
-            "verify-label",
-            attempt["check_id"],
-            "--request",
-            attempt["request_id"],
-            "--dispatch",
-            attempt["dispatch_id"],
-        )
         before = self.memory()
-        planned = self.result("checks", *args, "--dry-run")
-        self.assertEqual(planned["execution_id"], attempt["execution_id"])
-        self.assertIn("print('fixture check')", planned["stages"][0]["argv"][-1])
-        self.assertFalse(self.check_marker.exists())
+        schedule = self.result("workflow", "status")
+        node = "verify-label"
+        ticket = schedule["verification_tickets"][node]
+        command = schedule["verification_commands"][node]
+        self.assertIn("--json", command)
+        self.assertIn(ticket, command)
+        self.assertNotIn(node, schedule["assignment_tickets"])
+        self.assertFalse(self.f.ledger.read().get("executions"))
         self.assertEqual(self.memory(), before)
+
         # Submit the exact issued command, then recover without its stdout.
-        if attempt["shell"] == "POSIX shell":
-            subprocess.run(
-                shlex.split(attempt["run_command"]),
-                capture_output=True,
-                check=True,
-            )
-            response = subprocess.run(
-                shlex.split(attempt["results_command"]),
-                capture_output=True,
-                check=True,
-            )
-            recovered = json.loads(response.stdout)["result"]
+        if schedule["command_shell"] == "POSIX shell":
+            subprocess.run(shlex.split(command), capture_output=True, check=True)
         else:
-            self.result("checks", *args, "--json")
-            recovered = self.result("checks", "results", attempt["execution_id"], "--json")
-        self.assertEqual(recovered[0]["result"], "PASS")
-        self.assertEqual(recovered[0], self.result("checks", *args))
-        self.assertEqual(recovered[0], self.result("checks", "reconcile", attempt["execution_id"]))
+            self.result("workflow", "verify", node, "--ticket", ticket)
+        recovered = self.result("workflow", "verify", node, "--ticket", ticket)
+        self.assertEqual(recovered["outcome"], "PASS")
+        receipt = recovered["receipts"]["behavior"]
+        [result] = self.result("checks", "results", receipt, "--json")
+        self.assertEqual(result["result"], "PASS")
+        self.assertEqual(result, self.result("checks", "reconcile", receipt))
         state = self.f.ledger.read()
-        self.assertEqual(list(state["executions"]), [attempt["execution_id"]])
+        self.assertEqual(list(state["executions"]), [receipt])
         starts = [event for event in state["events"] if event["event"] == "check_started"]
         self.assertEqual(len(starts), 1)
-        self.assertEqual(self.check_marker.read_text(encoding="utf-8"), "ran\n")
-        after = self.memory()
-        repeated = self.result("checks", *args, "--dry-run")
-        self.assertEqual(repeated["existing_result"], "PASS")
-        self.assertEqual(after, self.memory())
+        self.assertEqual(
+            (self.f.root / result["evidence"]).read_text(encoding="utf-8"),
+            f"fixture check\n{FULL_TEST_SELECTION}\n",
+        )
 
 
 class WindowsAgentCommandTests(unittest.TestCase):
+    @pytest.mark.level("unit")
     def test_powershell_quotes_plain_paths_and_exposes_cli_argv(self) -> None:
         with patch.object(
             agent_commands, "FACTORY_ROOT", PureWindowsPath("C:/John's Lab/.factory")
@@ -211,6 +197,7 @@ class WindowsAgentCommandTests(unittest.TestCase):
         self.assertIn("John''s Lab", command)
         self.assertTrue(command.endswith("'--json' 'status'"))
 
+    @pytest.mark.level("integration")
     def test_encoded_argv_keeps_special_values_and_editable_packet_flags(self) -> None:
         config = "C:/P%ATH% & son's/factory.yaml"
         recipient = 'role "echo | not a command"'
@@ -250,6 +237,7 @@ class WindowsAgentCommandTests(unittest.TestCase):
             ],
         )
 
+    @pytest.mark.level("integration")
     def test_tricky_launcher_path_uses_single_expansion_and_restores_environment(self) -> None:
         bundle = PureWindowsPath("C:/Owner%PATH% & Team’s/.factory")
         expected = str(bundle / "tooling/bin/cli.cmd")

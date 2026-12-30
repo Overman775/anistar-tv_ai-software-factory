@@ -5,9 +5,9 @@ the ticket. Return the report in the requested language.
 
 ## Goal
 
-Suggest improvements to the agent factory's environment and working practices
-so future runs produce better results with fewer errors and less unnecessary work.
-Use experience from actual work to identify changes worth making.
+What value reached the user? Look for the change most likely to improve future
+outcomes or remove avoidable work without losing quality, autonomy or reliability.
+A successful run can contain the strongest evidence.
 
 ## Scope and Approach
 
@@ -16,42 +16,23 @@ session. Read the available history, work results, and relevant instructions.
 Choose sources and investigation depth that help explain what happened.
 State any gaps in the evidence and distinguish observations from assumptions.
 
-The subject is the factory as a whole: its instructions, skills, roles,
-tools, checks, and how they work together. Examine task results to understand
-what the factory helped or hindered, rather than turning the retrospective
-into a general code review.
-
-Use the session as a starting point to examine the whole factory. Follow the
-connections you find. You can examine adjacent stages, other roles and tools,
-test a new hypothesis, or identify an opportunity before an explicit failure occurs.
-Explain why that broader investigation helps. Respect the scope the user sets.
+Trace a consequential result, delay or intervention back to its first observable
+cause. Follow relevant roles, code, checks and tools within the authorized scope.
+For a series, look for recurring mechanisms and differences between comparable
+episodes. A single costly incident can warrant investigation on its own.
 
 ## Possible Directions
 
-These are examples, not a required checklist or an exhaustive list.
-The cues suggest where to start, not conditions that must hold.
-Choose useful directions and add your own.
+Choose the questions that fit the evidence, or pursue a better lead.
 
-- **Navigation and information access.** How easily can agents find relevant code,
-  documentation, and work results? Which connections, logs, or tools would clarify the situation?
-  Useful clues include prolonged searches, hidden dependencies, and missing information.
-- **Checks and feedback.** What could detect an error sooner or show that the task
-  is complete? Examine existing checks and how they are actually used.
-  Start here when an error escaped detection, feedback arrived late, or no routine check covers a relevant risk.
-- **Instructions and standards.** Which rules help agents make decisions? Which
-  rules conflict, repeat each other, are outdated, or make no difference?
-  Look here when agents misinterpret instructions, repeat mistakes, or carry excessive guidance.
-- **Context and work cost.** Where does an agent read unnecessary material, repeat
-  searches, lose important information, or receive excessive tool output?
-  Repeated tool calls, truncated output, and repeated explanations are useful clues.
-- **Agent collaboration.** How well is work distributed? What gets lost between
-  roles and stages? Where does coordination help, and where does it add unnecessary work?
-  Look for lost requirements, duplicate effort, unclear ownership, or repeated handoffs.
-- **Environment design.** Which changes to skills, tools, automation, or project
-  organization could make future runs simpler and more reliable?
-  When an agent makes a mistake, what in its instructions, context, or tools
-  might have contributed to it? What evidence from the run supports that explanation?
-  Consider recurring workarounds and manual steps that suitable tooling could remove.
+- Which requirements reached acceptance? What regressed or escaped a check?
+- Where did time pass before useful work, between roles or during recovery?
+- What did each accepted result cost including retries, failed work and checks?
+- Which material was useful, repeatedly delivered, truncated or hard to find?
+- How did the system handle interruption, lost context and changing inputs?
+- Which decisions needed a person? Which could the worker safely handle?
+- What grows with project size, history or attempts? Could a repeated step,
+  rule or dependency be removed while preserving the guarantee it provides?
 
 ## Choosing Improvements
 
@@ -64,7 +45,7 @@ disconnected from the workflow, or broken. Inspect the actual command and availa
 results before recommending a duplicate. Repairing or connecting an existing check
 may address the problem better than adding another.
 
-Read the repository's check commands and their actual hook/CI configuration.
+When investigating check coverage, inspect the actual commands and hook or CI configuration.
 Check whether relevant checks run through pre-commit, pre-push or CI and whether
 those runs cover the changed scope. If neither hooks nor CI run them, treat the
 missing routine execution as an improvement candidate even before an error
@@ -95,7 +76,9 @@ Do not turn every incident into a universal prohibition. Preserve what already w
 Present the most useful proposals in priority order. Explain what led to each
 proposal, what should change, and why it would help. Where useful, identify a
 specific place to change, a tradeoff, or a way to check the effect.
-Choose the format and level of detail to fit the material.
+For a proposed optimization, compare like-for-like outcomes including failed attempts
+and the cost of improvement. Where useful, propose a control that should fail
+and a separate task to test whether the gain generalizes.
 Concluding that no changes are needed is a valid outcome.
 
 Cite the [original method and adaptation](../skills/factory-meta-retro/CREDITS.md).
@@ -108,13 +91,24 @@ and the safeguards currently relevant to the proposed change. State which
 revision or accepted packet the original worker used. A later fix or a new
 matching lesson in the current search index cannot establish that earlier fact.
 
-For a workflow run start with the packet's event counts, check receipts and
-report references. In the returned report, give the actual checking node and
+For a workflow run use the compact facts to choose where to look. In
+`packet_delivery`, preparation and binding are different starts for overlapping
+intervals ending at confirmation. They can include waiting. Confirmation is
+a readiness signal, not the first edit. A repeated handle does not prove memory.
+Transport bytes and units do not measure tokens, model reading or cost.
+`repeated_check` highlights one expensive group. Inspect its receipts and
+changes before calling any rerun redundant. Equal input maps alone do not
+establish reusable evidence. Keep elapsed time separate from sums of work.
+Compare measured and eligible coverage. Missing values remain unknown.
+
+For a check finding, give the actual checking node and
 dispatch ID, the scheduled check IDs, and the primary reference that supports
 your conclusion. For an omitted check, cite RUN/graph/tasks directly; a
 successful neighboring receipt alone cannot establish what was scheduled. Inspect the failed check, its assignment and its report
-with `cli workflow explain NODE --dispatch TICKET --run RUN`. Locate an
-archived original with `cli workflow list-artifacts RUN`. Use
+with `cli workflow explain NODE --dispatch TICKET --run RUN`. For a suspected
+gap in file tracking, check that execution's `input_scope`. It includes task
+scope beyond declared command inputs. Tracking a file does not prove a test ran.
+Locate an archived original with `cli workflow list-artifacts RUN`. Use
 `cli workflow diagnostics --dispatch TICKET --limit 10` or
 `cli telemetry show --run RUN --dispatch TICKET` for a specific open question.
 A final PASS can follow a failed command or a route that omitted a check.
@@ -134,7 +128,9 @@ match. Give competing matches and uncertainty when attribution is incomplete.
 
 Record each independent occurrence as its own observation. For a newly discovered
 problem, give its observations the same report-local `new_group` when the evidence
-supports the same cause and operation. Keep distinct or uncertain causes separate.
+supports the same cause and operation. Within that group, use identical
+`process` and `operation` values and a distinct `episode` ID for each occurrence.
+Keep distinct or uncertain causes separate, even when operation labels match.
 Count duplicate references to an occurrence once. For a previously recorded
 finding, use its ID and current revision.
 

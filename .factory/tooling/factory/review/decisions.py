@@ -9,7 +9,12 @@ from typing import Annotated, Any, Literal, NotRequired, cast
 from pydantic import ConfigDict, Field, TypeAdapter, with_config
 from typing_extensions import TypedDict
 
-from factory.decisions.decision_contract import ChoiceDefinition, DecisionResult, validate_answer
+from factory.decisions.decision_contract import (
+    CHOICE,
+    ChoiceDefinition,
+    DecisionResult,
+    validate_answer,
+)
 from factory.processes.records import ProcessRun
 from factory.project.contracts import Nonblank
 from factory.review import selection
@@ -256,6 +261,8 @@ def decision_packet(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]
     require_manifest(run, manifest)
     history = _history(run)
     current = history["rounds"][-1]
+    schema = SUBMISSION.json_schema()
+    schema["properties"]["answers"]["additionalProperties"] = CHOICE.json_schema()
     return deepcopy(
         {
             **review_materials(manifest),
@@ -265,6 +272,15 @@ def decision_packet(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]
             if "rules_policy" in run.subject
             else [],
             "definitions": list(history["definitions"].values()),
+            "submission_schema": schema,
+            "submission_instructions": (
+                "Submit only revision, answers, unresolved and errors as defined by "
+                "submission_schema. Use route.revision. Key each outcome by its Decision ID; "
+                "submit each ID at most once and at least one outcome. For each answer, "
+                "provide all option probabilities summing to one and choose the unique maximum. "
+                "If evidence is insufficient, use unresolved; report evaluator failures in errors. "
+                "On rejection correct the body and resubmit on the same dispatch."
+            ),
             "pending": [key for key in history["definitions"] if key not in current["accepted"]],
             "route": _route(run, history),
             "reintake": current["reintake"],
@@ -333,6 +349,17 @@ def record_decisions(run: ProcessRun, manifest: dict[str, Any], value: object) -
         current["unresolved"].pop(key, None)
     current["submissions"].append(deepcopy(submission))
     return _store(run, history)
+
+
+def validate_managed_submission(run: ProcessRun, manifest: dict[str, Any], value: object) -> None:
+    """Check the canonical transition without applying it to the live run."""
+    preview = deepcopy(run)
+    route = record_decisions(preview, manifest, value)
+    submission = SUBMISSION.validate_python(value)
+    require(
+        not (submission.get("answers", {}).keys() & route["errors"].keys()),
+        "Invalid submitted Choice answer",
+    )
 
 
 def criterion_ids(manifest: dict[str, Any]) -> set[str]:

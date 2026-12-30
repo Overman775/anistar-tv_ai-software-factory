@@ -1,7 +1,9 @@
 # Tutorial example. Selected explicitly; does not overwrite existing settings.
 
-# Application profile: documents, rules and project gates.
-project: project/project.yaml
+# Permanent update origin. Set this to the actual source when installing.
+source:
+  kind: local
+  path: /path/to/overfactory-source
 
 # Coordinator instructions for selecting the team and workers.
 router: workflow/router.md
@@ -11,13 +13,9 @@ orchestration: workflow/orchestration.md
 
 # Shared task retry budgets; changing the worker does not reset the counter.
 execution:
+  workspace: shared
+  max_repairs: 5
   retry_budgets:
-    static: 2
-    tests: 2
-    docs: 2
-    review:
-      feature: 2
-      other: 1
     recovery: 1
   on_budget_exhausted: human
 
@@ -67,14 +65,6 @@ agent_workers:
         escalation:
           to: senior-implementer
           after_failed_attempts: 1
-
-  tester:
-    capabilities: {read: true, edit: false, commands: true, web: false}
-    enforcement: instructions
-    mcp:
-      - dart.analyze_files
-      - dcm.dcm_analyze
-    model: luna
 
   teacher:
     role: roles/teacher.md
@@ -201,29 +191,20 @@ models:
     id: deepseek/deepseek-flash
     adapter: pi
 
-# Adapter connects the harness to the transport. This is not a model.
+# The route selects the built-in coordinator and worker instructions.
+# Set instructions or worker_instructions only to override a path.
 adapters:
   codex:
-    # Coordinator instructions: creation, waiting, recovery.
-    instructions: adapters/codex.md
-    # Worker instructions for available harness tools.
-    worker_instructions: adapters/worker/codex.md
-    # Harness in which the agent runs.
     harness: codex
-    # native — API of the current harness; acpx — external ACP client.
     runner: native
 
   # Native Claude adapter; requires a profile with a model supported by this harness.
   claude:
-    instructions: adapters/claude.md
-    worker_instructions: adapters/worker/claude.md
     harness: claude
     runner: native
 
   # ZCode — harness, zcode-acp — bridge, acpx — ACP protocol client.
   zcode:
-    instructions: adapters/acpx.md
-    worker_instructions: adapters/worker/acpx.md
     harness: zcode
     runner: acpx
     # Alias from acpx.connections; not a model name or MCP server.
@@ -231,8 +212,6 @@ adapters:
 
   # Pi — harness; used bridge — svkozak/pi-acp.
   pi:
-    instructions: adapters/acpx.md
-    worker_instructions: adapters/worker/acpx.md
     harness: pi
     runner: acpx
     connection: pi

@@ -25,7 +25,7 @@ from factory.project.contracts import (
     Policy,
 )
 from factory.project.profile_io import check_frozen, fingerprint, safe_path, sha
-from factory.runtime.commands.process import run_process
+from factory.runtime.commands.boundary import run_project_process
 from factory.runtime.workflow_core import atomic_json
 from factory.validation import validation_message
 
@@ -103,12 +103,13 @@ def check_decomposition_gates(
                 raise ValueError("Missing gate working directory")
             prefix = Path(output_dir) / (cid + "-" + uuid.uuid4().hex)
             stdout, stderr = Path(str(prefix) + ".stdout"), Path(str(prefix) + ".stderr")
-            result = run_process(
+            result = run_project_process(
                 execution | {"argv": argv},
                 cwd,
                 stdout,
                 stderr=stderr,
                 input_bytes=payload.encode("utf-8"),
+                project_root=root,
             )
             details[cid] = {
                 "argv": argv,

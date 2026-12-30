@@ -128,6 +128,58 @@ def find_markdown_file(task: dict[str, object] | LoadedTask, json_filepath: str)
     return None
 
 
+def normalize_task_record(task_id: str, task: dict[str, object], filepath: str) -> LoadedTask:
+    """Normalize one raw record while retaining structural diagnostics and graph links."""
+    purpose = task.get("purpose")
+    affected_layers = task.get("affected_layers")
+    dependency_value = task.get("depends_on")
+    blocked_by = task.get("blocked_by")
+    estimate_label, estimate_min, estimate_max = normalize_estimate(task)
+    deferred = task.get("deferred")
+    if "deferred" not in task or deferred is None:
+        deferred = []
+    scope = task.get("scope")
+    parent_task = task.get("parent_task")
+
+    structural_errors = []
+    try:
+        TASK_RECORD.validate_python(task)
+    except ValidationError as error:
+        structural_errors.append(validation_message(f"Task '{task_id}'", error, TASK_RECORD))
+    estimate_value = task.get("estimate")
+    return {
+        "id": task_id,
+        "source_id": task.get("id"),
+        "acceptance_ids": task.get("acceptance_ids"),
+        "contributes_to_acceptance_ids": task.get("contributes_to_acceptance_ids", []),
+        "local_acceptance_criteria": task.get("local_acceptance_criteria", []),
+        "filename": task.get("filename"),
+        "title": task.get("title"),
+        # Preserve truthy malformed names while the record still carries errors.
+        "name": task.get("title") or task.get("outcome") or "Untitled",  # type: ignore[typeddict-item]
+        "outcome": task.get("outcome"),
+        "scope": scope,
+        "affected_layers": affected_layers,
+        "contract_type": task.get("contract_type"),
+        "purpose": purpose,
+        "implemented": task.get("implemented"),
+        "consumers": task.get("consumers"),
+        "research_question": task.get("research_question"),
+        "timebox_hours": task.get("timebox_hours"),
+        "expected_result": task.get("expected_result"),
+        "estimate_raw": estimate_value,
+        "structural_errors": structural_errors,
+        "estimate": estimate_label,
+        "estimate_min_hours": estimate_min,
+        "estimate_max_hours": estimate_max,
+        "depends_on": dependency_value,
+        "blocked_by": blocked_by,
+        "parent_task": parent_task,
+        "deferred": deferred,
+        "file": filepath,
+    }
+
+
 def load_tasks(staging_dir: str | Path) -> LoadResult:
     """Return tasks, envelopes and load errors in one fixed result shape."""
     all_tasks: dict[str, LoadedTask] = {}
@@ -196,56 +248,9 @@ def load_tasks(staging_dir: str | Path) -> LoadResult:
             else:
                 task_id = f"<invalid-id:{relative_file.replace(os.sep, ':')}#{task_index + 1}>"
 
-            purpose = task.get("purpose")
-            affected_layers = task.get("affected_layers")
-            dependency_value = task.get("depends_on")
-            blocked_by = task.get("blocked_by")
-            estimate_label, estimate_min, estimate_max = normalize_estimate(task)
-            deferred = task.get("deferred")
-            if "deferred" not in task or deferred is None:
-                deferred = []
-            scope = task.get("scope")
-            parent_task = task.get("parent_task")
-
-            structural_errors = []
-            try:
-                TASK_RECORD.validate_python(task)
-            except ValidationError as error:
-                structural_errors.append(
-                    validation_message(f"Task '{task_id}'", error, TASK_RECORD)
-                )
-            estimate_value = task.get("estimate")
-            all_tasks[task_id] = {
-                "id": task_id,
-                "source_id": source_task_id,
-                "acceptance_ids": task.get("acceptance_ids"),
-                "contributes_to_acceptance_ids": task.get("contributes_to_acceptance_ids", []),
-                "local_acceptance_criteria": task.get("local_acceptance_criteria", []),
-                "filename": task.get("filename"),
-                "title": task.get("title"),
-                "name": task.get("title") or task.get("outcome") or "Untitled",
-                "outcome": task.get("outcome"),
-                "scope": scope,
-                "affected_layers": affected_layers,
-                "contract_type": task.get("contract_type"),
-                "purpose": purpose,
-                "implemented": task.get("implemented"),
-                "consumers": task.get("consumers"),
-                "research_question": task.get("research_question"),
-                "timebox_hours": task.get("timebox_hours"),
-                "expected_result": task.get("expected_result"),
-                "estimate_raw": estimate_value,
-                "structural_errors": structural_errors,
-                "estimate": estimate_label,
-                "estimate_min_hours": estimate_min,
-                "estimate_max_hours": estimate_max,
-                "depends_on": dependency_value,
-                "blocked_by": blocked_by,
-                "parent_task": parent_task,
-                "deferred": deferred,
-                "file": filepath,
-                "markdown_file": find_markdown_file(task, filepath),
-            }
+            record = normalize_task_record(task_id, task, filepath)
+            record["markdown_file"] = find_markdown_file(task, filepath)
+            all_tasks[task_id] = record
             if all_tasks[task_id]["markdown_file"] is None:
                 load_violations.append(
                     f"🚨 Task '{task_id}': Markdown-file from the filename field "

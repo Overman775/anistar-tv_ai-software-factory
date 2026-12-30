@@ -8,19 +8,23 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from graphlib import CycleError
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from pydantic import TypeAdapter, ValidationError
 
+from factory.checks.contracts import independent_observation_assessor
 from factory.context.context import PROCESS_ROLES
 from factory.dependency_graph import DependencyGraph, compile_dependencies
 from factory.project.profile_rules import (
+    CHECK_SPEC,
+    check_definition,
     check_task,
     required_checks,
 )
 from factory.runtime.contracts import (
     Agent,
     Config,
+    Dispatch,
     Graph,
     GraphTopology,
     Node,
@@ -72,11 +76,11 @@ def expand_intake_checks(raw: object, config: Config) -> Graph:
             explicit = task.get("required_checks")
             if not isinstance(explicit, list):
                 raise Invalid("required_checks must be a list")
-            require(
-                all(isinstance(c, dict) and c.get("id") not in by_id for c in explicit),
-                "Explicit check conflicts with derived project check",
-            )
-            task["required_checks"] = [*explicit, *checks]
+            for declaration in explicit:
+                parsed = acceptance_guard(CHECK_SPEC.validate_python, declaration)
+                if registered := by_id.pop(parsed["id"], None):
+                    acceptance_guard(check_definition, registered, parsed, label="mandatory")
+            task["required_checks"] = [*explicit, *by_id.values()]
     return parse_graph(graph)
 
 
@@ -99,7 +103,64 @@ def ancestors(nodes: dict[str, Node], node_id: str) -> set[str]:
 
 
 def completed_nodes(state: State) -> frozenset[str]:
-    return frozenset(key for key, node in state["nodes"].items() if node["status"] == "done")
+    return frozenset(
+        key for key, node in state["nodes"].items() if node["status"] == "done"
+    ) | consumed_diagnostic_probes(state)
+
+
+def consumed_diagnostic_probes(state: State) -> frozenset[str]:
+    """Only a completed investigation can consume its own pre-fix probe."""
+    probes = [node for node in state["graph"]["nodes"] if "diagnostic_probe_for" in node]
+    if not probes:
+        return frozenset()
+    diagnoses = {node["id"] for node in state["graph"]["nodes"] if "diagnosis_for" in node}
+    attempts = [state["nodes"][key] for key in diagnoses]
+    attempts.extend(
+        cast(Dispatch, previous)
+        for event in state["events"]
+        if event["event"] == "invalidated"
+        and event.get("node") in diagnoses
+        and (previous := event.get("previous")) is not None
+    )
+    resolved = {
+        (dispatch["dispatch_id"], row["verification_node"])
+        for dispatch in attempts
+        if dispatch["status"] == "done"
+        and dispatch.get("report", {}).get("stage_result") == "ROOT_CAUSE_FOUND"
+        for row in dispatch.get("role_records", [])
+        if "verification_node" in row
+    }
+    return frozenset(
+        node["id"] for node in probes if (node["diagnostic_probe_for"], node["id"]) in resolved
+    )
+
+
+def settled_investigations(state: State) -> frozenset[str]:
+    """A repair's scoped diagnostic material remains history on later candidates."""
+    repaired = {
+        ref["dispatch_id"]
+        for repair in state.get("corrections", [])
+        if repair["decision"] in {"retry", "escalate"}
+        and (ref := repair.get("diagnosis_report_ref")) is not None
+    }
+    probes = consumed_diagnostic_probes(state)
+    current = {
+        state["nodes"][node["id"]].get("dispatch_id")
+        for node in state["graph"]["nodes"]
+        if "diagnosis_for" in node
+    }
+    return frozenset(
+        node["id"]
+        for node in state["graph"]["nodes"]
+        if ("diagnosis_for" in node and state["nodes"][node["id"]].get("dispatch_id") in repaired)
+        or (
+            node["id"] in probes
+            and (
+                node["diagnostic_probe_for"] in repaired
+                or node["diagnostic_probe_for"] not in current
+            )
+        )
+    )
 
 
 def validate_check_paths(t: Task, workspace: Path) -> None:
@@ -146,17 +207,14 @@ def validate_task_topology(g: Graph, config: Config, nodes: dict[str, Node]) -> 
         accept = accepts[0]
         upstream = graph.ancestors(accept)
         require(set(own) - {accept} <= upstream, "Task has work outside acceptance path")
-        verify = [k for k, n in own.items() if n["stage"] == "verify"]
+        verify = {
+            k for k, n in own.items() if n["stage"] == "verify" and "diagnostic_probe_for" not in n
+        }
         full_verify = [k for k in verify if "required_check_ids" not in nodes[k]]
-        final_verifier = [
-            k
-            for k, n in own.items()
-            if n["stage"] == "review" and agents[agent_key(n)]["role"] == "verifier"
-        ]
-        require(full_verify or final_verifier, "Missing final verification")
+        require(full_verify, "Missing final engine verification")
         writers = {k for k, n in own.items() if n.get("owns")}
         require(
-            any(writers <= graph.ancestors(v) for v in [*full_verify, *final_verifier]),
+            any(writers <= graph.ancestors(v) for v in full_verify),
             "Verification must follow all writers",
         )
         for check in task["required_checks"]:
@@ -201,20 +259,32 @@ def validate_task_topology(g: Graph, config: Config, nodes: dict[str, Node]) -> 
         writer_paths = (path for node in own.values() for path in node.get("owns", []))
         if needs_judge(task, config, writer_paths):
             require(
-                reviews and any(set(verify) <= graph.ancestors(r) for r in reviews),
-                "Missing final review after verification",
+                any(
+                    agents[agent_key(nodes[r])]["role"] == "judge" and verify <= graph.ancestors(r)
+                    for r in reviews
+                ),
+                "Missing independent Judge after verification",
             )
         authors = {agent_key(n) for n in own.values() if n.get("owns")}
         require(
             len(authors) <= 1,
             "Each task has at most one product author",
         )
-        testers = {agent_key(nodes[v]) for v in verify}
-        require(not authors & testers, "Author cannot verify its own changes")
         require(
-            all(nodes[r]["agent"] not in authors | testers for r in reviews),
-            "Independent Judge must differ from author and Tester",
+            all(nodes[r]["agent"] not in authors for r in reviews),
+            "Independent review must differ from the author",
         )
+        for check in task["required_checks"]:
+            if check["kind"] != "observation":
+                continue
+            assessor = acceptance_guard(independent_observation_assessor, check)
+            require(
+                any(
+                    agents[agent_key(nodes[r])]["role"] == assessor and verify <= graph.ancestors(r)
+                    for r in reviews
+                ),
+                f"Observation {check['id']} requires an independent {assessor} after verification",
+            )
         if task["risk"] == "high":
             require(reviews, "High risk requires independent Judge review")
         for dep in task.get("depends_on", []):
@@ -242,9 +312,17 @@ def _validate_nodes(
         require(n["task"] in tasks, "Unknown task")
         require(set(n["depends_on"]).issubset(nodes), "Unknown node dependency")
         require(n["id"] not in n["depends_on"], "Self dependency")
-        if n["stage"] == "accept":
-            if n.get("agent") is not None:
-                raise Invalid("Acceptance belongs to orchestrator")
+        for dep in (nodes[key] for key in n["depends_on"]):
+            if "diagnosis_for" in dep or "diagnostic_probe_for" in dep:
+                require(
+                    n["stage"] == "accept" and n["task"] == dep["task"],
+                    "Symptom evidence cannot become a prerequisite for new work",
+                )
+        if n["stage"] in {"verify", "accept"}:
+            require(
+                n["agent"] is None,
+                f"{n['stage']} belongs to the engine; remove the legacy agent declaration",
+            )
         else:
             require(n.get("agent") in agents, "Unknown agent")
             role = agents[agent_key(n)]["role"]
@@ -259,6 +337,18 @@ def _validate_nodes(
             )
         if n["stage"] in {"verify", "review", "accept", "explore"}:
             require(not n.get("owns"), "Read/check node cannot own product writes")
+        if "diagnosis_for" in n:
+            require(
+                n["stage"] == "explore"
+                and agents[agent_key(n)]["role"] == "bug-hunter"
+                and all(nodes[key]["stage"] == "accept" for key in n["depends_on"]),
+                "A symptom investigation is a read-only BugHunter assignment",
+            )
+        if "diagnostic_probe_for" in n:
+            require(
+                n["stage"] == "verify" and bool(n.get("required_check_ids")),
+                "A diagnostic probe must select registered checks",
+            )
         if n["stage"] == "verify":
             require(
                 "project-checks" in n.get("resources", []),
@@ -270,15 +360,34 @@ def _validate_nodes(
                 config["_project"]["data"],
                 n,
                 tasks[n["task"]],
-                agents[agent_key(n)]["role"],
+                "engine" if n["stage"] == "verify" else agents[agent_key(n)]["role"],
+                registered_only=n["stage"] == "verify" or "source" in config,
             )
             if n.get("required_check_ids"):
                 validate_check_paths(
                     {**tasks[n["task"]], "required_checks": obligations["allowed_checks"]},
                     workspace,
                 )
-        if n["stage"] == "verify":
-            require(agents[agent_key(n)]["role"] == "tester", "Verification needs Tester")
+            if n["stage"] == "verify" and "required_check_ids" in n:
+                selected = set(n["required_check_ids"])
+                for check_id in obligations.get("approval_policies", {}):
+                    required = acceptance_guard(
+                        finish_requirements.independent_approval_checks,
+                        config["_project"]["data"],
+                        n,
+                        tasks[n["task"]],
+                        check_id,
+                    )
+                    missing = required - selected
+                    require(
+                        not missing,
+                        f"Focused verification for approval-controlled check {check_id} "
+                        "must include independent required checks: " + ", ".join(sorted(missing)),
+                    )
+            if n["stage"] == "verify":
+                require(
+                    obligations["required_checks"], "Engine verification has no required checks"
+                )
         if n["stage"] == "review":
             require(
                 agents[agent_key(n)]["role"] in {"judge", "verifier"},
@@ -310,7 +419,16 @@ def validate_graph(
     for group in (agents, tasks, nodes, g["sources"]):
         if not (all(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_-]*", k) for k in group)):
             raise Invalid("Invalid identity")
+    specializations = config["_project"]["data"].get("specializations", {})
     for a in agents.values():
+        if alias := a.get("specialization"):
+            require(
+                specializations.get(alias) == a["role"], f"Invalid project specialization: {alias}"
+            )
+        require(
+            a["role"] != "tester",
+            "Tester is historical; remove its declaration and register verification checks",
+        )
         require(a["role"] != "teacher", "Teacher runs once after successful archival")
         require(
             a["role"] not in {"developer", "test-writer", "generalist"},
@@ -357,6 +475,7 @@ def validate_graph(
             config["_project"]["data"],
             t,
             final=len(tasks) == 1 or t.get("kind") == "integration",
+            registered_only="source" in config,
         )
         validate_check_paths(t, workspace)
         require(
@@ -442,9 +561,8 @@ def validate_assignment_lineage(
                 "Broken correction agent lineage",
             )
             require(
-                graph["agents"].get(origin) == {"role": agent["role"], "profile": expected}
-                and graph["agents"].get(target)
-                == {"role": agent["role"], "profile": record["to_profile"]},
+                graph["agents"].get(origin) == {**agent, "profile": expected}
+                and graph["agents"].get(target) == {**agent, "profile": record["to_profile"]},
                 "Correction agent registration changed",
             )
             logical_agent = target
@@ -505,8 +623,8 @@ def diagram(state: State) -> str:
                 lines.append("    and Ready branch")
             dispatch = state["nodes"].get(n["id"])
             status = dispatch["status"] if dispatch else "planned"
-            if n["stage"] == "accept":
-                lines.append(f"        O->>O: {label(n['task'])} acceptance · {status}")
+            if n["agent"] is None:
+                lines.append(f"        O->>O: {label(n['id'])} · {status}")
             else:
                 target = ids[agent_key(n)]
                 lines.append(f"        O->>{target}: {label(n['id'])} · {status}")
@@ -518,7 +636,7 @@ def diagram(state: State) -> str:
             n = nodes[e["node"]]
             lines += [
                 "    opt Recorded correction",
-                f"        O-->>{ids[agent_key(n)]}: {label(e['reason'])}",
+                f"        O-->>{ids[n['agent']] if n['agent'] else 'O'}: {label(e['reason'])}",
                 "    end",
             ]
     if state["status"] == "cancelled":

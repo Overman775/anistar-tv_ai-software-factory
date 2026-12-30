@@ -1,64 +1,341 @@
 # Workflow helpers
 
-The Orchestrator follows the scheduling graph. Claim returns a single adapter action for the ticket. A replay returns a reconciliation instruction. These Python helpers load YAML, validate a
-proposed graph, reserve local resources, preserve evidence/counters and invoke
-ACP and declared required check commands. They are not a daemon, sandbox, semantic verifier or cross-machine queue.
-Prepare Python 3.14 with [factory setup](../skills/factory-install/references/integration.md#interpreter).
-Run commands from the consumer checkout. `--workspace` can select another
-checkout; `--config` can select another factory YAML. Do not run application work
-inside the Lab snapshot, which has no AniStar source or Flutter toolchain.
+[Installed Implement](#isolated-runs) · [Source-development diagnostics](#source-development)
 
-## Tool layout
+## Isolated runs
 
-From the project root, run `.factory/tooling/bin/cli help agents` for the
-agent entry points or `.factory/tooling/bin/cli workflow --help` for workflow
-commands. On native Windows use `.\.factory\tooling\bin\cli.cmd`. The shorthand
-`cli` below means the corresponding project-local launcher.
+### Install and attach
+
+Use the [personal installation](../skills/factory-install/references/integration.md#bundle-and-host).
+Run `factory` from the project's attached Git checkout. If PATH lacks that
+name, use `~/.factory/bin/factory`. Follow [project attachment](../skills/factory-install/references/integration.md#project-local-scope).
+Review and commit the project policy and registered command inputs before
+trusting their exact preview. Reapprove only reviewed changes to those inputs.
+
+For Local, select a supported native Codex profile in
+`~/.factory/factories/current/factory.yaml`. Set explicit model and effort for
+each profile, including escalation targets and Reviewer/Judge defaults for
+automatic Review. Confirm
+`codex --version` reports `codex-cli 0.179.0` and sign in with `codex login`.
+Keep client credentials out of YAML and packets. See the [source configuration
+example](../factory.example.yaml) for field names. The selected profiles,
+their client and the task's actual command requirements govern admission.
+
+### Choose the working copy
+
+- **Shared** uses the controlling checkout with one writer. Select
+  `execution.workspace: shared` in the factory YAML. Commit or set aside
+  tracked changes and non-ignored untracked files before admission. To keep
+  local edits, preview a Worktree and explicitly include any needed untracked
+  inputs.
+  Untracked or ignored files in the controlling checkout are not copied into
+  an assignment by default.
+- **Worktree** uses a separate managed Git copy. It can run independent task
+  writers on different copies. For a clean committed source, add
+  `--mode worktree` to submission. Policy, declared reads and other pinned
+  Worktree inputs must be tracked in the Git base.
+- **Private Worktree input** preserves the owner's staged and unstaged
+  state. Review the exact preview of tracked changes, included explicit
+  untracked paths and exclusions. Use `--include` for each approved
+  untracked path. Ignored files, credential paths and protected paths cannot
+  be authorized this way. A confirmed tracked-input Local Worktree path is
+  supported. The exact installed Local macOS single-writer case with an
+  approved untracked `--include` fails with `Target checkout is not clean`
+  before the first worker question. Preserve its file and follow the reported
+  reconciliation; the dependent-author exercise does not qualify this variant.
+  Stop on a blocked path. Pass the same paths and preview digest to submit.
+  Refresh approval if the preview changes.
+
+Both Local modes run under your account on macOS or Linux. Trust the project
+and check commands. A Git worktree separates edits, not process permissions.
+Agent restrictions apply to agent calls. Separate checks use the platform's
+command policy. Linux runs approved Local project commands as trusted code.
+macOS applies its own command restrictions and can reject a check needing
+unavailable capabilities. No pilot host or additional sandbox is required.
+An optional profile `worktree_setup` runs on macOS Local Worktree before
+the author starts. Linux rejects it before reserving a copy. It is separate
+from ordinary registered checks.
+
+### Installed containers
+
+Use only a Linux profile qualified through the installed CLI, including
+recovery after the Control host stops unexpectedly. An adapter check alone cannot
+establish recovery. Start from a clean committed checkout. The pinned image
+must provide ACPX with only the `image-acp` connection. Keep host credentials
+on the host. Omit `--after`, `--branch`, `--pr`, `--snapshot` and `--include`.
+
+- `--mode container` selects local rootless Docker. Use the owner's Unix
+  socket, systemd with cgroup v2 and a preloaded image pinned by its full
+  `sha256:` ID in `execution.container.image`.
+- Add `--host NAME` for the dedicated OpenSandbox profile at
+  `https://127.0.0.1:8443` with an explicit CA, `execution.answer_timeout`
+  and a private exchange directory outside the checkout. Select a host with
+  `qualification` and no `codex_lease`. Match `execution.container.image`
+  to `qualification.image` using the local image ID or a repository digest.
+  Pin the full local ID separately in `qualification.image_id`.
+
+Unsupported installed container profiles return `EXECUTION_ROUTE_UNAVAILABLE`
+before provider access or request registration. Control never switches routes
+automatically. After host loss, keep the reader reservation if its exit is
+unconfirmed or a file transfer may have started.
+
+### Propose and submit
+
+[Factory Implement](../skills/factory-implement/SKILL.md) can prepare the
+JSON from the owner's request. A program can use the [same intake](orchestration.md#entry).
+For this read-only example, use a committed `README.md` and a reviewed
+profile with `gate_files: [gates.yaml]`. Commit this example gate next to
+`.factory/project.yaml`, or use the project's existing registered commands.
+Preserve every applicable check.
+
+```yaml
+gates:
+  - id: startup
+    at: [implement.verify]
+    checks:
+      - id: readme-nonempty
+        kind: static
+        level: slice
+        method: Check that the documented input exists and is nonempty.
+        execution:
+          argv: [test, -s, README.md]
+          cwd: .
+          timeout_seconds: 10
+          inputs: [README.md]
+```
+
+Save the proposal file outside the checkout. The command receipt checks the
+input file. Judge evaluates the cited startup section.
+
+```json
+{
+  "sources": {
+    "request": {
+      "text": "Inspect README.md and identify the documented startup step.",
+      "acceptance": [
+        {"id": "AC-01", "applies_to": "global", "requirement": "Report cites the startup section", "verification": "Compare the cited section with README.md"}
+      ]
+    }
+  },
+  "tasks": {
+    "inspect": {
+      "slice": "startup",
+      "source": "request",
+      "outcome": "Identify the documented startup step",
+      "reason": "Locate the usage instructions",
+      "risk": "low",
+      "kind": "task",
+      "inquiry": "research",
+      "independent_review": false,
+      "scope": ["README.md"],
+      "depends_on": [],
+      "acceptance_ids": ["AC-01"],
+      "required_checks": [
+        {"id": "inspect-readme", "category": "acceptance", "kind": "observation", "criteria": ["AC-01"], "method": "Compare the cited section with README.md", "assessor": "judge"}
+      ],
+      "project_check_inputs": {}
+    }
+  },
+  "nodes": [],
+  "agents": {}
+}
+```
+
+```sh
+factory runs propose --file /path/to/proposal.json --json
+factory runs submit --key REQUEST --task PROPOSAL_ID --json
+factory runs watch RUN --json
+```
+
+Replace `PROPOSAL_ID` with the proposal result's ID and `RUN` with the
+submission result's ID. Retry submission with the same key and inputs.
+A write task or private Worktree start requires explicit
+`--accept-local-commit` authorization. A confirmed tracked-input Worktree path
+is supported. The syntax below shows an approved untracked `--include` input;
+the installed Local macOS single-writer variant is not qualified and currently
+fails with `Target checkout is not clean` before its first worker question.
+Keep the approved file and follow the diagnostic; do not read these lines as a
+successful installed journey or as qualification of every Worktree input
+variant.
+
+```sh
+factory runs preview --task PROPOSAL_ID --mode worktree --include notes.md --json
+factory runs submit --key REQUEST --task PROPOSAL_ID --mode worktree \
+  --include notes.md --snapshot DIGEST --accept-local-commit --json
+```
+
+### Observe and intervene
+
+One watch streams saved and live events. Closing it leaves Control working
+while the computer remains running. With `--json`, events go to stderr and
+the final cursor goes to stdout. Resume with the last received cursor.
+
+```sh
+factory runs watch RUN --after CURSOR --json
+factory runs answer RUN QUESTION 'Explicit owner reply' --json
+factory runs status RUN --json
+factory runs logs RUN --json
+factory runs recover RUN --json
+factory runs stop RUN 'Owner reason' --json
+```
+
+Only the addressed task and real dependents wait for an open question.
+Use its saved ID and pass the owner's answer. Read delivery evidence in
+the stream. Use saved status/logs for a specific diagnostic. Live status requires the bound Control host. Repair the reported
+prerequisite, then recover the affected run. Unknown effects hold the
+reservation until reconciled. Stop is a request. Wait for terminal evidence
+before using the same copy again.
+
+### Verify and receive
+
+```sh
+factory runs verify RUN --json
+factory runs result RUN --json
+```
+
+The engine runs registered commands and preserves their receipts. Inspect
+outcome and evidence for the final contents, including the combined Worktree
+tree after merges, independent Judge and any required Code Review. Verify
+the accepted result before using it. Shared changes are already in the
+original checkout. Worktree retains a separate result; inspect its preview
+before authorizing an explicit apply:
+
+```sh
+factory runs apply RUN --key APPLY_REQUEST --preview DIGEST --json
+```
+
+Apply preserves the original HEAD and index. Stop editing affected files
+during apply. On conflict, stale preview or unknown effect, inspect the
+reported paths. Repeat the original key and digest for the same operation. On macOS, use
+`factory runs result RUN --check ID` to request a supported registered recheck
+of the applied contents. That receipt is separate from the archived acceptance.
+Linux supports registered checks during execution but cannot recheck the
+combined contents through this post-apply command.
+
+### Keep and inspect an accepted result
+
+The project registry and its accepted evidence are the operational record.
+After acceptance, inspect the recorded outcome and inventory from the attached
+checkout:
+
+```sh
+factory runs status RUN --json
+factory runs artifacts RUN --json
+factory runs report RUN NODE DISPATCH --json
+factory runs logs RUN --json
+factory runs usage RUN --json
+```
+
+The installed `factory runs status RUN --json` reads saved state. The
+installed public launcher rejects `factory runs status RUN --live --json`
+with `invalid_operation: Installed operation requires the bound Control host`.
+Only source Control in its bound-host context accepts the read-only probe:
+
+```sh
+.factory/tooling/bin/cli runs status RUN --live --json
+```
+
+For remote checkouts, that probe reports fresh provider status and the last
+committed Runtime observation; unavailable or unprobed Runtime fields stay
+unknown. Local Worktree status includes a fresh workspace probe and its failure
+diagnostic. The `live.release` field is a preview of existing authority and
+evidence in the source Control response. Ordinary installed status has no
+probe-created release data, and there is no `runs release` command.
+
+For explicit portability, export one accepted result to a new directory, then
+verify that copy without importing it:
+
+```sh
+factory runs export RUN --output ./portable-result --json
+factory runs verify RUN --archive ./portable-result --json
+```
+
+The portable manifest has `kind=factory-run-export`, `format=1`. The package
+contains the accepted receipt, applicable closed workflow and Review evidence,
+and reachable Git objects, including tracked project-profile inputs in that
+ancestry. It does not bundle the live Control registry, queues, receiver state,
+temporary workspaces, untracked local data, Method settings or recipient
+settings as separate members. The Git validator rejects recognized credential
+paths in the result's new commit history, but this is not a guarantee that all
+credential material is absent from inherited history or arbitrary tracked
+file contents. Keep private packages local. Detached verification reports
+`registry_match=not_checked`: it checks integrity and coverage without
+establishing project provenance, authorizing apply, or restoring a lost
+project registry. Use `runs export-artifact` for
+one verified artifact when a full package is unnecessary; give it the logical
+path shown by `runs artifacts` and a new output file:
+
+```sh
+factory runs export-artifact RUN LOGICAL_PATH ./evidence-copy --json
+```
+
+Export destinations must be new paths.
+
+After temporary Runtime or transfer loss, verified reading requires the project
+Control store, its required Review slices, and reachable Git. Loss of that
+authoritative storage needs separately preserved verified data or an earlier
+portable package; it is not automatically recoverable.
+The package is a portable verification copy, not an automatic recovery or
+migration path. A lost registry, missing mandatory Review evidence, or
+unavailable Git objects cannot be reconstructed from a partial export. The
+current format rejects old or mixed stores before writing; it does not migrate,
+reset, or erase an older installation. Keep the old home intact until its
+records are separately reconciled under their original version's procedure.
+
+## Source development
+
+Standalone Planning, Decompose, Code Review, PR comment helpers and Retro
+lifecycle commands require their source-checkout route. The personal launcher
+does not bind those operations to project storage. Embedded Implement Review
+uses its own Runtime path. Generic `workflow` reads and mutations also require
+the applicable bound Runtime or the original source checkout. Parser help
+describes syntax. A parsed command can still return a storage-boundary error.
+Report the unavailable operation on an installed-only project. Do not create
+a second checkout-local database or copy tooling there to bypass the error.
+
+The source-checkout tools below describe authorized manual diagnostics and
+historical workflow inspection. Use `.factory/tooling/bin/cli` from a prepared
+source checkout. Installed submissions use the [public run entry](#isolated-runs).
+Do not replay internal claim, finish, archive or cleanup commands for a run
+driven by Control. Resolve the run through its saved address.
 
 ## Workspace selection
 
-For shared or already managed Implement, the coordinator calls this before
-taking a config snapshot, preparing the graph or starting any worker:
+Submit from the controlling Git checkout. When omitted,
+`execution.workspace` defaults to `shared` and uses that checkout. Managed
+Local Worktree creates a sibling checkout on a run-specific branch after
+Control allocates a slot. Select the installed mode through the
+[run commands](#isolated-runs). Docker and OpenSandbox require separate
+[installed container profiles](#installed-containers).
 
-```bash
-.factory/tooling/bin/cli workflow prepare-workspace
-```
-
-`execution.workspace: shared` uses the current checkout and is the default when
-omitted. Submit Docker and worktree requests through [isolated runs](#isolated-runs)
-from the controlling checkout. A worktree request creates a sibling checkout
-on a run-specific branch after the host allocates a slot.
-
-In an isolated workspace the command returns the existing run's checkout and
-configuration. All Implement participants use those paths. Stop or inspect an
-isolated run with its ID from the controlling checkout. Keep its worktree and
-branch for review and delivery; do not merge, remove or
-discard them as a side effect of the run. A worktree separates working files and
-index; Git data are shared and process access is governed by the actual host.
+Use `cli workflow prepare-workspace` for an explicitly authorized manual
+operation that needs to identify its checkout and configuration. For a
+managed run it reports the existing checkout and configuration. Inspect or
+stop a run by its ID from the controlling checkout. Git objects and refs are
+shared across linked worktrees. Actual host permissions govern process access.
 
 ## Configuration and preparation
 
-Read the instructions and create the run with the same pin.
+Read the accepted instructions using the pin for the selected configuration.
 
 ```bash
 config_pin="$(.factory/tooling/bin/cli workflow config)"
 .factory/tooling/bin/cli workflow read-instructions "$config_pin" roles/orchestrator.md
-proposal_id="$(PYTHONPATH=.factory/tooling .factory/.venv/bin/python .factory/tooling/examples/example_workflow.py)"
-.factory/tooling/bin/cli workflow validate "$proposal_id"
-.factory/tooling/bin/cli workflow init "$proposal_id" --config-pin "$config_pin"
 ```
 
-The pin identifies the configuration path and the hashes of all accepted instructions.
-Each pre-run read reloads the configuration and verifies the bytes it returns.
-Initialization checks the pin before opening the run. See the [orchestration entry](orchestration.md#entry).
+The pin identifies the YAML path and instruction hashes. Each pre-run read
+verifies the bytes it returns. Qualify the request and publish its typed
+proposal through [the orchestration entry](orchestration.md#entry). You can
+inspect a prepared proposal with `cli workflow validate PROPOSAL_ID`.
+Normal submission freezes the accepted inputs and initializes the Ledger in
+the assigned environment. An explicitly authorized manual initialization uses
+`cli workflow init PROPOSAL_ID --config-pin PIN`.
 
-Human edits `.factory/factory.yaml`; the orchestrator writes the graph. Profile
-paths are relative to YAML. `models.*.id: null` explicitly permits the backend's
-configured default; record its real identity before dispatch. A missing exact
-model never silently falls back. Effort is passed only through a confirmed
-adapter mapping. The shipped native model is a configurable choice, not proof
-of availability on another account. Native defaults to Codex; changing native
-harness/profile requires the matching host adapter.
+Profile paths are relative to the selected YAML. Each worker resolves its
+model and effort from its role profile. The accepted environment must qualify
+that route. `models.*.id: null` allows an explicitly selected backend default.
+The adapter records the actual model before dispatch and applies effort
+through its confirmed mapping.
 
 The file `.factory/tooling/examples/example_workflow.py` is a runnable structural example
 for a small low-risk label correction. Replace source/outcome/scope with the real
@@ -95,10 +372,11 @@ Graph:
 All task work must reach exactly one accept node. Authoritative verify follows
 all writers. Independent review follows verification and has a different agent.
 Implementer authors product code and tests. High-risk work requires test evidence
-from Tester and independent review by Judge. Dependencies across tasks
+from registered Verify and independent review by Judge. Dependencies across tasks
 include predecessor acceptance. A batch of several tasks needs one integration
-task depending on all others with union scope. Its verification checks the actual
-combined tree; local acceptance alone does not finish the batch.
+task depending on all others with union scope, all selected criteria across sources
+and independent review. Its verification checks the actual combined tree; local
+acceptance alone does not finish the batch.
 
 Scope must include all task changes including tests, generated files and docs.
 The orchestrator compares it with real git diff/untracked changes, separating
@@ -107,6 +385,9 @@ whether a claimed command was actually run; the parent verifies raw evidence.
 Role ownership and mandatory project command choice are also semantic checks.
 
 ## Native/ACP dispatch and results
+
+These Ledger examples apply to authorized manual assignments and recovery.
+Implement Runtime drives the normal graph while the observer follows `runs watch`.
 
 ```bash
 .factory/tooling/bin/cli workflow claim write-label --ticket TICKET
@@ -130,8 +411,15 @@ packet inline or by the file route below; ACP persists it in its prompt.
 ```bash
 .factory/tooling/bin/cli workflow accept accept-label
 .factory/tooling/bin/cli workflow archive completed "Brief outcome"
-.factory/tooling/bin/cli workflow clean
+.factory/tooling/bin/cli workflow status --json
+.factory/tooling/bin/cli workflow verify-history RUN_ID --json
 ```
+
+For a direct run, use the terminal run ID from status. Stop on a mismatch or
+failed verification. For a completed run, follow the [Teacher handoff](../skills/factory-lessons/references/dispatch.md)
+for that run's `after_archive.event_id`. Dispatch a ready job once. Record the
+outcome or blocker, then follow [cleanup](../skills/factory-implement/references/shared-cleanup.md)
+after all workers stop.
 
 The workflow ledger lives in `.factory/memory/workflow.sqlite3` from intake through
 cleanup. Use `cli workflow status` to inspect the current run. A successful close
@@ -139,7 +427,7 @@ commits the terminal state and the final Teacher job together. Cancellation comm
 the state alone. Cleanup releases the current run slot. Search reads the published
 rows from the database. Query `closed_steps` for each final node and
 `closed_attempts` for its report references. Packets, original reports, check logs, telemetry and attachments live in the same database.
-Native delivery reads the stored packet. ACPX materializes a temporary packet for its file interface.
+Native and ACPX file delivery materialize a working copy of the stored packet.
 The workflow database retains local Teacher search evidence. Only eligible production observations enter the OTLP delivery feed. An empty database is initialized on first use. Existing databases must match the current layout. Packet receipts reference the stored packet by artifact ID and track served and acknowledged counts per recipient. Cleanup verifies the stored bytes and removes registered working copies.
 
 After closing a run, query `acpx_sessions` for collection status and session cost,
@@ -174,9 +462,13 @@ User instructions and lesson cards travel separately in Git.
 .factory/tooling/bin/cli workflow replace-session author "Reason" "Proof old session stopped" "Handoff summary"
 ```
 
-Retry invalidates downstream nodes and retains old results in events. Stage is
-`static|tests|review|docs|recovery`; counters key stable task+stage. A correction
-caused by review increments review, even when the corrected node is a work node.
+Retry invalidates downstream nodes and retains old results in events. Confirmed
+defect repairs share `execution.max_repairs` per task; technical recovery uses
+`execution.retry_budgets.recovery`. Read the selected profile's
+`escalation.after_failed_attempts` from the accepted configuration. Correction
+decisions do not debit the repair budget; reservation of the repair does.
+Count distinct rejected author assignments per task/profile, not findings or causes;
+the unchanged-baseline exception is described in the router.
 Revisions keep stable task/source/node identities and locked product semantics.
 They may extend verification file scope, strengthen risk/review, and reassign
 steps after quiescing the run. Affected completed evidence is invalidated and
@@ -192,22 +484,11 @@ returns all nonblocked nodes to pending, and keeps blocked nodes and counters.
 Explicit selected plan scope is part of source identity. The parent establishes
 real authorization before re-intake.
 
-When BugHunter traces a blocked Tester verification to production code, submit
-the revision and the test retry together, before Implementer edits the files:
-
-```bash
-.factory/tooling/bin/cli workflow revise PROPOSAL_ID "Diagnosis connects this failure to the production repair" --retry-tests TEST_NODE FAILED_DISPATCH DIAGNOSIS_NODE REPAIR_NODE
-```
-
-Identify the exact failure in the diagnosis and explain the owner's responsibility
-in the reason. The revised graph orders the accepted BugHunter diagnosis, then
-the Implementer repair, then Tester. The helper checks both reports against
-current source, files and checks. It spends one task `tests` retry and reopens
-only the named failure in the same save as the revision. Other blocked nodes
-stay blocked. The original report remains in history. Claim a fresh test dispatch
-after the repair finishes and submit current evidence. Keep the repair as a
-test prerequisite until that dispatch. This transition does not count toward
-profile escalation.
+Follow the [correction evidence rules](#correct-a-failed-assignment-or-hand-off-a-blocker).
+A registered Verify failure can route only within its own task. Preserve its
+original receipt. For an unclear cause, assign BugHunter to that symptom. After
+the author submits a correction, run registered Verify on the current candidate
+and use its new receipt for the dependent gates.
 
 During an active run, `read-instructions - PATH...` reads accepted factory
 instructions and `read-project` returns accepted coordinator policy and
@@ -233,9 +514,11 @@ Use `cli workflow diagram --view pydantic` to inspect the executable steps and t
 A step with multiple incoming prerequisites lists its additional waits in its label.
 With `--json` this view returns `run_id` and the Mermaid source in `mermaid`.
 The matching `cli decompose graph --view pydantic` renders task dependencies after the normal gates.
-Use `cli workflow status` for scheduling and recovery actions. The configured
-[router](router.md) selects roles, team composition
-and model profiles; `factory.yaml` supplies the available options. See `.factory/workflow/orchestration.md` for interpretation and loops.
+Use `cli workflow status` to inspect the recorded scheduling and recovery
+actions during an explicit diagnostic. The [router](router.md) defines role
+and profile selection using the available options in `factory.yaml`.
+[Operator recovery](orchestration.md#operator-recovery-and-diagnostic-operations)
+describes the manual procedure.
 
 ## ACP
 
@@ -247,9 +530,11 @@ Configuration/fixture checks do not establish live Codex/ZCode behavior.
 For recovered output use `resolve NODE running EVIDENCE --dispatch DISPATCH_ID`, then validate/finish
 the original dispatch without a repeat. A confirmed terminal failure/cancellation
 may resolve to blocked. Only an unbound, unsent creation can resolve to reserved.
-For a failed unbound ACP creation, reconcile it to blocked, replace the session
-epoch with terminal proof/handoff, then take the single recovery retry. Never
-reuse a retired physical handle, even for the same logical agent.
+For a failed unbound ACP creation, reconcile it to blocked. If the task has
+[technical recovery allowance](#repair-revision-and-recovery) left, replace the
+session epoch with terminal proof and handoff, then retry recovery. If exhausted,
+leave the task blocked. Never reuse a retired physical handle, even for the same
+logical agent.
 
 ## Command reservation and stage results
 
@@ -306,12 +591,11 @@ Canonical plan paths/identifying frontmatter cannot use the external route.
 
 ## Initial profiles
 
-Implementer starts at the configured author default. Tester uses its own
-verification profile, `tester` on Luna in the supplied configuration. `validate`, `init` and `claim` check the
+Implementer starts at the configured author default. `validate`, `init` and `claim` check the
 default and any registered correction lineage. `revise` and `reintake` preserve
 started assignment identities. Physical replacement preserves its logical
 agent and profile. Correction records link exact reassigned nodes to new
-logical agents without resetting task/cause budgets.
+logical agents without resetting the shared task repair budget.
 
 ## YAML: named profiles and adapters
 
@@ -322,17 +606,18 @@ changes, but do not overwrite user settings from it.
 A worker role declares capabilities, MCP allowlist and enforcement for its profiles.
 Profiles select a model alias. Each alias declares the adapter used for dispatch.
 Role and contract paths default to `roles/<role>.md` and `contracts/<role>.md`.
-Explicit `role` and `contract` fields must match those paths. An adapter declares coordinator instructions, worker_instructions, harness, runner
-and (for ACP) connection. The loader validates references and freezes adapter
-instruction hashes too. Runner/harness/connection on profiles are rejected to
-avoid two competing sources. Configuration, graph and run state have no schema
-version field; graph revisions and frozen file hashes track actual changes.
+Explicit `role` and `contract` fields must match those paths.
+An adapter declares `harness`, `runner` and, for ACP, `connection`. Native uses
+the harness name for its instruction files. ACPX and Pydantic use the runner
+name. Override `instructions` or `worker_instructions` only for a custom path.
+The loader validates both files and freezes their paths and hashes.
+Transport fields on profiles are rejected. Graph revisions and frozen file hashes
+track changes without a schema version field.
 There is no repeated `roles` list. `roles/<role-id>.md` and matching contract
 define specialty. An inline profile uses the role ID. Named choices use `profiles`
 and select the normal profile through `default_profile` when there are multiple
-choices. Implementer profiles share one procedure and contract. Tester uses a separate
-read-only verification procedure.
-The annotated example uses GLM-5.3 through OpenCode and shows optional ZCode
+choices. Implementer profiles share one procedure and contract. Verify runs without an agent profile.
+The annotated example uses GLM-5.4 through OpenCode and shows optional ZCode
 and Pi connections. Verify backend IDs, credentials and tools before use.
 
 `cli workflow config --role implementer` shows the role's default profile,
@@ -348,29 +633,27 @@ model and capabilities for a generic agent. Only a worker-facing projection of
 the profile is included; routing/escalation and transport policy stay with the parent.
 Each `instructions` entry records path/hash/reason/audience alongside its content.
 Router, orchestration, coordinator checkpoint and this full README stay with the parent.
+On a new claim, use `delivery.model_id` and `delivery.effort` for that
+assignment. The selected profile's `model` is a configuration alias.
 For native file delivery, run `cli workflow prepare-packet NODE` after claim.
 Spawn the intended worker with a wait-only instruction. Bind its real handle and
 model, run `prepare-packet NODE` again, and send the resulting bootstrap only to
 that bound worker sharing this workspace. The generated read and confirmation
 commands request JSON for success and recovery. Follow the named shell and preserve
-`--recipient`. Each response includes at most 5,500 UTF-8 content bytes and its serialized JSON
-is capped at 12,000 UTF-8 bytes, including escapes, metadata and newline.
-`read-packet --json` uses the same byte representation. Set a tool output limit
-of at least 12,000 tokens and use one call per response. If
-output is missing or truncated, replay the same command with a sufficient
-display budget. Advance with `--ack` only after the entire response is visible.
-If the receipt is lost, restart at chunk one. Append the final response's
-`--ack` and `--materials` values to `confirm_command` before starting work.
-The receipt records served and acknowledged ordinals for the bound handle.
-The CLI compares the caller-supplied handle with the ledger's bound recipient.
-Host events establish which worker was sent the bootstrap and issued each call,
-and whether output was displayed in full. Ledger acknowledgements establish
-transport progress.
+`--recipient`. The [worker](../adapters/worker/native-packet.md) runs
+`read_command` once and reads the frozen file at `read_path` with ordinary tools.
+The logical `path` belongs to the run. Its physical location may be outside the
+checkout. The 12,000-byte JSON limit covers metadata only. Inspect every required
+byte, retry incomplete views and append `--ack` with the issued acknowledgement to
+`confirm_command` once ready. Reissue the same read after a lost reply or file.
+Confirmation rechecks the binding, revision, sources, material set and exact file.
+Host evidence establishes who received the output and how much was visible.
 
 Use `prepare-packet NODE --with-diagnostics` to get separate `bootstrap` and
-`diagnostics` objects. Send only `bootstrap` to the worker. Diagnostics report
-exact file bytes and chunk count, and standalone serialized sizes of sections
-and the largest instruction entries.
+`diagnostics` objects. Send only `bootstrap` to the worker. Diagnostics include
+canonical and delivered bytes, transport units (one Native file), retained
+instruction bytes, section sizes and the largest instructions. Local file reads
+make no journal writes. Protected workers use their private transport.
 Inline full-packet delivery remains available. These helpers do not spawn; ACP prepare
 similarly includes adapter and profile.
 No `.codex/agents/`, `.claude/agents/` or registration files are generated.
@@ -381,9 +664,8 @@ blocks in the current generic adapters until a verified enforcement mapping is
 implemented. False edit/commands is additionally checked against graph ownership
 and project-checks reservations; this still is not an OS sandbox.
 
-Integration review retries use the batch work types: two if at least one task is
-`feature`, otherwise one. The initial attempt is separate; the counter remains
-bound to the integration task, including for mixed batches.
+Repairs prompted by integration review use the owning task's
+[shared repair budget](#repair-revision-and-recovery).
 
 ## Acceptance data (required for new runs)
 
@@ -445,7 +727,7 @@ Each receipt binds run, dispatch, source, declared command, checked files and ou
 hash. The latest attempt of the check on that dispatch supersedes previous ones.
 Verify, accept and completed archival recheck required receipts. Repeated command
 execution is explicit, never an automatic failure retry; diagnose failures and use
-existing node retry budgets when correcting/recovering work.
+the applicable task repair or technical recovery budget.
 
 The runner rejects checks while any prepared native delivery is reserved or
 running without confirmation. `next` lists their node IDs in
@@ -500,42 +782,73 @@ through its own process and the selected parent adapter before delivery.
 
 ## Correct a failed assignment or hand off a blocker
 
-After all in-flight work is terminal and reconciled, read `workflow status` and select the
-owner and evidence dispatch from `repair_routes`. Register a typed correction in the run checkout:
-
-```python
-from pathlib import Path
-from factory.runtime.graph_inputs import propose_correction
-from factory.runtime.scheduling.escalation import CorrectionRequest
-
-request: CorrectionRequest = {
-  "author_dispatch_id": "COPY_FROM_CORRECTED_NODE",
-  "evidence_node": "verify-label",
-  "evidence_dispatch_id": "COPY_FROM_TERMINAL_REPORT",
-  "cause": "tests",
-  "kind": "quality",
-  "reason": "Describe the reproduced defect and why this worker owns it",
-  "terminal_evidence": "Actual runtime/process termination evidence",
-  "handoff": "Source/AC, current changes, rejected hypotheses, exact logs and next question"
-}
-print(propose_correction(Path.cwd(), request))
-```
-
-```bash
-.factory/tooling/bin/cli workflow correct write-label CORRECTION_ID
-.factory/tooling/bin/cli workflow resume-task label "Verified resolution or human decision" --stop STOP_ID
-```
-
+After all in-flight work is terminal and reconciled, read `workflow status`.
 `correct` supports profiles with escalation in Implement. Cause is
 static/tests/docs/review. Kind is quality (FAIL, or diagnosed BLOCKED_STATIC_FAILURE
 with cause static), environment or requirements (BLOCKED, no model cascade).
-Use the actual IDs, not placeholder strings. Evidence belongs to this task and
-is the corrected node or its descendant. Files/source must still match.
+Use current IDs and matching files/source. Approval and check requests use their own gates.
+
+- **Terminal worker, Judge or final Verifier report.** Follow the selected
+  `repair_routes` entry's `action`. Its `node_id` and `dispatch_id` identify the
+  writer. For `correct`, use them as the command target and `author_dispatch_id`.
+  Use `evidence.node_id` and `evidence.dispatch_id` as `evidence_node` and
+  `evidence_dispatch_id`. Same-task evidence comes from the corrected node or its
+  descendant. Integration review must be current, unresolved and terminal, cover
+  the predecessor writer's task and depend on the corrected work. Judge may report
+  FAIL or BLOCKED with a current open finding assigned to that writer in the same
+  review dispatch. Final Verifier requires terminal FAIL, a current open blocking
+  finding assigned to that writer in the same review dispatch, and a confirmed
+  defect with `quality` and cause `review`.
+- **Engine Verify.** For a confirmed registered failure, use
+  `verification_repairs[verify_node]`. The engine supplies `node_id` for the
+  unique owning writer in the same task and a complete `request` with the Verify
+  dispatch and generated `terminal_evidence`. Submit that request as returned.
+- **Linked Code Review.** Use `review_outcomes[gate].correction_evidence` for the
+  evidence node, dispatch, cause and kind. Use the current dispatch of the finished
+  author who uniquely owns the affected paths as `author_dispatch_id`.
+
+Keep a failed integration Verify receipt for diagnosis. It cannot alone authorize
+correction of a predecessor author. If no admissible route is available, hold the
+correction and diagnose.
+
+Register a typed correction in the run checkout with evidence from the applicable
+route. This example reads live status for a failed `verify-label` whose route
+targets `write-label`. In the factory Python environment, publish the returned
+request and record the printed correction ID.
+
+```python
+import json
+from pathlib import Path
+from subprocess import check_output
+
+from factory.runtime.graph_inputs import propose_correction
+
+status = json.loads(check_output([".factory/tooling/bin/cli", "workflow", "--json", "status"]))
+repair = status["result"]["verification_repairs"]["verify-label"]
+assert repair["node_id"] == "write-label"
+print(propose_correction(Path.cwd(), repair["request"]))
+```
+
+Replace `CORRECTION_ID` with the printed ID and keep the returned writer as the
+command target.
+
+```bash
+.factory/tooling/bin/cli workflow correct write-label CORRECTION_ID
+```
+
+When a stopped task has a verified resolution, resume it with its current stop ID.
+
+```bash
+.factory/tooling/bin/cli workflow resume-task label "Verified resolution or human decision" --stop STOP_ID
+```
+
 `FAIL_CODE` and `FAIL_TEST` corrections belong to the original Implementer. Successful
 WRITES_READY, source drift, unavailable tools or missing requirements cannot be
 relabelled as poor model quality.
 
-Quality failure counts are task/cause/profile scoped; thresholds do not add retries.
+Count distinct rejected author assignments per task/profile, not causes or findings.
+The narrow [baseline_repair](router.md) exception does not count against the profile.
+Its reservation still spends a task repair. Thresholds do not add repairs.
 The configured chain is acyclic and ends at human. Advance only after an evidenced failure and threshold.
 An identical decision replay returns its stored result without another change;
 changed content for the same author/evidence pair is rejected. State is saved
@@ -552,9 +865,10 @@ After a returned retry/escalate, claim/packet (native) or claim/prepare (ACP),
 create/bind as needed, then dispatch. Do not separately call retry for the same
 quality decision. Task findings, gates, source and budgets are retained.
 
-`resume-task` requires verified resolution and a current source. It atomically
-removes the stop and opens the original work and descendants as pending, spending
-one recovery for environment or one retry of the original cause otherwise. It
+`resume-task` requires verified resolution, the current stop identity and source. It
+atomically removes the stop and opens original work and descendants as pending.
+Environment and authorized source recovery spend technical recovery; resolving a
+requirement does not automatically spend a repair. It
 preserves history and findings and does not dispatch. An exhausted budget leaves
 the stop and state unchanged; never edit counters or silently start over.
 For escalating profiles, ordinary recovery cannot bypass a terminal FAIL/BLOCKED
@@ -598,18 +912,17 @@ After an authorized reintake of a SOURCE_DRIFT-blocked run, a source_reintake st
 retains the old report/history. Use `resume-task TASK RESOLUTION_EVIDENCE --stop STOP_ID`
 to reopen drift-blocked work and its dependents, spending the separate recovery
 budget. Quality failures are not converted into free source recovery. Environment
-stops also use recovery exhaustion, not an unrelated exhausted tests/static budget.
+stops also use the separate recovery budget.
 
-Final integration Tester executes verify. A separate Judge reviews the result
-when required. Each integration packet contains all task/source mappings, writer nodes and
-predecessor findings. Failed verify may register open task-qualified findings before
-review is reachable. Correct the explicit owner using this failed node's dispatch
-as evidence; use ordinary retry for non-escalating profiles. Rerun dependent gates.
+The engine executes final integration verification. A separate Judge always reviews
+multi-task integration. Each integration packet contains all task/source mappings, writer nodes and
+predecessor findings. For a failed integration Verify or predecessor finding, apply
+the [correction evidence rules](#correct-a-failed-assignment-or-hand-off-a-blocker).
+Rerun dependent gates after an authorized correction.
 Final review refreshes original task closures against current bytes without deleting
 history or weakening archive freshness. See contracts/common/review-findings.md.
 
-New graphs use `implementer` for code and tests, `tester` for verification, and
-`judge` for independent review. Historical records retain their original role IDs. Rebuild graphs/configuration with the new role. Do not rewrite an
+New graphs use `implementer` for code and tests, a Verify node with `agent: null` for registered checks, and `judge` for independent review. Historical records retain their original role IDs. Rebuild graphs/configuration with the new role. Do not rewrite an
 active ledger or historical reports: preserve them, finish with their original
 bundle or stop/archive and start an explicitly re-intaken run on the new bundle.
 
@@ -617,16 +930,18 @@ bundle or stop/archive and start an explicitly re-intaken run on the new bundle.
 
 The profile declares gates at work/docs/verify/review boundaries. Command gates
 require project-checks reservation; finish rejects missing/failed/stale evidence.
-Final verify repeats every required check. Where independent review is required, the integrated Judge supplies review_checks
-for selected criteria. For eligible low-risk work the coordinator can accept
-current Tester evidence without an independent review verdict. Runtime derives gate_results. A blocked gate does not choose
+Final verify repeats every required check. The integrated Judge supplies review_checks
+for selected criteria when independent review is required, including every multi-task
+integration. For eligible low-risk single-task work the coordinator can accept
+current verification evidence without an independent review verdict. Runtime derives gate_results. A blocked gate does not choose
 an owner or reset budgets: the coordinator uses existing correction/escalation.
 Planning, Decompose and standalone Review retain their own artifact validators.
 
 
 ## Reconcile an active run
 
-`cli workflow status` lists unacknowledged results, runnable nodes, acceptance
+For explicit operator reconciliation, `cli workflow status` lists
+unacknowledged results, runnable nodes, acceptance
 actions, dispatches, command ownership, correction routes and blockers.
 `next` remains an alias. Pass the returned cursor as `--after CURSOR` to detect
 an unchanged response.
@@ -636,7 +951,9 @@ claim after capacity returns. Dispatch only after the claim grants a reservation
 Reconcile recorded handles and unknown dispatches before retry. Read immutable
 reports with `read-report RUN NODE DISPATCH`, then acknowledge a processed result with
 `ack-result NODE DISPATCH_ID`. `pause REASON` and `resume` record the user's
-decision. Final completion requires successful `archive completed SUMMARY`.
+decision. After `archive completed SUMMARY`, follow
+[Finalize](../skills/factory-implement/references/shared-finalize.md) through
+verification, Teacher and cleanup.
 The native adapter depends on the host coordinator for launches and wakeups.
 
 Use `checks reconcile EXECUTION_ID` after a runner or coordinator interruption.
@@ -649,72 +966,3 @@ Use `expand-scope TASK PATH... --reason REASON` for additional verification
 inputs under the same approved outcome. It keeps old reports and counters,
 invalidates affected verification/acceptance, and updates final integration scope.
 Old reports remain available for diagnosis. Correction requires current evidence.
-## Isolated runs
-
-From the controlling Git checkout, choose an execution mode in the factory YAML
-or pass `--mode container` or `--mode worktree`. Select the coordinator model
-with `orchestrator.model`. For Docker set `execution.container.image` to a
-ready local image or registry reference with Git, Python 3.14 and the tools for
-the selected profiles. Install the pinned OCR integration when the profile
-uses automatic Code Review. Set `execution.max_parallel_runs` to a positive integer
-to share more than one slot between containers and worktrees. The default is one.
-The controlling YAML selected when the project first submits an isolated run
-also sets the native and ACP worker limits for shared runs in that checkout.
-Use `execution.container.credential_env` for the variable names required by
-the selected connection. For a Codex sign-in file, set
-`execution.container.codex_auth_file_env` to the name of a variable pointing
-to the private file on the host. Docker mounts that file read-only.
-
-For OpenSandbox, copy `.factory/hosts.local.example.yaml` to
-`.factory/hosts.local.yaml` on the controller. Use a named HTTPS origin and
-the key variable for that origin. Relative `ca_file` values name public PEM
-files beneath `.factory/`. Use `--host worker-a` with container mode. The
-controller must verify outgoing access for the sandbox before transferring
-project data or model credentials.
-
-For a fresh installation stop the previous factory and start with new workflow
-SQLite stores. Keep the project configuration and user settings.
-
-```sh
-.factory/tooling/bin/cli runs submit --key owner-42 --task 'Update the example' --json
-.factory/tooling/bin/cli runs list --json
-.factory/tooling/bin/cli runs status RUN --json
-.factory/tooling/bin/cli runs status RUN --live --json
-.factory/tooling/bin/cli runs answer RUN QUESTION 'Continue with option A' --json
-.factory/tooling/bin/cli runs verify RUN --json
-.factory/tooling/bin/cli runs branch RUN feature/example --json
-```
-
-Use the original key, inputs and configuration path after a lost response. Use `--after RUN` to
-take the named predecessor's accepted result as the base. Read the ready stage
-and reason from status. Use `runs recover` to wake the host after an interruption
-and `runs stop RUN REASON` to close a named run. A finished result stays
-available by run ID. The archive includes the Implement journal and, if a
-Code Review ran, its journal with registered check evidence. Use `runs pr`
-only on an explicit publication request.
-To request delivery as part of submission, add `--branch NAME` or `--pr`
-with optional `--base BRANCH` and `--remote NAME`.
-Without `--base`, PR delivery requires the run and every effective predecessor
-to have the same recorded source branch. For ambiguous or detached starts,
-supply `runs pr RUN --base BRANCH` to complete a waiting PR request.
-
-`runs status RUN --live --json` reads the resource and its processes once.
-For periodic observation at the owner's request, repeat it every 60 seconds
-with one call at a time and report meaningful changes. After two consecutive
-command-channel failures for the same reachable resource, report a possible
-channel problem. Reset that count after a successful response, a resource
-change, or a failure in the provider layer. Stop observing when the run finishes,
-the owner cancels observation, access is denied, or ownership differs. For a
-single status question, run the command once. Use `runs recover RUN` only for
-explicit recovery. Observation itself is read-only.
-For a provider pause with a future deadline, wait until then and read the
-current session and dispatch again. If authorization failed or the provider
-gave no deadline, present the affected route for the owner to inspect.
-Continue only with confirmed evidence from the same session or an explicit
-recovery action allowed by the graph.
-
-`runs drain --host worker-a` prevents new admissions to that host.
-`runs undrain --host worker-a` resumes admission in queue order.
-`runs verify RUN --archive ./copied-archive --json` checks an archive copy
-without the registry. `runs logs RUN --json` retrieves a saved sanitized
-command diagnostic.

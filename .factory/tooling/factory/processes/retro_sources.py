@@ -7,8 +7,8 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from factory.database.port import DatabaseBackend
-from factory.isolated_runs.history import retro_summary
 from factory.processes.improvement_usage import workflow_usage
+from factory.processes.retro_costs import packet_delivery, repeated_check
 from factory.runtime.contracts import LedgerEvent, State
 from factory.runtime.observability.export_feed import RunObservation
 from factory.runtime.retro.models import RetroReport, RetroSource, VersionEvidence
@@ -112,11 +112,15 @@ def _versions(state: State, run: str) -> tuple[VersionEvidence, ...]:
     controller = Path(state["config"]["_path"]).parent
     source_files: dict[str, str] = {}
     installed: dict[str, str] = {}
-    for name, checksum in state["config"]["_files"].items():
+    config = state["config"]
+    engine = Path(config.get("_engine", str(controller / "tooling")))
+    for name, checksum in (config["_files"] | config.get("_project_documents", {})).items():
         path = Path(name)
         if path.is_relative_to(workspace):
             source_files[path.relative_to(workspace).as_posix()] = checksum
-        if path.is_relative_to(controller):
+        if path.is_relative_to(engine):
+            installed[(Path(".factory/tooling") / path.relative_to(engine)).as_posix()] = checksum
+        elif path.is_relative_to(controller):
             installed[(Path(".factory") / path.relative_to(controller)).as_posix()] = checksum
     versions = []
     if source_files:
@@ -127,6 +131,8 @@ def _versions(state: State, run: str) -> tuple[VersionEvidence, ...]:
 
 
 def workflow_material(root: Path, run: str, db: DatabaseBackend) -> SourceMaterial:
+    from factory.isolated_runs.history import retro_summary
+
     try:
         state = db.history.archived_state(root, run)
     except FileNotFoundError:
@@ -190,6 +196,9 @@ def workflow_material(root: Path, run: str, db: DatabaseBackend) -> SourceMateri
     evidence.extend(f"{r['path']}#{r['sha256']}" for r in reports)
     versions = _versions(state, run)
     evidence.extend(version.ref for version in versions)
+    delivery = packet_delivery(run, state["events"])
+    if slowest := delivery["slowest"]:
+        evidence.extend(slowest["refs"].values())
     facts = {
         "run_id": run,
         "status": state["status"],
@@ -197,6 +206,8 @@ def workflow_material(root: Path, run: str, db: DatabaseBackend) -> SourceMateri
         "signals": signals[:12],
         "checks": checks[:12],
         "check_count": len(checks),
+        "packet_delivery": delivery,
+        "repeated_check": repeated_check(run, state.get("executions", {})),
         "reports": reports[:8],
         "report_count": len(references),
         "available_report_count": len(reports),
@@ -210,7 +221,7 @@ def workflow_material(root: Path, run: str, db: DatabaseBackend) -> SourceMateri
             facts["isolated_archive"] = isolated
             evidence.append(f"{run}/isolated-archive")
     except OSError, ValueError:
-        gaps.append("The controller's isolated run archive did not pass verification")
+        gaps.append("The controller's accepted result receipt did not pass verification")
     material = SourceMaterial(
         source=RetroSource(
             source_id=run,
@@ -225,7 +236,9 @@ def workflow_material(root: Path, run: str, db: DatabaseBackend) -> SourceMateri
         record = next(
             (
                 r
-                for r in db.observations.read_run(root, run)
+                for r in db.observations.read_run(
+                    root, run, expected_project=state["config"]["_project"]["data"]["id"]
+                )
                 if isinstance(r, RunObservation) and r.run == run
             ),
             None,
@@ -233,6 +246,25 @@ def workflow_material(root: Path, run: str, db: DatabaseBackend) -> SourceMateri
         if record is not None:
             usage = workflow_usage(record)
             material.facts["usage"] = usage
+            if (
+                "isolated_archive" in material.facts
+                and record.usage_evidence
+                and (linked := record.usage_evidence.review_checks)
+            ):
+                archive = material.facts["isolated_archive"]
+                archive["review_check_count"] = len(linked)
+                archive["review_checks"] = [
+                    {
+                        "review": row.source_run,
+                        "execution": row.execution,
+                        "check": row.check,
+                        "status": row.status,
+                        "at": row.start,
+                        "ended": row.end,
+                    }
+                    for row in linked[:12]
+                ]
+            material.gaps.extend(usage["gaps"])
             if usage["total_dispatches"] is None:
                 material.gaps.append("Total dispatch count unavailable for the selected run")
             if usage["unattributed_sessions"]:

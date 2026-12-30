@@ -10,15 +10,17 @@ from typing import Any
 from factory.context import context
 from factory.database.port import DatabaseBackend
 from factory.database.provider import current_database
+from factory.database.sqlite.adapter import storage_lock
 from factory.processes import engine, improvement_evidence, retro_sources
+from factory.processes.configuration import load_process_config
 from factory.processes.improvement_evidence import SourceRead
 from factory.processes.records import ProcessRun
 from factory.processes.retro_sources import SourceMaterial
 from factory.runtime.retro.models import RetroReport
 from factory.runtime.retro.overview import Overview, OwnerQuestion, select, weekly_summary
 from factory.runtime.scheduling.orchestrator_graph import stop_identity
-from factory.runtime.workflow_config import improvement_profile, instruction_pin, load_config
-from factory.runtime.workflow_core import graph_identity, lock, relative, require
+from factory.runtime.workflow_config import improvement_profile, instruction_pin
+from factory.runtime.workflow_core import graph_identity, relative, require
 
 ERRORS = (OSError, ValueError, LookupError)
 
@@ -315,8 +317,8 @@ def _sources(
 
 def init(root: Path, args: argparse.Namespace) -> ProcessRun:
     require(args.request, "Provide a stable intake request")
-    config = args.config.resolve()
-    selected = load_config(config)
+    selected = load_process_config(root, args.config)
+    config = Path(selected["_path"])
     project = selected["_project"]["data"]["id"]
     variant = args.variant or project
     source = (args.source_workspace or root).resolve()
@@ -357,7 +359,7 @@ def init(root: Path, args: argparse.Namespace) -> ProcessRun:
         relative(source, intake["file"])
     db = current_database()
     run_id = engine.identifier("self-improvement", args.request)
-    with lock(relative(root, ".factory/memory/process-locks/" + scope + ".lock"), wait=True):
+    with storage_lock(root, ".factory/memory/process-locks/" + scope + ".lock", wait=True):
         if db.processes.exists(root, run_id):
             run = db.processes.get(root, run_id)
             require(run.subject["intake"] == intake, "Request ID already binds different authority")
@@ -402,7 +404,7 @@ def init(root: Path, args: argparse.Namespace) -> ProcessRun:
                 Path(intake["repository"]), intake["target_branch"], intake["base"]
             ),
             "child_profiles": {
-                role: selected["_defaults"].get(role) for role in ("implementer", "tester", "judge")
+                role: selected["_defaults"].get(role) for role in ("implementer", "judge")
             },
             **details,
             "intake": intake,

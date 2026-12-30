@@ -6,6 +6,7 @@ import unittest
 from copy import deepcopy
 from typing import Any
 
+import pytest
 import yaml
 
 from factory.decisions.decision_contract import (
@@ -16,6 +17,7 @@ from factory.decisions.decision_contract import (
 )
 from factory.project.profile_io import load_profile
 from factory.project.profile_rules import required_checks
+from factory.runtime.scheduling.escalation_policy import RepairBudget
 from factory.runtime.workflow_core import Invalid
 from tests.factory.decisions.fixture_decisions import answer, definition
 from tests.factory.project.fixture_policy import policy
@@ -36,6 +38,7 @@ def definitions() -> list[dict[str, Any]]:
 
 
 class DecisionInterfaceTests(unittest.TestCase):
+    @pytest.mark.level("integration")
     def test_shipped_example_loads_and_uses_all_three_decision_types(self) -> None:
         profile = load_profile(FIXTURE_ROOT / "project/project.example.yaml")["data"]
         raw: dict[str, Any] = {
@@ -58,6 +61,7 @@ class DecisionInterfaceTests(unittest.TestCase):
             <= {rule["id"] for entries in profile["rules"].values() for rule in entries}
         )
 
+    @pytest.mark.level("unit")
     def test_all_types_return_values_confidence_and_provenance_without_mutation(self) -> None:
         raw = estimates()
         original = deepcopy(raw)
@@ -82,6 +86,7 @@ class DecisionInterfaceTests(unittest.TestCase):
         result["predicate"]["value"] = True
         self.assertEqual(original, raw)
 
+    @pytest.mark.level("unit")
     def test_missing_results_remain_absent_and_invalid_unused_answers_are_rejected(self) -> None:
         raw = estimates()
         self.assertEqual({}, validate_answers(definitions(), {}))
@@ -95,6 +100,7 @@ class DecisionInterfaceTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 validate_answers(definitions(), invalid)
 
+    @pytest.mark.level("unit")
     def test_revision_cannot_bypass_validation_of_either_side_or_added_answers(self) -> None:
         raw = estimates()
         invalid = [
@@ -109,6 +115,7 @@ class DecisionInterfaceTests(unittest.TestCase):
                 with self.subTest(before=before, after=after), self.assertRaises(ValueError):
                     preserve_obligations(definitions(), before, after)
 
+    @pytest.mark.level("unit")
     def test_same_value_reassessment_can_update_confidence_and_evidence(self) -> None:
         before = estimates()
         after = {
@@ -120,6 +127,7 @@ class DecisionInterfaceTests(unittest.TestCase):
         after["score"]["confidence"] = 0.9
         preserve_obligations(definitions(), before, after)
 
+    @pytest.mark.level("unit")
     def test_check_consumer_requires_predicate_without_truthiness_coercion(self) -> None:
         for kind in ("choice", "score"):
             p = policy()
@@ -131,23 +139,26 @@ class DecisionInterfaceTests(unittest.TestCase):
 
     def workflow(self) -> workflow_fixture.WorkflowFixture:
         fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
-        fixture.fixture_profile.write_text(
-            yaml.safe_dump({"id": "decision-fixture", "decisions": definitions()})
-        )
+        profile = yaml.safe_load(fixture.profile_text())
+        profile.update(id="decision-fixture", decisions=definitions())
+        fixture.fixture_profile.write_text(yaml.safe_dump(profile))
         fixture.config["_project"] = load_profile(fixture.fixture_profile)
         fixture.config["_files"].update(fixture.config["_project"]["files"])
         fixture.g["tasks"]["label"]["policy_decisions"] = estimates()
         fixture.init()
         return fixture
 
+    @pytest.mark.level("integration")
     def test_reintake_keeps_history_budgets_and_guards_obligations(self) -> None:
         fixture = self.workflow()
         fixture.start("write-label")
-        fixture.ledger.finish("write-label", fixture.report("write-label", "FAIL"))
+        fixture.ledger.finish(
+            "write-label", fixture.report("write-label", "FAIL", stage_result="FAIL_CODE")
+        )
         fixture.ledger.retry("write-label", "tests", "Correct failed work", "writer stopped")
         fixture.complete()
         initial = fixture.ledger.read()
-        self.assertTrue(initial["counters"])
+        self.assertEqual(1, RepairBudget(initial, "label").used)
         self.assertEqual("done", initial["nodes"]["verify-label"]["status"])
         changed = deepcopy(fixture.g)
         changed["tasks"]["label"]["policy_decisions"]["choice"] = answer(
@@ -160,6 +171,7 @@ class DecisionInterfaceTests(unittest.TestCase):
         state = fixture.ledger.read()
         self.assertEqual(initial["run_id"], state["run_id"])
         self.assertEqual(initial["counters"], state["counters"])
+        self.assertEqual(1, RepairBudget(state, "label").used)
         self.assertEqual(initial["revision"] + 1, state["revision"])
         self.assertTrue(all(node["status"] == "pending" for node in state["nodes"].values()))
         self.assertEqual("source_reintake", state["events"][-1]["event"])
@@ -179,13 +191,14 @@ class DecisionInterfaceTests(unittest.TestCase):
         with self.assertRaises(Invalid):
             fixture.ledger.reintake(removed, "Changed inputs", "user instruction")
 
+    @pytest.mark.level("integration")
     def test_reintake_refreshes_only_decision_policy(self) -> None:
         fixture = self.workflow()
         revised_policy = definitions()
         revised_policy[1]["min_confidence"] = 0.6
-        fixture.fixture_profile.write_text(
-            yaml.safe_dump({"id": "decision-fixture", "decisions": revised_policy})
-        )
+        profile = yaml.safe_load(fixture.fixture_profile.read_text())
+        profile["decisions"] = revised_policy
+        fixture.fixture_profile.write_text(yaml.safe_dump(profile))
         revised = deepcopy(fixture.g)
         revised["tasks"]["label"]["policy_decisions"]["choice"] = answer(
             choice="b", probabilities={"a": 0.1, "b": 0.8, "c": 0.1}, confidence=0.7
@@ -202,9 +215,8 @@ class DecisionInterfaceTests(unittest.TestCase):
             state["events"][-1]["previous_config"]["_project"]["hash"],
             state["config"]["_project"]["hash"],
         )
-        fixture.fixture_profile.write_text(
-            yaml.safe_dump({"id": "different", "decisions": revised_policy})
-        )
+        profile["id"] = "different"
+        fixture.fixture_profile.write_text(yaml.safe_dump(profile))
         with self.assertRaisesRegex(Invalid, "Only decision definitions"):
             fixture.ledger.reintake(
                 revised,
@@ -213,6 +225,7 @@ class DecisionInterfaceTests(unittest.TestCase):
                 documents=[fixture.fixture_profile.name],
             )
 
+    @pytest.mark.level("integration")
     def test_ledger_revision_uses_pinned_definitions_and_retains_raw_estimates(self) -> None:
         fixture = self.workflow()
         revised = deepcopy(fixture.g)

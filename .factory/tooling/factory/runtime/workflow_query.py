@@ -5,11 +5,16 @@ from typing import Any, Protocol, cast
 
 from factory.runtime import final_review, teacher, verifier
 from factory.runtime.agent_commands import command_shell, factory_command
-from factory.runtime.contracts import Dispatch, ReviewBinding, State
+from factory.runtime.contracts import Dispatch, Node, ReviewBinding, State
 from factory.runtime.history import report_history
 from factory.runtime.history.history_repository import HistoryRepository
 from factory.runtime.knowledge.teacher_job_repository import TeacherJobRepository
 from factory.runtime.packets.content import pending_packet_confirmations
+from factory.runtime.reports.finish_requirements import (
+    controlled_failures,
+    for_node,
+    ordered_commands,
+)
 from factory.runtime.scheduling import escalation
 from factory.runtime.scheduling.orchestrator_graph import (
     Accept,
@@ -17,10 +22,12 @@ from factory.runtime.scheduling.orchestrator_graph import (
     Checkpoint,
     GateEvidence,
     Hold,
+    Outcome,
+    Verify,
     assignment_ticket,
     stop_identity,
 )
-from factory.runtime.workflow_config import check_config
+from factory.runtime.workflow_config import check_config, reuse_worker_limits
 from factory.runtime.workflow_core import Invalid, graph_identity, require
 from factory.runtime.workflow_graph import (
     validate_assignment_lineage,
@@ -108,7 +115,6 @@ def explain(
             "Report reference belongs to another attempt",
         )
         report = report_history.read(ledger.root, report_ref, history=ledger.history)
-    assignment = attempt.get("assignment")
     return {
         "run_id": run_id,
         "run_status": state["status"],
@@ -116,7 +122,10 @@ def explain(
         "dispatch_id": dispatch_id,
         "current": is_current,
         "attempt": attempt["attempt"],
-        "task_id": assignment["node"]["task"] if assignment is not None else None,
+        "task_id": next(
+            (node["task"] for node in state["graph"]["nodes"] if node["id"] == node_id), None
+        ),
+        "engine_verification": attempt.get("engine_verification"),
         "status": attempt["status"],
         "profile": attempt.get("profile"),
         "handle": attempt.get("handle"),
@@ -128,6 +137,7 @@ def explain(
             execution: {
                 "status": record["status"],
                 "check_id": record["spec"]["id"],
+                "input_scope": record["input_scope"],
                 "request_id": record["request_id"],
                 "result": record.get("result"),
             }
@@ -152,10 +162,13 @@ def verification_progress(state: State) -> dict[str, object]:
     """Project assigned obligations and the latest attempt for this exact candidate."""
     progress: dict[str, object] = {}
     executions = state.get("executions", {})
-    for node, dispatch in state["nodes"].items():
-        assignment = dispatch.get("assignment")
-        if dispatch.get("role") != "tester" or assignment is None:
+    for spec_node in state["graph"]["nodes"]:
+        node = spec_node["id"]
+        dispatch = state["nodes"][node]
+        if spec_node["stage"] != "verify" or "dispatch_id" not in dispatch:
             continue
+        assignment = dispatch.get("assignment")
+        obligations = assignment["requirements"] if assignment else for_node(state, spec_node)
         ticket = dispatch["dispatch_id"]
         commands = {
             rec["spec"]["id"]: (key, rec)
@@ -169,7 +182,7 @@ def verification_progress(state: State) -> dict[str, object]:
             if entry.get("kind") == "observation"
         }
         rows: dict[str, dict[str, object]] = {}
-        for spec in assignment["requirements"]["required_checks"]:
+        for spec in obligations["required_checks"]:
             key = spec["id"]
             row: dict[str, object] = {"kind": spec["kind"], "status": "PENDING"}
             if spec["kind"] == "observation":
@@ -187,13 +200,81 @@ def verification_progress(state: State) -> dict[str, object]:
                 )
                 if "result" in record:
                     row["receipt"] = execution
+            terminal = dispatch.get("engine_verification", {})
+            if reason := terminal.get("blockers", {}).get(key):
+                row["reason"] = reason
+                if key not in terminal.get("receipts", {}):
+                    row["status"] = "BLOCKED"
             rows[key] = row
-        progress[node] = {
+        row_set: dict[str, object] = {
             "dispatch_id": ticket,
-            "source_hash": assignment["source"]["hash"],
+            "source_hash": state["graph"]["sources"][
+                state["graph"]["tasks"][spec_node["task"]]["source"]
+            ]["hash"],
             "checks": rows,
         }
+        if "diagnostic_probe_for" in spec_node:
+            row_set["diagnostic_dispatch_id"] = spec_node["diagnostic_probe_for"]
+        if (assignment is None or "source" in state["config"]) and state["status"] == "active":
+            plan = ordered_commands(
+                state["config"]["_project"]["data"],
+                [
+                    check
+                    for check in obligations["allowed_checks"]
+                    if check["kind"] != "observation"
+                ],
+            )
+            row_set["command_order"] = [c["id"] for c in plan]
+        progress[node] = row_set
     return progress
+
+
+def _verification_actions(
+    state: State, nodes: dict[str, Node], outcomes: dict[str, Outcome], root: Path
+) -> dict[str, object]:
+    tickets: dict[str, str] = {}
+    repairs: dict[str, object] = {}
+    retries: dict[str, object] = {}
+    approvals: dict[str, object] = {}
+    for key, outcome in outcomes.items():
+        attempt = state["nodes"][key]
+        if isinstance(outcome, Verify):
+            tickets[key] = attempt.get("dispatch_id") or assignment_ticket(
+                state["run_id"], state["revision"], key, attempt["attempt"] + 1
+            )
+        if isinstance(outcome, Hold) and (repair := escalation.engine_repair(state, nodes[key])):
+            repairs[key] = {"node_id": repair[0], "request": repair[1]}
+        if failures := controlled_failures(state, nodes[key]):
+            approvals[key] = {
+                "dispatch_id": attempt["dispatch_id"],
+                "request": attempt.get("engine_approval"),
+                "failed_checks": {cid: record["result"] for cid, record in failures.items()},
+            }
+        if (result := attempt.get("engine_verification")) and result["outcome"] == "BLOCKED":
+            retries[key] = {
+                "node_id": key,
+                "dispatch_id": attempt["dispatch_id"],
+                "terminal_evidence": graph_identity(result),
+            }
+    return {
+        "verification_tickets": tickets,
+        "verification_commands": {
+            key: factory_command(
+                root,
+                state["config"]["_path"],
+                "workflow",
+                "verify",
+                key,
+                "--ticket",
+                ticket,
+                shell=command_shell(),
+            )
+            for key, ticket in tickets.items()
+        },
+        "verification_repairs": repairs,
+        "verification_retries": retries,
+        "verification_approvals": approvals,
+    }
 
 
 def next_actions(
@@ -266,6 +347,7 @@ def next_actions(
     corrections: dict[str, list[str]] = {}
     handoffs: dict[str, list[dict[str, object]]] = {}
     repair_routes = {}
+    engine_actions: dict[str, object] = {}
     review_commands = {}
     review_questions = {}
     source_stops: dict[str, dict[str, str]] = {}
@@ -286,7 +368,9 @@ def next_actions(
                 blockers["run"] = str(exc)
         checkpoint = Checkpoint(state, nodes, ledger, blockers.get("run"))
         source_stops = checkpoint.source_stops
-        outcomes = checkpoint.evaluate(list(state["nodes"]))
+        with reuse_worker_limits():
+            outcomes = checkpoint.evaluate(list(state["nodes"]))
+        engine_actions = _verification_actions(state, nodes, outcomes, ledger.root)
         review_questions = {
             key: questions
             for key, node in nodes.items()
@@ -402,6 +486,7 @@ def next_actions(
         "results": results,
         "runnable": ready,
         "assignment_tickets": tickets,
+        **engine_actions,
         "acceptance": accepts,
         "blockers": blockers,
         "corrections": corrections,
@@ -422,7 +507,13 @@ def next_actions(
         ),
         "source_stops": source_stops,
         "task_stops": {
-            task: {"stop_id": stop_identity(state, task), "reason": stop["reason"]}
+            task: {
+                "stop_id": stop_identity(state, task),
+                "reason": stop["reason"],
+                "decision": stop["decision"],
+                "kind": stop["kind"],
+                "budget_exhausted": stop["budget_exhausted"],
+            }
             for task, stop in state.get("escalation_stops", {}).items()
         },
         "completion_eligible": completion,

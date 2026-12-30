@@ -9,15 +9,19 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
+from factory.project.contracts import ProjectCommand
 from factory.runtime import graph_inputs
 from factory.runtime.workflow_core import Invalid
 from tests import CLI
+from tests.factory.cli_invocation import invoke_cli
 from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
 
 class ProjectRouteTests(unittest.TestCase):
+    @pytest.mark.level("integration")
     def test_project_and_consumer_receipts_on_one_graph(self) -> None:
         surfaces = {"mobile": "mobile/view.dart", "web": "web/app.ts", "backend": "api/service.py"}
         api, guide = "shared/contract.txt", "shared/guide.md"
@@ -26,7 +30,7 @@ class ProjectRouteTests(unittest.TestCase):
             with self.subTest(profile=profile, change=change):
                 f = WorkflowFixture(self.addCleanup)
                 chosen = list(surfaces) if profile == "mixed" else [profile]
-                checks = []
+                checks: list[ProjectCommand] = []
                 for key in chosen:
                     file = surfaces[key]
                     for name in (file, api, guide):
@@ -55,6 +59,8 @@ class ProjectRouteTests(unittest.TestCase):
                         }
                     )
                 (f.root / "profile.md").write_text(f"{profile} project verification instructions")
+                checks.extend(f.verification_commands)
+                f.verification_commands = ()
                 f.fixture_policy = yaml.safe_dump(
                     {
                         "id": profile,
@@ -75,22 +81,26 @@ class ProjectRouteTests(unittest.TestCase):
                 plan = graph_inputs.propose(f.root, graph_inputs.PROPOSAL.validate_python(g))
 
                 def call(
-                    group: str, *args: str, f: WorkflowFixture = f, config: Path = config
+                    group: str,
+                    *args: str,
+                    f: WorkflowFixture = f,
+                    config: Path = config,
                 ) -> Any:
-                    result = subprocess.run(
-                        [
-                            *CLI,
-                            group,
-                            "--workspace",
-                            str(f.root),
-                            "--config",
-                            str(config),
-                            *args,
-                            "--json",
-                        ],
-                        capture_output=True,
-                        text=True,
-                    )
+                    argv = [
+                        group,
+                        "--workspace",
+                        str(f.root),
+                        "--config",
+                        str(config),
+                        *args,
+                        "--json",
+                    ]
+                    if group == "workflow" and (args[0] in {"init", "status", "verify", "accept"}):
+                        result = invoke_cli(argv, cwd=Path.cwd())
+                    else:
+                        result = subprocess.run(
+                            [*CLI, *argv], capture_output=True, text=True, check=False
+                        )
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     return json.loads(result.stdout)["result"]
 
@@ -103,6 +113,11 @@ class ProjectRouteTests(unittest.TestCase):
                     )
                 )
                 f.start("work-label")
+                packet = f.ledger.packet("work-label")
+                self.assertIn(
+                    f"{profile} project verification instructions",
+                    [doc["content"] for doc in packet["instructions"]],
+                )
                 for name in scope:
                     (f.root / name).write_text("changed")
                 offer = (
@@ -115,49 +130,39 @@ class ProjectRouteTests(unittest.TestCase):
                     }
                 )
                 f.ledger.finish("work-label", f.report("work-label", write_result=offer))
-                f.start("verify-label")
-                packet = f.ledger.packet("verify-label")
-                self.assertIn(
-                    f"{profile} project verification instructions",
-                    [doc["content"] for doc in packet["instructions"]],
-                )
-                state = f.ledger.read()
-                ticket = state["nodes"]["verify-label"]["dispatch_id"]
+                node = "verify-label"
+                status = call("workflow", "status")
+                ticket = status["verification_tickets"][node]
+                self.assertNotIn(node, status["assignment_tickets"])
                 expected = set(chosen) if change == "api" else {change}
-                ids = set(call("workflow", "status")["verification"]["verify-label"]["checks"])
-                self.assertEqual({"behavior", *expected}, ids)
-                results = [
-                    call(
-                        "checks",
-                        "run",
-                        "verify-label",
-                        key,
-                        "--request",
-                        "verify-" + key,
-                        "--dispatch",
-                        ticket,
-                    )
-                    for key in sorted(ids)
-                ]
-                records = f.ledger.read()["executions"]
-                for row in results:
-                    self.assertEqual("PASS", row["result"])
-                    if row["id"] in surfaces:
-                        self.assertTrue(
-                            set((api, surfaces[row["id"]]))
-                            <= set(records[row["execution_id"]]["files"])
+                verified = call("workflow", "verify", node, "--ticket", ticket)
+                self.assertEqual("PASS", verified["outcome"])
+                self.assertEqual({"behavior", *expected}, set(verified["receipts"]))
+                after_commands = f.ledger.read()
+                for key, receipt in verified["receipts"].items():
+                    record = after_commands["executions"][receipt]
+                    self.assertEqual("PASS", record["status"])
+                    if key in surfaces:
+                        self.assertTrue({api, surfaces[key]} <= set(record["files"]))
+                        self.assertIn(
+                            "contract checked",
+                            (f.root / record["output"]).read_text(encoding="utf-8"),
                         )
                 if change == "api":
-                    with self.assertRaises(Invalid):
-                        f.ledger.finish(
-                            "verify-label", f.report("verify-label", checks=results[:-1])
-                        )
-                    self.assertEqual("running", f.ledger.read()["nodes"]["verify-label"]["status"])
-                f.ledger.finish("verify-label", f.report("verify-label", checks=results))
+                    record = after_commands["executions"][verified["receipts"]["web"]]
+                    log = f.root / record["output"]
+                    saved = log.read_bytes()
+                    log.unlink()
+                    with self.assertRaisesRegex(Invalid, "stale engine verification"):
+                        f.ledger.verify(node, ticket)
+                    self.assertEqual(after_commands, f.ledger.read())
+                    log.write_bytes(saved)
+                    self.assertEqual(verified, call("workflow", "verify", node, "--ticket", ticket))
                 if change == "api":
                     f.start("review-label")
                     f.ledger.finish(
                         "review-label", f.report("review-label", verdict="APPROVE", findings=[])
                     )
                 call("workflow", "accept", "accept-label")
+                self.assertEqual("done", f.ledger.read()["nodes"]["accept-label"]["status"])
         self.assertEqual(1, len(signatures))

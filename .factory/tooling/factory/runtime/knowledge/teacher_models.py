@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import TypedDict
 
+from factory.locations import LocalID
 from factory.runtime.contracts import (
     Adapter,
     AppliedCase,
@@ -68,6 +69,23 @@ class ReviewOrigin(BaseModel):
     source: Nonblank
 
 
+class LessonProposal(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    document: Nonblank
+    project: LocalID
+    incident: Nonblank
+    evidence: Nonblank
+    dispatch: Nonblank
+    target: Key
+    revision: Nonblank | None = None
+
+
+class PublicationApproval(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    event: Nonblank
+    document: Nonblank
+
+
 class TeacherJob(TeacherAssignment):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
     kind: Literal["accept", "retro", "user"]
@@ -93,6 +111,11 @@ class TeacherJob(TeacherAssignment):
     definitions: dict[str, str] = Field(default_factory=dict)
     handlers: dict[str, str] = Field(default_factory=dict)
     owner_replies: list[OwnerReply] = Field(default_factory=list)
+    proposals: list[LessonProposal] = Field(default_factory=list)
+    approval: PublicationApproval | None = None
+    generation: Nonblank | None = None
+    automatic_dispatch: Nonblank | None = None
+    automatic_block: Nonblank | None = None
 
     def check_dispatch(self, dispatch: str | None) -> None:
         if self.incidents is not None or self.attempts or dispatch is not None:
@@ -133,6 +156,9 @@ class TeacherJob(TeacherAssignment):
             "user_sha256",
             "delete_snapshot",
             "cancelled_by",
+            "proposals",
+            "automatic_dispatch",
+            "automatic_block",
         }
         return graph_identity(self.model_dump(exclude=transient, exclude_none=True))
 
@@ -158,5 +184,33 @@ def decode_event(key: str, raw: object) -> TeacherJob:
     require(
         digest(event.user_instructions.encode()) == event.user_sha256,
         "Teacher user instructions digest mismatch",
+    )
+    require(
+        event.automatic_dispatch is None
+        or (
+            event.kind == "accept"
+            and event.operation == "capture"
+            and event.generation is not None
+            and event.profile is not None
+            and event.attempts
+            and event.attempts[-1].dispatch_id == event.automatic_dispatch
+        ),
+        "Automatic Teacher dispatch is outside its archived assignment",
+    )
+    require(
+        not event.proposals
+        or (
+            event.kind == "accept"
+            and event.incidents is not None
+            and len({(item.incident, item.target) for item in event.proposals})
+            == len(event.proposals)
+            and all(
+                item.incident in event.incidents
+                and item.evidence == graph_identity(event.incidents[item.incident].model_dump())
+                and any(attempt.dispatch_id == item.dispatch for attempt in event.attempts)
+                for item in event.proposals
+            )
+        ),
+        "Teacher proposal evidence mismatch",
     )
     return event

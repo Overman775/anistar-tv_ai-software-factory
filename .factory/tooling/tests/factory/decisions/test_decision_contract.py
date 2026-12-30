@@ -5,6 +5,8 @@ from __future__ import annotations
 import unittest
 from typing import Any
 
+import pytest
+
 from factory.decisions.decision_contract import (
     preserve_obligations,
     validate_answer,
@@ -26,6 +28,7 @@ def answer(value: Any) -> dict[str, Any]:
 
 
 class DecisionContractTests(unittest.TestCase):
+    @pytest.mark.level("unit")
     def test_no_decisions_keeps_unconditional_checks(self) -> None:
         check: ProjectCheck = {
             "id": "test",
@@ -43,6 +46,7 @@ class DecisionContractTests(unittest.TestCase):
         )
         self.assertEqual({}, validate_answers([], {}))
 
+    @pytest.mark.level("unit")
     def test_agent_answers_work_without_provider_and_preserve_input(self) -> None:
         for value in (True, False):
             answers: dict[str, Any] = {"needed": answer(value)}
@@ -52,6 +56,7 @@ class DecisionContractTests(unittest.TestCase):
             self.assertIs(value, results["needed"]["value"])
             self.assertEqual({"needed": answer(value)}, answers)
 
+    @pytest.mark.level("unit")
     def test_unresolved_failed_probabilistic_or_unjustified_answer_never_becomes_false(
         self,
     ) -> None:
@@ -67,6 +72,7 @@ class DecisionContractTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 validate_answer({"id": "needed", "question": "Required?"}, value)
 
+    @pytest.mark.level("unit")
     def test_pending_definition_is_allowed_but_supplied_bad_answer_is_rejected(self) -> None:
         validate_answers([{"id": "later", "question": "Required?", "type": "predicate"}], {})
         with self.assertRaisesRegex(ValueError, "UNKNOWN"):
@@ -76,6 +82,7 @@ class DecisionContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown policy"):
             validate_answers([], {"foreign": answer(True)})
 
+    @pytest.mark.level("unit")
     def test_active_obligations_cannot_be_removed_or_weakened(self) -> None:
         definitions = [{"id": "needed", "question": "Required?", "type": "predicate"}]
         for before, after in [
@@ -88,6 +95,7 @@ class DecisionContractTests(unittest.TestCase):
         preserve_obligations(definitions, {"needed": answer(False)}, {"needed": answer(True)})
         preserve_obligations(definitions, {"needed": answer(True)}, {"needed": answer(True)})
 
+    @pytest.mark.level("integration")
     def test_core_contract_uses_snapshot_and_validator_stays_fixed(self) -> None:
         for rel in [
             "contracts/common/decisions.md",

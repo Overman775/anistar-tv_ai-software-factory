@@ -8,6 +8,7 @@ python3 -m unittest discover -s tool/security -p '*_test.py'
 python3 -m unittest discover -s tool/e2e -p '*_test.py'
 python3 -m unittest discover -s tool/version -p '*_test.py'
 python3 -m unittest discover -s tool/signing -p '*_test.py'
-.factory/tooling/bin/cli tooling check --stage tests
+# Validate the embedded AniStar policy and default worker. Current owns the engine suite.
+.factory/tooling/bin/cli workflow config --role implementer
 # Graphify is optional, but a broken installed/configured tool must fail.
 python3 tool/graphify/prepare.py --optional --check

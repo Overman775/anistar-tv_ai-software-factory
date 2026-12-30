@@ -10,7 +10,6 @@ observed: На телевизоре сборка 1.5.7+15 получила HTTP 
   исправления и прошёл после него.
 roles:
 - implementer
-- tester
 - judge
 tags:
 - http

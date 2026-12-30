@@ -8,11 +8,14 @@ from factory.cli_output import emit_json
 from factory.integrations import ocr
 from factory.integrations.acpx import ACPX
 from factory.integrations.contracts import ID, Backend, IntegrationError, load_card, local_directory
+from factory.integrations.files import SHARED_COMPONENTS
 from factory.integrations.graphify import GRAPHIFY
 from factory.integrations.hooks import identities
 from factory.integrations.service import Component, Result, hook_data, replace
 from factory.integrations.sources import GIT_SKILL, target_source
+from factory.maintenance import MaintenanceBlocked, blockers
 from factory.paths import FACTORY_ROOT
+from factory.project.profile_io import bound_project_locations
 
 type Mode = Literal["install", "update", "repair", "diagnose"]
 MODES: tuple[Mode, ...] = ("install", "update", "repair", "diagnose")
@@ -68,11 +71,19 @@ def selections(values: list[str], option: str) -> dict[str, str]:
 
 
 def ids(root: Path) -> list[str]:
-    directory = local_directory(root, ".factory", "integrations")
+    bound = bound_project_locations(root)
+    directory = (
+        local_directory(bound.installation.method, "integrations")
+        if bound is not None
+        else local_directory(root, ".factory", "integrations")
+    )
     if not directory.exists():
         return []
     return sorted(
-        child.name for child in directory.iterdir() if (child / "integration.yaml").exists()
+        child.name
+        for child in directory.iterdir()
+        if (bound is None or child.name in SHARED_COMPONENTS)
+        and (child / "integration.yaml").exists()
     )
 
 
@@ -87,6 +98,8 @@ def available(component: Component) -> Result:
     except (OSError, ValueError) as exc:
         result["installation_state"] = "unreadable"
         result["installation_error"] = str(exc)
+    if component.installation is not None:
+        return {**result, "status": "distribution_pin", "path": str(component.installed)}
     try:
         adapter = component.backend.available
         if adapter is None:
@@ -114,11 +127,22 @@ def operation(
     selected = (
         card.model_copy(update={"source": target_source(card.source, target)}) if target else card
     )
+    if component.installation is not None and selected != card:
+        raise IntegrationError(
+            "integration_shared_pin",
+            f"Update the selected Factory distribution to change its shared {component.id} pin.",
+        )
     if dry_run:
-        state = component.state()
         scripts = component.hook_scripts(selected)
+        state = component.state()
+        blocking = (
+            blockers(component.installation, frozenset({component.id}))
+            if component.installation is not None
+            else ()
+        )
         return {
             "status": "preview",
+            "blockers": [item.public() for item in blocking],
             "operation": mode,
             "path": str(component.installed),
             "installed": state.source.target if state else None,
@@ -137,11 +161,19 @@ def component_result(
     token: str | None,
     dry_run: bool,
 ) -> Result:
-    component = Component(root, name, backend)
     try:
+        component = Component.for_project(root, name, backend)
         return {
             "id": name,
             **operation(component, mode, target=target, token=token, dry_run=dry_run),
+        }
+    except MaintenanceBlocked as exc:
+        return {
+            "id": name,
+            "status": "failed",
+            "code": "integration_active_run",
+            "reason": str(exc),
+            "blockers": [item.public() for item in exc.blockers],
         }
     except (OSError, ValueError, RuntimeError) as exc:
         code = getattr(exc, "code", "integration_failed")
@@ -160,7 +192,8 @@ def component_result(
 
 
 def run(args: argparse.Namespace, *, mode: Mode) -> int:
-    root = FACTORY_ROOT.parent
+    bound = bound_project_locations()
+    root = bound.workspace.root.directory if bound else FACTORY_ROOT.parent
     try:
         targets = selections(getattr(args, "target", []), "--target")
         tokens = selections(getattr(args, "confirm", []), "--confirm")

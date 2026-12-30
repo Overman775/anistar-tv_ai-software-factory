@@ -15,9 +15,9 @@ from pydantic import ConfigDict, TypeAdapter, with_config
 from factory.cli_output import emit_error, emit_json
 from factory.paths import FACTORY_ROOT
 from factory.project.contracts import Nonblank
-from factory.review.path_policy import FILTER_FILE, RULES_DIRECTORY, load_filters
+from factory.review.path_policy import FILTER_FILE, RULES_DIRECTORY, disk_reader, load_filters
 from factory.review.protocol.artifact_io import load_object
-from factory.review.review_policy import git, git_reader
+from factory.review.review_policy import git, git_reader, method_root
 
 ALLOWLIST = "internal/config/allowlist/"
 ORDINARY = ALLOWLIST + "default_exclude_patterns.json"
@@ -136,14 +136,22 @@ def prepare(root: Path, source: Path, raw: dict[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError("Use a full upstream commit SHA")
     read = git_reader(source, revision)
-    if (root / "licenses/open-code-review/LICENSE").read_bytes() != read("LICENSE"):
+    current = disk_reader(root)
+    license_bytes = current("licenses/open-code-review/LICENSE")
+    if license_bytes is None or license_bytes != read("LICENSE"):
         raise ValueError("Upstream license differs from the factory's accepted copy")
     changed = {}
     if filters := selection.get("filters"):
-        before = (root / TARGET_FILTERS).read_text(encoding="utf-8")
+        raw_filters = current(TARGET_FILTERS)
+        if raw_filters is None:
+            raise ValueError(f"Missing accepted Review material: {TARGET_FILTERS}")
+        before = raw_filters.decode("utf-8")
         changed[TARGET_FILTERS] = (before, _filters(before, filters, source, revision))
     if choices := selection.get("text"):
-        before = (root / TARGET_REVIEWER).read_text(encoding="utf-8")
+        raw_contract = current(TARGET_REVIEWER)
+        if raw_contract is None:
+            raise ValueError(f"Missing accepted Review material: {TARGET_REVIEWER}")
+        before = raw_contract.decode("utf-8")
         changed[TARGET_REVIEWER] = (before, _text(before, choices, source, revision))
     sections: list[str] = []
     for target, (before, after) in changed.items():
@@ -170,7 +178,8 @@ def build_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 def run(args: argparse.Namespace) -> int:
     try:
-        emit_json(prepare(FACTORY_ROOT, args.upstream, load_object(args.selection)))
+        root = method_root(Path.cwd(), FACTORY_ROOT)
+        emit_json(prepare(root, args.upstream, load_object(args.selection)))
         return 0
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         emit_error("review_policy_import", str(exc))

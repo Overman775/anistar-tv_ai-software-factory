@@ -1,10 +1,16 @@
 # Cleanup
 
-Keep active, blocked and unknown work. Preserve terminal archives and
-planning/decomposition `.factory/memory/staging/`.
+Installed Control owns cleanup after terminal evidence and accepted-result
+verification. Use `factory runs verify RUN`, `factory runs status RUN`, and
+`factory runs artifacts RUN` to inspect the accepted project record. An
+explicit `factory runs export RUN --output DIR` creates a portable copy when
+needed; it is not a permanent per-run archive. Keep active, blocked and unknown
+work. Source-development manual cleanup below preserves closed history and
+planning/decomposition staging.
 
-After actual worker termination, save additional required evidence in the run's
-history directory, archive the completed/cancelled run, then invoke `cli workflow clean`.
+For direct runs, follow [Finalize](shared-finalize.md) through archive verification
+and the completed run's Teacher handoff. Cancellation skips Teacher.
+After all workers stop, invoke `.factory/tooling/bin/cli workflow clean`.
 Keep packets while downstream work may need them. Cleanup verifies terminal history
 and each removal path against the run inventory. It removes only exact registered
 working copies of transport, checks and attachments with verified ownership and

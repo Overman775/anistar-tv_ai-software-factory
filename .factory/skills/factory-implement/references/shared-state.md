@@ -1,9 +1,9 @@
 # Workflow state
 
-One current ledger row in `.factory/memory/workflow.sqlite3` belongs to the active
-implementation run in a checkout. `cli workflow` owns atomic ledger transitions.
-The graph is supplied by the orchestrator; no separate pipeline.md can declare
-success. Planning/decomposition keep their existing staging contracts.
+Installed Runtime owns the active run ledger in the bound project installation
+store. Source-development uses `.factory/memory/workflow.sqlite3`. The saved
+graph and receipts determine the result. Planning/decomposition retain their
+own lifecycle and staging.
 
 See `.factory/workflow/README.md` for the exact graph/report format and commands.
 Identity hierarchy: run → source → slice → stable task → node/attempt; logical
@@ -14,7 +14,8 @@ Do not silently change source hashes, task meanings or approvals.
 
 Nodes record dependencies, role/profile, ownership and shared resources. Repair
 invalidates the corrected node and dependent evidence, preserves previous
-reports in events, and increments task+stage counters. `reserved`, `running` and
+reports in events. A confirmed repair debits the shared task budget on reservation;
+technical recovery has its own budget. `reserved`, `running` and
 `unknown` all hold slots. No timer frees them. The parent checks native open
 threads/provider quotas in addition to ledger limits. The local ledger does not
 coordinate independent machines/checkouts or enforce filesystem sandboxing.
@@ -41,6 +42,7 @@ Keep `blocked` state for repair; do not clean it as a completed run.
 New sources are a new run. Technical graph revision may adjust unstarted steps
 and assignments without changing locked outcome/checks; use `revise`, recording
 reason and retaining completed evidence only when its meaning and inputs match.
-Risk increases may add checks, never remove an already required gate. Source
+Risk increases may add checks, never remove an already required gate or expand
+owner-authorized product scope. Source
 revision uses explicit re-intake; technical scope extension and stronger risk/review
 are allowed with recorded reasons and evidence invalidation.

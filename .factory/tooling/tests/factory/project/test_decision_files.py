@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from factory.project.profile_io import (
@@ -22,6 +23,7 @@ from factory.project.project import review_snapshot
 from tests.factory.project.fixture_decision_files import DecisionFileFixture
 
 
+@pytest.mark.level("integration")
 class DecisionFileTests(unittest.TestCase, DecisionFileFixture):
     def setUp(self) -> None:
         DecisionFileFixture.__init__(self, self.addCleanup)

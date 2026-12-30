@@ -16,6 +16,6 @@ Read the [Implementer contract](../contracts/implementer.md),
    stable. For a bug, identify the test that distinguishes the original behavior.
 3. Inspect the combined diff and hand off the exact changed paths, test names,
    affected neighboring scenarios and limitations. Report `WRITES_READY`.
-   Leave test, static, build and other verification commands to Tester.
+   Leave test, static, build and other verification commands to the registered Verify step.
 4. On a correction, repair the code or test and mark the assigned finding ready.
    The coordinator schedules a new verification on the corrected files.

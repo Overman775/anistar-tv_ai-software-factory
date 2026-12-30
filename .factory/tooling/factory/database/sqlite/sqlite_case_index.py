@@ -11,7 +11,6 @@ from factory.runtime.knowledge.case_reports import (
     verified_case,
 )
 from factory.runtime.knowledge.lesson_index import fts_query, search_terms
-from factory.runtime.workflow_core import relative
 from factory.runtime.workspace import checkout_ref
 
 
@@ -19,14 +18,15 @@ def _sync_catalog(root: Path, db: sqlite3.Connection) -> set[str]:
     # Keep the index marker until its FTS rows have also been removed.
     removed = db.execute(
         """SELECT i.run_id FROM case_index_state i WHERE NOT EXISTS
-           (SELECT 1 FROM runs r WHERE r.run_id=i.run_id AND r.sha256 IS NOT NULL)"""
+           (SELECT 1 FROM closed_runs r WHERE r.run_id=i.run_id)"""
     ).fetchall()
     for (run,) in removed:
         db.execute("DELETE FROM cases WHERE run=?", (run,))
         db.execute("DELETE FROM case_index_state WHERE run_id=?", (run,))
     changed = db.execute(
-        """SELECT r.run_id,r.sha256 FROM runs r LEFT JOIN case_index_state i ON i.run_id=r.run_id
-           WHERE r.sha256 IS NOT NULL AND r.sha256 IS NOT i.indexed_sha256"""
+        """SELECT r.run_id,r.sha256 FROM closed_runs c JOIN runs r USING(run_id)
+           LEFT JOIN case_index_state i ON i.run_id=r.run_id
+           WHERE r.sha256 IS NOT i.indexed_sha256"""
     ).fetchall()
     skipped: set[str] = set()
     for run, stamp in changed:
@@ -63,7 +63,7 @@ def _sync_catalog(root: Path, db: sqlite3.Connection) -> set[str]:
 
 def search_cases(root: Path, query: str) -> tuple[list[CaseMatch], list[str]]:
     root = root.resolve()
-    if not relative(root, workflow_db.DATABASE).is_file():
+    if not workflow_db.database_path(root).is_file():
         return [], []
     terms = fts_query(search_terms(query))
     if not terms:

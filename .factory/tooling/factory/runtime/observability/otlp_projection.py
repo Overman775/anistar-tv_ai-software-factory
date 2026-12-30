@@ -23,7 +23,7 @@ def encode(record: Observation) -> Span:
         end_time_unix_nano=record.end_ns if record.end_ns is not None else record.start_ns,
         status=Status(code=Status.STATUS_CODE_ERROR) if record.failed else None,
     )
-    for name, value in record.attributes.items():
+    for name, value in sorted(record.attributes.items()):
         if isinstance(value, int) and not -(2**63) <= value < 2**63:
             result.dropped_attributes_count += 1
         else:
@@ -32,7 +32,7 @@ def encode(record: Observation) -> Span:
         result.events.add(
             name=event.name,
             time_unix_nano=event.time_ns if event.time_ns is not None else record.start_ns,
-            attributes=attributes(event.attributes),
+            attributes=attributes(dict(sorted(event.attributes.items()))),
         )
     for link in record.links:
         result.links.add(trace_id=bytes.fromhex(link.trace_id), span_id=bytes.fromhex(link.span_id))

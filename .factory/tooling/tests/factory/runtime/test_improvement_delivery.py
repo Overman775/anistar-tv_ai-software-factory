@@ -3,9 +3,14 @@
 import json
 import tempfile
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+
+import pytest
 
 from factory.database.provider import current_database
 from factory.processes import improvement_delivery as delivery
@@ -18,6 +23,7 @@ from factory.runtime.workflow_core import Invalid, digest
 from .retro.test_registry import VARIANT, assignment, observation, report, source
 
 
+@pytest.mark.level("integration")
 class DeliveryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -33,6 +39,20 @@ class DeliveryTests(unittest.TestCase):
         changes.git(repo, "add", "--", "procedure.txt")
         changes.git(repo, "commit", "-m", "fixture")
         return repo, changes.git(repo, "rev-parse", "HEAD").decode().strip()
+
+    @contextmanager
+    def no_publication(self) -> Iterator[None]:
+        actual_git = changes.git
+
+        def local_git(repo: Path, *args: str, **kwargs: Any) -> bytes:
+            self.assertNotIn(args[0], {"ls-remote", "fetch", "push", "commit-tree", "update-ref"})
+            return actual_git(repo, *args, **kwargs)
+
+        with (
+            patch.object(changes, "git", side_effect=local_git),
+            patch.object(delivery, "_gh", side_effect=AssertionError("unexpected external call")),
+        ):
+            yield
 
     def test_project_and_lab_destinations_are_resolved_per_tested_installation(self) -> None:
         for project, branch in (("AniStar", "release"), ("OverFactory-Lab", "main")):
@@ -222,11 +242,11 @@ class DeliveryTests(unittest.TestCase):
         run = self.checked_run(repo, base, allow_pr=True)
         changes.git(repo, "config", "url.https://github.com/fixture/Lab.git.pushInsteadOf", origin)
         self.assertEqual("fixture/Lab", delivery.pin_repository(repo, "main", base)["push_github"])
-        with patch.object(
-            delivery, "_publish", side_effect=AssertionError("unexpected publication")
+        with (
+            self.no_publication(),
+            self.assertRaisesRegex(Invalid, "Repository, target or base changed"),
         ):
-            with self.assertRaisesRegex(Invalid, "Repository, target or base changed"):
-                delivery.advance(repo, run, {"action": "publish"})
+            delivery.advance(repo, run, {"action": "publish"})
 
     def test_recurrence_before_publication_blocks_new_push_and_pr(self) -> None:
         from factory.runtime.retro.models import VersionEvidence
@@ -285,8 +305,13 @@ class DeliveryTests(unittest.TestCase):
         changes.git(repo, "remote", "add", "origin", "https://github.com/fixture/AniStar.git")
         changes.git(repo, "config", "factory.targetBranch", "main")
         changes.git(repo, "config", "remote.origin.pushurl", "git@github.com:fixture/Other.git")
+        self.assertEqual("fixture/Other", delivery.pin_repository(repo, None, None)["push_github"])
+        changes.git(
+            repo, "config", "--add", "remote.origin.pushurl", "git@github.com:fixture/AniStar.git"
+        )
         run = self.checked_run(repo, base, allow_pr=True)
-        with patch.object(delivery, "_gh", side_effect=AssertionError("unexpected external call")):
+        self.assertIsNone(run.subject["repository_pin"]["push_github"])
+        with self.no_publication():
             handoff = delivery.advance(repo, run, {"action": "publish"})
         self.assertEqual(handoff["method"], "local")
         self.assertIn("destination", handoff["reason"])
@@ -409,7 +434,25 @@ class DeliveryTests(unittest.TestCase):
         before = changes.capture(repo, files, blobs)
         (repo / files[0]).write_text("Corrected text.\n")
         after = changes.capture(repo, files, blobs)
-        delta = changes.diff(repo, base, before, after, blobs)
+        # This fixture starts from a clean base; the exact-diff scenario exercises snapshot overlays.
+        delta = changes.git(
+            repo,
+            "-c",
+            "core.quotePath=true",
+            "diff",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--unified=3",
+            "--binary",
+            "--full-index",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            base,
+            "--",
+            *files,
+        )
         target = output / "checked.patch"
         target.write_bytes(delta)
         store.update_attempt(
@@ -420,7 +463,7 @@ class DeliveryTests(unittest.TestCase):
             AttemptUpdate(
                 request_id="verified",
                 status="verified",
-                evidence="tester and final judge",
+                evidence="engine verification and final judge",
                 files={
                     k: FileVersion(before=v["sha256"], after=after[k]["sha256"])
                     for k, v in before.items()
@@ -684,6 +727,7 @@ class DeliveryTests(unittest.TestCase):
         )
 
     def test_no_publication_without_authority_or_known_target_and_no_candidate_drift(self) -> None:
+        origin = "https://github.com/fixture/AniStar.git"
         for name, permitted in (
             ("authorized-no-remote", True),
             ("known-no-consent", False),
@@ -692,24 +736,34 @@ class DeliveryTests(unittest.TestCase):
             with self.subTest(name=name):
                 repo, base = self.repository(name, "main")
                 if name != "authorized-no-remote":
-                    changes.git(
-                        repo, "remote", "add", "origin", "https://github.com/fixture/AniStar.git"
-                    )
-                if name == "known-no-consent":
+                    changes.git(repo, "remote", "add", "origin", origin)
+                if name != "ambiguous-branch":
                     changes.git(repo, "config", "factory.targetBranch", "main")
+                if name == "known-no-consent":
+                    changes.git(repo, "config", "remote.origin.pushurl", origin)
                 run = self.checked_run(repo, base, allow_pr=permitted)
-                correct = (repo / "procedure.txt").read_bytes()
-                (repo / "procedure.txt").write_text("Unverified change")
-                with patch.object(
-                    delivery, "_publish", side_effect=AssertionError("unexpected publication")
-                ):
-                    with self.assertRaisesRegex(Invalid, "Candidate"):
-                        delivery.advance(repo, run, {"action": "publish"})
-                    (repo / "procedure.txt").write_bytes(correct)
-                    changes.git(
-                        repo, "remote", "add", "unexpected", "https://github.com/fixture/Lab.git"
-                    )
-                    if name != "authorized-no-remote":
+                pin = run.subject["repository_pin"]
+                target = "fixture/AniStar" if name != "authorized-no-remote" else None
+                branch, pinned_base = (None, None) if name == "ambiguous-branch" else ("main", base)
+                self.assertEqual(
+                    (branch, pinned_base, target, target),
+                    (pin["branch"], pin["base"], pin["github"], pin["push_github"]),
+                )
+                if name == "authorized-no-remote":
+                    changes.git(repo, "remote", "add", "unexpected", origin)
+                with self.no_publication():
+                    if name == "known-no-consent":
+                        registry = current_database().retro
+                        finding = run.state.facts["child"]["finding"]
+                        verified = registry.show(repo, VARIANT, finding)
+                        self.assertIsNotNone(verified)
+                        procedure = repo / "procedure.txt"
+                        correct = procedure.read_bytes()
+                        procedure.write_text("Unverified change")
+                        with self.assertRaisesRegex(Invalid, "Candidate or verified patch changed"):
+                            delivery.advance(repo, run, {"action": "publish"})
+                        procedure.write_bytes(correct)
+
                         changes.git(
                             repo,
                             "remote",
@@ -719,14 +773,14 @@ class DeliveryTests(unittest.TestCase):
                         )
                         with self.assertRaisesRegex(Invalid, "Repository, target or base"):
                             delivery.advance(repo, run, {"action": "publish"})
-                        changes.git(
-                            repo,
-                            "remote",
-                            "set-url",
-                            "origin",
-                            "https://github.com/fixture/AniStar.git",
-                        )
+                        changes.git(repo, "remote", "set-url", "origin", origin)
+                        self.assertNotIn("delivery", run.state.facts)
+                        self.assertEqual(verified, registry.show(repo, VARIANT, finding))
+
                     local = delivery.advance(repo, run, {"action": "publish"})
                 self.assertEqual(local["method"], "local")
-                self.assertEqual(digest(Path(local["patch"]).read_bytes()), local["sha256"])
+                self.assertEqual(
+                    local["sha256"], sha256(Path(local["patch"]).read_bytes()).hexdigest()
+                )
+                self.assertEqual(b"", changes.git(repo, "for-each-ref", "refs/factory/"))
                 self.assertEqual(base, changes.git(repo, "rev-parse", "HEAD").decode().strip())

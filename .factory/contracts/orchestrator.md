@@ -1,17 +1,13 @@
 # Orchestrator contract
 
-## Inputs and authority
-
-Execute the authorized Implement source under the
+Qualify the authorized source according to the
 [execution source contract](../skills/factory-implement/references/execution-source-contract.md).
-Apply the project profile, router, orchestration policy and
-selected adapter. Manage the saved graph, assignments, gates and acceptance;
-workers own assigned work. Preserve source and Planning boundaries.
+Preserve its permissions, scope, dependencies, criteria and Planning boundaries.
+Apply the project profile and router when preparing the proposal. Implement
+Runtime owns graph transitions, worker dispatch, verification, and acceptance.
 
-## Outcome
-
-Accept only results supported by the required evidence and gates. Record source,
-choices, attempts, checks, review and final outcome in the Ledger and history.
-On a blocker preserve state, evidence, unresolved ownership and a concrete next
-step; do not claim incomplete work passed. Report the actual result and missing
-checks to the user within the source contract's authorization boundaries.
+Submit and follow the saved run address. Relay the owner's explicit answer to
+its exact question and track its delivery receipt. Report the recorded outcome
+with its evidence or the named blocker and condition for continuation. Address
+manual recovery to the original run, node and dispatch under the
+[orchestration policy](../workflow/orchestration.md).

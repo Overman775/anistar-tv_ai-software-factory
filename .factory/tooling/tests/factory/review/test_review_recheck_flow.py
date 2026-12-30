@@ -4,17 +4,38 @@ import json
 import subprocess
 import tempfile
 import unittest
+from contextlib import chdir
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+import pytest
+
+from factory.review import review_run
 from factory.review.protocol.contracts import wire_identity
 from tests import CLI
-from tests.factory.review.cycle_fixture import RecordedCheck, ReviewCycleFixture
+from tests.factory.cli_invocation import invoke_cli
+from tests.factory.review.cycle_fixture import ReviewCommandProbe, ReviewCycleFixture
 from tests.factory.review.fixture_protocol import source_evidence, write_json
 from tests.factory.review.test_review_cycle import assess, lens_results
 
 
 class ReviewRecheckTests(unittest.TestCase):
+    @pytest.mark.level("unit")
+    def test_source_evidence_locations_compact_without_losing_lines(self) -> None:
+        diff = {
+            "old": {("file.py", 3), ("file.py", 5), ("excluded.py", 8)},
+            "new": {("file.py", line) for line in range(1, 20002)},
+        }
+        self.assertEqual(
+            [
+                {"path": "file.py", "side": "old", "ranges": [[3, 3], [5, 5]]},
+                {"path": "file.py", "side": "new", "ranges": [[1, 20001]]},
+            ],
+            review_run._source_evidence_locations(diff, {"file.py"}),
+        )
+
+    @pytest.mark.level("e2e")
     def test_unread_candidate_preserves_the_last_read_and_finding(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
@@ -28,10 +49,16 @@ class ReviewRecheckTests(unittest.TestCase):
             )
             change = root / fixture.edited_path
             history = root / fixture.added_path
-            check = RecordedCheck(folder / "commands")
+            check = ReviewCommandProbe(root)
+            behavior = (
+                "from pathlib import Path\n"
+                f"history = Path({fixture.added_path!r})\n"
+                'assert history.read_text() != "wrong history field\\n"'
+            )
             request = folder / "request.json"
             output = folder / "output.json"
             reference = folder / "previous.json"
+            qa_added: list[dict[str, Any]] = []
             write_json(
                 request,
                 {
@@ -63,35 +90,40 @@ class ReviewRecheckTests(unittest.TestCase):
                         {
                             "id": "full",
                             "method": "recorded fixture check",
-                            "execution": {"argv": check.argv("full")},
+                            "execution": {"argv": check.argv("full", code=behavior)},
                         }
                     ],
                 },
             )
 
-            def native(run: str, name: str, *args: str) -> dict[str, Any]:
-                completed = subprocess.run(
-                    [*CLI, "review", "run", name, "--run", run, *args, "--json"],
-                    cwd=root,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+            def native(run: str, name: str, *args: str, in_process: bool = False) -> dict[str, Any]:
+                argv = ["review", "run", name, "--run", run, *args, "--json"]
+                if in_process:
+                    completed = invoke_cli(argv, cwd=root)
+                else:
+                    completed = subprocess.run(
+                        [*CLI, *argv], cwd=root, check=False, capture_output=True, text=True
+                    )
+                self.assertEqual(0, completed.returncode, (completed.stdout, completed.stderr))
+                if in_process:
+                    self.assertEqual("", completed.stderr)
                 return dict(json.loads(completed.stdout))
 
-            def begin(run: str, previous: dict[str, Any] | None = None) -> dict[str, Any]:
+            def begin(
+                run: str, previous: dict[str, Any] | None = None, *, expected_check: str = "PASS"
+            ) -> dict[str, Any]:
                 options: tuple[str, ...] = ()
                 if previous is not None:
                     write_json(reference, previous)
                     options = ("--previous-report", str(reference))
                 native(run, "init", "--input", str(request), *options)
-                native(run, "check", "--id", "full", "--request", "current-full")
-                return dict(native(run, "history")["subject"]["manifest"])
+                receipt = native(run, "check", "--id", "full", "--request", "current-full")
+                self.assertEqual(expected_check, receipt["status"])
+                return dict(native(run, "history", in_process=True)["subject"]["manifest"])
 
             def read(run: str, finding: bool) -> dict[str, Any]:
                 assess(lambda *args: native(run, *args), output)
-                assignment = native(run, "assignment", "--id", "reviewer-main")
+                assignment = native(run, "assignment", "--id", "reviewer-main", in_process=True)
                 worker = (
                     "--id",
                     "reviewer-main",
@@ -100,27 +132,30 @@ class ReviewRecheckTests(unittest.TestCase):
                     "--handle",
                     "main",
                 )
-                native(run, "bind", *worker)
+                native(run, "bind", *worker, in_process=True)
                 packet = native(run, "packet", *worker)
                 result = lens_results(packet, fixture.deleted_path)
                 if finding:
                     direction = result["reports"][1]
                     gate = direction["gates"][0]
+                    qa_added.extend(
+                        [
+                            {
+                                "finding_id": "F-RETURN",
+                                "gate_id": gate["gate_id"],
+                                "path": fixture.edited_path,
+                                "line": 1,
+                                "rule": "One return records one event",
+                                "description": "A return currently creates two entries.",
+                                "fix": "Create one entry only.",
+                                "severity": "medium",
+                                "confidence": "high",
+                                "evidence": [source_evidence(fixture.edited_path)],
+                            }
+                        ]
+                    )
+                    direction["findings"] = [{**qa_added[-1], "finding_id": "F-DISMISSED"}]
                     gate["status"] = "FINDING"
-                    direction["findings"] = [
-                        {
-                            "finding_id": "F-RETURN",
-                            "gate_id": gate["gate_id"],
-                            "path": fixture.edited_path,
-                            "line": 1,
-                            "rule": "One return records one event",
-                            "description": "A return currently creates two entries.",
-                            "fix": "Create one entry only.",
-                            "severity": "high",
-                            "confidence": "low",
-                            "evidence": [source_evidence(fixture.edited_path)],
-                        }
-                    ]
                     gate["evidence"] = [source_evidence(fixture.edited_path)]
                 write_json(output, result)
                 submitted = native(run, "submit", *worker, "--input", str(output))
@@ -136,15 +171,32 @@ class ReviewRecheckTests(unittest.TestCase):
             change.write_text("duplicate return entry\n", encoding="utf-8")
             s1 = begin("original")
             read("original", True)
-            original = finish("original", s1, "known-defect", code_verdict="NEEDS_WORK")
+            original = finish(
+                "original",
+                s1,
+                "known-defect",
+                code_verdict="NEEDS_WORK",
+                added_findings=qa_added,
+                dismissals=[
+                    {
+                        "finding_id": "F-DISMISSED",
+                        "reason": "The source does not support this separate claim.",
+                        "evidence": [source_evidence(fixture.edited_path)],
+                    }
+                ],
+            )
             self.assertEqual(original["blocking_finding_ids"], ["F-RETURN"])
+            self.assertEqual(original["findings"][0]["severity"], "medium")
+            self.assertEqual(
+                original["dismissed_findings"][0]["finding"]["finding_id"], "F-DISMISSED"
+            )
 
             change.write_text("one return entry\n", encoding="utf-8")
             history.write_text("wrong history field\n", encoding="utf-8")
-            check.fail_next("full")
-            begin("red-intermediate", original["report_ref"])
+            begin("red-intermediate", original["report_ref"], expected_check="FAIL")
             red = native("red-intermediate", "report")
             self.assertEqual(red["result"]["pipeline_status"], "INCOMPLETE")
+            self.assertEqual("check_failed", red["result"]["stop_reason"])
             self.assertEqual(red["result"]["last_read"], original["report_ref"])
             self.assertIn("F-RETURN", red["result"]["open_prior_findings"])
 
@@ -162,12 +214,10 @@ class ReviewRecheckTests(unittest.TestCase):
             missing = finish("fixed", s3, "unspecified-fix", code_verdict="APPROVE")
             self.assertEqual(missing["pipeline_status"], "INCOMPLETE")
             self.assertIn("F-RETURN", missing["open_prior_findings"])
-            accepted = finish(
-                "fixed",
-                s3,
-                "proven-fix",
-                code_verdict="APPROVE",
-                finding_resolutions=[
+            body: dict[str, Any] = {
+                **wire_identity(s3),
+                "code_verdict": "APPROVE",
+                "finding_resolutions": [
                     {
                         "finding_id": "F-RETURN",
                         "status": "resolved",
@@ -175,7 +225,47 @@ class ReviewRecheckTests(unittest.TestCase):
                         "evidence": [source_evidence(fixture.edited_path)],
                     }
                 ],
-            )
+            }
+            with chdir(root):
+                review_id = review_run.identifier("fixed")
+                job = review_run.managed_review_job(root, "run-" + "a" * 12, review_id)
+                assert job is not None
+                self.assertEqual("managed-review-qa", job.node)
+                review_run.managed_review_checkpoint(root, job, "bound", {"handle": job.handle})
+                qa_packet = review_run.managed_review_packet(root, job)
+                self.assertIn(
+                    {"path": fixture.edited_path, "side": "new", "ranges": [[1, 1]]},
+                    qa_packet["source_evidence_locations"],
+                )
+                review_run.managed_review_checkpoint(
+                    root, job, "prompt", {"operation_key": job.operation("prompt")}
+                )
+                reply: dict[str, Any] = {
+                    "action": "review-submit",
+                    "review_id": review_id,
+                    "node": job.node,
+                    "dispatch": job.dispatch,
+                    "handle": job.handle,
+                    "submission": "finish",
+                    "value": body,
+                }
+                invalid = deepcopy(reply)
+                invalid["value"]["finding_resolutions"][0]["evidence"][0]["line"] = 2
+                with self.assertRaisesRegex(ValueError, "Invalid managed QA resolution evidence"):
+                    review_run.managed_review_reply(root, job, invalid)
+                attempt = review_run.managed_review_state(root, job)
+                self.assertEqual("running", attempt.status)
+                self.assertFalse(any("managed_reply" in row for row in attempt.evidence))
+                saved = review_run.managed_review_reply(root, job, reply)
+                self.assertEqual(saved, review_run.managed_review_reply(root, job, reply))
+                review_run.managed_review_checkpoint(
+                    root,
+                    job,
+                    "sealed",
+                    {"proof_id": "c" * 64, "operation_key": job.operation("prompt")},
+                )
+                self.assertEqual(saved, review_run.managed_review_reply(root, job, reply))
+                accepted = review_run.record(review_id).state.facts["final"][-1]["result"]
             self.assertEqual(
                 (accepted["pipeline_status"], accepted["code_verdict"]), ("COMPLETE", "APPROVE")
             )
@@ -184,6 +274,7 @@ class ReviewRecheckTests(unittest.TestCase):
 
 
 class ProtectedFollowupTests(unittest.TestCase):
+    @pytest.mark.level("integration")
     def test_previous_rule_citation_respects_current_instruction_access(self) -> None:
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -212,6 +303,7 @@ class ProtectedFollowupTests(unittest.TestCase):
         repository.get.return_value = before
         report = {
             "pipeline_status": "COMPLETE",
+            "blocking_finding_ids": ["R-1"],
             "findings": [
                 {
                     "finding_id": "R-1",
@@ -259,6 +351,7 @@ class ProtectedFollowupTests(unittest.TestCase):
                 self.assertNotIn("reference", public_history(run, [])["subject"]["previous_review"])
                 self.assertEqual(previous, run.subject["previous_review"]["reference"])
 
+    @pytest.mark.level("unit")
     def test_partly_restricted_review_evidence_keeps_only_an_opaque_obligation(self) -> None:
         from factory.review.prior_findings import restrict_mutations
 
@@ -292,6 +385,7 @@ class ProtectedFollowupTests(unittest.TestCase):
             {"R-1": inert_evidence}, restrict_mutations(permitted, {"R-1": inert_evidence})
         )
 
+    @pytest.mark.level("unit")
     def test_public_implement_binding_omits_unproven_or_restricted_prior_reference(self) -> None:
         from types import SimpleNamespace
         from unittest.mock import patch

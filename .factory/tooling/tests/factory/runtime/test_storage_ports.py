@@ -12,10 +12,13 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import pytest
+
 import bootstrap
 from factory import file_reader
 from factory.database.port import DatabaseBackend
 from factory.database.provider import current_database, use_database
+from factory.database.sqlite import graph_documents, review_db, workflow_db
 from factory.decompose.graph.task_data import load_source_lock
 from factory.diagnostics.diagnostic_journal import DiagnosticJournal
 from factory.environment import settings, use_environment
@@ -29,9 +32,11 @@ from factory.runtime.observability.otlp_bridge import Receiver
 from factory.runtime.packets import content as packet_io
 from factory.runtime.run_repository import ArchiveReference, RunRepository
 from factory.runtime.workflow import Ledger
+from factory.runtime.workflow_core import Invalid, graph_identity
 from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
 
+@pytest.mark.level("integration")
 class DatabaseAndInputPortTests(unittest.TestCase):
     def test_run_lifecycle_through_cli_with_injected_store(self) -> None:
         fixture = WorkflowFixture(self.addCleanup)
@@ -120,7 +125,11 @@ class DatabaseAndInputPortTests(unittest.TestCase):
             self.assertEqual(case_search.search_cases(root, "example"), ([], ["skipped"]))
             self.assertEqual(lessons.search_lessons(root, "example"), [])
             backend.traces.record_search.assert_called_once()
-            with patch.object(export_policy, "enabled", return_value=True):
+            with patch.object(
+                export_policy,
+                "signal_settings",
+                return_value={"endpoint": "http://unused"},
+            ):
                 self.assertEqual(otlp_bridge.drain(root, Receiver("http://unused", {}), "test"), 0)
             backend.exports.exists.assert_called_once_with(root)
             with (
@@ -167,6 +176,127 @@ class DatabaseAndInputPortTests(unittest.TestCase):
         failure = json.loads(output.getvalue())["error"]
         self.assertEqual(failure["code"], "setup_failed")
         self.assertIn("Unsupported workflow database", failure["message"])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_documents_preserve_typed_identity_and_first_mapping_order(self) -> None:
+        fixture = WorkflowFixture(self.addCleanup)
+        nested = {"x.y": {}, "array": [True, 1, 1.0, -0.0, 0.0, None, "🧪\x00"]}
+        values: dict[str, object] = {
+            "nested": nested,
+            "limits": [-(1 << 63), (1 << 63) - 1, -1.7e308, 5e-324],
+            "empty": [],
+        }
+        kind = "fixture"
+        with workflow_db.database(fixture.root) as db:
+            key = graph_documents.write(db, kind, values)
+            self.assertEqual(key, graph_identity([kind, values]))
+            reordered = dict(reversed(list(values.items())))
+            reordered["nested"] = dict(reversed(list(nested.items())))
+            self.assertEqual(graph_documents.write(db, kind, reordered), key)
+            self.assertNotEqual(
+                graph_documents.write(db, kind, [True, 1]),
+                graph_documents.write(db, kind, [1, True]),
+            )
+            self.assertNotEqual(
+                graph_documents.write(db, kind, 1), graph_documents.write(db, kind, 1.0)
+            )
+            self.assertNotEqual(
+                graph_documents.write(db, kind, -0.0), graph_documents.write(db, kind, 0.0)
+            )
+            with self.assertRaisesRegex(Invalid, "Unknown graph input"):
+                graph_documents.read(db, "other-kind", key)
+            with self.assertRaisesRegex(Invalid, "digest mismatch"):
+                graph_documents.import_document(db, kind, key, '{"changed":true}')
+            for malformed in ({1: "wrong"}, [float("inf")], [float("nan")], [1 << 63], [("a",)]):
+                with self.assertRaises(Invalid):
+                    graph_documents.write(db, kind, malformed)
+            for bad in ('{"outer":{"x":0,"x":1}}', "1e400", "[NaN]", '"\\ud800"'):
+                with self.assertRaises(Invalid):
+                    graph_documents.import_document(db, kind, "wrong-id", bad)
+            self.assertEqual(db.execute("SELECT count(*) FROM graph_documents").fetchone(), (7,))
+        with workflow_db.database(fixture.root) as db:
+            payload = db.execute(
+                "SELECT payload FROM graph_documents WHERE id=?", (key,)
+            ).fetchone()[0]
+            self.assertEqual(payload, json.dumps(values, ensure_ascii=False, separators=(",", ":")))
+            graph_documents.import_document(db, kind, key, json.dumps(reordered))
+            read = graph_documents.read(db, kind, key)
+            self.assertEqual(graph_identity([kind, read]), key)
+            self.assertEqual(
+                db.execute("SELECT payload FROM graph_documents WHERE id=?", (key,)).fetchone()[0],
+                payload,
+            )
+
+    def test_fresh_stream_and_cursor_constraints_hold_after_reopen(self) -> None:
+        fixture = WorkflowFixture(self.addCleanup)
+        root = fixture.root
+        digest = "b" * 64
+        with workflow_db.database(root) as db:
+            db.execute(
+                "INSERT INTO isolated_runs(run_id,request_key,record) VALUES ('r','q','{\"reserved\":0}')"
+            )
+            self.assertEqual(db.execute("SELECT next_fact FROM isolated_runs").fetchone(), (0,))
+            db.execute("INSERT INTO artifact_blobs(sha256,body) VALUES ('blob',X'00')")
+            db.execute(
+                """INSERT INTO incoming_artifacts(run_id,ordinal,path,kind,sha256,document_id)
+                VALUES ('r',0,'first','report','blob','unresolved')"""
+            )
+            db.execute(
+                "INSERT INTO telemetry_offsets(receiver,seq,pending_digest) VALUES ('consumer',0,?)",
+                (digest,),
+            )
+            for query in (
+                "UPDATE isolated_runs SET next_fact=-1",
+                "UPDATE isolated_runs SET next_fact=0.5",
+                "INSERT INTO incoming_artifacts(run_id,ordinal,path,kind,sha256) VALUES ('r',0,'second','report','blob')",
+                "INSERT INTO incoming_artifacts(run_id,ordinal,path,kind,sha256) VALUES ('r',1,'first','report','blob')",
+                "INSERT INTO incoming_artifacts(run_id,ordinal,path,kind,sha256) VALUES ('r',-1,'second','report','blob')",
+                "INSERT INTO incoming_artifacts(run_id,ordinal,path,kind,sha256) VALUES ('r',0.1,'second','report','blob')",
+                "INSERT INTO incoming_artifacts(run_id,ordinal,path,kind,sha256) VALUES ('other',1,'second','report','blob')",
+                "INSERT INTO incoming_artifacts(run_id,ordinal,path,kind,sha256) VALUES ('r',1,'second','report','other')",
+                "UPDATE telemetry_offsets SET span_offset=-1",
+                "UPDATE telemetry_offsets SET span_offset=128,pending_digest=NULL",
+                "UPDATE telemetry_offsets SET pending_digest='malformed'",
+            ):
+                with self.subTest(query=query), self.assertRaises(sqlite3.IntegrityError):
+                    db.execute(query)
+            db.execute("UPDATE telemetry_offsets SET span_offset=128")
+            targets = {row[2] for row in db.execute("PRAGMA foreign_key_list(incoming_artifacts)")}
+            self.assertEqual(targets, {"isolated_runs", "artifact_blobs"})
+        with workflow_db.database(root) as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE isolated_runs SET next_fact=1")
+            db.execute("UPDATE telemetry_offsets SET seq=1,span_offset=0,pending_digest=NULL")
+            db.rollback()
+        with workflow_db.database(root) as db:
+            self.assertEqual(
+                db.execute(
+                    "SELECT seq,span_offset,pending_digest FROM telemetry_offsets"
+                ).fetchone(),
+                (0, 128, digest),
+            )
+            self.assertEqual(db.execute("SELECT next_fact FROM isolated_runs").fetchone(), (0,))
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_setup_rejects_previous_review_layout_before_install(self) -> None:
+        fixture = WorkflowFixture(self.addCleanup)
+        path = review_db.database_path(fixture.root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript(
+                """CREATE TABLE graph_documents(id TEXT PRIMARY KEY,kind TEXT NOT NULL) STRICT;
+                CREATE TABLE graph_document_fields(document_id TEXT,ordinal INTEGER);"""
+            )
+        before = path.read_bytes()
+        with (
+            patch.object(bootstrap, "AGENTS", fixture.root / ".factory"),
+            redirect_stdout(StringIO()) as output,
+        ):
+            self.assertEqual(bootstrap.main(["setup", "--json"]), 1)
+        self.assertIn(
+            "Unsupported Code Review database", json.loads(output.getvalue())["error"]["message"]
+        )
         self.assertEqual(path.read_bytes(), before)
 
     def test_scoped_inputs_agree_on_source_lock_and_environment(self) -> None:

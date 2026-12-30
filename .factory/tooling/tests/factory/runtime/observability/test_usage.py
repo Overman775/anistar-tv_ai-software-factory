@@ -9,6 +9,8 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from factory.database.sqlite import (
     sqlite_export_feed,
     sqlite_process_repository,
@@ -18,15 +20,297 @@ from factory.database.sqlite import (
 from factory.paths import FACTORY_ROOT
 from factory.processes.improvement_usage import workflow_usage
 from factory.processes.records import Attempt, ProcessRun, ProcessState
-from factory.runtime.observability.acpx_usage import ArchiveUsage, Cost, Session, Usage
+from factory.runtime.observability.acpx_usage import (
+    ArchiveUsage,
+    Cost,
+    Session,
+    Usage,
+    _managed_session_usage,
+)
 from factory.runtime.observability.acpx_usage import Attempt as AcpxAttempt
-from factory.runtime.observability.export_feed import RunObservation
+from factory.runtime.observability.epic_usage import calculate
+from factory.runtime.observability.export_feed import (
+    EpicObservation,
+    ProcessUsageObservation,
+    RunObservation,
+)
 from factory.runtime.observability.otlp_projection import project
-from factory.runtime.observability.usage import Basis, counters, validated_receipts
+from factory.runtime.observability.usage import Basis, Measurement, counters, validated_receipts
+from factory.runtime.workflow_core import Invalid
 from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
 
+@pytest.mark.level("unit")
+def test_codex_acp_reports_ordinary_input_separately_from_cache() -> None:
+    usage = Usage(
+        input_tokens=40, cache_read_input_tokens=50, cache_creation_input_tokens=10, output_tokens=5
+    )
+    normalized = counters(usage, "codex-acp-usage-v1")
+    assert normalized["uncached_input_tokens"] == 40
+    assert normalized["non_read_input_tokens"] == 50
+    assert normalized["input_tokens"] == 100
+    assert normalized["output_tokens"] == 5
+    unavailable = counters(Usage(input_tokens=40, output_tokens=5), "codex-acp-usage-v1")
+    assert unavailable["uncached_input_tokens"] == 40
+    assert unavailable["non_read_input_tokens"] is None
+    assert unavailable["cache_read_input_tokens"] is None
+    assert unavailable["input_tokens"] is None
+
+
+@pytest.mark.level("integration")
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("second_session", "second_tokens", "expected_total"),
+    [("author", 100, 150), ("author", 110, 50), ("distinct", 100, 250)],
+)
+def test_process_sql_uses_current_measured_rows_and_gaps(
+    tmp_path: Path, reverse: bool, second_session: str, second_tokens: int, expected_total: int
+) -> None:
+    def attempt(dispatch: str, session: str, tokens: int, amount: int, currency: str) -> Attempt:
+        receipt = Measurement.model_validate(
+            {
+                "session": session,
+                "request": "same",
+                "tokens": tokens,
+                "cost": {"amount": amount, "currency": currency},
+            }
+        )
+        return Attempt(
+            role="worker",
+            node="review",
+            dispatch=dispatch,
+            number=1,
+            handle=session,
+            status="done",
+            evidence=[{"usage": receipt.model_dump(mode="json", exclude_none=True)}],
+        )
+
+    root = tmp_path.resolve()
+    repo = sqlite_process_repository
+    run = repo.create(
+        root,
+        ProcessRun(
+            run_id="measured",
+            process="self-improvement",
+            subject={"project": "test"},
+            definitions={},
+            handlers={},
+            state=ProcessState(phase="review"),
+            revision=0,
+        ),
+    )
+    stale = run.model_copy(deep=True)
+    workers = [
+        attempt("first", "author", 100, 0, "USD"),
+        attempt("second", second_session, second_tokens, 0, "USD"),
+    ]
+    if reverse:
+        workers.reverse()
+    run.state.attempts = {"worker": workers, "review": [attempt("review", "review", 50, 1, "EUR")]}
+    repo.save(root, run, "receive", "receive", "receive", {})
+    saved = repo.get(root, run.run_id)
+    assert len(list(saved.state.usage())) == 3
+    result = calculate(sqlite_export_feed.read_epic(root, run.run_id, expected_project="test"))
+    assert result.token_total == expected_total
+    expected_author = [
+        (
+            "first" if second_session == "distinct" else None,
+            "author",
+            "same",
+            None if second_tokens == 110 else 100,
+            0.0,
+            "USD",
+        ),
+    ]
+    if second_session == "distinct":
+        expected_author.append(("second", "distinct", "same", 100, 0.0, "USD"))
+    expected = expected_author + [("review", "review", "same", 50, 1.0, "EUR")]
+    uri = workflow_db.database_path(root).as_uri() + "?mode=ro"
+
+    def sql() -> tuple[list[tuple[object, ...]], list[str], list[tuple[object, ...]]]:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.executescript((FACTORY_ROOT / "tooling/examples/usage.sql").read_text())
+            return (
+                db.execute(
+                    """SELECT dispatch_id,session_key,request_id,reported_total_tokens,observed_cost,observed_currency
+                    FROM factory_usage ORDER BY session_key,request_id"""
+                ).fetchall(),
+                [gap for (gap,) in db.execute("SELECT gap FROM factory_usage_gaps ORDER BY gap")],
+                db.execute(
+                    "SELECT source,amount,currency FROM factory_usage_costs ORDER BY session_key,request_id"
+                ).fetchall(),
+            )
+
+    observed = [("observed", row[4], row[5]) for row in expected]
+    assert sql() == (expected, list(result.gaps), observed)
+    assert bool(result.gaps) == (second_tokens == 110)
+    archive = saved.state.usage_archive
+    assert len(archive) == len(result.lines) == len(expected)
+    assert saved.state.usage_gaps == list(result.gaps)
+    with pytest.raises(Invalid, match="advanced or closed"):
+        repo.save(root, stale, "stale", "stale", "stale", {})
+    assert repo.history(root, run.run_id)[-1]["request"] == "receive"
+    repo.save(root, saved, "no-new-claims", "advance", "advance", {})
+    saved = repo.get(root, run.run_id)
+    assert saved.state.usage_archive == archive
+    assert sql() == (expected, list(result.gaps), observed)
+    saved.state.attempts.clear()
+    repo.save(root, saved, "clear", "clear", "clear", {})
+    cleared = repo.get(root, run.run_id)
+    assert cleared.state.usage_archive == []
+    assert cleared.state.usage_gaps == []
+    assert sql() == ([], [], [])
+
+
+def _complete_process_with_usage(
+    root: Path, tokens: tuple[int, ...], initial_consent: bool, terminal_consent: bool
+) -> str:
+    repo = sqlite_process_repository
+    with patch("factory.runtime.observability.export_policy.enabled", return_value=initial_consent):
+        run = repo.create(
+            root,
+            ProcessRun(
+                run_id="terminal-usage",
+                process="self-improvement",
+                subject={"project": "test"},
+                definitions={},
+                handlers={},
+                state=ProcessState(phase="review"),
+                revision=0,
+            ),
+        )
+    run.state.attempts["worker"] = [
+        Attempt(
+            role="worker",
+            node="review",
+            dispatch=f"dispatch-{number}",
+            number=number,
+            handle="author",
+            status="done",
+            evidence=[{"usage": {"session": "author", "request": "same", "tokens": count}}],
+        )
+        for number, count in enumerate(tokens, 1)
+    ]
+    run.state.phase = "completed"
+    run.state.terminal = "completed"
+    with patch(
+        "factory.runtime.observability.export_policy.enabled", return_value=terminal_consent
+    ):
+        repo.save(root, run, "finish", "finish", "finish", {})
+    return run.run_id
+
+
+@pytest.mark.level("integration")
+@pytest.mark.parametrize(
+    ("tokens", "initial_consent", "terminal_consent", "expected_feed"),
+    [
+        pytest.param((100, 110), True, True, True, id="all-disputed"),
+        pytest.param((), True, True, False, id="no-observations"),
+        pytest.param((100, 110), False, True, False, id="opted-out-at-intake"),
+        pytest.param((100, 110), True, False, False, id="revoked-before-close"),
+    ],
+)
+def test_terminal_process_feed_tracks_raw_claims(
+    tmp_path: Path,
+    tokens: tuple[int, ...],
+    initial_consent: bool,
+    terminal_consent: bool,
+    expected_feed: bool,
+) -> None:
+    run_id = _complete_process_with_usage(tmp_path, tokens, initial_consent, terminal_consent)
+    saved = sqlite_process_repository.get(tmp_path, run_id)
+    assert saved.state.terminal == "completed"
+    assert saved.state.usage_archive == []
+    gaps = ["Conflicting counters for one receipt"] if tokens else []
+    assert saved.state.usage_gaps == gaps
+
+    with workflow_db.database(tmp_path) as db:
+        rows = db.execute("SELECT seq,kind,ref,eligible,event_id FROM telemetry_feed").fetchall()
+        db.executescript((FACTORY_ROOT / "tooling/examples/usage.sql").read_text())
+        assert db.execute("SELECT run_id FROM factory_usage").fetchall() == []
+        assert db.execute("SELECT gap FROM factory_usage_gaps").fetchall() == [
+            (gap,) for gap in gaps
+        ]
+    if not expected_feed:
+        assert rows == []
+        return
+    assert len(rows) == 1
+    ((seq, kind, ref, eligible, event_id),) = rows
+    assert (kind, ref, eligible, event_id) == (
+        "process_usage",
+        run_id,
+        1,
+        f"process-usage:{run_id}",
+    )
+    exported = sqlite_export_feed.next_event(tmp_path, 0, seq)
+    assert exported is not None
+    assert exported.sequence == seq
+    assert exported.event_id == event_id
+    assert sqlite_export_feed.next_event(tmp_path, seq, seq) is None
+    observation = exported.observation
+    assert isinstance(observation, ProcessUsageObservation)
+    assert observation.native == list(saved.state.usage())
+    assert tuple(item.receipt.tokens for item in observation.native) == tokens
+    result = calculate(EpicObservation(run_id, "test", (), process=observation))
+    assert result.lines == ()
+    assert result.token_total is None
+    assert list(result.gaps) == gaps
+
+
+class ManagedUsageArchiveTests(unittest.TestCase):
+    @pytest.mark.level("integration")
+    def test_receipts_keep_dispatch_scoped_requests_and_unknown_model_call_count(self) -> None:
+        fixture = WorkflowFixture(self.addCleanup, programmatic=True)
+        state = fixture.init()
+        session = Session(
+            name="session",
+            connection="codex-pilot",
+            cwd=state["workspace"],
+            attempts=[
+                AcpxAttempt(
+                    node_id="work",
+                    dispatch_id=dispatch,
+                    agent="author",
+                    role="implementer",
+                    transport="acp",
+                )
+                for dispatch in ("first", "second")
+            ],
+        )
+        for dispatch in ("first", "second"):
+            state["events"].append(
+                {
+                    "event": "pilot_worker_stopped",
+                    "at": 1.0,
+                    "handle": session.name,
+                    "dispatch_id": dispatch,
+                    "managed_acpx_usage": {
+                        "collection": "ok",
+                        "basis": "codex-acp-usage-v1",
+                        "effective_model": "fixture-model",
+                        "effective_effort": "medium",
+                        "tool_calls": 2,
+                        "model_calls": None,
+                        "request_token_usage": {
+                            "same-request": {"input_tokens": 4, "cache_read_input_tokens": 3},
+                        },
+                    },
+                }
+            )
+        _managed_session_usage({(session.cwd, session.connection, session.name): session}, state)
+        assert session.request_token_usage is not None
+        self.assertEqual(
+            set(session.request_token_usage), {"first:same-request", "second:same-request"}
+        )
+        for attempt in session.attempts:
+            assert attempt.managed_usage is not None
+            self.assertEqual(attempt.effective_effort, "medium")
+            self.assertEqual(attempt.managed_usage.tool_calls, 2)
+            self.assertIsNone(attempt.managed_usage.model_calls)
+
+
 class UsageTests(unittest.TestCase):
+    @pytest.mark.level("unit")
     def test_scoped_counter_semantics_and_bounds(self) -> None:
         (result,) = validated_receipts(
             [
@@ -86,6 +370,7 @@ class UsageTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 validated_receipts(value)
 
+    @pytest.mark.level("unit")
     def test_mixed_and_sparse_cumulative_windows_require_comparable_boundaries(self) -> None:
         turn = {
             "session": "thread",
@@ -122,7 +407,8 @@ class UsageTests(unittest.TestCase):
         }
         self.assertEqual(len(validated_receipts([turn, later])), 2)
 
-    def test_read_only_sql_preserves_legacy_process_totals_and_observed_cost(self) -> None:
+    @pytest.mark.level("integration")
+    def test_read_only_sql_preserves_reported_process_totals_and_observed_cost(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         usage = {
             "usage": {
@@ -172,8 +458,9 @@ class UsageTests(unittest.TestCase):
                 [("observed", 0.13, "TEST")],
             )
 
+    @pytest.mark.level("e2e")
     def test_public_finish_to_archive_sql_and_otlp(self) -> None:
-        f = WorkflowFixture(self.addCleanup)
+        f = WorkflowFixture(self.addCleanup, programmatic=True)
         run = f.init()["run_id"]
         f.start("write-label", "native-bound")
         report = f.report("write-label")
@@ -229,8 +516,7 @@ class UsageTests(unittest.TestCase):
         for completed in (finish(rows), finish(list(reversed(rows)))):
             self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
             json.loads(completed.stdout)
-        f.start("verify-label")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        self.assertEqual(f.verify()["outcome"], "PASS")
         f.ledger.accept("accept-label")
         f.ledger.archive("completed", "Fixture workload")
         f.ledger.clean()
@@ -277,8 +563,9 @@ class UsageTests(unittest.TestCase):
                 ("unavailable",),
             )
 
+    @pytest.mark.level("integration")
     def test_acpx_normalized_prompt_estimate_and_session_cost_are_separate(self) -> None:
-        f = WorkflowFixture(self.addCleanup)
+        f = WorkflowFixture(self.addCleanup, programmatic=True)
         run = f.init()["run_id"]
         f.complete()
         state = f.ledger.read()
@@ -338,12 +625,31 @@ class UsageTests(unittest.TestCase):
             (122, 0, 3),
         )
         self.assertEqual(usage["token_coverage"]["reported_total_tokens"], {"observations": 2})
-        spans = [span for span in project(record) if span.name == "factory.acpx.request.usage"]
+        trace = list(project(record))
+        root = next(span for span in trace if span.name == "factory.run")
+        bindings = {
+            span.span_id: attr.value.string_value
+            for span in trace
+            if span.name in {"factory.attempt", "factory.acpx.assignment"}
+            for attr in span.attributes
+            if attr.key == "factory.dispatch.id"
+        }
+        spans = [span for span in trace if span.name == "factory.acpx.request.usage"]
         self.assertEqual(len({span.span_id for span in spans}), 4)
-        self.assertEqual(len({span.parent_span_id for span in spans}), 3)
-        attrs = {attr.key: attr.value for attr in spans[0].attributes}
-        self.assertEqual(attrs["gen_ai.usage.input_tokens"].int_value, 53)
-        self.assertEqual(attrs["gen_ai.usage.output_tokens"].int_value, 8)
+        self.assertEqual({span.parent_span_id for span in spans}, {root.span_id})
+        normalized = []
+        for detail in spans:
+            self.assertEqual({bindings[link.span_id] for link in detail.links}, set(ids))
+            attrs = {attr.key: attr.value for attr in detail.attributes}
+            self.assertTrue(attrs["factory.usage.parent_missing"].bool_value)
+            if "gen_ai.usage.input_tokens" in attrs:
+                normalized.append(
+                    (
+                        attrs["gen_ai.usage.input_tokens"].int_value,
+                        attrs["gen_ai.usage.output_tokens"].int_value,
+                    )
+                )
+        self.assertEqual(normalized, [(53, 8), (53, 8)])
         self.assertNotIn("private-first", str(spans))
         path = (f.root / workflow_db.DATABASE).resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(path, uri=True)) as db:

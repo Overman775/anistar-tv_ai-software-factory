@@ -1,12 +1,16 @@
 """Validate OCR staging, working identity and probe boundaries."""
 
 import hashlib
+import json
 import os
 import tempfile
 import unittest
 from contextlib import chdir
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+
+import pytest
 
 from factory import ocr
 from factory.integrations.contracts import load_card
@@ -14,6 +18,48 @@ from factory.integrations.ocr import BACKEND, REPOSITORY
 from factory.integrations.service import Component, replace
 
 
+class OcrProbeRulesTests(unittest.TestCase):
+    @pytest.mark.level("unit")
+    def test_probe_environment_drops_ambient_configuration(self) -> None:
+        root = Path(Path(__file__).anchor)
+        home = root / "symbolic" / "home"
+        first, second = str(root / "trusted bin"), str(root / "other bin")
+        ambient = {
+            "PATH": os.pathsep.join((first, ".", second)),
+            "GIT_DIR": "/unrelated",
+            "GIT_CONFIG_COUNT": "1",
+            "OCR_HOME": "/unrelated",
+            "OPENAI_API_KEY": "dummy-fixture-value",
+        }
+        with patch.dict("os.environ", ambient, clear=True):
+            environment = ocr.isolated_environment(home)
+        self.assertEqual(environment["PATH"], os.pathsep.join((first, second)))
+        for name in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"):
+            self.assertEqual(environment[name], str(home))
+        for name in ("GIT_DIR", "GIT_CONFIG_COUNT", "OCR_HOME", "OPENAI_API_KEY"):
+            self.assertNotIn(name, environment)
+        self.assertEqual(environment["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(environment["GIT_CONFIG_GLOBAL"], os.devnull)
+        self.assertEqual(environment["GIT_TERMINAL_PROMPT"], "0")
+
+    @pytest.mark.level("unit")
+    def test_readiness_requires_the_pinned_system_rule_for_readme(self) -> None:
+        group = {"files": ["README.md"], "source": "system", "rule": "x"}
+        ocr._verify_response(json.dumps({"schema_version": "1", "groups": [group]}), "1")
+        for response in (
+            "not JSON",
+            json.dumps({"schema_version": "2", "groups": [group]}),
+            json.dumps({"schema_version": "1", "groups": []}),
+            json.dumps({"schema_version": "1", "groups": [{**group, "files": ["other.md"]}]}),
+            json.dumps({"schema_version": "1", "groups": [{**group, "source": "custom"}]}),
+            json.dumps({"schema_version": "1", "groups": [{**group, "rule": " "}]}),
+        ):
+            with self.subTest(response=response), self.assertRaises(ocr.OcrError) as raised:
+                ocr._verify_response(response, "1")
+            self.assertEqual(raised.exception.code, "ocr_schema")
+
+
+@pytest.mark.level("integration")
 class OcrInstallationTests(unittest.TestCase):
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory(prefix="factory ocr ")
@@ -45,6 +91,36 @@ class OcrInstallationTests(unittest.TestCase):
         self.assertEqual(url, self.installation.url)
         self.assertNotEqual(path, self.installation.path)
         path.write_bytes(self.binary)
+
+    def test_detached_ocr_uses_image_copy_with_the_engine_pin(self) -> None:
+        engine = self.project / ".factory/tooling"
+        image = self.project / "image-ocr"
+        image.mkdir()
+        manifest = image / "release.json"
+        manifest.write_text(self.release.model_dump_json(), encoding="utf-8")
+        binary = image / "ocr"
+        binary.write_bytes(self.binary)
+        binary.chmod(0o755)
+
+        with (
+            patch("factory.ocr._DETACHED_OCR", image),
+            patch(
+                "factory.project.profile_io.detached_config_project",
+                return_value=(SimpleNamespace(engine=engine), self.project),
+            ),
+        ):
+            self.assertEqual(ocr.resolve_ocr(self.project).path, binary)
+
+            binary.write_bytes(b"changed image asset")
+            with self.assertRaises(ocr.OcrError) as rejected:
+                ocr.resolve_ocr(self.project)
+            self.assertEqual(rejected.exception.code, "ocr_hash")
+
+            wrong = self.release.model_copy(update={"commit": "2" * 40})
+            manifest.write_text(wrong.model_dump_json(), encoding="utf-8")
+            with self.assertRaises(ocr.OcrError) as rejected_receipt:
+                ocr.resolve_ocr(self.project)
+            self.assertEqual(rejected_receipt.exception.code, "ocr_manifest")
 
     def test_download_is_staged_then_compatible_binary_is_reused_offline(self) -> None:
         card = load_card(self.component.card_path)
@@ -197,24 +273,6 @@ class OcrInstallationTests(unittest.TestCase):
                 "ocr_version",
             ),
             ("schema", version, '{"schema_version":"2","groups":[]}', "ocr_schema"),
-            (
-                "path",
-                version,
-                '{"schema_version":"1","groups":[{"files":["other.md"],"source":"system","rule":"x"}]}',
-                "ocr_schema",
-            ),
-            (
-                "custom",
-                version,
-                '{"schema_version":"1","groups":[{"files":["README.md"],"source":"custom","rule":"x"}]}',
-                "ocr_schema",
-            ),
-            (
-                "empty system rule",
-                version,
-                '{"schema_version":"1","groups":[{"files":["README.md"],"source":"system","rule":" "}]}',
-                "ocr_schema",
-            ),
         )
         for description, output_version, output_delegate, expected_failure in malformed:
             with (
@@ -241,22 +299,6 @@ class OcrInstallationTests(unittest.TestCase):
             patch("factory.ocr._probe_command", side_effect=["", version, rules]),
         ):
             ocr._probe(self.installation, self.installation.path)
-
-    def test_probe_environment_drops_ambient_git_ocr_and_model_configuration(self) -> None:
-        with patch.dict(
-            "os.environ",
-            {
-                "GIT_DIR": "/unrelated",
-                "GIT_CONFIG_COUNT": "1",
-                "OCR_HOME": "/unrelated",
-                "OPENAI_API_KEY": "dummy-fixture-value",
-            },
-        ):
-            environment = ocr.isolated_environment(self.project)
-        for name in ("GIT_DIR", "GIT_CONFIG_COUNT", "OCR_HOME", "OPENAI_API_KEY"):
-            self.assertNotIn(name, environment)
-        self.assertEqual(environment["HOME"], str(self.project))
-        self.assertEqual(environment["GIT_CONFIG_NOSYSTEM"], "1")
 
     def test_probe_resolves_git_from_an_absolute_search_directory(self) -> None:
         filename = "git.exe" if os.name == "nt" else "git"

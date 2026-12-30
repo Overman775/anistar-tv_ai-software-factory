@@ -10,6 +10,7 @@ import shlex
 from pathlib import Path, PureWindowsPath
 
 from factory.paths import FACTORY_ROOT
+from factory.project.profile_io import bound_project_locations
 from factory.runtime.commands.execution import CheckExecution
 
 
@@ -81,7 +82,11 @@ def factory_command(
 
 
 def launcher_command(*args: str, shell: str | None = None, trailing: tuple[str, ...] = ()) -> str:
+    from factory.isolated_runs.service import installed_launcher
+
     shell = command_shell() if shell is None else shell
+    if locations := bound_project_locations():
+        return shlex.join([str(installed_launcher(locations.installation)), *args, *trailing])
     if shell == "PowerShell":
         launcher = str(PureWindowsPath(FACTORY_ROOT) / "tooling/bin/cli.cmd")
         return _windows_command(launcher, list(args), trailing)

@@ -8,7 +8,7 @@ description: "Review a local change, PR, branch or explicit feature scope. Check
 Run standalone Code Review for an explicit request. Implement can call the same
 graph before final acceptance. The coordinator owns scope, evidence and QA.
 Review keeps the candidate read-only. Audit, repairs and PR publication have
-separate entry points.
+separate entry points. Follow the [communication contract](../../contracts/common/communication.md).
 
 ## Intake
 
@@ -19,7 +19,7 @@ from the accepted base for Git comparisons. Local intake captures this policy
 itself. For other modes see the scope rules. Resolve coordinator rules:
 
 ```bash
-.factory/tooling/bin/cli project context --process code-review --audience coordinator --policy-snapshot POLICY.json --scope PATH
+factory project context --process code-review --audience coordinator --policy-snapshot POLICY.json --scope PATH
 ```
 
 For PRs always read title and complete description, linked tasks/incidents and relevant
@@ -36,6 +36,8 @@ Do not invent intent from implementation alone. No grounded intent: preserve use
 review, mark SYS-INTENT NOT_RUN; unattended callers receive a blocker, not an endless question.
 
 ## Run
+
+Standalone Review lifecycle uses a prepared source checkout. Personal `factory` does not bind this route to project storage. Report the missing route on an installed-only project.
 
 ```sh
 .factory/tooling/bin/cli review run init --run REQUEST_NAME --input REQUEST_FILE

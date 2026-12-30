@@ -10,15 +10,22 @@ ROOT_SPANS = {"factory.run", "factory.process.usage"}
 
 
 def timeline(
-    root: Path, run: str, dispatch: str | None = None, *, reader: ObservationReader
+    root: Path,
+    run: str,
+    dispatch: str | None = None,
+    *,
+    reader: ObservationReader,
+    expected_project: str | None = None,
 ) -> list[Observation]:
-    records = reader.read_run(root, run)
-    observations = [item for record in records for item in observe(record)]
+    records = reader.read_run(root, run, expected_project=expected_project)
+    observations = [
+        item for record in records for item in observe(record, include_linked_checks=True)
+    ]
     if dispatch is not None:
         attempts = {
             item.span_id
             for item in observations
-            if item.name in {"factory.attempt", "factory.native.usage"}
+            if item.name in {"factory.attempt", "factory.acpx.assignment", "factory.native.usage"}
             and item.attributes.get("factory.dispatch.id") == dispatch
         }
         if not attempts:

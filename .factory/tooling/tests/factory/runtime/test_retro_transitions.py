@@ -9,15 +9,21 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from threading import Event
 from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
+import pytest
+
 from factory.database.sqlite import workflow_db
+from factory.project.contracts import ProjectCommand
 from factory.project.profile_io import load_profile
-from factory.project.profile_rules import required_checks
-from factory.runtime import command_worker
+from factory.runtime import command_worker, verification
+from factory.runtime.contracts import CommandResult, EngineVerification, PendingCheck, State
 from factory.runtime.history import report_history
+from factory.runtime.transitions import checks
 from factory.runtime.workflow import Ledger
 from factory.runtime.workflow_core import Invalid
 from tests import CLI
@@ -25,9 +31,10 @@ from tests.factory.runtime import workflow_fixture
 from tests.factory.runtime.store_fixture import overwrite
 
 
+@pytest.mark.level("integration")
 class RetroTransitionsTests(TestCase):
     def setUp(self) -> None:
-        self.f = workflow_fixture.WorkflowFixture(self.addCleanup)
+        self.f = workflow_fixture.WorkflowFixture(self.addCleanup, programmatic=True)
 
     def test_next_actions_acknowledges_exact_dispatch_and_preserves_pause(self) -> None:
         f = self.f
@@ -51,7 +58,8 @@ class RetroTransitionsTests(TestCase):
         returned = Ledger(f.root).next_actions()
         result = returned["results"]["write-label"]
         self.assertEqual("PASS", result["outcome"])
-        self.assertEqual(["verify-label"], returned["runnable"])
+        self.assertEqual({"verify-label"}, set(returned["verification_tickets"]))
+        self.assertNotIn("verify-label", returned["assignment_tickets"])
         with self.assertRaisesRegex(Invalid, "stale"):
             resumed.acknowledge_result("write-label", "old")
         resumed.acknowledge_result("write-label", result["dispatch_id"])
@@ -59,8 +67,7 @@ class RetroTransitionsTests(TestCase):
         resumed.acknowledge_result("write-label", result["dispatch_id"])
         self.assertEqual(state, resumed.read())
         self.assertEqual({}, resumed.next_actions()["results"])
-        f.start("verify-label")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        self.assertEqual("PASS", f.verify()["outcome"])
         self.assertEqual(["accept-label"], resumed.next_actions()["acceptance"])
         resumed.accept("accept-label")
         self.assertTrue(resumed.next_actions()["completion_eligible"])
@@ -91,21 +98,20 @@ class RetroTransitionsTests(TestCase):
         f.g["agents"]["author"] = {"role": "implementer", "profile": "middle-implementer"}
         f.config["_defaults"]["implementer"] = "middle-implementer"
         f.require_fixture_review()
-        f.g["tasks"]["label"]["required_checks"][0]["execution"]["argv"] = [
-            sys.executable,
-            "-c",
-            "from pathlib import Path; raise SystemExit(0 if Path('behavior-dependency.txt').is_file() else 3)",
-        ]
+        execute = (
+            "from pathlib import Path\n"
+            "if not Path('behavior-dependency.txt').is_file(): raise SystemExit(3)"
+        )
+        self.register_behavior(execute)
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label", "fixture-tester")
-        report = f.report("verify-label", "FAIL", stage_result="FAIL_CODE")
-        self.assertEqual(3, report["checks"][0]["exit_code"])
-        f.ledger.finish("verify-label", report)
+        original = f.verify()
+        self.assertEqual("FAIL", original["outcome"])
         state = f.ledger.read()
-        ref = state["nodes"]["verify-label"]["report_ref"]
-        historical = report_history.read(f.root, ref)
+        original_id = original["receipts"]["behavior"]
+        historical = state["executions"][original_id]
+        self.assertEqual(3, historical["result"]["exit_code"])
         (f.root / "behavior-dependency.txt").write_text("current behavior")
         f.ledger.expand_scope(
             "label", ["behavior-dependency.txt"], "Reproduce with relevant dependency"
@@ -118,30 +124,25 @@ class RetroTransitionsTests(TestCase):
         correction = {
             "author_dispatch_id": state["nodes"]["write-label"]["dispatch_id"],
             "evidence_node": "verify-label",
-            "evidence_dispatch_id": report["dispatch_id"],
+            "evidence_dispatch_id": historical["dispatch_id"],
             "cause": "tests",
             "kind": "quality",
             "reason": "old failure",
             "terminal_evidence": "terminal",
             "handoff": "replay",
         }
-        with self.assertRaisesRegex(Invalid, "Historical failure|current verification"):
+        with self.assertRaisesRegex(Invalid, "Engine correction needs current confirmed evidence"):
             f.ledger.correct("write-label", correction)
-        f.start("verify-label", "fixture-tester")
-        fresh = f.report("verify-label")
-        self.assertEqual(0, fresh["checks"][0]["exit_code"])
-        self.assertNotEqual(report["dispatch_id"], fresh["dispatch_id"])
-        self.assertEqual(report["source_hash"], fresh["source_hash"])
-        receipt = f.ledger.read()["executions"][fresh["checks"][0]["execution_id"]]
+        fresh = f.verify()
+        self.assertEqual("PASS", fresh["outcome"])
+        receipt = f.ledger.read()["executions"][fresh["receipts"]["behavior"]]
+        self.assertEqual(0, receipt["result"]["exit_code"])
+        self.assertNotEqual(historical["dispatch_id"], receipt["dispatch_id"])
+        self.assertEqual(historical["source_hash"], receipt["source_hash"])
         self.assertIn("behavior-dependency.txt", receipt["input_scope"])
-        incomplete = deepcopy(fresh)
-        incomplete["files"].pop("behavior-dependency.txt")
-        with self.assertRaisesRegex(Invalid, "Stale/incomplete"):
-            f.ledger.finish("verify-label", incomplete)
-        f.ledger.finish("verify-label", fresh)
-        self.assertEqual(historical, report_history.read(f.root, ref))
+        self.assertEqual(historical, f.ledger.read()["executions"][original_id])
         resolved = f.ledger.read()
-        with self.assertRaisesRegex(Invalid, "Historical failure was superseded"):
+        with self.assertRaisesRegex(Invalid, "Engine correction needs current confirmed evidence"):
             f.ledger.correct("write-label", correction)
         self.assertEqual(resolved, f.ledger.read())
         self.assertEqual(state["counters"], resolved["counters"])
@@ -152,8 +153,8 @@ class RetroTransitionsTests(TestCase):
         f.ledger.accept("accept-label")
         f.ledger.archive("completed", "Fresh verification accepted expanded scope")
         f.ledger.clean()
-        self.assertFalse((f.root / ref["path"]).exists())
-        self.assertEqual(historical, report_history.read(f.root, ref))
+        self.assertFalse((f.root / historical["output"]).exists())
+        self.assertGreater(f.ledger.history.verify_history(f.root, state["run_id"], bind=False), 0)
 
     def test_report_history_checks_raw_bytes_before_parsing_shape(self) -> None:
         f = self.f
@@ -174,40 +175,77 @@ class RetroTransitionsTests(TestCase):
             db.execute("UPDATE artifact_blobs SET body=? WHERE sha256=?", (original, ref["sha256"]))
         self.assertEqual("PASS", report_history.read(f.root, ref)["report"]["outcome"])
 
+    def register_behavior(
+        self, command: str, timeout: int = 10, *, inputs: list[str] | None = None
+    ) -> None:
+        self.f.register_checks(
+            {
+                "id": "behavior",
+                "kind": "tests",
+                "level": "slice",
+                "method": "Check the declared fixture behavior",
+                "execution": {
+                    "argv": [
+                        sys.executable,
+                        "-c",
+                        command + "\n" + workflow_fixture.REPORT_FULL_TEST,
+                    ],
+                    "cwd": ".",
+                    "timeout_seconds": timeout,
+                    "inputs": inputs or [],
+                },
+            }
+        )
+
     def ready_check(self, command: str, timeout: int = 10) -> None:
         f = self.f
-        f.g["tasks"]["label"]["required_checks"][0]["execution"].update(
-            argv=[sys.executable, "-c", command], timeout_seconds=timeout
-        )
+        self.register_behavior(command, timeout)
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label")
+        ticket = f.ledger.next_actions()["verification_tickets"]["verify-label"]
+        state = f.ledger.read()
+        state["nodes"]["verify-label"] = {"status": "running", "attempt": 1, "dispatch_id": ticket}
+        f.ledger.save(state, "verification_started", node="verify-label", dispatch_id=ticket)
+
+    def run_behavior(self, ledger: Ledger | None = None) -> CommandResult | PendingCheck:
+        current = ledger or self.f.ledger
+        command = verification.prepare(current, "verify-label", "behavior")
+        return verification.execute(current, command)
 
     def test_unstarted_intent_is_durable_and_requires_explicit_abandonment(self) -> None:
         self.ready_check("raise AssertionError('must not run')")
         f = self.f
-        with patch.object(command_worker, "launch", side_effect=OSError("crash before spawn")):
-            pending = f.ledger.run_check("verify-label", "behavior", "request")
+        with (
+            patch.object(command_worker, "launch", side_effect=RuntimeError("crash before spawn")),
+            self.assertRaisesRegex(RuntimeError, "crash before spawn"),
+        ):
+            self.run_behavior()
+        pending = self.run_behavior(Ledger(f.root))
         self.assertEqual("RUNNING", pending["result"])
         rid = pending["execution_id"]
         self.assertFalse(f.ledger.next_actions()["commands"][rid]["owner_registered"])
-        self.assertEqual(pending, Ledger(f.root).run_check("verify-label", "behavior", "request"))
+        self.assertEqual(pending, self.run_behavior(Ledger(f.root)))
         self.assertEqual("BLOCKED", f.ledger.reconcile_check(rid, abandon_unstarted=True)["result"])
         self.assertNotIn(rid, f.ledger.next_actions()["commands"])
 
     @skipUnless(os.name == "posix", "POSIX process group fixture")
     def test_timeout_terminates_grandchild_before_releasing_command_resource(self) -> None:
-        marker = self.f.root / "survived"
-        grandchild = (
-            f"import time; from pathlib import Path; time.sleep(2); Path({str(marker)!r}).touch()"
-        )
-        self.ready_check(
-            f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {grandchild!r}]); time.sleep(20)",
-            timeout=1,
-        )
         f = self.f
-        result = f.ledger.run_check("verify-label", "behavior")
+        owner = "timeout-resource-observer"
+        grandchild = "import os, time; print(f'PID:{os.getpid()}', flush=True); time.sleep(30)"
+        self.ready_check(
+            "import subprocess, sys; "
+            f"subprocess.run([sys.executable, '-c', {grandchild!r}], check=True)",
+            timeout=2,
+        )
+        observer_ready = Event()
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            observation = workers.submit(self.observe_timeout_resource, owner, observer_ready)
+            self.assertTrue(observer_ready.wait(5), "Resource observer did not start")
+            result = self.run_behavior()
+            observation.result(timeout=8)
+
         deadline = time.monotonic() + 4
         while result["result"] == "RUNNING" and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -215,26 +253,69 @@ class RetroTransitionsTests(TestCase):
         self.assertEqual("BLOCKED", result["result"])
         assert result["result"] != "RUNNING"
         self.assertIsNone(result["exit_code"])
-        self.assertFalse(marker.exists())
+        receipt = f.ledger.read()["executions"][result["execution_id"]]
+        self.assertRegex(receipt.get("error") or "", r"^TimeoutExpired(?::|$)")
+
+    def child_from_log(self, deadline: float) -> int:
+        f = self.f
+        while time.monotonic() < deadline:
+            for record in f.ledger.active_commands(f.ledger.read()).values():
+                path = f.root / record["output"]
+                if path.is_file():
+                    for line in path.read_text().splitlines():
+                        if line.startswith("PID:") and line[4:].isdigit():
+                            return int(line[4:])
+            time.sleep(0.01)
+        self.fail("The real subprocess did not emit a child PID")
+
+    @staticmethod
+    def child_running(pid: int) -> bool:
+        response = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=2,
+        )
+        status = response.stdout.strip()
+        return response.returncode == 0 and bool(status) and not status.startswith("Z")
+
+    def observe_timeout_resource(self, owner: str, ready: Event) -> None:
+        deadline = time.monotonic() + 8
+        ready.set()
+        child = self.child_from_log(deadline)
+        self.assertTrue(self.child_running(child), "Grandchild died before observation")
+        with self.assertRaisesRegex(Invalid, "Ledger locked"):
+            with command_worker.project_check_resource(self.f.root, owner):
+                self.fail("project-checks was free while the grandchild was alive")
+        while time.monotonic() < deadline:
+            try:
+                with command_worker.project_check_resource(self.f.root, owner):
+                    self.assertFalse(
+                        self.child_running(child), "Released while grandchild was alive"
+                    )
+                    return
+            except Invalid as exc:
+                if not str(exc).startswith(
+                    ("Ledger locked;", "project-checks has an unresolved owner;")
+                ):
+                    raise
+            time.sleep(0.01)
+        self.fail("project-checks did not admit an observer before the deadline")
 
     @skipUnless(os.name == "posix", "POSIX process group fixture")
     def test_surviving_child_after_supervisor_death_retains_resource(self) -> None:
         f = self.f
-        self.ready_check(
-            "import os, time; from pathlib import Path; Path('child.pid').write_text(str(os.getpid())); time.sleep(30)"
-        )
+        self.ready_check("import os, time; print(f'PID:{os.getpid()}', flush=True); time.sleep(30)")
         runner = subprocess.Popen(
             [
                 *CLI,
-                "checks",
+                "workflow",
                 "--workspace",
                 str(f.root),
-                "run",
+                "verify",
                 "verify-label",
-                "behavior",
-                "--request",
-                "crash",
-                "--dispatch",
+                "--ticket",
                 f.ledger.read()["nodes"]["verify-label"]["dispatch_id"],
             ],
             stdout=subprocess.PIPE,
@@ -242,11 +323,8 @@ class RetroTransitionsTests(TestCase):
             text=True,
         )
         self.addCleanup(runner.communicate, timeout=10)
-        pid_path = f.root / "child.pid"
-        deadline = time.monotonic() + 10
-        while not pid_path.exists() and time.monotonic() < deadline:
-            time.sleep(0.03)
-        self.assertTrue(pid_path.exists())
+        child = self.child_from_log(time.monotonic() + 10)
+        self.assertTrue(self.child_running(child))
         state = f.ledger.read()
         [rid] = state["executions"]
         record = state["executions"][rid]
@@ -255,9 +333,15 @@ class RetroTransitionsTests(TestCase):
         self.addCleanup(self.kill_group, group)
         os.kill(group, signal.SIGKILL)
         runner.communicate(timeout=10)
+        self.assertTrue(self.child_running(child))
         self.assertEqual("RUNNING", f.ledger.reconcile_check(rid)["result"])
-        with self.assertRaisesRegex(Invalid, "Unresolved command"):
-            f.ledger.run_check("verify-label", "behavior", "second")
+        changed_tz = "UTC0" if os.environ.get("TZ") != "UTC0" else "GMT0"
+        with (
+            patch.dict(os.environ, {"TZ": changed_tz}),
+            self.assertRaisesRegex(Invalid, "Verification environment changed"),
+        ):
+            self.run_behavior()
+        self.assertEqual([rid], list(f.ledger.active_commands(f.ledger.read())))
         with self.assertRaisesRegex(Invalid, "Unresolved project commands"):
             f.ledger.archive("cancelled", "attempt")
         self.kill_group(group)
@@ -283,7 +367,7 @@ class RetroTransitionsTests(TestCase):
         # Interrupt the result transaction while it persists the check output.
         with patch.object(workflow_db, "put", side_effect=OSError("result commit interrupted")):
             with self.assertRaisesRegex(OSError, "result commit interrupted"):
-                f.ledger.run_check("verify-label", "behavior")
+                self.run_behavior()
         state = f.ledger.read()
         [rid] = state["executions"]
         self.assertEqual("RUNNING", state["executions"][rid]["status"])
@@ -306,7 +390,7 @@ class RetroTransitionsTests(TestCase):
             "{'python': platform.python_version(), 'executable': sys.executable})); "
             f"print('FACTORY_TEST_SELECTION ' + {selection!r}); raise SystemExit({exit_code})"
         )
-        tests = {
+        tests: ProjectCommand = {
             "id": "actual-tests",
             "level": "final",
             "kind": "tests",
@@ -318,10 +402,10 @@ class RetroTransitionsTests(TestCase):
                 "mode": "full",
             },
         }
-        aggregate = {
+        aggregate: ProjectCommand = {
             "id": "aggregate",
             "level": "final",
-            "kind": "static",
+            "kind": "tests",
             "method": "Registered fixture stages",
             "execution": {
                 "cwd": ".",
@@ -332,9 +416,9 @@ class RetroTransitionsTests(TestCase):
                 else ["actual-tests"],
             },
         }
-        checks = [tests, aggregate]
+        registered = [*f.verification_commands, tests, aggregate]
         if extra_stages:
-            preflight = {
+            preflight: ProjectCommand = {
                 **tests,
                 "id": "preflight",
                 "kind": "static",
@@ -345,206 +429,119 @@ class RetroTransitionsTests(TestCase):
                     "mode": "full",
                 },
             }
-            skipped = {**preflight, "id": "skipped"}
-            checks = [preflight, tests, skipped, aggregate]
-        f.fixture_profile.write_text(
-            json.dumps(
-                {
-                    "id": "fixture",
-                    "gates": [
-                        {
-                            "id": "verification",
-                            "at": ["implement.verify"],
-                            "checks": checks,
-                        }
-                    ],
-                }
-            )
-        )
-        f.config["_project"] = load_profile(f.fixture_profile)
-        f.config["_files"].update(f.config["_project"]["files"])
-        task = f.g["tasks"]["label"]
-        task["required_checks"] += required_checks(f.config["_project"]["data"], task, final=True)
+            skipped: ProjectCommand = {**preflight, "id": "skipped"}
+            registered[1:1] = [preflight, skipped]
+        f.register_checks(*registered)
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label")
 
     def test_composite_receipts_satisfy_full_assignment_without_duplicate_runs(self) -> None:
         f = self.f
         self.composite_policy('{"mode":"full","selected":3,"completed":3}')
-        parent = f.ledger.run_check("verify-label", "aggregate", "one-run")
-        self.assertEqual("PASS", parent["result"])
-        _, child = f.ledger.check_results(parent["execution_id"])
-        self.assertEqual("actual-tests", child["id"])
+        result = f.verify()
+        self.assertEqual("PASS", result["outcome"])
+        self.assertEqual({"behavior", "aggregate", "actual-tests"}, set(result["receipts"]))
+        parent, child = f.ledger.check_results(result["receipts"]["aggregate"])
+        self.assertEqual(result["receipts"]["actual-tests"], child["execution_id"])
         self.assertNotIn("reported_runtime", parent)
         runtime = child["reported_runtime"]
         self.assertEqual(platform.python_version(), runtime["python"])
         self.assertEqual(os.path.realpath(sys.executable), os.path.realpath(runtime["executable"]))
-        with self.assertRaisesRegex(Invalid, "actual-tests"):
-            f.ledger.finish(
-                "verify-label",
-                f.report(
-                    "verify-label", checks=[f.ledger.run_check("verify-label", "behavior"), parent]
-                ),
-            )
-        report = f.report("verify-label")
-        report["checks"].extend([parent, child])
-        f.ledger.finish("verify-label", report)
+        state = f.ledger.read()
+        self.assertEqual(
+            result, f.ledger.verify("verify-label", state["nodes"]["verify-label"]["dispatch_id"])
+        )
         self.assertEqual(3, len(f.ledger.read()["executions"]))
 
-    def test_prepare_report_expands_composite_with_independent_check(self) -> None:
+    def assess_receipts(self, state: State) -> EngineVerification:
+        node = next(item for item in state["graph"]["nodes"] if item["id"] == "verify-label")
+        return checks.engine_evidence(self.f.ledger, state, node, {})
+
+    def test_composite_replay_requires_child_and_current_inputs(self) -> None:
         f = self.f
         self.composite_policy('{"mode":"full","selected":3,"completed":3}')
-        independent = f.ledger.run_check("verify-label", "behavior")
-        parent = f.ledger.run_check("verify-label", "aggregate")
-        _, child = f.ledger.check_results(parent["execution_id"])
-        draft = f.report("verify-label", checks=[])
-        draft.pop("files")
-        explicit = f.ledger.prepare_report(
-            "verify-label",
-            draft,
-            [independent["execution_id"], parent["execution_id"], child["execution_id"]],
-        )
-        expanded = f.ledger.prepare_report(
-            "verify-label", draft, [independent["execution_id"], parent["execution_id"]]
-        )
-        self.assertEqual(explicit, expanded)
-        self.assertEqual(3, len(expanded["checks"]))
-        self.assertEqual(3, len(f.ledger.read()["executions"]))
+        result = f.verify()
         original = f.ledger.read()
+        child_id = result["receipts"]["actual-tests"]
+        child = original["executions"][child_id]
         missing = deepcopy(original)
-        del missing["executions"][child["execution_id"]]
-        overwrite(f.ledger, missing)
-        with self.assertRaisesRegex(Invalid, "Missing required check results: actual-tests"):
-            f.ledger.prepare_report(
-                "verify-label", draft, [independent["execution_id"], parent["execution_id"]]
-            )
-        overwrite(f.ledger, original)
-        scope_file = next(iter(original["executions"][child["execution_id"]]["input_scope"]))
-        path = f.root / scope_file
+        del missing["executions"][child_id]
+        self.assertEqual(
+            "Missing command receipt", self.assess_receipts(missing)["blockers"]["actual-tests"]
+        )
+        path = f.root / next(iter(child["input_scope"]))
         contents = path.read_bytes()
         path.write_bytes(contents + b"changed")
-        with self.assertRaisesRegex(Invalid, "invalidated by later write"):
-            f.ledger.prepare_report(
-                "verify-label", draft, [independent["execution_id"], parent["execution_id"]]
-            )
+        self.assertEqual("BLOCKED", self.assess_receipts(original)["outcome"])
         path.write_bytes(contents)
-        f.ledger.finish("verify-label", expanded)
+        self.assertEqual(result, self.assess_receipts(original))
 
-    def test_explicit_later_receipt_overrides_composite_child(self) -> None:
+    def test_composite_refuses_ambiguous_standalone_and_child_receipts(self) -> None:
         f = self.f
         self.composite_policy('{"mode":"full","selected":3,"completed":3}')
-        independent = f.ledger.run_check("verify-label", "behavior")
-        parent = f.ledger.run_check("verify-label", "aggregate")
-        later = f.ledger.run_check("verify-label", "actual-tests")
-        draft = f.report("verify-label", checks=[])
-        draft.pop("files")
-        report = f.ledger.prepare_report(
-            "verify-label",
-            draft,
-            [independent["execution_id"], parent["execution_id"], later["execution_id"]],
-        )
-        self.assertEqual(later["execution_id"], report["checks"][2]["execution_id"])
-        f.ledger.finish("verify-label", report)
+        result = f.verify()
+        state = f.ledger.read()
+        child_id = result["receipts"]["actual-tests"]
+        standalone = deepcopy(state["executions"][child_id])
+        standalone.pop("composite_parent")
+        state["executions"]["later-standalone"] = standalone
+        projected = self.assess_receipts(state)
+        self.assertEqual("BLOCKED", projected["outcome"])
+        self.assertEqual("Ambiguous command receipts", projected["blockers"]["actual-tests"])
+        self.assertNotIn("actual-tests", projected["receipts"])
 
     def test_failed_composite_includes_earlier_pass_and_skips_later_stage(self) -> None:
         f = self.f
         self.composite_policy(
             '{"mode":"full","selected":3,"completed":3}', exit_code=3, extra_stages=True
         )
-        parent = f.ledger.run_check("verify-label", "aggregate")
-        results = f.ledger.check_results(parent["execution_id"])
-        self.assertEqual(["FAIL", "PASS", "FAIL"], [result["result"] for result in results])
-        draft = f.report("verify-label", "FAIL", checks=[], stage_result="FAIL_TEST")
-        draft.pop("files")
-        expanded = f.ledger.prepare_report("verify-label", draft, [parent["execution_id"]])
-        explicit = f.ledger.prepare_report(
-            "verify-label", draft, [r["execution_id"] for r in results]
-        )
-        self.assertEqual(expanded, explicit)
-        with self.assertRaises(Invalid):
-            f.ledger.finish("verify-label", dict(expanded, outcome="PASS", stage_result="VERIFIED"))
-        f.ledger.finish("verify-label", expanded)
+        result = f.verify()
+        self.assertEqual("FAIL", result["outcome"])
+        records = f.ledger.check_results(result["receipts"]["aggregate"])
+        self.assertEqual(["FAIL", "PASS", "FAIL"], [record["result"] for record in records])
+        self.assertNotIn("skipped", result["receipts"])
+        self.assertIn("skipped", result["blockers"])
+        with self.assertRaisesRegex(Invalid, "Required work not done"):
+            f.ledger.accept("accept-label")
 
-    def test_failed_composite_child_report_preserves_and_checks_provenance(self) -> None:
+    def test_failed_composite_child_preserves_and_checks_provenance(self) -> None:
         f = self.f
         self.composite_policy('{"mode":"full","selected":3,"completed":3}', exit_code=3)
-        parent = f.ledger.run_check("verify-label", "aggregate")
-        assert parent["result"] != "RUNNING"
+        result = f.verify()
+        self.assertEqual("FAIL", result["outcome"])
+        parent, child = f.ledger.check_results(result["receipts"]["aggregate"])
         self.assertEqual(("FAIL", 3), (parent["result"], parent["exit_code"]))
-        _, child = f.ledger.check_results(parent["execution_id"])
         self.assertEqual(("FAIL", 3), (child["result"], child["exit_code"]))
-        draft = f.report("verify-label", "FAIL", checks=[], stage_result="FAIL_TEST")
-        draft.pop("files")
-        ids = [parent["execution_id"], child["execution_id"]]
-        prepared = f.ledger.prepare_report("verify-label", draft, [parent["execution_id"]])
-        self.assertEqual(prepared, f.ledger.prepare_report("verify-label", draft, ids))
-        self.assertEqual(["FAIL", "FAIL"], [check["result"] for check in prepared["checks"]])
-        self.assertEqual(child["evidence"], prepared["checks"][1]["evidence"])
-        self.assertTrue((f.root / child["evidence"]).is_file())
-        with self.assertRaises(Invalid):
-            f.ledger.prepare_report(
-                "verify-label", dict(draft, outcome="PASS"), [parent["execution_id"]]
-            )
-        with self.assertRaises(Invalid):
-            f.ledger.finish("verify-label", dict(prepared, outcome="PASS", stage_result="VERIFIED"))
-
         original = f.ledger.read()
+        node = next(n for n in original["graph"]["nodes"] if n["id"] == "verify-label")
+        self.assertEqual(result, f.ledger.check_engine_failure(original, node))
         for field in ("dispatch_id", "composite_parent"):
             altered = deepcopy(original)
-            receipt = altered["executions"][child["execution_id"]]
-            if field == "dispatch_id":
-                receipt["dispatch_id"] = "another-attempt"
-            else:
-                receipt["composite_parent"] = "wrong"
-            overwrite(f.ledger, altered)
-            with self.assertRaises(Invalid):
-                f.ledger.prepare_report("verify-label", draft, [parent["execution_id"]])
-            with self.assertRaises(Invalid):
-                f.ledger.finish("verify-label", prepared)
-        overwrite(f.ledger, original)
+            altered["executions"][child["execution_id"]][field] = "foreign"
+            with self.subTest(field=field), self.assertRaises(Invalid):
+                f.ledger.check_engine_failure(altered, node)
         output = f.root / child["evidence"]
         contents = output.read_bytes()
         output.write_bytes(contents + b"modified")
-        with self.assertRaisesRegex(Invalid, "output missing or changed"):
-            f.ledger.prepare_report("verify-label", draft, [parent["execution_id"]])
-        with self.assertRaisesRegex(Invalid, "output missing or changed"):
-            f.ledger.finish("verify-label", prepared)
+        with self.assertRaises(Invalid):
+            f.ledger.check_engine_failure(original, node)
         output.write_bytes(contents)
-        f.ledger.finish("verify-label", prepared)
-        state = f.ledger.read()
-        saved = report_history.read(f.root, state["nodes"]["verify-label"]["report_ref"])
-        self.assertEqual(child["evidence"], saved["report"]["checks"][1]["evidence"])
+        f.ledger.archive("cancelled", "Retain the verified failure evidence")
+        f.ledger.clean()
+        self.assertGreater(
+            f.ledger.history.verify_history(f.root, original["run_id"], bind=False), 0
+        )
 
     def test_composite_rejects_filtered_stage_even_with_zero_exit(self) -> None:
         self.composite_policy('{"mode":"filtered","selected":3,"completed":3}')
-        result = self.f.ledger.run_check("verify-label", "aggregate")
-        assert result["result"] != "RUNNING"
-        self.assertEqual(("BLOCKED", 0), (result["result"], result["exit_code"]))
-        _, child = self.f.ledger.check_results(result["execution_id"])
+        f = self.f
+        result = f.verify()
+        self.assertEqual("BLOCKED", result["outcome"])
+        parent, child = f.ledger.check_results(result["receipts"]["aggregate"])
+        self.assertEqual(("BLOCKED", 0), (parent["result"], parent["exit_code"]))
         self.assertEqual("BLOCKED", child["result"])
-        draft = self.f.report(
-            "verify-label", "BLOCKED", checks=[], stage_result="BLOCKED_TOOL_ERROR"
-        )
-        draft.pop("files")
-        prepared = self.f.ledger.prepare_report("verify-label", draft, [result["execution_id"]])
-        self.assertEqual(["BLOCKED", "BLOCKED"], [check["result"] for check in prepared["checks"]])
-        with self.assertRaises(Invalid):
-            self.f.ledger.prepare_report(
-                "verify-label", dict(draft, outcome="PASS"), [result["execution_id"]]
-            )
-        with self.assertRaises(Invalid):
-            self.f.ledger.finish(
-                "verify-label", dict(prepared, outcome="PASS", stage_result="VERIFIED")
-            )
-        output = self.f.root / child["evidence"]
-        contents = output.read_bytes()
-        output.write_bytes(contents + b"modified")
-        with self.assertRaisesRegex(Invalid, "output missing or changed"):
-            self.f.ledger.prepare_report("verify-label", draft, [result["execution_id"]])
-        output.write_bytes(contents)
-        self.f.ledger.finish("verify-label", prepared)
+        self.assertFalse(f.ledger.next_actions()["acceptance"])
 
     def generator_setup(
         self, extra_write: bool, *, register: bool = True, initialize: bool = True
@@ -552,19 +549,16 @@ class RetroTransitionsTests(TestCase):
         f = self.f
         task = f.g["tasks"]["label"]
         task["scope"].append("generated.txt")
-        task["required_checks"][0]["execution"].update(
-            argv=[
-                sys.executable,
-                "-c",
-                "from pathlib import Path; assert Path('generated.txt').read_text() == 'after'",
-            ],
+        self.register_behavior(
+            "from pathlib import Path; assert Path('generated.txt').read_text() == 'after'",
             inputs=["generated.txt"],
         )
         (f.root / "generated.txt").write_text("before")
         (f.root / "generator-input.txt").write_text("input")
-        code = "from pathlib import Path; Path('generated.txt').write_text('after')"
+        code = "from pathlib import Path; "
         if extra_write:
-            code += "; Path('lib/example.dart').write_text('forbidden')"
+            code += "Path('generator-input.txt').write_text('forbidden'); "
+        code += "Path('generated.txt').write_text('after')"
         task["required_checks"].append(
             {
                 "id": "generate",
@@ -586,6 +580,7 @@ class RetroTransitionsTests(TestCase):
             registered.pop("category")
             registered.pop("criteria")
             registered.update(level="slice", decision="generator-required")
+            base_policy = json.loads(json.dumps(f.config["_project"]["data"]))
             f.fixture_policy = json.dumps(
                 {
                     "id": "registered-generator-fixture",
@@ -598,7 +593,8 @@ class RetroTransitionsTests(TestCase):
                         }
                     ],
                     "gates": [
-                        {"id": "generation", "at": ["implement.work"], "checks": [registered]}
+                        *base_policy["gates"],
+                        {"id": "generation", "at": ["implement.work"], "checks": [registered]},
                     ],
                 }
             )
@@ -607,9 +603,9 @@ class RetroTransitionsTests(TestCase):
             f.config["_files"].update(f.config["_project"]["files"])
             task["policy_decisions"] = {
                 "generator-required": {
-                    "probability": 0.1,
+                    "probability": 0.9,
                     "source": "coordinator",
-                    "reason": "Explicit selected generator only",
+                    "reason": "Declared output belongs to the task's verification scope",
                 }
             }
         f.g["nodes"][0].update(
@@ -620,8 +616,20 @@ class RetroTransitionsTests(TestCase):
             f.start("write-label")
 
     def test_task_declared_codegen_does_not_grant_arbitrary_writer_command(self) -> None:
-        with self.assertRaisesRegex(Invalid, "unknown registered check"):
+        with self.assertRaisesRegex(
+            Invalid, "Unregistered or inapplicable Implement check: generate"
+        ):
             self.generator_setup(False, register=False)
+        self.assertEqual("before", (self.f.root / "generated.txt").read_text())
+
+    def test_registered_codegen_cannot_run_after_negative_applicability_decision(self) -> None:
+        self.generator_setup(False, initialize=False)
+        decision = self.f.g["tasks"]["label"]["policy_decisions"]["generator-required"]
+        decision.update(probability=0.1, reason="Generation is unnecessary for this scope")
+        with self.assertRaisesRegex(
+            Invalid, "Unregistered or inapplicable Implement check: generate"
+        ):
+            self.f.init()
         self.assertEqual("before", (self.f.root / "generated.txt").read_text())
 
     def test_registered_codegen_command_and_scope_cannot_be_substituted(self) -> None:
@@ -637,19 +645,21 @@ class RetroTransitionsTests(TestCase):
             self.f.g["tasks"]["label"]["required_checks"][-1]["execution"][field] = value
             with (
                 self.subTest(field=field),
-                self.assertRaisesRegex(Invalid, "missing/changed registered check"),
+                self.assertRaisesRegex(Invalid, "missing/changed mandatory check: generate"),
             ):
                 self.f.init()
         self.f.g = original
-        self.f.config["_project"]["data"]["gates"][0]["checks"][0]["for"] = {
+        self.f.config["_project"]["data"]["gates"][-1]["checks"][0]["for"] = {
             "paths_any": ["unrelated/**"]
         }
-        with self.assertRaisesRegex(Invalid, "registered check outside task scope"):
+        with self.assertRaisesRegex(
+            Invalid, "Unregistered or inapplicable Implement check: generate"
+        ):
             self.f.init()
 
     def test_registered_codegen_requires_current_producer_boundary(self) -> None:
         self.generator_setup(False, initialize=False)
-        self.f.config["_project"]["data"]["gates"][0]["at"] = ["implement.docs"]
+        self.f.config["_project"]["data"]["gates"][-1]["at"] = ["implement.docs"]
         with self.assertRaisesRegex(Invalid, "registered producer boundary"):
             self.f.init()
 
@@ -677,8 +687,7 @@ class RetroTransitionsTests(TestCase):
         f.ledger.finish(
             "write-label", f.report("write-label", checks=[result], stage_result="VERIFIED")
         )
-        f.start("verify-label")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        self.assertEqual("PASS", f.verify()["outcome"])
         f.ledger.accept("accept-label")
         self.assertTrue(f.ledger.next_actions()["completion_eligible"])
 
@@ -686,7 +695,18 @@ class RetroTransitionsTests(TestCase):
         self.generator_setup(True)
         result = self.f.ledger.run_check("write-label", "generate")
         assert result["result"] != "RUNNING"
-        self.assertEqual(("BLOCKED", 0), (result["result"], result["exit_code"]))
+        if sys.platform != "darwin":
+            self.assertEqual(("BLOCKED", 0), (result["result"], result["exit_code"]))
+            self.assertEqual("before", (self.f.root / "generated.txt").read_text())
+            return
+        self.assertEqual(("FAIL", 1), (result["result"], result["exit_code"]))
+        source = self.f.root / "generator-input.txt"
+        self.assertEqual("input", source.read_text())
+        self.assertEqual("before", (self.f.root / "generated.txt").read_text())
+        self.assertRegex(
+            (self.f.root / result["evidence"]).read_text(),
+            r"(PermissionError|Operation not permitted).*generator-input.txt",
+        )
 
     def test_projected_integration_writer_preserves_handoff_and_full_report_scope(self) -> None:
         f = self.f
@@ -723,8 +743,7 @@ class RetroTransitionsTests(TestCase):
         f.start("write-second")
         caveat = "Outside the integration writer scope: retries unknown; network NOT_RUN. Keep prior contract."
         f.ledger.finish("write-second", f.report("write-second", summary=caveat))
-        f.start("verify-second")
-        f.ledger.finish("verify-second", f.report("verify-second"))
+        self.assertEqual("PASS", f.verify("verify-second")["outcome"])
         f.ledger.accept("accept-second")
         f.start("explore-all", "explorer")
         self.assertEqual(task["scope"], f.ledger.packet("explore-all")["task"]["scope"])
@@ -743,13 +762,22 @@ class RetroTransitionsTests(TestCase):
         prepared = f.ledger.prepare_report("write-all", draft, [])
         self.assertEqual(set(task["scope"]), set(prepared["files"]))
         f.ledger.finish("write-all", prepared)
-        f.start("verify-all")
-        judge = f.ledger.packet("verify-all")
-        self.assertEqual({"label", "second"}, set(judge["integration_tasks"]))
-        self.assertEqual(task["required_checks"], judge["finish_requirements"]["required_checks"])
-        self.assertEqual(task["scope"], judge["task"]["scope"])
-        f.ledger.finish("verify-all", f.report("verify-all"))
+        verified = f.verify("verify-all")
+        self.assertEqual("PASS", verified["outcome"])
+        self.assertEqual(
+            {check["id"] for check in task["required_checks"]}, set(verified["receipts"])
+        )
         f.start("review-all", "judge")
+        judge = f.ledger.packet("review-all")
+        self.assertEqual({"label", "second"}, set(judge["integration_tasks"]))
+        self.assertEqual(task["scope"], judge["task"]["scope"])
+        self.assertEqual(
+            set(verified["receipts"].values()),
+            {
+                receipt["execution_id"]
+                for receipt in judge["dependency_results"]["verify-all"]["verification_receipts"]
+            },
+        )
         f.ledger.finish("review-all", f.report("review-all", verdict="APPROVE"))
         f.ledger.accept("accept-all")
         f.ledger.archive("completed", "scope and handoff verified")
@@ -762,9 +790,9 @@ class RetroTransitionsTests(TestCase):
         self.generator_setup(False)
         f = self.f
         result = f.ledger.run_check("write-label", "generate")
+        self.assertEqual("PASS", result["result"])
         f.ledger.finish("write-label", f.report("write-label", checks=[result]))
         (f.root / "generator-input.txt").write_text("changed")
-        f.start("verify-label")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        self.assertEqual("PASS", f.verify()["outcome"])
         with self.assertRaisesRegex(Invalid, "Generated inputs or outputs changed"):
             f.ledger.accept("accept-label")

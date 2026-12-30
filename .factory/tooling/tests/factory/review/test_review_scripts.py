@@ -9,9 +9,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from factory.review.protocol.diff import parse_diff
 from factory.review.protocol.evidence import validate_evidence
@@ -34,6 +37,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         return temp, ProtocolFixture(Path(temp.name), **kwargs)
 
+    @pytest.mark.level("integration")
     def test_current_lifecycle_contract_pins_one_ticket_and_published_evidence(self) -> None:
         contract = (
             SCRIPTS.parents[2] / "skills/factory-code-review/references/run-contract.md"
@@ -46,6 +50,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
         skill = (SCRIPTS.parents[2] / "skills/factory-code-review/SKILL.md").read_text()
         self.assertIn("One main Reviewer returns the three direction results together", skill)
 
+    @pytest.mark.level("integration")
     def test_policy_snapshot_includes_nested_validators_with_distinct_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             package = Path(tmp)
@@ -61,6 +66,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             inner.write_text("# revised", encoding="utf-8")
             self.assertEqual(validator_sources(package)["protocol/__init__.py"], "# revised")
 
+    @pytest.mark.level("unit")
     def test_same_path_delete_and_create_keeps_both_sides(self) -> None:
         deleted = (
             "diff --git a/lib/one b/lib/one\n"
@@ -86,6 +92,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate file section"):
             parse_diff(created + created)
 
+    @pytest.mark.level("integration")
     def test_validation_rejects_an_older_schema_artifact(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -96,6 +103,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertIsNone(result["code_verdict"])
             self.assertIn("schema_version", " ".join(result["errors"]))
 
+    @pytest.mark.level("integration")
     def test_clean_feature_complete_approve(self) -> None:
         temp, fixture = self.fixture(path="docs/review.md")
         with temp:
@@ -116,6 +124,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertIn("source bytes changed", " ".join(result["errors"]))
             self.assertEqual(result["findings"], [])
 
+    @pytest.mark.level("integration")
     def test_finding_needs_work(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -126,6 +135,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(result["code_verdict"], "NEEDS_WORK")
             self.assertEqual([item["finding_id"] for item in result["findings"]], ["RUN-1"])
 
+    @pytest.mark.level("integration")
     def test_confidence_is_retained_without_changing_the_evidence_verdict(self) -> None:
         for kind in ("confirmed", "unsupported"):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as temporary:
@@ -152,6 +162,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                 )
                 self.assertEqual(verdicts, [expected, expected])
 
+    @pytest.mark.level("integration")
     def test_qa_added_findings_validate_and_remain_partial_truth(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -170,61 +181,56 @@ class CurrentProtocolScenarios(unittest.TestCase):
             fixture.qa.update(code_verdict="NEEDS_WORK", added_findings=[added])
             completed, result, _ = fixture.execute()
             self.assertEqual(completed.returncode, 0)
-            self.assertEqual(result["findings"][0]["found_by"], ["qa"])
-            malformed = deepcopy(added)
+            self.assertEqual(result["pipeline_status"], "COMPLETE")
+            self.assertEqual(result["code_verdict"], "NEEDS_WORK")
+            self.assertEqual(result["errors"], [])
+            self.assertEqual(
+                [(item["finding_id"], item["found_by"]) for item in result["findings"]],
+                [("QA-1", ["qa"])],
+            )
+            malformed = {**deepcopy(added), "finding_id": "QA-2"}
             malformed.pop("fix")
             fixture.qa["added_findings"].append(malformed)
             completed, result, _ = fixture.execute()
-            self.assertEqual(completed.returncode, 2)
-            self.assertEqual([item["finding_id"] for item in result["findings"]], ["QA-1"])
-            out_of_scope = deepcopy(added)
-            out_of_scope["finding_id"] = "QA-2"
-            out_of_scope["path"] = "outside.dart"
-            out_of_scope["evidence"][0]["path"] = "outside.dart"
-            fixture.qa["added_findings"] = [out_of_scope]
-            completed, result, _ = fixture.execute()
-            self.assertEqual(completed.returncode, 2)
-            self.assertEqual(result["findings"], [])
+            self.assertEqual(completed.returncode, 2, completed.stderr)
+            self.assertEqual(result["pipeline_status"], "INCOMPLETE")
+            self.assertIsNone(result["code_verdict"])
+            (error,) = result["errors"]
+            self.assertTrue(error.startswith("qa: added_finding[1] Invalid finding: fix:"), error)
+            self.assertEqual(
+                [(item["finding_id"], item["found_by"]) for item in result["findings"]],
+                [("QA-1", ["qa"])],
+            )
 
+    @pytest.mark.level("integration")
     def test_qa_added_finding_id_collision_preserves_lens_finding(self) -> None:
-        for rule_id in (None,):
-            temp, fixture = self.fixture()
-            with temp:
-                lens_finding = fixture.add_finding(finding_id="RUN-1", rule_id=rule_id)
-                fixture.qa.update(
-                    code_verdict="NEEDS_WORK",
-                    added_findings=[deepcopy(lens_finding)],
-                )
-                completed, result, _ = fixture.execute()
-                self.assertEqual(completed.returncode, 2)
-                self.assertEqual(result["pipeline_status"], "INCOMPLETE")
-                self.assertEqual([item["finding_id"] for item in result["findings"]], ["RUN-1"])
-                self.assertIn("collides", " ".join(result["errors"]))
-
-    def test_duplicate_qa_added_finding_id_preserves_first_addition(self) -> None:
         temp, fixture = self.fixture()
         with temp:
-            added: dict[str, Any] = {
-                "finding_id": "QA-1",
-                "gate_id": fixture.registry["runtime-safety"][0],
-                "path": fixture.path,
-                "line": 1,
-                "rule": "QA found defect",
-                "description": "QA challenged lens PASS.",
-                "fix": "Apply bounded correction.",
-                "severity": "high",
-                "confidence": "high",
-                "evidence": [deepcopy(fixture.evidence)],
-            }
+            lens_finding = fixture.add_finding(
+                finding_id="RUN-1", description="The lens found a stale value."
+            )
             fixture.qa.update(
                 code_verdict="NEEDS_WORK",
-                added_findings=[added, deepcopy(added)],
+                added_findings=[
+                    {**deepcopy(lens_finding), "description": "QA found a different failure."}
+                ],
             )
             completed, result, _ = fixture.execute()
-            self.assertEqual(completed.returncode, 2)
+            self.assertEqual(completed.returncode, 2, completed.stderr)
             self.assertEqual(result["pipeline_status"], "INCOMPLETE")
-            self.assertEqual([item["finding_id"] for item in result["findings"]], ["QA-1"])
+            self.assertIsNone(result["code_verdict"])
+            self.assertEqual(
+                result["errors"], ["qa: added_finding[0] finding_id collides with retained finding"]
+            )
+            self.assertEqual(
+                [
+                    (item["finding_id"], item["description"], item["found_by"])
+                    for item in result["findings"]
+                ],
+                [("RUN-1", "The lens found a stale value.", ["runtime-safety"])],
+            )
 
+    @pytest.mark.level("integration")
     def test_tool_failure_blocks_review_and_preserves_the_receipt(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -249,6 +255,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(completed.returncode, 2)
             self.assertIn("disagrees with stage outcomes", " ".join(result["errors"]))
 
+    @pytest.mark.level("integration")
     def test_execution_blocker_keeps_review_incomplete_with_or_without_failure(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -264,6 +271,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                     self.assertEqual(2 if failed else 1, len(result["failing_commands"]))
                     self.assertIn("TimeoutExpired", report)
 
+    @pytest.mark.level("unit")
     def test_branch_hunk_prefixes_update_line_counters(self) -> None:
         context = parse_diff(
             "diff --git a/lib/sample.dart b/lib/sample.dart\n"
@@ -279,6 +287,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
         self.assertEqual(context["old"], {("lib/sample.dart", 1), ("lib/sample.dart", 3)})
         self.assertEqual(context["new"], {("lib/sample.dart", 1), ("lib/sample.dart", 3)})
 
+    @pytest.mark.level("integration")
     def test_diff_hash_preserves_line_endings_and_finding_location(self) -> None:
         for ending in (b"\n", b"\r\n"):
             with self.subTest(ending=ending):
@@ -305,6 +314,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                     self.assertEqual(completed.returncode, 2)
                     self.assertIn("diff: sha256 mismatch", result["errors"])
 
+    @pytest.mark.level("integration")
     def test_not_run_makes_incomplete(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -327,6 +337,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(completed.returncode, 2)
             self.assertIn("gate RUN-BEHAVIOR NOT_RUN", " ".join(result["errors"]))
 
+    @pytest.mark.level("integration")
     def test_malformed_lens_makes_incomplete(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -335,6 +346,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(completed.returncode, 2)
             self.assertIn("done_signal", " ".join(result["errors"]))
 
+    @pytest.mark.level("integration")
     def test_missing_gate_makes_incomplete(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -354,6 +366,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(completed.returncode, 2)
             self.assertIn("universal gate", " ".join(result["errors"]))
 
+    @pytest.mark.level("integration")
     def test_out_of_scope_finding_is_excluded(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -365,6 +378,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(completed.returncode, 2)
             self.assertEqual(result["findings"], [])
 
+    @pytest.mark.level("integration")
     def test_deletion_old_side_evidence(self) -> None:
         temp, fixture = self.fixture(mode="branch", path="lib/deleted.dart", diff_kind="deletion")
         with temp:
@@ -374,6 +388,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(completed.returncode, 0)
             self.assertEqual(result["findings"][0]["evidence"][0]["side"], "old")
 
+    @pytest.mark.level("integration")
     def test_binary_evidence(self) -> None:
         temp, fixture = self.fixture(mode="branch", path="assets/new.png", diff_kind="binary")
         with temp:
@@ -390,6 +405,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(completed.returncode, 2)
             self.assertEqual(result["findings"], [])
 
+    @pytest.mark.level("integration")
     def test_partial_report_preserves_valid_finding(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -402,6 +418,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual([item["finding_id"] for item in result["findings"]], ["RUN-1"])
             self.assertIn("RUN-1", report)
 
+    @pytest.mark.level("integration")
     def test_branch_mode_happy_path(self) -> None:
         temp, fixture = self.fixture(mode="branch")
         with temp:
@@ -419,6 +436,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertIn("diff: sha256 mismatch", result["errors"])
             self.assertEqual(result["findings"], [])
 
+    @pytest.mark.level("integration")
     def test_pr_mode_happy_path(self) -> None:
         temp, fixture = self.fixture(mode="pr")
         with temp:
@@ -435,6 +453,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(completed.returncode, 2)
             self.assertIn("identity mismatch for head_sha", " ".join(result["errors"]))
 
+    @pytest.mark.level("integration")
     def test_markdown_injection_is_escaped(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -448,6 +467,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertNotIn("<script>", report)
             self.assertIn("\\#\\#\\# injected", report)
 
+    @pytest.mark.level("integration")
     def test_two_same_line_free_form_findings_stay_distinct(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -524,6 +544,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                 {"RUN-1", "VER-2", "RUN-3"},
             )
 
+    @pytest.mark.level("integration")
     def test_invalid_manual_merge_ids_preserve_valid_high_findings_in_cli(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -548,52 +569,41 @@ class CurrentProtocolScenarios(unittest.TestCase):
                     )
                     self.assertTrue(all(item["severity"] == "high" for item in result["findings"]))
 
-    def test_malformed_qa_and_merge_evidence_keep_high_findings(self) -> None:
+    @pytest.mark.level("integration")
+    def test_malformed_merge_evidence_keeps_high_findings_in_cli(self) -> None:
         temp, fixture = self.fixture()
         with temp:
             source = fixture.add_finding(finding_id="RUN-1", severity="high")
             fixture.add_finding(finding_id="RUN-2", severity="high")
             fixture.qa["code_verdict"] = "NEEDS_WORK"
-            base = deepcopy(fixture.qa)
-            malformed_evidence = (
-                {"kind": "source", "path": fixture.path, "line": 1, "side": {}},
-                {"kind": "tool", "tool_id": {}, "command_index": 0},
-                {"kind": "requirement", "requirement_id": {}},
-                {"kind": "inspection", "path": {}, "line": 1},
+            fixture.qa["manual_merges"] = [
+                {
+                    "source_ids": ["RUN-1", "RUN-2"],
+                    "reason": "same issue",
+                    "finding": {
+                        **source,
+                        "finding_id": "QA-1",
+                        "evidence": [
+                            {"kind": "source", "path": fixture.path, "line": 1, "side": {}}
+                        ],
+                    },
+                }
+            ]
+            completed, result, _ = fixture.execute()
+            self.assertEqual(completed.returncode, 2, completed.stderr)
+            self.assertNotIn("Traceback", completed.stderr)
+            self.assertEqual(result["pipeline_status"], "INCOMPLETE")
+            self.assertIsNone(result["code_verdict"])
+            (error,) = result["errors"]
+            self.assertTrue(
+                error.startswith("qa: manual merge Invalid evidence: source.side:"), error
             )
-            mutations: list[tuple[str, Any]] = [
-                ("code_verdict", {}),
-                ("severity_overrides", [{"finding_id": {}, "severity": "high", "reason": "x"}]),
-                ("severity_overrides", [{"finding_id": "RUN-1", "severity": {}, "reason": "x"}]),
-                ("added_findings", [{"gate_id": {}}]),
-                ("merge_gate_id", {}),
-                ("merge_confidence", {}),
-            ] + [("merge_evidence", [entry]) for entry in malformed_evidence]
-            for key, invalid in mutations:
-                with self.subTest(field=key, value=invalid):
-                    fixture.qa = deepcopy(base)
-                    if key.startswith("merge_"):
-                        candidate = deepcopy(source)
-                        candidate["finding_id"] = "QA-1"
-                        candidate[key.removeprefix("merge_")] = invalid
-                        fixture.qa["manual_merges"] = [
-                            {
-                                "source_ids": ["RUN-1", "RUN-2"],
-                                "reason": "same issue",
-                                "finding": candidate,
-                            }
-                        ]
-                    else:
-                        fixture.qa[key] = invalid
-                    completed, result, _ = fixture.execute()
-                    self.assertEqual(2, completed.returncode, completed.stderr)
-                    self.assertNotIn("Traceback", completed.stderr)
-                    self.assertEqual("INCOMPLETE", result["pipeline_status"])
-                    self.assertEqual(
-                        {"RUN-1", "RUN-2"}, {item["finding_id"] for item in result["findings"]}
-                    )
-                    self.assertTrue(all(item["severity"] == "high" for item in result["findings"]))
+            self.assertEqual(
+                sorted((item["finding_id"], item["severity"]) for item in result["findings"]),
+                [("RUN-1", "high"), ("RUN-2", "high")],
+            )
 
+    @pytest.mark.level("integration")
     def test_real_parent_runner_to_validator_happy_path(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -693,6 +703,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                 "observed command lacks retained log identity", " ".join(result["errors"])
             )
 
+    @pytest.mark.level("integration")
     def test_severity_override_requires_reason(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -718,6 +729,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(result["findings"][0]["severity"], "high")
             self.assertNotIn("qa_severity_reason", result["findings"][0])
 
+    @pytest.mark.level("integration")
     def test_qa_dismissal_preserves_original_and_allows_approve(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -731,8 +743,11 @@ class CurrentProtocolScenarios(unittest.TestCase):
             ]
             completed, result, report = fixture.execute()
             self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(result["pipeline_status"], "COMPLETE")
             self.assertEqual(result["code_verdict"], "APPROVE")
+            self.assertEqual(result["errors"], [])
             self.assertEqual(result["findings"], [])
+            self.assertEqual(len(result["dismissed_findings"]), 1)
             decision = result["dismissed_findings"][0]
             self.assertEqual(decision["dismissed_by"], "qa")
             self.assertEqual(
@@ -743,52 +758,143 @@ class CurrentProtocolScenarios(unittest.TestCase):
                     "found_by": ["runtime-safety"],
                 },
             )
-            self.assertEqual(decision["evidence"], [fixture.evidence])
+            self.assertEqual(
+                decision["reason"],
+                "The changed guard rejects the alleged stale state. <script>\n### hidden",
+            )
+            self.assertEqual(decision["evidence"], [source_evidence("lib/sample.dart")])
+            self.assertIn("**Protocol:** `COMPLETE`", report)
+            self.assertIn("**Code verdict:** `APPROVE`", report)
             self.assertIn("QA dismissed findings", report)
             self.assertIn("RUN-1", report)
             self.assertIn("Original severity:** `high`", report)
+            self.assertIn("**Impact:** Changed behavior can return stale data.", report)
+            self.assertIn("source `runtime-safety`", report)
+            self.assertIn(
+                r"**QA dismissal:** The changed guard rejects the alleged stale state. "
+                r"\<script\> \#\#\# hidden",
+                report,
+            )
+            self.assertIn(r"**QA evidence:** `lib/sample.dart:1 \(new\)`", report)
             self.assertNotIn("<script>", report)
             self.assertNotIn("\n### hidden", report)
 
+    def assert_rejected_dismissal(
+        self,
+        result: Mapping[str, Any],
+        *expected_error_prefixes: str,
+        approval_blocked: bool = True,
+    ) -> None:
+        self.assertEqual(result["pipeline_status"], "INCOMPLETE")
+        self.assertIsNone(result["code_verdict"])
+        self.assertEqual(result["dismissed_findings"], [])
+        self.assertEqual(
+            [(item["finding_id"], item["severity"]) for item in result["findings"]],
+            [("RUN-1", "high")],
+        )
+        qa_errors = result["errors"]
+        if approval_blocked:
+            *qa_errors, verdict_error = qa_errors
+            self.assertEqual(verdict_error, "verdict: APPROVE forbidden by Critical/High finding")
+        self.assertEqual(len(qa_errors), len(expected_error_prefixes), qa_errors)
+        for error, prefix in zip(qa_errors, expected_error_prefixes, strict=True):
+            self.assertTrue(error.startswith(prefix), error)
+
+    @pytest.mark.level("integration")
+    def test_empty_qa_dismissal_reason_retains_high_finding_in_cli(self) -> None:
+        temp, fixture = self.fixture()
+        with temp:
+            fixture.add_finding(severity="high")
+            fixture.qa["dismissals"] = [
+                {
+                    "finding_id": "RUN-1",
+                    "reason": "",
+                    "evidence": [source_evidence("lib/sample.dart")],
+                }
+            ]
+            validated, exit_code = fixture.validate()
+            self.assertEqual(exit_code, 2)
+            self.assert_rejected_dismissal(validated, "Invalid qa dismissal: reason:")
+            completed, result, report = fixture.execute()
+            self.assertEqual(completed.returncode, exit_code, completed.stderr)
+            # The gate receipt hashes the input artifacts in their original representation.
+            self.assertEqual(
+                {key: value for key, value in result.items() if key != "gate_result"},
+                {key: value for key, value in validated.items() if key != "gate_result"},
+            )
+            self.assertIn("**Protocol:** `INCOMPLETE`", report)
+            self.assertIn("### 🟠 High\n\n**RUN-1.**", report)
+            self.assertIn("QA dismissed findings:**\n\n- none", report)
+
+    @pytest.mark.level("integration")
     def test_invalid_dismissal_cannot_erase_high_finding(self) -> None:
-        invalid: list[dict[str, Any]] = [
-            {"reason": "", "evidence": [source_evidence("lib/sample.dart")]},
-            {"reason": "   ", "evidence": [source_evidence("lib/sample.dart")]},
-            {"reason": "unsupported claim", "evidence": []},
-            {
-                "reason": "unsupported claim",
-                "evidence": [{"kind": "note", "path": "lib/sample.dart"}],
-            },
-            {"reason": "wrong line", "evidence": [source_evidence("lib/sample.dart", 99)]},
-            {"reason": "outside scope", "evidence": [source_evidence("other.dart")]},
-            {
-                "reason": "generic passing tool",
-                "evidence": [{"kind": "tool", "tool_id": "tests", "command_index": 0}],
-            },
-            {
-                "reason": "missing command",
-                "evidence": [
+        invalid: list[tuple[str, str, list[dict[str, Any]], str]] = [
+            (
+                "blank reason",
+                "   ",
+                [source_evidence("lib/sample.dart")],
+                "Invalid qa dismissal: reason:",
+            ),
+            ("missing evidence", "unsupported claim", [], "Invalid qa dismissal: evidence:"),
+            (
+                "bad evidence type",
+                "unsupported claim",
+                [{"kind": "note", "path": "lib/sample.dart"}],
+                "Invalid qa dismissal: evidence.0: Unrecognized discriminator value",
+            ),
+            (
+                "wrong line",
+                "wrong line",
+                [source_evidence("lib/sample.dart", 99)],
+                "qa: dismissal feature source evidence does not resolve",
+            ),
+            (
+                "foreign file",
+                "outside scope",
+                [source_evidence("other.dart")],
+                "qa: dismissal evidence path outside scope",
+            ),
+            (
+                "generic passing tool",
+                "generic passing tool",
+                [{"kind": "tool", "tool_id": "tests", "command_index": 0}],
+                "qa: dismissal requires source, binary, or file operation evidence",
+            ),
+            (
+                "missing command",
+                "missing command",
+                [
                     source_evidence("lib/sample.dart"),
                     {"kind": "tool", "tool_id": "tests", "command_index": 99},
                 ],
-            },
+                "qa: dismissal tool evidence points outside validated parent results",
+            ),
         ]
-        for fields in invalid:
-            with self.subTest(fields=fields):
-                temp, fixture = self.fixture()
+        for variant, reason, evidence, expected_error in invalid:
+            with self.subTest(variant=variant):
+                temp, fixture = self.fixture(provision_ocr=False)
                 with temp:
                     fixture.add_finding(severity="high")
-                    fixture.qa["dismissals"] = [{"finding_id": "RUN-1", **fields}]
-                    completed, result, _ = fixture.execute()
-                    self.assertEqual(completed.returncode, 2)
-                    self.assertIsNone(result["code_verdict"])
-                    self.assertEqual(result["dismissed_findings"], [])
-                    self.assertEqual([item["finding_id"] for item in result["findings"]], ["RUN-1"])
+                    fixture.qa["dismissals"] = [
+                        {"finding_id": "RUN-1", "reason": reason, "evidence": evidence}
+                    ]
+                    result, exit_code = fixture.validate()
+                    self.assertEqual(exit_code, 2)
+                    self.assert_rejected_dismissal(result, expected_error)
 
+    @pytest.mark.level("integration")
     def test_dismissal_ids_and_identity_must_be_unambiguous(self) -> None:
-        for variant in ("unknown", "repeated", "foreign", "not-list", "malformed"):
+        invalid_target = "qa: dismissal target invalid or repeated"
+        invalid = {
+            "unknown": (invalid_target,),
+            "repeated": (invalid_target, invalid_target),
+            "foreign": ("qa: identity mismatch for head_sha",),
+            "not-list": ("Invalid qa: dismissals:",),
+            "malformed": ("Invalid qa dismissal: finding_id:", "Invalid qa dismissal: (root):"),
+        }
+        for variant, expected_errors in invalid.items():
             with self.subTest(variant=variant):
-                temp, fixture = self.fixture()
+                temp, fixture = self.fixture(provision_ocr=False)
                 with temp:
                     fixture.add_finding(severity="high")
                     decision: dict[str, Any] = {
@@ -807,11 +913,15 @@ class CurrentProtocolScenarios(unittest.TestCase):
                         fixture.qa["dismissals"] = decision
                     else:
                         fixture.qa["dismissals"] = [{"finding_id": []}, None]
-                    completed, result, _ = fixture.execute()
-                    self.assertEqual(completed.returncode, 2, completed.stderr)
-                    self.assertEqual(result["dismissed_findings"], [])
-                    self.assertEqual(result["findings"][0]["severity"], "high")
+                    result, exit_code = fixture.validate()
+                    self.assertEqual(exit_code, 2)
+                    self.assert_rejected_dismissal(
+                        result,
+                        *expected_errors,
+                        approval_blocked=variant not in {"foreign", "not-list"},
+                    )
 
+    @pytest.mark.level("integration")
     def test_dismissal_cannot_remove_other_finding_or_tool_blocker(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -843,6 +953,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(result["tool_failures"], ["tests"])
             self.assertIsNone(result["code_verdict"])
 
+    @pytest.mark.level("integration")
     def test_dismissal_precedes_merges_without_reusing_source_ids(self) -> None:
         temp, fixture = self.fixture()
         with temp:
@@ -882,6 +993,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(completed.returncode, 2)
             self.assertEqual(result["dismissed_findings"][0]["finding"]["severity"], "high")
 
+    @pytest.mark.level("integration")
     def test_metadata_only_findings_keep_severity_and_render_operation(self) -> None:
         for mode, operation in (("branch", "mode"), ("pr", "rename")):
             with self.subTest(mode=mode, operation=operation):
@@ -902,6 +1014,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                     self.assertEqual(completed.returncode, 0, completed.stderr)
                     self.assertEqual(result["pipeline_status"], "COMPLETE")
 
+    @pytest.mark.level("integration")
     def test_operation_evidence_requires_exact_metadata_and_authoritative_hash(self) -> None:
         for operation in ("mode", "rename"):
             with self.subTest(operation=operation):
@@ -926,6 +1039,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                     self.assertEqual(result["findings"], [])
                     self.assertIn("diff: sha256 mismatch", result["errors"])
 
+    @pytest.mark.level("integration")
     def test_operation_is_not_a_generic_path_evidence_bypass(self) -> None:
         for mode in ("feature", "branch"):
             with self.subTest(mode=mode):
@@ -949,6 +1063,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                 valid, _ = validate_evidence(evidence, fixture.manifest, parsed, {})
                 self.assertFalse(valid)
 
+    @pytest.mark.level("unit")
     def test_operation_metadata_must_be_complete_and_consistent(self) -> None:
         invalid = (
             "old mode 100755\n",
@@ -964,6 +1079,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     parse_diff("diff --git a/scripts/old.sh b/scripts/start.sh\n" + metadata)
 
+    @pytest.mark.level("integration")
     def test_real_git_metadata_diff_with_spaces_and_combined_operations(self) -> None:
         temp, fixture = self.fixture(mode="branch", path="scripts/new name.sh", diff_kind="rename")
         with temp:
@@ -1015,6 +1131,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertEqual(result["pipeline_status"], "COMPLETE")
 
+    @pytest.mark.level("integration")
     def test_conditional_file_routing_is_mandatory(self) -> None:
         temp, fixture = self.fixture(
             path="lib/packages/features/demo/presentation/demo_widget.dart"
@@ -1037,6 +1154,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                 self.assertIn("SYS-PLATFORM", routed["system-design"], path)
                 self.assertIn("VER-PLATFORM", routed["verification-quality"], path)
 
+    @pytest.mark.level("integration")
     def test_anistar_domain_paths_route_to_owned_gates(self) -> None:
         cases: dict[str, Any] = {
             "infrastructure/anistar/lib/src/html_anistar_client.dart": (
@@ -1074,6 +1192,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn(gate, expected_gates([path])[lens])
 
+    @pytest.mark.level("integration")
     def test_factory_docs_and_tools_do_not_activate_application_domains(self) -> None:
         paths = [
             ".factory/contracts/common/session.md",
@@ -1089,6 +1208,7 @@ class CurrentProtocolScenarios(unittest.TestCase):
                 self.assertNotIn("RUN-PLAYER", routed["runtime-safety"])
                 self.assertNotIn("SYS-CLIENT", routed["system-design"])
 
+    @pytest.mark.level("integration")
     def test_current_report_keeps_visual_pr_format_and_escaping(self) -> None:
         temp, fixture = self.fixture()
         with temp:

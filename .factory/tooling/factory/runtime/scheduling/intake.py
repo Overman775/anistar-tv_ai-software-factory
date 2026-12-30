@@ -9,6 +9,7 @@ from pydantic_graph import Graph as Program
 from pydantic_graph import StepContext
 from pydantic_graph.step import StepFunction
 
+from factory.checks.contracts import independent_observation_assessor
 from factory.dependency_graph import run_program
 from factory.graphs.definition import parse
 from factory.graphs.program import Operations, compile_program
@@ -103,7 +104,7 @@ def route_program(documents: tuple[tuple[str, str], ...]) -> Program:
         "assign_documents": assign("docs", "doc-writer"),
         "assign_exploration": assign("explore", "code-explorer"),
         "assign_diagnosis": assign("explore", "bug-hunter"),
-        "assign_verification": assign("verify", "tester"),
+        "assign_verification": assign("verify", None),
         "assign_judge": assign("review", "judge"),
         "assign_acceptance": assign("accept", None),
     }
@@ -159,6 +160,47 @@ def source_program(documents: tuple[tuple[str, str], ...]) -> Program:
     )
 
 
+def has_verifier(config: Config) -> bool:
+    enabled = "verifier" in config["_defaults"]
+    require(
+        enabled or "review_launch" not in config.get("implement", {}),
+        "implement.review_launch requires a Verifier profile",
+    )
+    return enabled
+
+
+def configure_verifier(graph: Graph, config: Config) -> None:
+    """Keep early Judge checks. Give the final review-stage assignment to Verifier."""
+    profile = config["_defaults"]["verifier"]
+    for task_id, task in graph["tasks"].items():
+        if len(graph["tasks"]) > 1 and task["kind"] != "integration":
+            continue
+        steps = [n for n in graph["nodes"] if n["task"] == task_id]
+        accept = next(n for n in steps if n["stage"] == "accept")
+        if any(
+            n["stage"] == "review"
+            and (reviewer := n["agent"]) is not None
+            and graph["agents"][reviewer]["role"] == "verifier"
+            for n in steps
+        ):
+            continue
+        key = f"verifier-{task_id}"
+        require(key not in graph["agents"], f"Verifier agent identity already used: {key}")
+        graph["agents"][key] = {"role": "verifier", "profile": profile}
+        graph["nodes"].append(
+            {
+                "task": task_id,
+                "id": key,
+                "stage": "review",
+                "agent": key,
+                "owns": [],
+                "depends_on": accept["depends_on"],
+                "resources": [],
+            }
+        )
+        accept["depends_on"] = [key]
+
+
 def configure(graph: Graph, config: Config, documents: dict[str, str]) -> None:
     sealed = tuple(sorted(documents.items()))
     program = route_program(sealed)
@@ -169,6 +211,16 @@ def configure(graph: Graph, config: Config, documents: dict[str, str]) -> None:
     if graph["nodes"]:
         return
     for key, task in graph["tasks"].items():
+        for check in task["required_checks"]:
+            if check["kind"] == "observation":
+                try:
+                    assessor = independent_observation_assessor(check)
+                except ValueError as exc:
+                    raise Invalid(str(exc)) from None
+                require(
+                    assessor != "verifier" or has_verifier(config),
+                    "Observation requires a Verifier profile",
+                )
         parents = [f"accept-{dep}" for dep in task.get("depends_on", [])]
         route = TaskRoute(graph, key, task, config, parents)
         run_program(program, inputs=route)

@@ -44,7 +44,9 @@ it. A PR request does not authorize approval, merge, branch deletion or release.
 ## Existing read-only comment helpers
 
 The comment helpers use `gh api` GET, paginate all pages and fail on API,
-parse or incomplete-thread errors. Run from the checkout root:
+parse or incomplete-thread errors. Use these helpers in a prepared source
+checkout. For an installed-only project use the authorized GitHub read path
+above; the personal launcher does not bind the `pr` helper.
 
 ```bash
 .factory/tooling/bin/cli pr note review NOTE_ID N --repo OWNER/REPO

@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, ClassVar
 from unittest.mock import patch
 
+import pytest
+
 import bootstrap as runtime
 from factory.paths import TOOLS
 from tests import CLI
@@ -61,9 +63,7 @@ class RuntimeTests(unittest.TestCase):
 
         shutil.copytree(Path(yaml.__file__).parent, Path(site) / "yaml")
         package = cls.tools / "factory"
-        package.mkdir()
-        shutil.copy2(TOOLS / "factory/__init__.py", package / "__init__.py")
-        shutil.copy2(TOOLS / "factory/cli_output.py", package / "cli_output.py")
+        shutil.copytree(TOOLS / "factory", package, ignore=shutil.ignore_patterns("__pycache__"))
         (package / "cli.py").write_text(
             "import json, sys\n"
             "def main(args):\n"
@@ -89,6 +89,7 @@ class RuntimeTests(unittest.TestCase):
             [*command, *args], cwd=self.root, env=env, capture_output=True, text=True, timeout=30
         )
 
+    @pytest.mark.level("integration")
     def test_launch_without_activation_preserves_arguments_and_exit(self) -> None:
         env = dict(
             os.environ, PYTHONHOME="/does/not/exist", PYTHONPATH="/does/not/exist", LC_ALL="C"
@@ -100,6 +101,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(args, ["space value", "кириллица"])
         self.assertEqual(self.launch("exit").returncode, 17)
 
+    @pytest.mark.level("integration")
     def test_installed_cli_from_unrelated_directory_uses_its_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             collision = Path(directory) / "factory"
@@ -115,6 +117,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertEqual(1, json.loads(result.stdout)["schema_version"])
 
+    @pytest.mark.level("integration")
     def test_changed_requirements_fail_without_running_target(self) -> None:
         requirements = self.tools / "requirements.txt"
         original = requirements.read_bytes()
@@ -128,6 +131,7 @@ class RuntimeTests(unittest.TestCase):
         finally:
             requirements.write_bytes(original)
 
+    @pytest.mark.level("integration")
     def test_corrupt_readiness_marker_reports_setup_help_in_text_and_json(self) -> None:
         marker = self.environment / ".factory-ready.json"
         original = marker.read_bytes()
@@ -148,6 +152,7 @@ class RuntimeTests(unittest.TestCase):
         finally:
             marker.write_bytes(original)
 
+    @pytest.mark.level("integration")
     def test_missing_or_wrong_bundle_blocks_launch(self) -> None:
         original = self.bundle_path.read_bytes()
         try:
@@ -165,6 +170,7 @@ class RuntimeTests(unittest.TestCase):
         finally:
             self.bundle_path.write_bytes(original)
 
+    @pytest.mark.level("integration")
     def test_missing_runtime_dependency_blocks_command_dispatch(self) -> None:
         yaml = self.bundle_path.parent / "yaml"
         hidden = yaml.with_name("yaml-hidden")
@@ -177,6 +183,7 @@ class RuntimeTests(unittest.TestCase):
         finally:
             hidden.rename(yaml)
 
+    @pytest.mark.level("integration")
     def test_missing_environment_has_no_system_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             tools = Path(directory) / ".factory/tooling/bin"
@@ -202,6 +209,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertIn("not ready", result.stderr)
             self.assertIn(SETUP_COMMAND, result.stderr)
 
+    @pytest.mark.level("integration")
     def test_invalid_setup_interpreter_reports_json_before_creating_environment(self) -> None:
         for args in (["setup", "--json"], ["--json", "setup"]):
             with self.subTest(args=args):
@@ -212,6 +220,7 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(json.loads(result.stdout)["error"]["code"], "setup_failed")
 
+    @pytest.mark.level("integration")
     def test_setup_lock_blocks_launch(self) -> None:
         lock = self.root / ".factory/.venv.setup.lock"
         lock.touch()
@@ -227,10 +236,7 @@ class RuntimeTests(unittest.TestCase):
         finally:
             lock.unlink()
 
-    def test_platform_interpreter_paths(self) -> None:
-        self.assertEqual(runtime.interpreter(Path("env"), "nt"), Path("env/Scripts/python.exe"))
-        self.assertEqual(runtime.interpreter(Path("env"), "posix"), Path("env/bin/python"))
-
+    @pytest.mark.level("integration")
     def test_failed_package_install_invalidates_marker_and_releases_lock(self) -> None:
         agents = self.root / ".factory"
         marker = self.environment / ".factory-ready.json"
@@ -254,6 +260,7 @@ class RuntimeTests(unittest.TestCase):
         finally:
             marker.write_bytes(original)
 
+    @pytest.mark.level("integration")
     def test_unsupported_minors_block_setup_and_launch(self) -> None:
         for version in ((3, 11, 14), (3, 15, 2)):
             with self.subTest(version=version), patch("sys.version_info", version):
@@ -262,6 +269,7 @@ class RuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Python 3.14 required"):
                     runtime.check()
 
+    @pytest.mark.level("integration")
     def test_wrong_minor_venv_blocks_setup_before_package_changes(self) -> None:
         agents = self.root / ".factory"
         marker = self.environment / ".factory-ready.json"
@@ -278,13 +286,3 @@ class RuntimeTests(unittest.TestCase):
             run.assert_not_called()
         self.assertEqual(marker.read_bytes(), original)
         self.assertFalse((agents / ".venv.setup.lock").exists())
-
-    def test_clean_environment_does_not_redirect_pip(self) -> None:
-        with patch.dict(
-            os.environ, {"PIP_TARGET": "/wrong", "PIP_USER": "1", "PYTHONPATH": "/wrong"}
-        ):
-            env = runtime.clean_environment()
-        self.assertNotIn("PIP_TARGET", env)
-        self.assertNotIn("PIP_USER", env)
-        self.assertNotIn("PYTHONPATH", env)
-        self.assertEqual(env["PIP_CONFIG_FILE"], os.devnull)

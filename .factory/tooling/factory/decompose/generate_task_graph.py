@@ -60,6 +60,7 @@ from factory.decompose.staging.output_safety import (
 )
 from factory.gates.gate_contract import GateResult, GateStatus
 from factory.paths import FACTORY_ROOT as FACTORY_ROOT
+from factory.project.profile_io import configured_policy
 from factory.project.profile_io import load_profile as load_profile
 from factory.project.project import configured_profile as configured_profile
 from factory.project.skill_gates import check_decomposition_gates
@@ -84,6 +85,7 @@ def build_parser(
         description="Validate task JSON and build a Mermaid-dependency graph."
     )
     parser.add_argument("--config", default=str(FACTORY_ROOT / "factory.yaml"))
+    parser.add_argument("--workspace", type=Path)
     parser.add_argument(
         "--staging-dir",
         default=".factory/memory/staging/tasks",
@@ -133,7 +135,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 def _write_graph(args: argparse.Namespace) -> GraphResult:
-    policy = load_profile(configured_profile(args.config))
+    policy = configured_policy(args.config, getattr(args, "workspace", None))
     output_dir = os.path.dirname(args.output)
     protected = protected_inputs(args.config, args.staging_dir, args.source_lock, policy)
     output_path = Path(args.output)

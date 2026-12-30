@@ -9,7 +9,6 @@ observed: На Flutter 3.44 / AGP 9 Gradle повторно использова
   merge…JniLibFolders отключили up-to-date.
 roles:
 - implementer
-- tester
 - judge
 tags:
 - apk

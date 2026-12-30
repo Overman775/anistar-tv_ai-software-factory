@@ -1,0 +1,18 @@
+[Unit]
+Description=OverFactory Control
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/factory
+Environment=DOCKER_HOST=unix://%t/docker.sock
+EnvironmentFile=%h/.config/overfactory/control.env
+ExecStart=/bin/sh -ec 'exec "$$PWD/.factory/tooling/bin/cli" runs serve --service'
+Restart=on-failure
+RestartSec=2s
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

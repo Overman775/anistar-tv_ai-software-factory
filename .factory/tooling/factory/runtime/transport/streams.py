@@ -9,8 +9,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import IO, Literal, TypedDict
 
+from factory.database.sqlite.adapter import storage_file
 from factory.runtime.contracts import LedgerEvent, State
-from factory.runtime.workflow_core import Invalid, relative
+from factory.runtime.workflow_core import Invalid
 
 _ERROR_TAIL_BYTES = 64 * 1024
 _PAUSE_SCAN_BYTES = 1024 * 1024
@@ -200,7 +201,7 @@ def current_provider_pause_observation(
             ):
                 return ProviderPauseObservation()
             try:
-                data = _read_prompt(relative(root, stream))
+                data = _read_prompt(storage_file(root, stream))
             except OSError, ValueError:
                 return ProviderPauseObservation()
             return _bound_pause(data, outcome) if data is not None else ProviderPauseObservation()

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, closing
@@ -12,13 +15,18 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 from factory.adapters.acpx_adapter import prepare_prompt
+from factory.database.sqlite import header_reader, layout
+from factory.database.sqlite.workflow_db import DATABASE
 from factory.paths import FACTORY_ROOT
 from factory.project.profile_io import material_entries
+from factory.project.profile_rules import required_checks
 from factory.runtime.commands.process import Process, execute_check
 from factory.runtime.contracts import EscalationPolicy, Graph
+from factory.runtime.scheduling import escalation
 from factory.runtime.scheduling.assignment import implement_packet, validate_packet
 from factory.runtime.scheduling.escalation_policy import correction_decision
 from factory.runtime.workflow import Ledger
@@ -44,9 +52,8 @@ def configuration() -> dict[str, Any]:
         orchestration="workflow/orchestration.md",
         native={"max_parallel_agents": 1},
         execution={
-            "retry_budgets": dict(
-                static=0, tests=0, docs=0, recovery=0, review=dict(feature=0, other=0)
-            ),
+            "max_repairs": 0,
+            "retry_budgets": {"recovery": 0},
             "on_budget_exhausted": "human",
         },
         models={
@@ -54,13 +61,6 @@ def configuration() -> dict[str, Any]:
             "fixture-acp": {"id": "fixture-model", "adapter": "acp"},
         },
         agent_workers={
-            "tester": dict(
-                profile,
-                role="roles/tester.md",
-                contract="contracts/tester.md",
-                capabilities=dict(read=True, edit=False, commands=True, web=False),
-                model="fixture",
-            ),
             "implementer": dict(
                 profile,
                 default_profile="native",
@@ -116,7 +116,6 @@ def graph(profile: str) -> Graph:
         },
         agents={
             "author": dict(role="implementer", profile=profile),
-            "verifier": dict(role="tester", profile="tester"),
         },
         tasks={
             "fixture": dict(
@@ -130,15 +129,7 @@ def graph(profile: str) -> Graph:
                 scope=["sample.txt"],
                 depends_on=[],
                 acceptance_ids=["AC-01"],
-                required_checks=[
-                    dict(
-                        id="observe",
-                        category="acceptance",
-                        criteria=["AC-01"],
-                        kind="observation",
-                        method="Read disposable sample",
-                    )
-                ],
+                required_checks=[],
             )
         },
         nodes=[
@@ -155,7 +146,7 @@ def graph(profile: str) -> Graph:
                 id="verify",
                 task="fixture",
                 stage="verify",
-                agent="verifier",
+                agent=None,
                 depends_on=["work"],
                 owns=[],
                 resources=["project-checks"],
@@ -174,6 +165,7 @@ def graph(profile: str) -> Graph:
 
 
 class ToolBoundaryTests(unittest.TestCase):
+    @pytest.mark.level("integration")
     def test_disposable_project_prepares_native_and_acp_dispatch(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -185,6 +177,25 @@ class ToolBoundaryTests(unittest.TestCase):
             (project / "rules.md").write_text(rule + "\n", encoding="utf-8")
             policy = dict(
                 id="fixture",
+                gates=[
+                    {
+                        "id": "verify-sample",
+                        "at": ["implement.verify"],
+                        "checks": [
+                            {
+                                "id": "read-sample",
+                                "kind": "tests",
+                                "level": "slice",
+                                "method": "Read the disposable sample",
+                                "execution": {
+                                    "argv": [sys.executable, "-c", "open('sample.txt').close()"],
+                                    "cwd": ".",
+                                    "timeout_seconds": 10,
+                                },
+                            }
+                        ],
+                    }
+                ],
                 rules={
                     audience: [dict(id="fixture-" + audience, file="rules.md")]
                     for audience in ("coordinator", "worker")
@@ -194,11 +205,67 @@ class ToolBoundaryTests(unittest.TestCase):
             config_file = bundle / "factory.yaml"
             config_file.write_text(yaml.safe_dump(configuration()), encoding="utf-8")
             config = load_config(config_file)
+            # Only the lock-safe header read of this fixture's SQLite files may spawn.
+            reader = Path(layout.__file__).with_name("recovery_files.py")
+            header_reads = {
+                (
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-S",
+                    str(reader),
+                    str(root.resolve() / route / DATABASE),
+                )
+                for route in ("native", "acp")
+            }
+            spawn = subprocess.Popen
+            read = header_reader.read
+
+            def pipe_header(path: Path, deadline: float) -> bytes:
+                command = (sys.executable, "-I", "-B", "-S", str(reader), str(path))
+                if command not in header_reads:
+                    raise AssertionError("Unexpected SQLite file")
+
+                def start(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+                    if tuple(argv) != (*command[:-1], "--headers") or kwargs != {
+                        "stdin": subprocess.PIPE,
+                        "stdout": subprocess.PIPE,
+                        "stderr": subprocess.DEVNULL,
+                        "bufsize": 0,
+                        "env": {},
+                    }:
+                        raise AssertionError("Unexpected header helper")
+                    return spawn(
+                        argv,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        bufsize=0,
+                        env={},
+                    )
+
+                with patch("subprocess.Popen", side_effect=start):
+                    return read(path, deadline)
+
+            def read_header(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+                if (
+                    os.name == "posix"
+                    or tuple(argv) not in header_reads
+                    or kwargs
+                    != {
+                        "stdout": subprocess.PIPE,
+                        "stderr": subprocess.PIPE,
+                    }
+                ):
+                    raise AssertionError("External process forbidden")
+                return spawn(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
             # The graph event loop needs its local wakeup socket before transport I/O is blocked.
             with (
                 closing(asyncio.new_event_loop()) as loop,
                 patch("asyncio.get_event_loop", return_value=loop),
-                patch("subprocess.Popen", side_effect=AssertionError("External process forbidden")),
+                patch("subprocess.Popen", side_effect=read_header),
+                patch.object(header_reader, "read", side_effect=pipe_header),
                 patch("os.system", side_effect=AssertionError("Shell forbidden")),
                 patch("socket.socket", side_effect=AssertionError("Network forbidden")),
             ):
@@ -221,7 +288,14 @@ class ToolBoundaryTests(unittest.TestCase):
                         self.assertIn(rule, "\n".join(entry["content"] for entry in entries))
                         ledger = Ledger(workspace)
                         config["_defaults"]["implementer"] = route
-                        ledger.init(graph(route), config)
+                        candidate = graph(route)
+                        task = candidate["tasks"]["fixture"]
+                        task["required_checks"] = required_checks(
+                            config["_project"]["data"], task, final=True
+                        )
+                        for check in task["required_checks"]:
+                            check["criteria"] = task["acceptance_ids"]
+                        ledger.init(candidate, config)
                         ledger.claim(
                             "work", ticket=ledger.next_actions()["assignment_tickets"]["work"]
                         )
@@ -237,6 +311,7 @@ class ToolBoundaryTests(unittest.TestCase):
                         self.assertIn(rule, content)
                         self.assertEqual("fixture\n", sample.read_text(encoding="utf-8"))
 
+    @pytest.mark.level("integration")
     def test_fixture_bundle_omits_local_tooling_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             source, target = (Path(directory) / name for name in ("source", "target"))
@@ -251,6 +326,7 @@ class ToolBoundaryTests(unittest.TestCase):
                 self.assertFalse((target / "tooling" / name).exists())
             self.assertTrue((target / "tooling/factory/runtime/history/task_records.py").is_file())
 
+    @pytest.mark.level("integration")
     def test_extracted_runtime_and_plan_rules_are_frozen_before_dispatch(self) -> None:
         files = [
             "tooling/bin/cli",
@@ -291,6 +367,7 @@ class ToolBoundaryTests(unittest.TestCase):
                     with self.assertRaisesRegex(Invalid, "drift"):
                         fixture.claim("write-label")
 
+    @pytest.mark.level("integration")
     def test_process_runner_publishes_pid_before_wait_and_preserves_failure(self) -> None:
         events: list[tuple[str, object]] = []
 
@@ -322,6 +399,7 @@ class ToolBoundaryTests(unittest.TestCase):
             self.assertEqual([("spawn", ["fake-check"]), ("started", 42), ("wait", 9)], events)
             self.assertEqual(b"failure evidence", output.read_bytes())
 
+    @pytest.mark.level("integration")
     def test_corrupt_persisted_types_fail_before_a_transition_or_write(self) -> None:
         fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
         fixture.init()
@@ -333,6 +411,7 @@ class ToolBoundaryTests(unittest.TestCase):
             fixture.claim("write-label")
         self.assertEqual(before, record_bytes(fixture.ledger))
 
+    @pytest.mark.level("integration")
     def test_disabled_escalation_survives_state_roundtrip(self) -> None:
         fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
         config_file = fixture.config_file(
@@ -345,6 +424,7 @@ class ToolBoundaryTests(unittest.TestCase):
         self.assertIsNone(fixture.ledger.read()["config"]["profiles"]["implementer"]["escalation"])
         fixture.claim("write-label")
 
+    @pytest.mark.level("integration")
     def test_invalid_state_is_rejected_before_initial_write_or_save(self) -> None:
         fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
         # Reject malformed source metadata before the first ledger write.
@@ -361,6 +441,7 @@ class ToolBoundaryTests(unittest.TestCase):
             fixture.ledger.save(invalid, "invalid")
         self.assertEqual(before, record_bytes(fixture.ledger))
 
+    @pytest.mark.level("integration")
     def test_ledger_rejects_unknown_nested_fields_and_bool_counter(self) -> None:
         fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
         state = fixture.init()
@@ -381,6 +462,7 @@ class ToolBoundaryTests(unittest.TestCase):
                     fixture.ledger.read()
                 self.assertNotIn("secret input", str(caught.exception))
 
+    @pytest.mark.level("integration")
     def test_graph_intake_rejects_missing_and_null_full_records(self) -> None:
         f = workflow_fixture.WorkflowFixture(self.addCleanup)
         for field in (
@@ -413,6 +495,7 @@ class ToolBoundaryTests(unittest.TestCase):
                     f.ledger.init(graph, f.config)
                 self.assertFalse(has_current(f.ledger))
 
+    @pytest.mark.level("integration")
     def test_persisted_assignment_enforces_full_nested_contract(self) -> None:
         f = workflow_fixture.WorkflowFixture(self.addCleanup)
         f.init()
@@ -450,6 +533,7 @@ class ToolBoundaryTests(unittest.TestCase):
                     f.ledger.read()
                 overwrite(f.ledger, json.loads(original))
 
+    @pytest.mark.level("integration")
     def test_ledger_requires_source_locks_added_during_intake(self) -> None:
         f = workflow_fixture.WorkflowFixture(self.addCleanup)
         self.assertNotIn("hash", f.g["sources"]["request"])
@@ -468,31 +552,24 @@ class ToolBoundaryTests(unittest.TestCase):
                     f.ledger.read()
                 overwrite(f.ledger, json.loads(original))
 
+    @pytest.mark.level("integration")
     def test_packet_rejects_invalid_owned_projections_before_publishing(self) -> None:
         f = workflow_fixture.WorkflowFixture(self.addCleanup)
         f.init()
         f.claim("write-label")
         state = f.ledger.read()
+        correction = escalation.worker_context(state, "label")
         for producer, payload, reason in (
             (
                 "escalation.worker_context",
-                {"remaining_retries": {"tests": "unbounded"}},
-                "correction.remaining_retries.tests",
+                {**correction, "remaining_retries": {"repair": "unbounded", "recovery": 0}},
+                r"correction.remaining_retries.*repair",
             ),
             (
                 "escalation.worker_context",
                 {
-                    "history": [],
-                    "blocker_resolutions": [],
+                    **correction,
                     "session_handoffs": [{"agent": "author", "handoff": "ready", "extra": True}],
-                    "remaining_retries": {
-                        "static": 0,
-                        "tests": 0,
-                        "docs": 0,
-                        "recovery": 0,
-                        "review": 0,
-                    },
-                    "instruction": "continue",
                 },
                 "correction.session_handoffs.0.*extra field",
             ),
@@ -512,27 +589,27 @@ class ToolBoundaryTests(unittest.TestCase):
                 self.assertEqual([], list(f.ledger.dir.glob("*.packet.json")))
         self.assertIn("sha256", f.ledger.prepare_packet("write-label"))
 
+    @pytest.mark.level("integration")
     def test_check_specs_reject_missing_and_null_fields_at_ledger_boundaries(self) -> None:
         f = workflow_fixture.WorkflowFixture(self.addCleanup)
+        f.require_fixture_review()
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label")
-        f.ledger.run_check("verify-label", "behavior")
+        self.assertEqual("PASS", f.verify()["outcome"])
+        f.start("review-label")
         state = f.ledger.read()
         original = record_bytes(f.ledger)
         [rid] = state["executions"]
-        for location in ("graph", "assignment task", "assignment allowed", "execution"):
+        for location in ("graph", "assignment task", "execution"):
             for field in ("id", "kind", "category", "criteria", "method", "execution"):
                 for missing in (True, False):
                     raw = json.loads(original)
-                    assignment = raw["nodes"]["verify-label"]["assignment"]
+                    assignment = raw["nodes"]["review-label"]["assignment"]
                     if location == "graph":
                         spec = raw["graph"]["tasks"]["label"]["required_checks"][0]
                     elif location == "assignment task":
                         spec = assignment["task"]["required_checks"][0]
-                    elif location == "assignment allowed":
-                        spec = assignment["requirements"]["allowed_checks"][0]
                     else:
                         spec = raw["executions"][rid]["spec"]
                     if missing:
@@ -550,20 +627,19 @@ class ToolBoundaryTests(unittest.TestCase):
                         with self.assertRaisesRegex(Invalid, reason):
                             f.ledger.read()
                         with self.assertRaisesRegex(Invalid, reason):
-                            f.ledger.prepare_packet("verify-label")
+                            f.ledger.prepare_packet("review-label")
                         overwrite(f.ledger, json.loads(original))
         self.assertEqual([], list(f.ledger.dir.glob("*.packet.json")))
-        self.assertIn("sha256", f.ledger.prepare_packet("verify-label"))
+        self.assertIn("sha256", f.ledger.prepare_packet("review-label"))
 
+    @pytest.mark.level("integration")
     def test_worker_packet_rejects_incomplete_check_specs_before_publication(self) -> None:
         f = workflow_fixture.WorkflowFixture(self.addCleanup)
         f.init()
         f.start("write-label")
-        f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label")
         state = f.ledger.read()
         original = record_bytes(f.ledger)
-        packet = implement_packet(state, "verify-label")
+        packet = implement_packet(state, "write-label")
         self.assertEqual(packet, validate_packet(packet))
         for invalid in ({}, None, {**packet["task"]["required_checks"][0], "execution": None}):
             malformed = deepcopy(packet)
@@ -576,10 +652,11 @@ class ToolBoundaryTests(unittest.TestCase):
             patch("factory.runtime.scheduling.assignment.projected_task", return_value=projected),
             self.assertRaisesRegex(Invalid, r"required_checks\.0\..*\.id"),
         ):
-            f.ledger.prepare_packet("verify-label")
+            f.ledger.prepare_packet("write-label")
         self.assertEqual(original, record_bytes(f.ledger))
         self.assertEqual([], list(f.ledger.dir.glob("*.packet.json")))
 
+    @pytest.mark.level("integration")
     def test_graph_distinguishes_observation_and_command_specs(self) -> None:
         f = workflow_fixture.WorkflowFixture(self.addCleanup)
         command = f.g["tasks"]["label"]["required_checks"][0]
@@ -595,11 +672,15 @@ class ToolBoundaryTests(unittest.TestCase):
             f.init()
         self.assertFalse(has_current(f.ledger))
         del observation["execution"]
+        observation.update(id="visible-sample", assessor="judge", category="acceptance")
+        f.g["tasks"]["label"]["required_checks"] = [command, observation]
+        f.require_fixture_review()
         f.init()
         f.start("write-label")
         packet = implement_packet(f.ledger.read(), "write-label")
-        self.assertEqual([observation], packet["task"]["required_checks"])
+        self.assertEqual([command, observation], packet["task"]["required_checks"])
 
+    @pytest.mark.level("integration")
     def test_report_validation_redacts_discriminator_and_dynamic_key(self) -> None:
         import traceback
 
@@ -621,6 +702,7 @@ class ToolBoundaryTests(unittest.TestCase):
                 self.assertNotIn(sentinel, "".join(traceback.format_exception(caught.exception)))
         self.assertEqual("running", f.ledger.read()["nodes"]["write-label"]["status"])
 
+    @pytest.mark.level("integration")
     def test_terminal_report_rejects_number_and_false(self) -> None:
         from factory.runtime.state_io import parse_report
 
@@ -633,6 +715,7 @@ class ToolBoundaryTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaisesRegex(Invalid, "terminal"):
                 parse_report({**report, "terminal": raw})
 
+    @pytest.mark.level("unit")
     def test_execution_rejects_explicit_null_and_numeric_coercion(self) -> None:
         from factory.checks.command import validate_execution
 
@@ -647,6 +730,7 @@ class ToolBoundaryTests(unittest.TestCase):
             with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, field):
                 validate_execution({**command, field: value})
 
+    @pytest.mark.level("unit")
     def test_exhausted_budget_wins_over_escalation(self) -> None:
         policy: EscalationPolicy = {"to": "senior", "after_failed_attempts": 2}
         self.assertEqual(

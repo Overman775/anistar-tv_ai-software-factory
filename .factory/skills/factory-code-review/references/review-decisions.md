@@ -20,6 +20,9 @@ impact is unresolved while direct evidence is available, supply the verification
 answer and leave the impact open. Distinguish observation from consequence and
 keep the actual evaluator identity in `source`. Include the packet's
 `route.revision` as `revision` in the submission.
+Use the packet's `submission_schema` and `submission_instructions` for the exact
+body. Do not add review identity, findings or summary fields. After rejection,
+correct the body and resubmit on the same dispatch.
 
 The graph applies the impact floor (minor/low, material/medium, critical/high).
 Trace and cross-check require at least medium. The pinned configuration and any
@@ -45,7 +48,7 @@ original assumption.
 For a claim about a run test, add `test_subject` to the question with `check_id`,
 `stage_id` and `test` from the actual test selection. Cite that stage's command
 index in the answer. A receipt giving only aggregate counts or a neighboring
-test leaves the execution question open for Tester.
+test leaves the execution question open for the registered follow-up check.
 
 Targeted reading continues the main Reviewer session. Use the assigned question
 and prior confirmed findings with their original IDs. Return an established

@@ -10,7 +10,7 @@ Pass [Capture](capture.md) for capture, [Edit](edit.md) for edit, and [Refresh](
 for audit or delete. The waiting list is for owner
 follow-up. Record a cited answer with `cli lessons reply EVENT QUESTION_KEY REFERENCE ANSWER`, then reconcile that event’s original assignment. Use the opening key from `lessons route EVENT`.
 
-Coordinator: run `.factory/tooling/bin/cli lessons teacher-launch EVENT` in the assigned checkout.
+Coordinator: run `factory lessons teacher-launch EVENT` in the attached checkout. In source mode use `.factory/tooling/bin/cli lessons teacher-launch EVENT`.
 Launch the worker only when the result grants `spawn` or `prepare_acp`. On `reconcile`, inspect the
 existing assignment. Bind the observed handle with `lessons teacher-launch EVENT --bind DISPATCH HANDLE`.
 Pass DISPATCH to the worker for `--dispatch` on publish, delete, wait-owner and complete.
@@ -24,7 +24,18 @@ permissions, Teacher completion gates, common Worker Rules and the assigned
 worker reference selected by the entry skill. Keep coordinator intake, dispatch
 instructions and other worker procedures out of the assignment. Honor the configured capabilities, MCP allowlist and enforcement.
 Pass the event ID and its pinned owner instructions.
+Pass the known source or installed checkout mode and the owner's authorized write scope.
 The assigned Teacher executes the procedure directly, without recursive dispatch.
+
+For a completed automatic analysis, `lessons route EVENT` shows retained
+proposals and their document IDs. Review the complete shareable card and its
+incident. To approve one, register `lessons user INCIDENT SOURCE OBSERVATION
+--capture --proposal EVENT DOCUMENT`, or use `--edit LESSON_ID` for an update.
+Dispatch the new job and publish that exact document and its recorded base
+revision. If the checkout has changed, compare the current card first; resolve
+the conflict through a new authorized request. A closed event remains readable
+after handler changes; do not run an open job with stale handlers. Restore its
+registered handlers or use a new authorized job as appropriate.
 
 For a concrete review finding from Capture, Refresh or a worker report, queue a targeted
 `user INCIDENT SOURCE OBSERVATION --edit ID` using the original incident, a stable

@@ -1,0 +1,1 @@
+"""Control contract tests."""

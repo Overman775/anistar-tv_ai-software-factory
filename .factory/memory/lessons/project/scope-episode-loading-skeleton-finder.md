@@ -10,7 +10,6 @@ observed: В REV-2 существующий тест холодного вход
   904 тестов.
 roles:
 - implementer
-- tester
 tags:
 - skeleton
 - tv-skeleton

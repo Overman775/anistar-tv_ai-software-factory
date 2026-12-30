@@ -17,6 +17,7 @@ from urllib.request import urlopen
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
 RELEASES = "https://github.com/alibaba/open-code-review/releases/download"
+_DETACHED_OCR = Path("/opt/factory-runtime/integrations/ocr/installed")
 
 
 class OcrError(ValueError):
@@ -116,17 +117,49 @@ def verify_binary(installation: OcrInstallation, path: Path) -> None:
         )
 
 
-def resolve_ocr(project_root: Path) -> OcrInstallation:
-    """Resolve the executable used by Review without running or installing OCR."""
-    directory = installed_directory(project_root)
-    if not directory.exists():
+def engine_release(engine: Path) -> OcrRelease:
+    path = engine / "factory/ocr-release.json"
+    if path.resolve() != path or path.parent.is_junction():
+        raise OcrError("ocr_path", f"OCR requires a regular engine manifest at {path}.")
+    return read_release(path)
+
+
+def resolve_installation(directory: Path, *, release: OcrRelease | None = None) -> OcrInstallation:
+    if not directory.is_dir():
         raise OcrError(
             "ocr_missing",
             f"OCR is not installed on this machine at {directory}. Run integrations install ocr.",
         )
-    installation = installation_for(directory, read_release(directory / "release.json"))
-    verify_binary(installation, installation.path)
-    return installation
+    receipt = read_release(directory / "release.json")
+    if release is not None and receipt != release:
+        raise OcrError("ocr_manifest", "Installed OCR release differs from the engine pin")
+    binary = installation_for(directory, receipt)
+    verify_binary(binary, binary.path)
+    return binary
+
+
+def resolve_ocr(project_root: Path) -> OcrInstallation:
+    """Resolve the executable used by Review without running or installing OCR."""
+    from factory.integrations.contracts import IntegrationError, local_directory
+    from factory.integrations.files import shared_component_directory
+    from factory.project.profile_io import bound_project_locations, detached_config_project
+
+    detached = detached_config_project(project_root)
+    if detached is not None:
+        if _DETACHED_OCR.resolve() != _DETACHED_OCR:
+            raise OcrError("ocr_path", "Detached OCR requires an image-owned directory")
+        return resolve_installation(_DETACHED_OCR, release=engine_release(detached[0].engine))
+
+    bound = bound_project_locations(project_root)
+    if bound is None:
+        return resolve_installation(installed_directory(project_root))
+    try:
+        directory = local_directory(
+            shared_component_directory(bound.installation, "ocr"), "installed"
+        )
+    except IntegrationError as exc:
+        raise OcrError("ocr_path", str(exc)) from None
+    return resolve_installation(directory, release=engine_release(bound.installation.engine))
 
 
 def isolated_environment(home: Path) -> dict[str, str]:

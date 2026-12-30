@@ -1,4 +1,4 @@
-"""Explicit branch and GitHub pull request delivery of archived commits."""
+"""Explicit branch and GitHub pull request delivery of retained commits."""
 
 from __future__ import annotations
 
@@ -6,7 +6,10 @@ import os
 import re
 import subprocess
 import tempfile
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -14,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from factory.git_environment import checkout_environment
 from factory.isolated_runs.contracts import PullRequestRecipient
-from factory.isolated_runs.git_archive import _commit, _git
+from factory.isolated_runs.git_archive import _commit, _direct_ref, _git
 
 
 class DeliveryError(ValueError):
@@ -50,22 +53,38 @@ def _branch_ref(root: Path, branch: str) -> str:
     return ref
 
 
-def deliver_branch(root: Path, commit_sha: str, branch: str) -> str:
-    """Create the requested local branch by compare-and-set without checking it out."""
+def deliver_branch(
+    root: Path,
+    commit_sha: str,
+    branch: str,
+    *,
+    reconcile_only: bool = False,
+    before_create: Callable[[], None] | None = None,
+) -> str:
+    """Create the exact local ref once, or reconcile the previous create."""
     sha = _commit(root, commit_sha)
     ref = _branch_ref(root, branch)
-    existing = _git(root, "rev-parse", "--verify", "-q", ref, allow_failure=True)
-    if not existing.returncode:
-        if existing.stdout.strip() != sha:
+    existing = _direct_ref(root, ref)
+    if existing is not None:
+        if existing != sha:
             raise DeliveryError(f"Local branch {branch} points at a different commit")
         return branch
-    created = _git(
-        root, "update-ref", ref, sha, "0" * len(sha), allow_failure=True, allow_hooks=True
+    if reconcile_only:
+        raise DeliveryError(f"Cannot prove the previous delivery to local branch {branch}")
+    if before_create is not None:
+        before_create()
+    _git(
+        root,
+        "update-ref",
+        "--no-deref",
+        ref,
+        sha,
+        "0" * len(sha),
+        allow_failure=True,
+        allow_hooks=True,
     )
-    if created.returncode:
-        concurrent = _git(root, "rev-parse", "--verify", "-q", ref, allow_failure=True)
-        if concurrent.returncode or concurrent.stdout.strip() != sha:
-            raise DeliveryError(f"Could not create local branch {branch}")
+    if _direct_ref(root, ref) != sha:
+        raise DeliveryError(f"Could not create local branch {branch}")
     return branch
 
 
@@ -130,7 +149,7 @@ def _gh(root: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
         raise DeliveryError(f"GitHub CLI unavailable: {exc.strerror}") from exc
 
 
-def _existing_pr(root: Path, repository: str, head: str, base: str, sha: str) -> str | None:
+def _list_pull_requests(root: Path, repository: str, head: str, base: str) -> list[_PullRequest]:
     result = _gh(
         root,
         "list",
@@ -150,9 +169,12 @@ def _existing_pr(root: Path, repository: str, head: str, base: str, sha: str) ->
     if result.returncode:
         raise DeliveryError(f"Could not reconcile GitHub pull requests: {result.stderr.strip()}")
     try:
-        requests = _PULL_REQUESTS.validate_json(result.stdout)
+        return _PULL_REQUESTS.validate_json(result.stdout)
     except ValidationError as exc:
         raise DeliveryError("GitHub returned invalid pull request data") from exc
+
+
+def _existing_pr(requests: Sequence[_PullRequest], head: str, base: str, sha: str) -> str | None:
     matches = [
         request
         for request in requests
@@ -181,9 +203,21 @@ def _remote_sha(repo: Path, url: str, config: dict[str, str], ref: str) -> str |
     return sha
 
 
-def _publish_head(repo: Path, url: str, config: dict[str, str], head_ref: str, sha: str) -> None:
+def _publish_head(
+    repo: Path,
+    url: str,
+    config: dict[str, str],
+    head_ref: str,
+    sha: str,
+    before_push: Callable[[], None] | None,
+    reconcile_push: bool,
+) -> None:
     current = _remote_sha(repo, url, config, head_ref)
     if current is None:
+        if reconcile_push:
+            raise DeliveryError("Cannot prove the previous GitHub head publication")
+        if before_push is not None:
+            before_push()
         attempted = _git(
             repo,
             "push",
@@ -195,11 +229,9 @@ def _publish_head(repo: Path, url: str, config: dict[str, str], head_ref: str, s
             allow_failure=True,
             allow_hooks=True,
         )
-        if attempted.returncode:
-            current = _remote_sha(repo, url, config, head_ref)
-            if current != sha:
-                raise DeliveryError("Git or its pre-push hook rejected the verified GitHub push")
-        return
+        current = _remote_sha(repo, url, config, head_ref)
+        if attempted.returncode and current != sha:
+            raise DeliveryError("Git or its pre-push hook rejected the verified GitHub push")
     if current != sha:
         raise DeliveryError("GitHub delivery branch already points at a different commit")
 
@@ -228,7 +260,8 @@ def _git_credentials(root: Path) -> dict[str, str]:
     return config
 
 
-def _push_accepted(root: Path, url: str, base_ref: str, head_ref: str, sha: str) -> None:
+@contextmanager
+def _delivery_git(root: Path, sha: str) -> Iterator[tuple[Path, dict[str, str]]]:
     config = _git_credentials(root)
     objects = _git(
         root, "rev-parse", "--path-format=absolute", "--git-path", "objects"
@@ -245,25 +278,20 @@ def _push_accepted(root: Path, url: str, base_ref: str, head_ref: str, sha: str)
             extra_env=config,
         )
         config["GIT_OBJECT_DIRECTORY"] = objects
-        if _remote_sha(repo, url, config, base_ref) is None:
-            raise DeliveryError("GitHub base branch is unavailable")
-        _publish_head(repo, url, config, head_ref, sha)
+        yield repo, config
 
 
-def deliver_pr(
-    root: Path, run_id: str, commit_sha: str, base: str, destination: RemoteDestination
-) -> str:
-    """Publish an immutable run head and reconcile one PR for it and the explicit base."""
-    sha = _commit(root, commit_sha)
-    base_ref = _branch_ref(root, base)
-    head = f"factory/isolated/{run_id}"
-    head_ref = _branch_ref(root, head)
-    repository = destination.recipient.repository
-    existing = _existing_pr(root, repository, head, base, sha)
-    if existing is not None:
-        return existing
-    _push_accepted(root, destination.url, base_ref, head_ref, sha)
+def _create_pull_request(
+    root: Path,
+    repository: str,
+    run_id: str,
+    head: str,
+    base: str,
+    sha: str,
+    verify_remote: Callable[[], None],
+) -> str | None:
     title = _git(root, "show", "-s", "--format=%s", sha).stdout.strip() or f"Factory run {run_id}"
+    verify_remote()
     result = _gh(
         root,
         "create",
@@ -278,12 +306,85 @@ def deliver_pr(
         "--body",
         f"OverFactory run `{run_id}` accepted commit `{sha}`.",
     )
-    existing = _existing_pr(root, repository, head, base, sha)
+    return result.stderr.strip() if result.returncode else None
+
+
+def _deliver_pr(
+    head: str,
+    base: str,
+    sha: str,
+    *,
+    list_requests: Callable[[], Sequence[_PullRequest]],
+    publish_head: Callable[[], None],
+    create_request: Callable[[], str | None],
+    reconcile_only: bool = False,
+    before_create: Callable[[], None] | None = None,
+) -> str:
+    existing = _existing_pr(list_requests(), head, base, sha)
     if existing is not None:
         return existing
-    detail = (
-        result.stderr.strip()
-        if result.returncode
-        else "GitHub did not return the created pull request"
+    if reconcile_only:
+        raise DeliveryError("Cannot prove the previous GitHub pull request creation")
+    publish_head()
+    if before_create is not None:
+        before_create()
+    error = create_request()
+    existing = _existing_pr(list_requests(), head, base, sha)
+    if existing is not None:
+        return existing
+    raise DeliveryError(
+        error if error is not None else "GitHub did not return the created pull request"
     )
-    raise DeliveryError(detail)
+
+
+def deliver_pr(
+    root: Path,
+    run_id: str,
+    commit_sha: str,
+    base: str,
+    destination: RemoteDestination,
+    *,
+    reconcile_only: bool = False,
+    reconcile_push: bool = False,
+    before_push: Callable[[], None] | None = None,
+    before_create: Callable[[], None] | None = None,
+) -> str:
+    """Publish an immutable run head and reconcile one PR for it and the explicit base."""
+    sha = _commit(root, commit_sha)
+    base_ref = _branch_ref(root, base)
+    head = f"factory/isolated/{run_id}"
+    head_ref = _branch_ref(root, head)
+    repository = destination.recipient.repository
+    with ExitStack() as stack:
+        git_context: tuple[Path, dict[str, str]] | None = None
+
+        def require_base(repo: Path, config: dict[str, str]) -> None:
+            if _remote_sha(repo, destination.url, config, base_ref) is None:
+                raise DeliveryError("GitHub base branch is unavailable")
+
+        def publish() -> None:
+            nonlocal git_context
+            git_context = stack.enter_context(_delivery_git(root, sha))
+            repo, config = git_context
+            require_base(repo, config)
+            _publish_head(repo, destination.url, config, head_ref, sha, before_push, reconcile_push)
+
+        def verify_remote() -> None:
+            assert git_context is not None
+            repo, config = git_context
+            require_base(repo, config)
+            if _remote_sha(repo, destination.url, config, head_ref) != sha:
+                raise DeliveryError("GitHub delivery head changed before pull request creation")
+
+        return _deliver_pr(
+            head,
+            base,
+            sha,
+            list_requests=partial(_list_pull_requests, root, repository, head, base),
+            publish_head=publish,
+            create_request=partial(
+                _create_pull_request, root, repository, run_id, head, base, sha, verify_remote
+            ),
+            reconcile_only=reconcile_only,
+            before_create=before_create,
+        )

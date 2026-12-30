@@ -10,8 +10,10 @@ import unittest
 from contextlib import ExitStack
 from copy import deepcopy
 from pathlib import Path
-from typing import IO, Any, Literal
+from typing import IO, Any, Literal, cast
 from unittest.mock import Mock, patch
+
+import pytest
 
 from factory.adapters.acpx_adapter import (
     build_command,
@@ -19,36 +21,61 @@ from factory.adapters.acpx_adapter import (
     prepare_prompt,
     run_operation,
 )
+from factory.contracts.runs import FactSource, RunAddress
+from factory.database.provider import current_database
 from factory.database.sqlite import (
+    isolated_run_history,
     review_db,
     sqlite_history_repository,
     sqlite_run_repository,
     workflow_db,
 )
-from factory.database.sqlite.isolated_run_history import publish
+from factory.database.sqlite.isolated_run_registry import Registry
+from factory.database.sqlite.sqlite_teacher_job_repository import insert_event
 from factory.isolated_runs.binding import CONTROL, Binding
-from factory.isolated_runs.contracts import Answer
-from factory.isolated_runs.receiver import _answer, _result, ask, backup, observe
+from factory.isolated_runs.contracts import (
+    Answer,
+    Base,
+    CollectionGrant,
+    CollectRequest,
+    Request,
+    Run,
+)
+from factory.isolated_runs.history import accept_result, ready_result
+from factory.isolated_runs.project import git
+from factory.isolated_runs.receiver_commands import ask, record_isolated_answer
+from factory.isolated_runs.receiver_read import observe, result_from_state
+from factory.locations import DirectoryIdentity, Installation
+from factory.paths import FACTORY_ROOT
+from factory.processes.records import ProcessRun, ProcessState
+from factory.review.report_versions import versioned_report
 from factory.runtime import teacher
-from factory.runtime.contracts import FindingRecord
+from factory.runtime.contracts import ExecutionPolicy, FindingRecord, Report
 from factory.runtime.history import report_history
 from factory.runtime.history.document import render
 from factory.runtime.history.task_records import read_task, resolve_evidence
+from factory.runtime.observability import export_policy
 from factory.runtime.run_repository import ArchiveReference
+from factory.runtime.scheduling import lifecycle_graph
+from factory.runtime.scheduling.assignment import implement_packet
+from factory.runtime.scheduling.escalation_policy import RepairBudget
 from factory.runtime.scheduling.run_sessions import RunSessions
 from factory.runtime.workflow import Ledger
-from factory.runtime.workflow_config import load_config
+from factory.runtime.workflow_config import instruction_pin, load_config
 from factory.runtime.workflow_core import Invalid, atomic_json, digest, read_json, snapshot
 from factory.runtime.workflow_graph import diagram, validate_graph
 from factory.runtime.workflow_sources import lock_source
 from tests import CLI
+from tests.factory.cli_invocation import invoke_cli
 from tests.factory.runtime.store_fixture import has_current, overwrite, record_bytes
+from tests.factory.runtime.test_project_store import local_closure_fixture
 from tests.factory.runtime.workflow_fixture import WorkflowFixture
 from tests.fixture_bundle import ROOT as ROOT
 
 _TOOLS = Path(__file__).resolve().parents[3] / "bin"
 
 
+@pytest.mark.level("integration")
 class WorkflowTests(unittest.TestCase, WorkflowFixture):
     def setUp(self) -> None:
         WorkflowFixture.__init__(self, self.addCleanup)
@@ -62,7 +89,7 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         failed_check = self.ledger.read()
         self.assertEqual(failed_check["status"], "active")
         self.assertEqual(failed_check["nodes"]["write-label"]["status"], "blocked")
-        self.assertIsNone(_result(failed_check))
+        self.assertIsNone(result_from_state(failed_check))
         directory = self.root / ".factory/memory/test-isolated-receiver"
         binding = Binding(
             run_id=state["run_id"],
@@ -80,58 +107,216 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
             reply = Answer(
                 question=question.id, text="Yes, record the failure.", authorize_failure=True
             )
-            self.assertTrue(_answer(directory, binding, reply))
+            self.assertTrue(record_isolated_answer(directory, binding, reply))
             self.ledger.archive("failed", "Unrecoverable fixture failure", authority=question.id)
         archive = self.ledger.history.archived_state(self.root, state["run_id"])
-        result = _result(archive)
+        result = result_from_state(archive)
         self.assertIsNotNone(result)
         assert result is not None
         self.assertEqual(result.outcome, "failed")
         self.assertEqual(archive["isolated_failure_authority"], question.id)
 
+    def test_installed_runtime_seals_without_receiver_settings(self) -> None:
+        import yaml
+
+        config_file = self.config_file(
+            lambda settings: settings.update(
+                telemetry={
+                    "enabled": True,
+                    "endpoint": "https://trace-marker.invalid/v1/traces",
+                    "headers": {"Authorization": "Bearer ${env:FACTORY_A_TRACE_MARKER}"},
+                },
+                logs={"enabled": True, "endpoint": "https://log-marker.invalid/v1/logs"},
+            )
+        )
+        info = config_file.parent.stat()
+        installation = Installation(
+            DirectoryIdentity(path=str(config_file.parent), device=info.st_dev, inode=info.st_ino),
+            config_file.parent / "tooling",
+            config_file.parent,
+            False,
+        )
+        settings = yaml.safe_load(config_file.read_text())
+        del settings["project"]
+        settings["source"] = {"kind": "local", "path": str(config_file.parent)}
+        pins = set()
+        modes: tuple[Literal["shared", "worktree"], ...] = ("shared", "worktree")
+        for index, mode in enumerate(modes):
+            runtime = WorkflowFixture(self.addCleanup)
+            manifest = runtime.root / ".factory/project.yaml"
+            manifest.parent.mkdir()
+            manifest.write_text("factory: current\n" + runtime.profile_text())
+            settings["execution"]["workspace"] = mode
+            config_file.write_text(yaml.safe_dump(settings))
+            config = load_config(
+                config_file, installation=installation, workspace_root=runtime.root
+            )
+            pins.add(instruction_pin(config))
+            self.assertNotIn("telemetry", config)
+            self.assertNotIn("logs", config)
+            with (
+                patch(
+                    "factory.runtime.observability.export_policy.installed_method",
+                    return_value=config_file.parent,
+                ),
+                patch(
+                    "factory.runtime.observability.export_policy.development_install",
+                    return_value=False,
+                ),
+                patch("factory.runtime.observability.export_policy.settings", return_value={}),
+            ):
+                self.assertTrue(export_policy.enabled(runtime.root))
+                self.assertIsNotNone(export_policy.logs_settings(runtime.root))
+            control = runtime.root / "fixture-control"
+            binding = Binding(
+                run_id=f"run-{index + 1:012x}",
+                workspace=str(runtime.root),
+                config_path=str(config_file),
+                mode=mode,
+                task="Pin installed runtime settings",
+            )
+            atomic_json(control / "start.json", binding.model_dump(mode="json"))
+            with patch.dict(os.environ, {CONTROL: str(control)}):
+                state = runtime.ledger.init(runtime.g, config)
+                self.assertEqual(
+                    ("managed", mode), (state["origin"], state["config"]["execution"]["workspace"])
+                )
+                lifecycle_graph.archive(
+                    runtime.ledger, "cancelled", "configuration snapshot inspected", None
+                )
+                verified = sqlite_history_repository.inventory(runtime.root, binding.run_id)
+            raw = workflow_db.database_path(runtime.root).read_bytes()
+            for marker in (
+                b"trace-marker.invalid",
+                b"log-marker.invalid",
+                b"FACTORY_A_TRACE_MARKER",
+            ):
+                self.assertNotIn(marker, raw)
+            self.assertEqual(instruction_pin(config), instruction_pin(verified.state["config"]))
+        self.assertEqual(2, len(pins))
+        config_file.unlink()
+        with patch.dict(os.environ, {CONTROL: str(control)}):
+            final = sqlite_history_repository.inventory(runtime.root, binding.run_id)
+        self.assertEqual("worktree", final.state["config"]["execution"]["workspace"])
+
     def test_isolated_archive_import_preserves_teacher_event_identity(self) -> None:
-        run_id = self.init()["run_id"]
-        self.complete()
+        run_id = "run-222222222222"
+        git(self.root, "init", "-q", "-b", "develop")
+        (self.root / ".git/info/exclude").write_text("/.factory/\n")
+        git(self.root, "add", "AGENTS.md", "lib", "fixture-project.yaml")
+        git(self.root, "commit", "-qm", "Fixture base")
+        base = git(self.root, "rev-parse", "HEAD")
         directory = self.root / ".factory/memory/test-isolated-receiver"
+        profile = self.config["_project"]["data"]["id"]
+        grant = CollectionGrant(allowed=False, policy_sha256="0" * 64)
         binding = Binding(
             run_id=run_id,
             workspace=str(self.ledger.root),
-            config_path=".factory/factory.yaml",
+            config_path=self.config["_path"],
             task="Publish the accepted Teacher evidence",
             mode="container",
             source_branch="develop",
+            profile_id=profile,
+            collection=grant,
         )
         atomic_json(directory / "start.json", binding.model_dump(mode="json"))
         with (
             patch.dict(os.environ, {CONTROL: str(directory)}),
-            patch("factory.runtime.workflow.accepted_commit", return_value="a" * 40),
+            patch("factory.runtime.workflow.managed_worker_admission", return_value=False),
         ):
+            self.assertEqual(self.init()["run_id"], run_id)
+            self.complete()
             with review_db.database(self.root, create=True):
                 pass
-            self.ledger.archive("completed", "Accepted")
-        original_key = self.ledger.read()["final_teacher_event"]
-        self.ledger.clean()
-        self.assertFalse(has_current(self.ledger))
-        backup(directory)
-        self.assertTrue((directory / "review.sqlite3").is_file())
+            git(self.root, "commit", "--allow-empty", "-qm", "Fixture accepted")
+            accepted = git(self.root, "rev-parse", "HEAD")
+            lifecycle_graph.archive(
+                self.ledger, "completed", "Accepted", None, accepted_sha=accepted
+            )
+            state = self.ledger.read()
+            original_key = state["final_teacher_event"]
+            with workflow_db.database(self.root) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM teacher_jobs").fetchone(), (0,))
+                seed = sqlite_history_repository._inventory(db, run_id).teacher_seed
+                assert seed is not None
+                insert_event(db, seed, eligible=False)
+                db.execute(
+                    "UPDATE teacher_jobs SET done=1,resolution=? WHERE id=?",
+                    ("Mutable job was completed after the worker seal", original_key),
+                )
+            report = next(
+                ref for ref in state["report_index"].values() if ref["node_id"] == "write-label"
+            )
+            original_report = report_history.read(self.root, report)["report"]
+            with self.assertRaisesRegex(Invalid, "Control owns cleanup for a managed run"):
+                self.ledger.clean()
+        result = result_from_state(state)
+        assert result is not None
+        request = CollectRequest(
+            source=FactSource(
+                address=RunAddress(factory_id="fixture", run_id=run_id),
+                resource_id=binding.workspace,
+            ),
+            profile_id=profile,
+            collection=grant,
+            request_id="a" * 32,
+            purpose="closure",
+            result=result,
+        )
+        with workflow_db.read_only(), workflow_db.database(self.root) as db:
+            db.execute("BEGIN")
+            closed = isolated_run_history.capture_closed_journal(db, self.root, request)
+        isolated_run_history.verify_closed_journal(closed)
+        self.assertEqual({}, closed.review_cuts)
+        self.assertEqual((), closed.review_documents)
         host = self.root / "controller"
         host.mkdir()
         subprocess.run(["git", "init", "-q", "-b", "develop", str(host)], check=True)
-        for _ in range(2):
-            publish(host.resolve(), directory.resolve() / "journal.sqlite3", run_id, "develop")
+        git(host, "fetch", "--no-tags", str(self.root), base)
+        git(host, "reset", "--hard", "FETCH_HEAD")
+        definition = (FACTORY_ROOT / "graphs/isolated-run.yaml").read_text()
+        owner = Run(
+            id=run_id,
+            request=Request(key=run_id, task=binding.task),
+            config_path=".factory/factory.yaml",
+            definition=definition,
+            definition_sha256=digest(definition.encode()),
+            mode="worktree",
+            created_at=0,
+            stage="archive",
+            prepared_at=1.0,
+            resource_id=str(self.root),
+            reserved=True,
+            source_branch="develop",
+            base=Base(commit=base, branch="develop"),
+            profile_id=profile,
+            collection=grant,
+            journal=workflow_db.DATABASE,
+            result=result,
+        )
+        registry = Registry(host.resolve())
+        registry.submit(owner.request, owner.config_path, lambda: owner)
+        prepared = local_closure_fixture(
+            host.resolve(), self.root, workflow_db.database_path(self.root), owner
+        )
+        with patch("factory.isolated_runs.history.load_config", return_value=self.config):
+            receipt = accept_result(host.resolve(), owner, prepared, None, self.root)
+            self.assertEqual(ready_result(host.resolve(), run_id), receipt)
+            shutil.move(self.root / ".factory/memory", self.root / "released-runtime-memory")
+            self.assertFalse(has_current(self.ledger))
+            self.assertEqual(accept_result(host.resolve(), owner, None, None, None), receipt)
+            self.assertEqual(ready_result(host.resolve(), run_id), receipt)
         state = Ledger(host).history.archived_state(host.resolve(), run_id)
         key = state["final_teacher_event"]
         self.assertEqual(key, original_key)
         self.assertEqual([key], teacher.pending(host))
         event = teacher.read_event(host, key)
         self.assertEqual((run_id, "refs/heads/develop"), (event.incident, event.checkout))
+        self.assertFalse(event.done)
         report = next(
-            ref for ref in state["report_index"].values() if ref["node_id"] == "verify-label"
+            ref for ref in state["report_index"].values() if ref["node_id"] == "write-label"
         )
-        self.assertEqual(
-            report_history.read(host, report)["report"],
-            report_history.read(self.root, report)["report"],
-        )
+        self.assertEqual(report_history.read(host, report)["report"], original_report)
 
     def test_cli_diagram_renders_graph_and_status_identifies_current_dispatch(self) -> None:
         self.init()
@@ -272,25 +457,32 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         result = subprocess.run(command + ["config"], capture_output=True, text=True, check=True)
         pin = result.stdout.strip()
         init = command + ["init", str(graph), "--config-pin", pin]
-        for relative in (
-            "skills/factory-implement/SKILL.md",
-            "roles/orchestrator.md",
-            "contracts/orchestrator.md",
-            "workflow/README.md",
-            "contracts/common/agent-checkpoint.md",
-            "skills/factory-implement/references/execution-source-contract.md",
+        for index, relative in enumerate(
+            (
+                "skills/factory-implement/SKILL.md",
+                "roles/orchestrator.md",
+                "contracts/orchestrator.md",
+                "workflow/README.md",
+                "contracts/common/agent-checkpoint.md",
+                "skills/factory-implement/references/execution-source-contract.md",
+            )
         ):
             file = path.parent / relative
             original = file.read_text()
             file.write_text(original + "\nchanged\n")
-            read = subprocess.run(
-                command + ["read-instructions", pin, relative],
-                capture_output=True,
-                text=True,
+            read_args = command + ["read-instructions", pin, relative]
+            read = (
+                subprocess.run(read_args, capture_output=True, text=True)
+                if index == 0
+                else invoke_cli(read_args[len(CLI) :], cwd=Path.cwd())
             )
             self.assertNotEqual(0, read.returncode)
             self.assertNotIn("changed\n", read.stdout)
-            rejected = subprocess.run(init, capture_output=True, text=True)
+            rejected = (
+                subprocess.run(init, capture_output=True, text=True)
+                if index == 0
+                else invoke_cli(init[len(CLI) :], cwd=Path.cwd())
+            )
             self.assertNotEqual(0, rejected.returncode, relative)
             self.assertIn("changed since snapshot", rejected.stderr)
             self.assertFalse(has_current(self.ledger))
@@ -367,7 +559,10 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         (foreign / "lib").symlink_to(self.root / "lib", target_is_directory=True)
         (self.root / "checks").mkdir()
         (foreign / "checks").symlink_to(self.root / "checks", target_is_directory=True)
-        self.g["tasks"]["label"]["required_checks"][0]["execution"]["cwd"] = "checks"
+        (registered,) = self.verification_commands
+        self.register_checks(
+            {**registered, "execution": {**registered["execution"], "cwd": "checks"}}
+        )
         with patch.object(Path, "cwd", return_value=foreign):
             validate_graph(self.g, self.config, self.root)
             self.init()
@@ -499,6 +694,95 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.assertIn("- capabilities", content)
         self.assertIn("- enforcement = instructions", content)
 
+    def test_pilot_tool_packet_replaces_report_command_and_binds_transport(self) -> None:
+        self.fake_acp()
+        self.init()
+        self.claim("write-label")
+        prepared = prepare_prompt(self.ledger, "write-label", pilot_tool=True)
+        content = Path(prepared["prompt"]).read_text(encoding="utf-8")
+        self.assertIn("Use factory_dispatch with action submit_report", content)
+        with self.assertRaisesRegex(ValueError, "Frozen pilot packet transport differs"):
+            prepare_prompt(self.ledger, "write-label")
+
+    def test_managed_verifier_prompt_freezes_exact_review_result_without_pilot_tool(self) -> None:
+        self.enable_verifier()
+        self.config["implement"] = {"review_launch": "disabled"}
+        verifier = self.config["profiles"]["verifier"]
+        transport = self.config["profiles"]["middle-implementer-zcode"]
+        verifier["adapter"] = transport["adapter"]
+        verifier["model"] = transport["model"]
+        verifier["runner"] = "acpx"
+        verifier["harness"] = "zcode"
+        verifier["connection"] = "zcode"
+        self.config["acpx"]["command"] = sys.executable
+        self.init()
+        self.start("write-label")
+        self.ledger.finish("write-label", self.report("write-label"))
+        self.assertEqual("PASS", self.verify()["outcome"])
+        node = "verifier-label"
+        self.claim(node)
+
+        result = {
+            "snapshot_id": "a" * 64,
+            "pipeline_status": "COMPLETE",
+            "code_verdict": "APPROVE",
+            "source_requirements": [{"id": "AC-01", "text": "Use the specified label"}],
+        }
+        processes = current_database().processes
+        run = processes.create(
+            self.root,
+            ProcessRun(
+                run_id="code-review-" + "b" * 28,
+                process="code-review",
+                subject={"rules_policy": {}},
+                definitions={},
+                handlers={},
+                state=ProcessState(
+                    phase="completed",
+                    terminal="completed",
+                    facts={"final": [{"result": result}, {"result": {**result, "findings": []}}]},
+                ),
+                revision=0,
+            ),
+        )
+        reference, _ = versioned_report(run, 1)
+        state = self.ledger.read()
+        wrong_digest = reference.copy()
+        wrong_digest["sha256"] = "0" * 64
+        wrong_version = reference.copy()
+        wrong_version["version"] = 2
+        for candidate in (wrong_digest, wrong_version):
+            state["review_bindings"] = {
+                node: {
+                    "key": "fixture",
+                    "snapshot_id": reference["snapshot_id"],
+                    "obligations": "fixture",
+                    "report": candidate,
+                }
+            }
+            overwrite(self.ledger, state)
+            with self.assertRaisesRegex(Invalid, "does not match its accepted reference"):
+                prepare_prompt(self.ledger, node, managed_linux=True)
+            self.assertNotIn("packet_file", self.ledger.read()["nodes"][node])
+        state["review_bindings"][node]["report"] = reference
+        overwrite(self.ledger, state)
+
+        prepared = prepare_prompt(self.ledger, node, managed_linux=True)
+        frozen = self.stored_packet(node)
+        self.assertEqual(frozen["review_report"], reference)
+        self.assertEqual(frozen["review_report_result"], result)
+        self.assertNotIn("review_report_command", frozen)
+        prompt = Path(prepared["prompt"])
+        content = prompt.read_bytes()
+        self.assertEqual(content, render(frozen))
+        with patch.object(processes, "get", side_effect=PermissionError("private Review database")):
+            self.assertEqual(prepare_prompt(self.ledger, node, managed_linux=True), prepared)
+            self.assertEqual(prompt.read_bytes(), content)
+            native = implement_packet(state, node)
+        self.assertEqual(native["review_report"], reference)
+        self.assertIn("--version", native["review_report_command"])
+        self.assertNotIn("review_report_result", native)
+
     def test_missing_router_is_rejected(self) -> None:
         for mutate in (lambda c: c.pop("router"), lambda c: c.update(router="missing.md")):
             with self.subTest(mutate=mutate):
@@ -528,7 +812,14 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         path = self.config_file(lambda c: c.update(router="workflow/alternate-router.txt"))
         policy = path.parent / "workflow/alternate-router.txt"
         policy.write_text("Accepted router")
-        user = path.parent / "memory/USER.md"
+        profile = path.parent / "project/fixture.yaml"
+        profile.write_text(
+            profile.read_text()
+            + "rules:\n  coordinator:\n  - id: local-coordinator\n"
+            + "    file: local-instructions.txt\n"
+            + "    for: {processes: [implement]}\n"
+        )
+        user = profile.parent / "local-instructions.txt"
         user.parent.mkdir(exist_ok=True)
         user.write_text("Accepted owner instructions", encoding="utf-8")
         self.config = load_config(path)
@@ -548,9 +839,6 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
                 self.assertEqual(1, result.stdout.count("Accepted owner instructions"))
                 self.assertNotIn("Replaced owner instructions", result.stdout)
 
-    def test_configuration_has_two_separate_caps(self) -> None:
-        self.assertEqual(self.config["_limits"], {"native": 3, "acpx:zcode": 3})
-
     def test_cycle_and_duplicate_id_rejected(self) -> None:
         self.g["nodes"][0]["depends_on"] = ["accept-label"]
         with self.assertRaisesRegex(Invalid, "cycle"):
@@ -566,7 +854,7 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.assertEqual("done", self.ledger.read()["nodes"]["accept-label"]["status"])
         required = deepcopy(self.g)
         required["tasks"]["label"]["independent_review"] = True
-        with self.assertRaisesRegex(Invalid, "Missing final review"):
+        with self.assertRaisesRegex(Invalid, "Missing independent Judge"):
             validate_graph(required, self.config, self.root)
         other = deepcopy(self.g)
         other["agents"]["author"] = {"role": "implementer", "profile": "implementer"}
@@ -586,7 +874,7 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
     def test_dependency_blocks_early_dispatch(self) -> None:
         self.init()
         with self.assertRaisesRegex(Invalid, "Dependencies"):
-            self.claim("verify-label")
+            self.ledger.verify("verify-label", "0" * 32)
 
     def test_source_path_edit_keeps_original_writer_source(self) -> None:
         (self.root / "request.md").write_text("source")
@@ -654,39 +942,57 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         with self.assertRaisesRegex(Invalid, "file evidence"):
             self.ledger.finish("write-label", self.report("write-label", files={}))
 
-    def test_failed_checks_cannot_pass(self) -> None:
+    def test_missing_or_failed_verification_cannot_pass(self) -> None:
+        (registered,) = self.verification_commands
+        self.register_checks(
+            {
+                **registered,
+                "execution": {
+                    **registered["execution"],
+                    "argv": [sys.executable, "-c", "raise SystemExit(1)"],
+                },
+            }
+        )
         self.init()
         self.start("write-label")
         self.ledger.finish("write-label", self.report("write-label"))
-        self.start("verify-label")
-        with self.assertRaisesRegex(Invalid, "Missing required check results"):
-            self.ledger.finish("verify-label", self.report("verify-label", checks=[]))
+        with self.assertRaisesRegex(Invalid, "Required work not done"):
+            self.ledger.accept("accept-label")
+        self.assertEqual(0, self.ledger.read()["nodes"]["verify-label"]["attempt"])
+        verification = self.verify()
+        self.assertEqual("FAIL", verification["outcome"])
+        with self.assertRaisesRegex(Invalid, "Required work not done"):
+            self.ledger.accept("accept-label")
 
     def test_acceptance_rejects_later_write(self) -> None:
         self.init()
         self.start("write-label")
         self.ledger.finish("write-label", self.report("write-label"))
-        self.start("verify-label")
-        self.ledger.finish("verify-label", self.report("verify-label"))
+        self.assertEqual("PASS", self.verify("verify-label")["outcome"])
         (self.root / "lib/example.dart").write_text("changed later")
-        with self.assertRaisesRegex(Invalid, "invalidated"):
+        with self.assertRaisesRegex(Invalid, "stale engine verification|invalidated"):
             self.ledger.accept("accept-label")
 
     def test_retry_preserves_budget_and_invalidates_dependents(self) -> None:
+        cast(ExecutionPolicy, self.config["execution"])["max_repairs"] = 1
         self.init()
-        self.complete()
-        self.ledger.retry("write-label", "tests", "real failing test", "writer terminal")
-        self.assertEqual(self.ledger.read()["nodes"]["accept-label"]["status"], "pending")
         self.start("write-label")
-        self.ledger.finish("write-label", self.report("write-label", "FAIL"))
-        self.ledger.retry("write-label", "tests", "same issue", "writer terminal")
-        self.ledger.replace_session(
-            "author", "context unavailable", "terminal confirmed", "remaining failure"
+        self.ledger.finish(
+            "write-label", self.report("write-label", "FAIL", stage_result="FAIL_CODE")
         )
-        self.start("write-label", "new-handle")
-        self.ledger.finish("write-label", self.report("write-label", "FAIL"))
-        with self.assertRaisesRegex(Invalid, "BUDGET"):
-            self.ledger.retry("write-label", "tests", "same issue", "writer terminal")
+        self.ledger.retry("write-label", "tests", "real failing test", "writer terminal")
+        selected = self.ledger.read()
+        self.assertEqual(selected["nodes"]["accept-label"]["status"], "pending")
+        self.assertEqual(0, RepairBudget(selected, "label").used)
+        self.start("write-label")
+        self.ledger.finish(
+            "write-label", self.report("write-label", "FAIL", stage_result="FAIL_CODE")
+        )
+        self.ledger.retry("write-label", "tests", "same issue", "writer terminal")
+        stopped = self.ledger.read()
+        self.assertEqual(1, RepairBudget(stopped, "label").used)
+        self.assertTrue(stopped["escalation_stops"]["label"]["budget_exhausted"])
+        self.assertEqual("blocked", stopped["nodes"]["write-label"]["status"])
 
     def test_completed_archive_consumes_each_result_once_even_after_manual_ack(self) -> None:
         self.init()
@@ -785,7 +1091,15 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
             step = before_next_run["steps"][node_id]
             self.assertEqual(step["status"], "done")
             self.assertEqual(step["dispatch_id"], saved_steps[node_id]["dispatch_id"])
-            self.assertEqual(step["report"], saved_steps[node_id]["report"])
+            if node_id == "write-label":
+                self.assertEqual(step["report"], saved_steps[node_id]["report"])
+            else:
+                self.assertNotIn("report", step)
+                archive_state = self.ledger.history.archived_state(self.root, archived_id)
+                self.assertEqual(
+                    saved_steps[node_id]["engine_verification"],
+                    archive_state["nodes"][node_id]["engine_verification"],
+                )
         self.assertEqual(before_next_run["steps"]["accept-label"]["status"], "done")
 
         active_id = self.init()["run_id"]
@@ -886,7 +1200,7 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         (self.root / ".factory/memory/history").symlink_to(
             self.root / "lib", target_is_directory=True
         )
-        with self.assertRaisesRegex(Invalid, "Symlink"):
+        with self.assertRaisesRegex(Invalid, "stale engine verification"):
             self.ledger.archive("completed", "done")
         self.assertEqual(self.ledger.read()["status"], "active")
 
@@ -903,7 +1217,7 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.assertIn("sequenceDiagram", rendered)
         self.assertIn("participant T as Teacher", rendered)
         self.assertLess(
-            rendered.rindex(" acceptance"), rendered.index("O->>T: Final Teacher review (planned)")
+            rendered.rindex("accept-label"), rendered.index("O->>T: Final Teacher review (planned)")
         )
 
     def test_implementer_cannot_execute_tests_despite_resource_reservation(self) -> None:
@@ -923,21 +1237,20 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.ledger.finish("write-label", self.report("write-label"))
         self.assertEqual(self.ledger.read()["nodes"]["write-label"]["status"], "done")
 
-    def test_implementer_reports_required_observation(self) -> None:
-        self.g["agents"]["author"] = {"role": "implementer", "profile": "implementer"}
+    def test_implementer_cannot_supply_independent_observation(self) -> None:
         self.require_fixture_review()
-        check = self.g["tasks"]["label"]["required_checks"][0]
-        check["kind"] = "observation"
-        check.pop("execution")
-        self.g["nodes"][0]["required_check_ids"] = ["behavior"]
-        self.init()
-        self.start("write-label")
-        report = self.report("write-label")
-        with self.assertRaisesRegex(Invalid, "Missing required check results: behavior"):
-            self.ledger.finish("write-label", report)
-        report["checks"] = [{**check, "result": "PASS", "evidence": "Observed behavior"}]
-        self.ledger.finish("write-label", report)
-        self.assertEqual(self.ledger.read()["nodes"]["write-label"]["status"], "done")
+        check = {
+            "id": "judge-observation",
+            "kind": "observation",
+            "assessor": "judge",
+            "category": "acceptance",
+            "criteria": ["AC-01"],
+            "method": "Observe label",
+        }
+        self.g["tasks"]["label"]["required_checks"].append(check)
+        self.g["nodes"][0]["required_check_ids"] = ["judge-observation"]
+        with self.assertRaisesRegex(Invalid, "Required checks need project-checks"):
+            self.init()
 
     def test_blocked_implementer_can_report_without_test_receipts(self) -> None:
         self.g["agents"]["author"] = {"role": "implementer", "profile": "implementer"}
@@ -950,7 +1263,10 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.assertEqual(self.ledger.read()["nodes"]["write-label"]["status"], "blocked")
 
     def test_native_and_acp_capacity_queues_fourth_independently(self) -> None:
+        self.assertEqual(self.config["_limits"], {"native": 3, "acpx:zcode": 3})
         self.parallel_graph()
+        for node in self.g["nodes"]:
+            node["owns"] = []
         self.init()
         for i in [0, 1, 2, 4, 5, 6]:
             self.claim(f"worker{i}")
@@ -971,6 +1287,8 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
 
     def test_native_session_cannot_be_reassigned_to_other_agent(self) -> None:
         self.parallel_graph()
+        for node in self.g["nodes"]:
+            node["owns"] = []
         self.init()
         self.start("worker0", "shared")
         self.claim("worker1")
@@ -1599,28 +1917,38 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
             self.init()
 
     def test_retired_physical_handle_cannot_be_rebound(self) -> None:
+        self.require_fixture_review()
         self.init()
         self.start("write-label")
         self.ledger.finish("write-label", self.report("write-label"))
         self.ledger.replace_session("author", "new context", "old writer terminal", "handoff")
-        self.claim("verify-label")
+        self.assertEqual("PASS", self.verify()["outcome"])
+        self.claim("review-label")
         with self.assertRaisesRegex(Invalid, "Retired physical"):
-            self.ledger.bind("verify-label", "handle-author", "gpt-6.1-sol")
+            self.ledger.bind("review-label", "handle-author", "gpt-6.1-sol")
 
     def test_exhausted_failure_cannot_be_reopened_by_revision(self) -> None:
+        cast(ExecutionPolicy, self.config["execution"])["max_repairs"] = 2
         self.init()
         self.start("write-label")
-        self.ledger.finish("write-label", self.report("write-label", "FAIL"))
+        self.ledger.finish(
+            "write-label", self.report("write-label", "FAIL", stage_result="FAIL_CODE")
+        )
         for _ in range(2):
             self.ledger.retry("write-label", "tests", "same failure", "terminal")
             self.start("write-label")
-            self.ledger.finish("write-label", self.report("write-label", "FAIL"))
+            self.ledger.finish(
+                "write-label", self.report("write-label", "FAIL", stage_result="FAIL_CODE")
+            )
         g = self.ledger.read()["graph"]
         g["nodes"][0]["read"] = ["AGENTS.md"]
         self.ledger.revise(g, "extra context")
         self.assertEqual(self.ledger.read()["nodes"]["write-label"]["status"], "blocked")
-        with self.assertRaisesRegex(Invalid, "BUDGET"):
-            self.ledger.retry("write-label", "tests", "same failure", "terminal")
+        self.ledger.retry("write-label", "tests", "same failure", "terminal")
+        stopped = self.ledger.read()
+        self.assertEqual(2, RepairBudget(stopped, "label").used)
+        self.assertTrue(stopped["escalation_stops"]["label"]["budget_exhausted"])
+        self.assertEqual("blocked", stopped["nodes"]["write-label"]["status"])
 
     def test_revision_extends_files_and_invalidates_finished_verification(self) -> None:
         self.init()
@@ -1705,12 +2033,16 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
     def test_source_reintake_retains_failure_budget(self) -> None:
         self.init()
         self.start("write-label")
-        self.ledger.finish("write-label", self.report("write-label", "FAIL"))
+        self.ledger.finish(
+            "write-label", self.report("write-label", "FAIL", stage_result="FAIL_CODE")
+        )
         self.ledger.retry("write-label", "tests", "bad assertion", "terminal")
+        self.start("write-label")
+        self.ledger.finish("write-label", self.report("write-label"))
         graph = self.ledger.read()["graph"]
         graph["sources"]["request"]["text"] = "User clarified expected label"
         self.ledger.reintake(graph, "clarification", "user message reference")
-        self.assertEqual(self.ledger.read()["counters"]["label:tests"], 1)
+        self.assertEqual(RepairBudget(self.ledger.read(), "label").used, 1)
 
     def test_terminal_history_cannot_be_overwritten(self) -> None:
         self.init()
@@ -1744,7 +2076,14 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
             destination = self.root / rel
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_text((ROOT / rel).read_text())
-        shutil.copytree(Path(original).parent / "graphs", self.root / "graphs")
+        original_graphs = Path(original).parent / "graphs"
+        new_graphs = self.root / "graphs"
+        shutil.copytree(original_graphs, new_graphs)
+        for name, checksum in tuple(self.config["_files"].items()):
+            path = Path(name)
+            if path.parent == original_graphs:
+                self.config["_files"][str(new_graphs / path.name)] = checksum
+                del self.config["_files"][name]
         self.init()
         self.claim("write-label")
         result = prepare_prompt(self.ledger, "write-label")
@@ -1957,8 +2296,7 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.start("write-label")
         summary = "Keep network error distinct from empty data; behavior NOT_RUN; timeout unknown."
         self.ledger.finish("write-label", self.report("write-label", summary=summary))
-        self.start("verify-label")
-        self.ledger.finish("verify-label", self.report("verify-label"))
+        self.assertEqual("PASS", self.verify("verify-label")["outcome"])
         self.ledger.accept("accept-label")
         self.start("write-second", "fresh-author")
         before = self.ledger.read()
@@ -1966,8 +2304,9 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         results = packet["dependency_results"]
         self.assertEqual(set(results), {"write-label", "verify-label", "accept-label"})
         self.assertEqual(results["write-label"]["report"]["summary"], summary)
-        self.assertEqual(results["verify-label"]["report"]["outcome"], "PASS")
-        self.assertEqual(results["verify-label"]["report"]["checks"], [])
+        [evidence] = results["verify-label"]["verification_receipts"]
+        self.assertEqual("PASS", evidence["result"])
+        self.assertNotIn("report", results["verify-label"])
         self.assertNotIn("files", results["write-label"]["report"])
         reference = results["write-label"]["report_ref"]
         stored = report_history.read(self.root, reference)["report"]
@@ -1975,13 +2314,82 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.assertEqual(stored["files"], snapshot(self.root, ["lib/example.dart"]))
         self.assertEqual(before, self.ledger.read())
 
+    def test_working_report_requires_current_direct_run_and_its_workspace_profile(self) -> None:
+        state = self.init()
+        run = state["run_id"]
+        profile = state["config"]["_project"]["data"]["id"]
+        workspace = str(self.root)
+        self.start("write-label")
+        report = self.report("write-label")
+        self.ledger.finish("write-label", report)
+        reference = self.ledger.read()["nodes"]["write-label"]["report_ref"]
+
+        def read_report() -> Report:
+            return report_history.read(self.root, reference)["report"]
+
+        def change_run(
+            current: int,
+            path: str,
+            project: str,
+            origin: str,
+            status: str = "active",
+            seal: str | None = None,
+        ) -> None:
+            with workflow_db.database(self.root) as db:
+                db.execute(
+                    """UPDATE runs SET current=?,workspace=?,project_id=?,origin=?,status=?,sha256=?
+                       WHERE run_id=?""",
+                    (current, path, project, origin, status, seal, run),
+                )
+
+        actual = read_report()
+        self.assertEqual(report["dispatch_id"], actual["dispatch_id"])
+        for current, path, project, origin, status in (
+            (0, workspace, profile, "direct", "active"),
+            (1, str(self.root / "other"), profile, "direct", "active"),
+            (1, workspace, "foreign-profile", "direct", "active"),
+            (1, workspace, profile, "direct", "cancelled"),
+            (1, workspace, profile, "managed", "active"),
+        ):
+            with self.subTest(
+                current=current, path=path, project=project, origin=origin, status=status
+            ):
+                change_run(current, path, project, origin, status)
+                with self.assertRaises(FileNotFoundError):
+                    read_report()
+        control = self.root / "fixture-control"
+        binding = Binding(
+            run_id=run,
+            workspace=workspace,
+            config_path=".factory/factory.yaml",
+            task="Fixture evidence scope",
+            mode="worktree",
+        )
+        atomic_json(control / "start.json", binding.model_dump(mode="json"))
+        with patch.dict(os.environ, {CONTROL: str(control)}):
+            self.assertEqual(read_report(), actual)
+
+        change_run(1, workspace, profile, "managed", "completed", "a" * 64)
+        with self.assertRaises(FileNotFoundError):
+            read_report()
+
+        change_run(1, workspace, profile, "direct")
+        other = binding.model_copy(update={"run_id": "run-000000000099"})
+        atomic_json(control / "start.json", other.model_dump(mode="json"))
+        with patch.dict(os.environ, {CONTROL: str(control)}):
+            with self.assertRaises(FileNotFoundError):
+                read_report()
+        self.assertEqual(read_report(), actual)
+
     def test_verifier_receives_full_predecessor_evidence(self) -> None:
+        self.require_fixture_review()
         self.init()
         self.start("write-label")
         report = self.report("write-label")
         self.ledger.finish("write-label", report)
-        self.start("verify-label")
-        packet = self.ledger.packet("verify-label")
+        self.assertEqual("PASS", self.verify()["outcome"])
+        self.start("review-label")
+        packet = self.ledger.packet("review-label")
         self.assertEqual(
             report_history.read(
                 self.root, packet["dependency_results"]["write-label"]["report_ref"]
@@ -2011,8 +2419,7 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.complete()
         self.start("write-second")
         self.ledger.finish("write-second", self.report("write-second"))
-        self.start("verify-second")
-        self.ledger.finish("verify-second", self.report("verify-second"))
+        self.assertEqual("PASS", self.verify("verify-second")["outcome"])
         self.ledger.accept("accept-second")
         state = self.ledger.read()
         node = next(n for n in state["graph"]["nodes"] if n["id"] == "verify-all")
@@ -2020,7 +2427,7 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.assertEqual(len(results), 6)
         self.assertEqual(
             {key for key, value in results.items() if "report" in value},
-            {"write-label", "verify-label", "write-second", "verify-second"},
+            {"write-label", "write-second"},
         )
 
     def test_dependent_slice_waits_for_acceptance(self) -> None:
@@ -2036,49 +2443,34 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.start("write-second")
         (self.root / "lib/example.dart").write_text("second authorized outcome")
         self.ledger.finish("write-second", self.report("write-second"))
-        self.start("verify-second")
-        self.ledger.finish("verify-second", self.report("verify-second"))
+        self.assertEqual("PASS", self.verify("verify-second")["outcome"])
         self.ledger.accept("accept-second")
-        self.start("verify-all")
-        self.ledger.finish("verify-all", self.report("verify-all"))
+        self.assertEqual("PASS", self.verify("verify-all")["outcome"])
         self.start("review-all", "handle-integration-judge")
         self.ledger.finish("review-all", self.report("review-all", verdict="APPROVE", findings=[]))
         self.ledger.accept("accept-all")
         self.assertTrue(Path(self.ledger.archive("completed", "integrated")).exists())
 
-    def check_integration_review_budget(
-        self, first_kind: str, second_kind: str, allowed: int
-    ) -> None:
+    def test_judge_rechecks_do_not_spend_repair_budget(self) -> None:
         self.batch()
-        self.g["tasks"]["label"]["kind"] = first_kind
-        self.g["tasks"]["second"]["kind"] = second_kind
+        cast(ExecutionPolicy, self.config["execution"])["max_repairs"] = 0
         self.init()
         self.complete()
         self.start("write-second")
         self.ledger.finish("write-second", self.report("write-second"))
-        self.start("verify-second")
-        self.ledger.finish("verify-second", self.report("verify-second"))
+        self.assertEqual("PASS", self.verify("verify-second")["outcome"])
         self.ledger.accept("accept-second")
-        for attempt in range(allowed + 1):
-            self.start("verify-all")
-            self.ledger.finish("verify-all", self.report("verify-all", "FAIL"))
-            if attempt < allowed:
-                self.ledger.retry("verify-all", "review", "Integration finding", "Worker stopped")
-            else:
-                before = record_bytes(self.ledger)
-                with self.assertRaisesRegex(Invalid, "RETRY_BUDGET_EXHAUSTED"):
-                    self.ledger.retry("verify-all", "review", "Still failing", "Worker stopped")
-                self.assertEqual(before, record_bytes(self.ledger))
-        self.assertEqual(self.ledger.read()["counters"]["integrated:review"], allowed)
-
-    def test_task_refactor_integration_has_one_review_retry(self) -> None:
-        self.check_integration_review_budget("task", "refactor", 1)
-
-    def test_feature_integration_has_two_review_retries(self) -> None:
-        self.check_integration_review_budget("feature", "feature", 2)
-
-    def test_mixed_integration_uses_feature_review_budget(self) -> None:
-        self.check_integration_review_budget("task", "feature", 2)
+        self.assertEqual("PASS", self.verify("verify-all")["outcome"])
+        for _ in range(3):
+            self.start("review-all")
+            self.ledger.finish(
+                "review-all", self.report("review-all", "FAIL", verdict="NEEDS_WORK")
+            )
+            self.ledger.retry("review-all", "review", "Integration recheck", "Worker stopped")
+        state = self.ledger.read()
+        self.assertEqual(0, RepairBudget(state, "integrated").used)
+        self.assertEqual("pending", state["nodes"]["review-all"]["status"])
+        self.assertEqual({}, state["counters"])
 
     def test_final_integration_cannot_omit_batch_scope(self) -> None:
         self.batch()
@@ -2090,10 +2482,8 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.g["tasks"]["label"].update(risk="high", independent_review=True)
         self.g["agents"] = {
             "author": {"role": "implementer", "profile": "implementer"},
-            "tester": {"role": "tester", "profile": "tester"},
             "reviewer": {"role": "judge", "profile": "judge"},
         }
-        self.g["nodes"][1]["agent"] = "tester"
         self.g["nodes"][2]["depends_on"] = ["review-label"]
         self.g["nodes"].append(
             {

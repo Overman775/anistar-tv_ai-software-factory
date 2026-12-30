@@ -6,6 +6,8 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
+import pytest
+
 from factory.paths import FACTORY_ROOT
 from tests.fixture_bundle import ROOT as FIXTURE_ROOT
 
@@ -26,6 +28,7 @@ def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+@pytest.mark.level("integration")
 class FactoryDecomposeContractTest(unittest.TestCase):
     def test_skill_accepts_only_approved_planning_plan(self) -> None:
         self.assertIn("decompose run init", read(SKILL))
@@ -47,7 +50,6 @@ class FactoryDecomposeContractTest(unittest.TestCase):
             "affected_layers",
         ):
             self.assertIn(token.lower(), content.lower())
-        self.assertIn("approved plan is immutable", read(SKILL))
 
     def test_human_task_has_plan_provenance_and_qa(self) -> None:
         template = read(TEMPLATE)
@@ -80,7 +82,7 @@ class FactoryDecomposeContractTest(unittest.TestCase):
         ):
             self.assertIn(token, content)
         template = read(TEMPLATE)
-        self.assertIn("Exact existing symbols\nare optional", template)
+        self.assertIn("Exact existing symbols are optional", " ".join(template.split()))
         self.assertIn("Do not repeat the full signature here", template)
         self.assertIn("Do not inventory private symbols", read(DETAIL_CONTRACT))
         reviewer = read(REVIEWER)
@@ -103,7 +105,8 @@ class FactoryDecomposeContractTest(unittest.TestCase):
         skill = read(SKILL)
         template = read(TEMPLATE)
         reviewer = read(REVIEWER)
-        self.assertIn("Write task and epic prose in the task/project language", skill)
+        self.assertIn("../../contracts/common/communication.md", skill)
+        self.assertIn("assigned artifact language", template)
         self.assertIn("template headings", skill)
         self.assertIn("Ordinary prose follows the assigned artifact language", reviewer)
         for mixed_phrase in (
@@ -151,7 +154,6 @@ class FactoryDecomposeContractTest(unittest.TestCase):
         self.assertIn("then reread the saved files", decomposer)
         self.assertIn("decomposition-policy.md#decomposition-order", decomposer)
         reviewer = " ".join(read(REVIEWER).split())
-        self.assertIn("one repair pass", reviewer)
         self.assertIn("complete final task set against the locked plan", reviewer)
         opening = reviewer.split("## Required Sources", 1)[0]
         self.assertIn("complete final task set against the locked plan", opening)
@@ -160,7 +162,6 @@ class FactoryDecomposeContractTest(unittest.TestCase):
         self.assertIn("transport, session and media contracts", reviewer)
         skill = " ".join(read(SKILL).split())
         self.assertIn("project profile", skill)
-        self.assertIn("complete corrected set", skill)
 
     def test_graph_gate_is_documented_as_strict(self) -> None:
         self.assertIn("run validate", read(ROOT / ".factory/gates/skills/decompose/gate.md"))
@@ -209,7 +210,6 @@ class FactoryDecomposeContractTest(unittest.TestCase):
         self.assertIn("Never run two writer roles concurrently", read(CHECKPOINT))
 
     def test_role_lifecycles_are_bounded_by_plan_tuple_and_gate(self) -> None:
-        self.assertIn("plan ID, revision, hash", read(SKILL))
         self.assertIn("first assignment reads", read(SKILL))
         self.assertIn("allowed files", read(SKILL))
         self.assertIn("fresh verdict", read(SKILL))

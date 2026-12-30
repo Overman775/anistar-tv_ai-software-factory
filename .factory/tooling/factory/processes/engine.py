@@ -1,6 +1,7 @@
 """Resolve and commit one transition of a pinned standalone process."""
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
@@ -8,17 +9,31 @@ from uuid import uuid4
 
 from pydantic_graph import Graph
 
+from factory.database.port import process_work
 from factory.database.provider import current_database
+from factory.database.sqlite.adapter import storage_lock
 from factory.dependency_graph import run_program
 from factory.graphs.definition import load
 from factory.graphs.program import compile_program
-from factory.paths import FACTORY_ROOT
-from factory.processes.records import Attempt, Process, ProcessRun, ProcessState
+from factory.maintenance import reservation
+from factory.paths import PACKAGE
+from factory.processes.records import (
+    Attempt,
+    PlanningPredecessor,
+    Process,
+    ProcessRun,
+    ProcessState,
+    command_identity,
+)
+from factory.processes.records import (
+    identifier as identifier,
+)
 from factory.processes.routing import Offer as Offer
 from factory.processes.routing import active as active
 from factory.processes.routing import offer as offer
 from factory.processes.routing import register as register
-from factory.runtime.workflow_core import Invalid, digest, graph_identity, lock, relative, require
+from factory.project.profile_io import bound_project_locations
+from factory.runtime.workflow_core import Invalid, digest, graph_identity, require
 
 
 @lru_cache(maxsize=32)
@@ -55,7 +70,7 @@ def resolve(run: ProcessRun) -> Offer:
 
 
 def handlers() -> dict[str, str]:
-    tooling = FACTORY_ROOT / "tooling/factory"
+    tooling = PACKAGE
     return {
         path.relative_to(tooling).as_posix(): digest(path.read_bytes())
         for folder in ("graphs", "processes", "planning", "decompose", "review", "gates", "project")
@@ -75,10 +90,6 @@ def handlers() -> dict[str, str]:
     }
 
 
-def identifier(process: Process, key: str) -> str:
-    return process + "-" + graph_identity([process, key])[:28]
-
-
 def start(
     root: Path,
     process: Process,
@@ -91,29 +102,60 @@ def start(
     require(key.strip(), "Need a stable intake request")
     run_id = identifier(process, key)
     repo = current_database().processes
-    docs = definitions if definitions is not None else load(definition_dir, process)
-    program(process, tuple(sorted(docs.items())))
-    run = ProcessRun(
-        run_id=run_id,
-        process=process,
-        subject=subject,
-        definitions=docs,
-        handlers=handlers(),
-        state=ProcessState(phase="intake"),
-        revision=0,
+    with reservation(root):
+        docs = definitions if definitions is not None else load(definition_dir, process)
+        program(process, tuple(sorted(docs.items())))
+        run = ProcessRun(
+            run_id=run_id,
+            process=process,
+            subject=subject,
+            definitions=docs,
+            handlers=handlers(),
+            state=ProcessState(phase="intake"),
+            revision=0,
+        )
+        return repo.create(root, run)
+
+
+def inspect_status(
+    root: Path, run: ProcessRun, event: str | None, *, changed: bool | None = None
+) -> dict[str, Any]:
+    locations = bound_project_locations(root)
+    result = status(run, changed=changed)
+    result["project"] = locations.project.local_id if locations else str(root)
+    result["last_evidence"] = {"event": event, "revision": run.revision}
+    return result
+
+
+def list_open(root: Path, process: Process) -> dict[str, Any]:
+    current = handlers()
+    locations = bound_project_locations(root)
+    return {
+        "project": locations.project.local_id if locations else str(root),
+        "process": process,
+        "runs": [
+            inspect_status(root, run, event, changed=current != run.handlers)
+            for run, event in current_database().inspect_processes(root, process)
+        ],
+    }
+
+
+def status(run: ProcessRun, *, verify: bool = True, changed: bool | None = None) -> dict[str, Any]:
+    if changed is None:
+        changed = verify and handlers() != run.handlers
+    permitted = (
+        Offer(run.state.terminal)
+        if run.state.terminal
+        else Offer("restore_handlers")
+        if changed or not verify
+        else resolve(run)
     )
-    return repo.create(root, run)
-
-
-def status(run: ProcessRun, *, verify: bool = True) -> dict[str, Any]:
-    changed = verify and handlers() != run.handlers
-    permitted = resolve(run) if not changed else Offer("restore_handlers")
     active = run.state.attempts.get(permitted.action, [])
     actual = active[-1] if active else None
     action = permitted.action
     if run.state.terminal:
         action = run.state.terminal
-    elif run.state.paused:
+    elif run.state.paused and not changed:
         action = "resume"
     elif actual and actual.status in {"reserved", "unknown"}:
         action = "reconcile"
@@ -132,7 +174,10 @@ def status(run: ProcessRun, *, verify: bool = True) -> dict[str, Any]:
     )
     if permitted.action == "planning" and action == "planning":
         step = "status"
-    command = [run.process, "run", step, "--run", run.run_id]
+    prefix = "review" if run.process == "code-review" else run.process
+    if run.process == "code-review":
+        step = "history" if run.state.terminal else "status"
+    command = [prefix, "run", step, "--run", run.run_id]
     if step == "packet" and actual is not None:
         command.extend(["--dispatch", actual.dispatch, "--handle", actual.handle or "HANDLE"])
     elif step not in {"history", "status"}:
@@ -167,10 +212,29 @@ def status(run: ProcessRun, *, verify: bool = True) -> dict[str, Any]:
                 "REPAIR_AUTHORITY",
             ]
         )
+    predecessor = run.subject.get("predecessor") if run.process == "planning" else None
+    if step == "publish" and predecessor:
+        command.extend(["--reference", "OWNER_TRANSFER_REFERENCE"])
+    transfer = run.state.facts.get("transfer")
+    if transfer is None and predecessor:
+        transfer = {
+            "predecessor_id": predecessor["run_id"],
+            "successor_id": run.run_id,
+            "outcome": run.state.terminal or "pending",
+        }
+    if run.state.terminal:
+        reason = run.state.facts.get("reason")
+    elif changed:
+        reason = "Registered process handlers changed"
+    else:
+        reason = permitted.reason or run.state.paused or run.state.facts.get("reason")
     return {
         "run_id": run.run_id,
         "process": run.process,
         "revision": run.revision,
+        "parent": run.subject.get("implement_parent"),
+        "handlers_match": not changed if verify else None,
+        "outstanding_work": process_work(run),
         "command": command,
         "alternatives": [
             [
@@ -199,10 +263,9 @@ def status(run: ProcessRun, *, verify: bool = True) -> dict[str, Any]:
         "role": permitted.role,
         "paused": run.state.paused,
         "dispatch": actual.model_dump() if actual else None,
-        "reason": "Registered process handlers changed"
-        if changed
-        else permitted.reason or run.state.paused or run.state.facts.get("reason"),
+        "reason": (transfer or {}).get("reason") or reason,
         "terminal": run.state.terminal,
+        **({"transfer": transfer} if transfer is not None else {}),
     }
 
 
@@ -218,10 +281,15 @@ def claim(run: ProcessRun, selected: Offer, *, max_attempts: int = 3) -> dict[st
     require(role is not None, "Step belongs to the coordinator or owner")
     assert role is not None
     attempts = run.state.attempts.setdefault(selected.action, [])
-    if attempts and attempts[-1].status != "failed" and attempts[-1].status != "done":
+    if attempts and attempts[-1].status not in {"failed", "done"}:
         prior = attempts[-1]
         return {"action": "reconcile", **prior.model_dump()}
-    require(len(attempts) < max_attempts, "Assignment attempt budget exhausted")
+    spent = (
+        sum(attempt.status == "failed" for attempt in attempts)
+        if run.process == "planning"
+        else len(attempts)
+    )
+    require(spent < max_attempts, "Assignment attempt budget exhausted")
     new = Attempt(node=selected.action, role=role, dispatch=uuid4().hex, number=len(attempts) + 1)
     attempts.append(new)
     return {"action": "spawn", **new.model_dump()}
@@ -247,6 +315,15 @@ def confirm_not_sent(
 type Effect = Callable[[ProcessRun, Offer], dict[str, Any]]
 
 
+def process_lock(root: Path, run_id: str) -> AbstractContextManager[None]:
+    return storage_lock(
+        root,
+        ".factory/memory/process-locks/" + graph_identity(run_id) + ".lock",
+        review=run_id.startswith("code-review-"),
+        wait=True,
+    )
+
+
 def change(
     root: Path,
     process: Process,
@@ -260,21 +337,22 @@ def change(
 ) -> dict[str, Any]:
     require(key.strip(), "Need a stable request ID")
     repo = current_database().processes
-    fingerprint = graph_identity([event, inputs])
-    with lock(
-        relative(root, ".factory/memory/process-locks/" + graph_identity(run_id) + ".lock"),
-        wait=True,
-    ):
+    fingerprint = command_identity(event, inputs)
+    with reservation(root), process_lock(root, run_id), ExitStack() as locks:
         run = repo.get(root, run_id)
         require(run.process == process, "Run belongs to another process")
         if (previous := repo.receipt(root, run_id, key, fingerprint)) is not None:
-            if reconcile_dispatch and previous.get("action") == "spawn":
+            planning_claim = process == "planning" and event == "claim"
+            if (planning_claim or reconcile_dispatch) and previous.get("action") == "spawn":
                 attempt = next(
                     a
                     for a in run.state.attempts[previous["node"]]
                     if a.dispatch == previous["dispatch"]
                 )
-                return {**previous, **attempt.model_dump(), "action": "reconcile"}
+                reply = {**previous, **attempt.model_dump(), "action": "reconcile"}
+                if planning_claim:
+                    reply["receipt"] = previous
+                return reply
             return previous
         reopened = (
             run.state.terminal == "completed"
@@ -287,11 +365,34 @@ def change(
         if event not in {"resume", "cancel", "stopped"}:
             require(not run.state.paused, "Process is paused")
         prior = graph_identity(run.state.facts) if reopened else None
-        result = apply(run, resolve(run))
+        source = None
+        if process == "planning" and event == "publish" and "predecessor" in run.subject:
+            from factory.processes.planning import finish_transfer
+
+            predecessor = PlanningPredecessor.model_validate(run.subject["predecessor"])
+            # The source existed before the successor was created. Locks follow this order
+            # toward older runs, so another successor cannot close the same source here.
+            locks.enter_context(process_lock(root, predecessor.run_id))
+            assert isinstance(inputs, dict)
+            result, source = finish_transfer(
+                root,
+                run,
+                resolve(run),
+                repo.get(root, predecessor.run_id),
+                predecessor,
+                inputs.get("reference"),
+            )
+        else:
+            # Cessation and cancellation use recorded state, even after handler drift.
+            selected = Offer(event) if event in {"cancel", "stopped"} else resolve(run)
+            result = apply(run, selected)
         if reopened:
             if graph_identity(run.state.facts) == prior:
                 return result
             run.state.terminal = None
             run.state.phase = "intake"
-        repo.save(root, run, key, fingerprint, event, result)
+        if source is None:
+            repo.save(root, run, key, fingerprint, event, result)
+        else:
+            repo.save(root, run, key, fingerprint, event, result, predecessor=source)
         return result

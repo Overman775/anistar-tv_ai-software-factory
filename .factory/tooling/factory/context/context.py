@@ -32,12 +32,13 @@ from factory.project.contracts import (
 )
 from factory.project.profile_io import (
     check_frozen,
+    project_path,
     review_materials,
     safe_path,
     selected_materials,
     validate_snapshot,
 )
-from factory.project.profile_rules import boundary_gates, matches, review_criteria
+from factory.project.profile_rules import boundary_gates, matches, review_criteria, role_base
 from factory.runtime.contracts import (
     Config,
     ContextNode,
@@ -54,7 +55,6 @@ from factory.validation import validation_message
 PROCESS_ROLES = {
     "implement": {
         "implementer",
-        "tester",
         "judge",
         "verifier",
         "doc-writer",
@@ -88,7 +88,6 @@ ROLE_REFS = {
         "contracts/common/coding-principles.md",
         "contracts/common/testing-principles.md",
     ],
-    "tester": ["gates/roles/tester.md", "contracts/common/testing-principles.md"],
     "architect": [
         "skills/factory-planning/references/architect-input.md",
         "skills/factory-planning/references/architect-plan-contract.md",
@@ -115,6 +114,7 @@ COMMAND_REFS = [
     "skills/factory-implement/references/project-checks.md",
 ]
 REVIEW_FINDINGS_CONTRACT = "contracts/common/review-findings.md"
+HANDOFF_CONTRACT = "contracts/common/implement-handoff.md"
 WRITE_RESULT_CONTRACT = "contracts/common/implement-write-result.md"
 AUTHORS = frozenset({"implementer", "doc-writer"})
 
@@ -138,9 +138,7 @@ class MaterialRule:
 
 
 STAGE_RULES = (
-    MaterialRule(
-        ("contracts/common/implement-handoff.md",), "Implement handoff evidence", "implement"
-    ),
+    MaterialRule((HANDOFF_CONTRACT,), "Implement handoff evidence", "implement"),
     MaterialRule(
         ("contracts/common/implement-result.md",), "Implement result/stage interface", "implement"
     ),
@@ -151,7 +149,7 @@ STAGE_RULES = (
         (REVIEW_FINDINGS_CONTRACT,),
         "Implement review interface",
         "implement",
-        roles=frozenset({"judge", "tester", "verifier"}),
+        roles=frozenset({"judge", "verifier"}),
     ),
     MaterialRule((WRITE_RESULT_CONTRACT,), "Implement write handoff", "implement", roles=AUTHORS),
 )
@@ -159,7 +157,7 @@ WORKER_PROFILE_FIELDS = ("role", "contract", "adapter", "capabilities", "enforce
 IMPLEMENT_STAGES = {"work", "docs", "explore", "verify", "review"}
 
 
-@with_config(ConfigDict(strict=True, extra="allow"))
+@with_config(ConfigDict(strict=True, extra="allow", defer_build=True))
 class ContextInput(TypedDict):
     # Each process owns its payload; this projection validates what context consumes.
     source: Annotated[dict[str, object], Field(min_length=1)]
@@ -196,6 +194,7 @@ class ContextPacket(TypedDict):
     profile: WorkerProfile
     model: Model
     instructions: list[MaterialEntry]
+    specialization: NotRequired[str]
     project_policy: PolicyContext
 
 
@@ -235,6 +234,8 @@ def accepted_path(config: Config, root: str | Path, rel: str, *, exists: bool = 
     target = Path(root) / rel
     if str(target) in config["_documents"]:
         return target
+    if "source" in config and exists and Path(root).is_relative_to(config["_project"]["workspace"]):
+        return project_path(root, rel)
     return path(root, rel, exists=exists)
 
 
@@ -379,6 +380,13 @@ def factory_materials(
                 and node.get("stage") in {"work", "docs"}
                 and "project-checks" not in node.get("resources", [])
             )
+            # The direct writer returns typed evidence. The controller runs the handoff protocol.
+            if (
+                write_only
+                and profile["runner"] == "pydantic"
+                and rule.paths in {(HANDOFF_CONTRACT,), (WRITE_RESULT_CONTRACT,)}
+            ):
+                continue
             if WRITE_RESULT_CONTRACT in rule.paths and not write_only:
                 continue
             if "contracts/common/implement-result.md" in rule.paths and write_only:
@@ -407,6 +415,7 @@ def coordinator_instructions(config: Config, root: Path) -> set[str]:
             "contracts/orchestrator.md",
             "contracts/common/agent-checkpoint.md",
             "adapters/common.md",
+            "skills/factory-implement/SKILL.md",
         ]
     }
     forbidden.update(str(root / a["instructions"]) for a in config["adapters"].values())
@@ -506,40 +515,39 @@ def build(
         raise ValueError(
             validation_message("Invalid context assignment", exc, CONTEXT_INPUT)
         ) from None
-    profile, node, reads = _validate_assignment(config, profile_name, role, process, data)
+    base = role_base(config["_project"]["data"], role)
+    profile, node, reads = _validate_assignment(config, profile_name, base, process, data)
     root, workspace = Path(config["_path"]).parent.resolve(), Path(workspace).resolve()
+    if "source" in config:
+        ensure(
+            workspace == Path(config["_project"]["workspace"]),
+            "Workspace differs from the pinned project",
+        )
     active = process == "implement" and "_project_documents" in config
     materials = [
         ((accepted_path(config, root, rel) if active else path(root, rel)), reason, "worker")
         for rel, reason in factory_materials(
             profile,
             config["adapters"][profile["adapter"]]["worker_instructions"],
-            role,
+            base,
             process,
             node,
             data,
         )
     ]
-    if process == "implement":
-        orchestrator_paths = {
-            str(root / rel)
-            for rel in (
-                "roles/orchestrator.md",
-                "contracts/orchestrator.md",
-                "skills/factory-implement/SKILL.md",
-            )
-        }
-        for file, _, _ in materials:
-            ensure(
-                str(file) not in orchestrator_paths,
-                f"Coordinator instructions cannot be injected as worker material: "
-                f"{file.relative_to(root)}. Check adapter worker_instructions or role configuration.",
-            )
+    forbidden = coordinator_instructions(config, root)
+    for file, _, _ in materials:
+        ensure(
+            str(file) not in forbidden,
+            f"Coordinator instructions cannot be injected as worker material: "
+            f"{file.relative_to(root)}. Check adapter worker_instructions or role configuration.",
+        )
     policy = config["_project"]
     task = data.get("task") or TaskSelection()
     scope = task.get("scope", data.get("scope_files"))
     pinned = None
     if process == "code-review":
+        ensure(role == base, "Project specialization cannot change Review authority")
         pinned = data.get("project_policy")
         if pinned is None:
             raise ValueError("Code review context requires pinned project_policy")
@@ -559,28 +567,27 @@ def build(
             workspace,
             process=process,
             audience="worker",
-            resolve=lambda root, rel: (
-                accepted_path(config, root, rel) if active else safe_path(root, rel)
-            ),
+            resolve=((lambda root, rel: accepted_path(config, root, rel)) if active else safe_path),
             role=role,
             stage=node.get("stage"),
             scope=scope,
         )
-    project_reading = _project_materials(
-        config, root, workspace, reads, include_agents=pinned is None
+    agents = workspace / "AGENTS.md"
+    include_agents = pinned is None and (
+        "source" not in config
+        or str(agents) in config["_documents"]
+        or (agents.exists() or agents.is_symlink())
+        and str(agents) not in config.get("_absent_project_documents", [])
     )
-    forbidden = coordinator_instructions(config, root)
+    project_reading = _project_materials(
+        config, root, workspace, reads, include_agents=include_agents
+    )
     for file, rule in selected:
         ensure(
             str(file) not in forbidden and file.name != "SKILL.md",
             "Coordinator instructions cannot be injected as project rules",
         )
         materials.append((file, "project profile: " + rule["id"], "project"))
-    user = root / "memory/USER.md"
-    if pinned is None and str(user) in config["_files"]:
-        materials.append(
-            (accepted_path(config, root, "memory/USER.md"), "project user instructions", "project")
-        )
     materials.extend(project_reading)
 
     def packet_bytes(file: Path) -> bytes:
@@ -595,11 +602,20 @@ def build(
         by_path.update({entry["path"]: entry for entry in accepted})
         instructions = list(by_path.values())
     _label_instructions(config, policy["files"], instructions, selected, active)
+    implement_gates = (
+        boundary_gates(policy["data"], "implement." + str(node.get("stage")), task)
+        if process == "implement"
+        else []
+    )
+    verifier_criteria = {cid for gate in implement_gates for cid in gate.get("criteria", [])}
     packet = dict(data)
+    packet.pop("specialization", None)
+    if role != base:
+        packet["specialization"] = role
     packet.update(
         {
             "process": process,
-            "role": role,
+            "role": base,
             "workspace": str(workspace),
             "profile": {
                 key: value for key, value in profile.items() if key in WORKER_PROFILE_FIELDS
@@ -610,13 +626,7 @@ def build(
                 "id": policy["data"]["id"],
                 "sha256": policy["hash"],
                 "scope_status": "unknown" if scope is None else "known",
-                "gates": boundary_gates(
-                    policy["data"],
-                    "implement." + str(node.get("stage")),
-                    task,
-                )
-                if process == "implement"
-                else [],
+                "gates": implement_gates,
                 "review_criteria": [
                     g
                     for g in review_criteria(
@@ -634,6 +644,12 @@ def build(
                     and (role != "reviewer" or g["id"] not in data.get("owned_gates", {}))
                 ]
                 if role in {"judge", "reviewer"} and process in {"implement", "code-review"}
+                else [
+                    criterion
+                    for criterion in review_criteria(policy["data"], "implement.review")
+                    if criterion["id"] in verifier_criteria
+                ]
+                if role == "verifier" and process == "implement"
                 else [],
             },
         }
@@ -662,6 +678,7 @@ def build_parser(
 
 
 def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    from factory.project.profile_io import bound_project_locations
     from factory.runtime.workflow_config import load_config
 
     try:
@@ -681,6 +698,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                     "profile_root": pinned["profile_root"],
                     "files": {},
                 }
+            bound_project_locations(args.workspace)
             packet = build(
                 load_config(args.config, policy=policy),
                 args.workspace,

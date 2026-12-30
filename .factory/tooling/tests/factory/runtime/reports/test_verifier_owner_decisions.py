@@ -3,12 +3,76 @@
 import unittest
 from copy import deepcopy
 
-from factory.project.profile_io import load_profile
+import pytest
+
 from factory.runtime import final_review, verifier, workflow_query
 from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
 
 class VerifierOwnerDecisionTests(unittest.TestCase):
+    @pytest.mark.level("integration")
+    def test_verifier_submission_rejects_invalid_assessments_before_persisting(self) -> None:
+        f = WorkflowFixture(self.addCleanup, programmatic=True)
+        f.enable_verifier()
+        f.config["implement"] = {"review_launch": "disabled"}
+        f.init()
+        f.start("write-label")
+        f.ledger.finish("write-label", f.report("write-label"))
+        self.assertEqual("PASS", f.verify()["outcome"])
+        node = "verifier-label"
+        f.start(node)
+        requirements = f.ledger.packet(node)["verifier_requirements"]
+        assessments = {
+            key: {
+                "source": item["source"],
+                "status": "confirmed",
+                "observation": "Observed on the current candidate.",
+                "evidence": ["fixture:observation"],
+            }
+            for key, item in requirements.items()
+        }
+        draft = f.report(node, verifier_assessments=assessments)
+        del draft["files"]
+        state = f.ledger.read()
+        task = state["graph"]["tasks"]["label"]
+        criteria = set(task["acceptance_ids"]) | {
+            "local:" + item["id"] for item in task.get("local_acceptance_criteria", [])
+        }
+        invalid_legacy = {
+            **draft,
+            "criterion_assessments": {
+                key: {"conclusion": "Observed.", "receipts": [], "requested_checks": []}
+                for key in criteria
+            },
+        }
+        with self.assertRaisesRegex(
+            ValueError, "assessment needs a receipt, assigned observation or specific check"
+        ):
+            f.ledger.prepare_report(node, invalid_legacy, [], submit=True)
+        invalid_verifier = deepcopy(draft)
+        invalid_verifier["verifier_assessments"]["task-goal"]["evidence"] = []
+        with self.assertRaisesRegex(ValueError, "needs primary evidence"):
+            f.ledger.prepare_report(node, invalid_verifier, [], submit=True)
+        after = f.ledger.read()
+        self.assertNotIn("submission", after["nodes"][node])
+        self.assertFalse(
+            any(
+                event["event"] == "report_submitted" and event.get("node") == node
+                for event in after["events"]
+            )
+        )
+        accepted = f.ledger.prepare_report(node, draft, [], submit=True)
+        self.assertIn("submission", f.ledger.read()["nodes"][node])
+        candidate = f.root / "lib/example.dart"
+        previous = candidate.read_text(encoding="utf-8")
+        candidate.write_text("changed after submission", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Stale/incomplete file evidence"):
+            f.ledger.finish(node, accepted)
+        candidate.write_text(previous, encoding="utf-8")
+        f.ledger.finish(node, accepted)
+        self.assertEqual("done", f.ledger.read()["nodes"][node]["status"])
+
+    @pytest.mark.level("unit")
     def test_dod_table_and_heading_only_clauses_keep_separate_source_lines(self) -> None:
         text = "# Ready\n\n| Condition | Evidence |\n| --- | --- |\n| Ship docs | Link |\n| Show workflow | Video |\n"
         self.assertEqual(
@@ -19,13 +83,15 @@ class VerifierOwnerDecisionTests(unittest.TestCase):
             {3: "Ship docs", 4: "Show workflow"},
         )
 
+    @pytest.mark.level("integration")
     def test_reintake_replaces_a_verifier_question_about_obsolete_obligations(self) -> None:
-        f = WorkflowFixture(self.addCleanup)
+        f = WorkflowFixture(self.addCleanup, programmatic=True)
         f.enable_verifier()
         f.config["implement"] = {"review_launch": "disabled"}
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
+        self.assertEqual("PASS", f.verify()["outcome"])
         node = "verifier-label"
         f.start(node)
         requirements = f.ledger.packet(node)["verifier_requirements"]
@@ -55,29 +121,28 @@ class VerifierOwnerDecisionTests(unittest.TestCase):
             "BLOCKED",
         )
 
+    @pytest.mark.level("integration")
     def test_explicit_review_route_requires_a_verifier_profile(self) -> None:
-        f = WorkflowFixture(self.addCleanup)
+        f = WorkflowFixture(self.addCleanup, programmatic=True)
         f.config["_defaults"].pop("verifier", None)
         f.config["implement"] = {"review_launch": "manual"}
         with self.assertRaisesRegex(ValueError, "requires a Verifier profile"):
             final_review.settings(f.root, f.config)
 
+    @pytest.mark.level("integration")
     def test_a_dod_waiver_is_scoped_to_its_original_clause(self) -> None:
-        f = WorkflowFixture(self.addCleanup)
+        f = WorkflowFixture(self.addCleanup, programmatic=True)
         f.enable_verifier()
         f.config["implement"] = {"review_launch": "disabled"}
         (f.root / "ready.md").write_text(
             "# Ready\n\n- Update support notes.\n- Record a screen walkthrough.\n", encoding="utf-8"
         )
-        f.fixture_profile.write_text(
-            "id: unit-fixture\ndocuments:\n  ready:\n    path: ready.md\n    category: definition-of-done\n",
-            encoding="utf-8",
-        )
-        f.config["_project"] = load_profile(f.fixture_profile)
-        f.config["_files"].update(f.config["_project"]["files"])
+        f.fixture_policy = "id: unit-fixture\ndocuments:\n  ready:\n    path: ready.md\n    category: definition-of-done\n"
+        f.register_checks(*f.verification_commands)
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
+        self.assertEqual("PASS", f.verify()["outcome"])
         node = "verifier-label"
         f.start(node)
         requirements = f.ledger.packet(node)["verifier_requirements"]
@@ -120,8 +185,9 @@ class VerifierOwnerDecisionTests(unittest.TestCase):
         f.ledger.finish(node, f.report(node, verifier_assessments=rows))
         f.ledger.accept("accept-label")
 
+    @pytest.mark.level("integration")
     def test_final_requirements_keep_distinct_sources_and_local_criteria(self) -> None:
-        f = WorkflowFixture(self.addCleanup)
+        f = WorkflowFixture(self.addCleanup, programmatic=True)
         f.enable_verifier()
         f.config["implement"] = {"review_launch": "disabled"}
         state = f.init()
@@ -144,8 +210,9 @@ class VerifierOwnerDecisionTests(unittest.TestCase):
         )
         self.assertEqual(set(verifier.verifier_requirements(state, node)), expected | {"task-goal"})
 
+    @pytest.mark.level("integration")
     def test_revised_candidate_requires_current_observation_and_explicit_risk_reuse(self) -> None:
-        fixture = WorkflowFixture(self.addCleanup)
+        fixture = WorkflowFixture(self.addCleanup, programmatic=True)
         fixture.enable_verifier()
         fixture.config["implement"] = {"review_launch": "disabled"}
         fixture.init()
@@ -157,6 +224,7 @@ class VerifierOwnerDecisionTests(unittest.TestCase):
         fixture.start(author)
         candidate.write_text("first candidate", encoding="utf-8")
         ledger.finish(author, fixture.report(author))
+        self.assertEqual("PASS", fixture.verify()["outcome"])
         fixture.start(node)
         requirements = ledger.packet(node)["verifier_requirements"]
         risk, observation = "task-goal", "AC-01"
@@ -241,6 +309,7 @@ class VerifierOwnerDecisionTests(unittest.TestCase):
         fixture.start(author)
         candidate.write_text("second candidate with repaired label", encoding="utf-8")
         ledger.finish(author, fixture.report(author))
+        self.assertEqual("PASS", fixture.verify()["outcome"])
         fixture.start(node)
         packet = ledger.packet(node)
         self.assertNotIn("verifier_owner", packet)

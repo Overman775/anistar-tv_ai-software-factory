@@ -10,6 +10,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import pytest
+
 from factory.integrations import graphify
 from factory.integrations.cli import Mode, component_result
 from factory.integrations.contracts import IntegrationError
@@ -23,6 +25,7 @@ HOOK = SHIPPED / "hooks/bind_skill.py"
 BASH = shutil.which("bash")
 
 
+@pytest.mark.level("integration")
 class GraphifyCardTests(unittest.TestCase):
     def setUp(self) -> None:
         temp = TemporaryDirectory(prefix="graphify card ")
@@ -125,6 +128,7 @@ class GraphifyCardTests(unittest.TestCase):
                 hook.assert_not_called()
 
 
+@pytest.mark.level("integration")
 class GraphifyBindingTests(unittest.TestCase):
     def test_commented_cli_alternatives_use_project_launcher(self) -> None:
         hook = runpy.run_path(str(HOOK))

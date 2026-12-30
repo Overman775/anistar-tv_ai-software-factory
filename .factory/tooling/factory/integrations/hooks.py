@@ -59,6 +59,7 @@ class Preparation:
     installed: Path
     work: Path
     target: Card
+    shared: bool = False
 
     def run(self, phase: HookPhase, script: HookScript) -> None:
         env = isolated_environment(self.work)
@@ -68,6 +69,8 @@ class Preparation:
             FACTORY_INSTALL_DIR=str(self.installed),
             FACTORY_WORK_DIR=str(self.work),
         )
+        if self.shared:
+            env["FACTORY_SHARED_COMPONENT"] = "1"
         if self.target.source.version is not None:
             env["FACTORY_SOURCE_VERSION"] = self.target.source.version
         if self.target.source.commit is not None:

@@ -48,6 +48,9 @@ class CandidateMaterial:
         if not self.permits(path, side):
             raise ValueError(f"Path outside permitted Review material: {path}")
         revision = self.before if side == "old" else self.after
+        if side == "old" and self.local and (start := self.local.get("improvement_start")):
+            if path in start["files"]:
+                return local_snapshot.saved_blob(self.root, start, path)
         if side == "new" and path in self.explicit:
             pinned = local_snapshot.current_blob(self.root, path)
             if pinned is None or pinned.identity() != self.explicit[path]:
@@ -114,6 +117,9 @@ class CandidateMaterial:
             .rstrip("\0")
             .split("\0")
         ) - {""}
+        if self.local and (start := self.local.get("improvement_start")):
+            paths.difference_update(start["files"])
+            paths.update(path for path, original in start["files"].items() if original is not None)
         for row in self.operations:
             if path := row[side]:
                 paths.add(path)

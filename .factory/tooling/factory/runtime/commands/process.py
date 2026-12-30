@@ -1,12 +1,14 @@
 """Run commands with bounded waits and durable logs; callers interpret results."""
 
 import os
+import selectors
 import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from typing import BinaryIO, Literal, Protocol, TypedDict
 
@@ -41,18 +43,51 @@ class ProcessResult(TypedDict):
 
 
 class _Subprocess:
-    def __init__(self, process: subprocess.Popen[bytes], *, group: bool) -> None:
+    def __init__(
+        self,
+        process: subprocess.Popen[bytes],
+        *,
+        group: bool,
+        destinations: tuple[BinaryIO, BinaryIO] | None,
+    ) -> None:
         self._process = process
         self._group = group
+        self._destinations = destinations
 
     @property
     def pid(self) -> int:
         return self._process.pid
 
     def wait(self, timeout: float | None = None) -> int:
+        destinations = self._destinations
+        if destinations is not None:
+            stdout, stderr = self._process.stdout, self._process.stderr
+            assert stdout is not None and stderr is not None
+            self._destinations = None
+            deadline = time.monotonic() + timeout if timeout is not None else None
+            with stdout, stderr, selectors.DefaultSelector() as selector:
+                selector.register(stdout, selectors.EVENT_READ, destinations[0])
+                selector.register(stderr, selectors.EVENT_READ, destinations[1])
+                while selector.get_map():
+                    remaining = None if deadline is None else deadline - time.monotonic()
+                    if remaining is not None and remaining <= 0:
+                        assert timeout is not None
+                        raise subprocess.TimeoutExpired(self._process.args, timeout)
+                    for key, _ in selector.select(remaining):
+                        if chunk := os.read(key.fd, 65536):
+                            key.data.write(chunk)
+                            key.data.flush()
+                        else:
+                            selector.unregister(key.fd)
+            timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
         return self._process.wait(timeout=timeout)
 
     def kill(self) -> None:
+        if self._destinations is not None:
+            assert self._process.stdout is not None and self._process.stderr is not None
+            self._process.stdout.close()
+            self._process.stderr.close()
+            self._destinations = None
         if self._group:
             os.killpg(self.pid, signal.SIGKILL)
         else:
@@ -67,16 +102,21 @@ def start_process(
     stdout: BinaryIO,
     stderr: BinaryIO,
     start_new_session: bool,
+    env: Mapping[str, str] | None = None,
+    pipe_logs: bool = False,
 ) -> Process:
     process = subprocess.Popen(
         argv,
         cwd=cwd,
         stdin=stdin,
-        stdout=stdout,
-        stderr=stderr,
+        stdout=subprocess.PIPE if pipe_logs else stdout,
+        stderr=subprocess.PIPE if pipe_logs else stderr,
         start_new_session=start_new_session,
+        env=env,
     )
-    return _Subprocess(process, group=start_new_session)
+    return _Subprocess(
+        process, group=start_new_session, destinations=(stdout, stderr) if pipe_logs else None
+    )
 
 
 def run_process(
@@ -90,6 +130,7 @@ def run_process(
     popen: Spawn | None = None,
     separate_group: bool = True,
     on_deadline: Callable[[int, float], None] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> ProcessResult:
     """Return exit_code/error facts, never a gate verdict.
 
@@ -101,7 +142,6 @@ def run_process(
     execution = validate_execution(execution)
     if "stages" in execution:
         raise ValueError("Composite execution cannot be run as a physical command")
-    spawn: Spawn = start_process if popen is None else popen
     code, error = None, None
     with ExitStack() as stack:
         stdout = stack.enter_context(output.open("xb"))
@@ -112,6 +152,7 @@ def run_process(
             stdin.write(input_bytes)
             stdin.seek(0)
         try:
+            spawn: Spawn = partial(start_process, env=env) if popen is None else popen
             process = spawn(
                 execution["argv"],
                 cwd=cwd,

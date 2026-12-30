@@ -96,15 +96,17 @@ def _quote_evidence(
     path, side = evidence["path"], evidence.get("side", "new")
     quote = evidence.get("quote")
     assert quote is not None
+    location = f"(side={side}, {path!r}:{evidence['line']})"
     try:
         text = _source_text(path, side, manifest, diff)
     except OSError, ValueError:
-        return False, "source citation requires an available authorized pinned file"
-    return (
-        (True, "")
-        if quote_matches(text, evidence["line"], quote)
-        else (False, "source citation does not match the quoted line range on the pinned side")
-    )
+        return False, f"source citation requires an available authorized pinned file {location}"
+    if not quote_matches(text, evidence["line"], quote):
+        return (
+            False,
+            f"source citation does not match the quoted line range on the pinned side {location}",
+        )
+    return True, ""
 
 
 def validate_evidence(

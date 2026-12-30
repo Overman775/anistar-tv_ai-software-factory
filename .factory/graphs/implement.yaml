@@ -9,9 +9,9 @@ nodes:
   attempt:
     decision: attempt
     routes:
+      - {outcome: verification, priority: 65, target: verify}
       - {outcome: unknown, priority: 60, target: reconcile}
       - {outcome: blocked, priority: 50, target: recovery}
-      - {outcome: tester, priority: 45, target: verify}
       - {outcome: verifier, priority: 42, target: prepare_review}
       - {outcome: started, priority: 40, target: observe}
       - {outcome: prerequisite, priority: 30, target: wait_source}
@@ -25,7 +25,7 @@ nodes:
   accept: {operation: acceptance_gate}
   authorize: {operation: assignment_gate, after: delivery}
   delivery: {call: worker-delivery}
-  verify: {call: tester}
+  verify: {operation: verification_gate}
   prepare_review: {operation: prepare_final_review, after: review_launch}
   review_launch:
     decision: final_review_launch

@@ -1,5 +1,7 @@
 """Command declaration validation; no execution or acceptance policy."""
 
+import re
+from pathlib import PurePosixPath
 from typing import Annotated, Literal, NotRequired
 
 from pydantic import (
@@ -32,9 +34,20 @@ class Execution(TypedDict):
     mode: NotRequired[Literal["full", "filtered", "update"]]
     selection_files: NotRequired[Literal[True]]
     result_format: NotRequired[Literal["anistar-quality"]]
+    runner: NotRequired[Literal["factory-check"]]
 
 
 def execution_shape(value: Execution) -> Execution:
+    if value.get("runner") == "factory-check" and (
+        value["argv"] != ["make", "all"]
+        or any(
+            key in value
+            for key in ("stages", "outputs", "mode", "selection_files", "result_format")
+        )
+    ):
+        raise PydanticCustomError(
+            "factory_check_execution", "Factory check execution requires argv [make, all]"
+        )
     for field, paths in (
         ("inputs", value.get("inputs", [])),
         ("outputs", value.get("outputs", [])),
@@ -53,6 +66,27 @@ def execution_shape(value: Execution) -> Execution:
             "empty_execution_argv", "Execution argv needs at least one argument"
         )
     return value
+
+
+def literal_make_target(value: Execution) -> str | None:
+    """Resolve the pinned selector from a local Lab Make test declaration."""
+    argv = value["argv"]
+    if argv[:2] != ["make", "test"] or value.get("mode") != "filtered":
+        return None
+    targets = [arg for arg in argv[2:] if arg.startswith("TARGET=")]
+    target = targets[0][len("TARGET=") :] if len(targets) == 1 else ""
+    file, *parts = target.split("::")
+    if (
+        not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.py", file)
+        or any(part in {"", ".", ".."} for part in file.split("/"))
+        or any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.,+\[\]-]*", p) for p in parts)
+        or not value.get("selection_files")
+        or (PurePosixPath(value["cwd"]) / file).as_posix() not in value.get("inputs", [])
+    ):
+        raise ValueError(
+            "Filtered make test requires one literal TARGET and its exact selection file input"
+        )
+    return target
 
 
 CommandExecution = Annotated[Execution, AfterValidator(execution_shape)]

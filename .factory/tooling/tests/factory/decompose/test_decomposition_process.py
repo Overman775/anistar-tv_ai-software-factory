@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from factory.database.provider import current_database
 from factory.decompose.assemble import REVIEW_CRITERIA
 from factory.decompose.graph.task_data import normalized_plan_hash
@@ -18,12 +20,14 @@ from factory.processes import cli
 from factory.project.profile_io import load_profile
 from factory.runtime import graph_inputs
 from tests import CLI
+from tests.factory.cli_invocation import invoke_cli
 from tests.factory.decompose.fixture_task_graph import TaskGraphFixture
 from tests.factory.planning.fixture_plan import PLAN
 from tests.factory.runtime.workflow_fixture import WorkflowFixture
 from tests.fixture_bundle import ROOT
 
 
+@pytest.mark.level("integration")
 class DecompositionProcessTests(unittest.TestCase):
     def setUp(self) -> None:
         self.f = TaskGraphFixture(self.addCleanup)
@@ -47,6 +51,7 @@ class DecompositionProcessTests(unittest.TestCase):
         (self.root / "docs/README.md").write_text("Fixture project index")
         self.run_id = ""
         self.count = 0
+        self.in_process = False
         self.first = "orders-load-01"
         self.second = "orders-show-02"
         self.make_tasks([self.first])
@@ -92,10 +97,16 @@ class DecompositionProcessTests(unittest.TestCase):
                 + "\n"
             )
 
-    def call(self, action: str, *args: str, ok: bool = True, request: str | None = None) -> Any:
+    def call(
+        self,
+        action: str,
+        *args: str,
+        ok: bool = True,
+        request: str | None = None,
+        fresh_process: bool = False,
+    ) -> Any:
         self.count += 1
         cmd = [
-            *CLI,
             "decompose",
             "run",
             action,
@@ -109,9 +120,19 @@ class DecompositionProcessTests(unittest.TestCase):
         ]
         if self.run_id:
             cmd += ["--run", self.run_id]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        self.assertEqual(ok, result.returncode == 0, result.stdout + result.stderr)
-        return json.loads(result.stdout)
+        if self.in_process and not fresh_process:
+            result = invoke_cli(cmd, cwd=Path.cwd())
+        else:
+            result = subprocess.run([*CLI, *cmd], capture_output=True, text=True, check=False)
+        self.assertEqual(0 if ok else 1, result.returncode, (result.stdout, result.stderr))
+        payload = json.loads(result.stdout)
+        if action == "validate" and ok:
+            self.assertIn(f"Graph gate: {payload['status']}.", result.stderr)
+        else:
+            self.assertEqual("", result.stderr)
+        if not ok:
+            self.assertEqual("decompose_run", payload["error"]["code"])
+        return payload
 
     def begin(self) -> None:
         self.run_id = self.call(
@@ -186,6 +207,7 @@ class DecompositionProcessTests(unittest.TestCase):
         return file, payload["artifact_hash"]
 
     def test_partial_coverage_cycle_review_and_owned_publication(self) -> None:
+        self.in_process = True
         self.make_tasks([], missing=True)
         self.begin()
         self.call(
@@ -199,17 +221,21 @@ class DecompositionProcessTests(unittest.TestCase):
         partial = self.signal(self.author)
         self.assertEqual(3, len(partial["missing"]))
         self.files(self.author, [partial["missing"][0]])
-        self.assertEqual(2, len(self.call("status")["missing"]))
+        reopened = self.call("status", fresh_process=True)
+        self.assertEqual(partial["missing"][1:], reopened["missing"])
         self.call("pause", "--evidence", "Worker connection interrupted")
-        self.call("resume")
+        self.call("resume", fresh_process=True)
         self.files(self.author, partial["missing"][1:])
         gate = self.call("validate")
+        self.assertEqual("FAIL", gate["status"])
         self.assertIn("coverage", str(gate["diagnostics"]).lower())
         self.assertEqual(self.author, self.call("status")["dispatch"]["dispatch"])
         self.make_tasks([self.first], cycle=True)
         self.files(self.author)
         self.signal(self.author)
-        self.assertTrue(self.call("validate")["diagnostics"]["cycles"])
+        gate = self.call("validate")
+        self.assertEqual("FAIL", gate["status"])
+        self.assertTrue(gate["diagnostics"]["cycles"])
         self.make_tasks([])
         self.files(self.author)
         self.signal(self.author)
@@ -217,7 +243,7 @@ class DecompositionProcessTests(unittest.TestCase):
         review = self.bind("reviewer")
         card = "generated/02-orders-show.md"
         envelope = "generated/task_result.json"
-        self.call(
+        rejected = self.call(
             "deliver",
             "--dispatch",
             review,
@@ -227,6 +253,7 @@ class DecompositionProcessTests(unittest.TestCase):
             str(self.worker_root / card),
             ok=False,
         )
+        self.assertIn("Reviewer has read-only access", rejected["error"]["message"])
         old, before = self.verdict(review, approve=False)
         self.call(
             "authorize-repair",
@@ -242,7 +269,7 @@ class DecompositionProcessTests(unittest.TestCase):
         repair = self.bind("reviewer")
         self.make_tasks([self.first])
         first = "generated/01-orders-load.md"
-        self.call(
+        rejected = self.call(
             "deliver",
             "--dispatch",
             repair,
@@ -252,20 +279,31 @@ class DecompositionProcessTests(unittest.TestCase):
             str(self.worker_root / first),
             ok=False,
         )
+        self.assertIn("File outside the repair assignment", rejected["error"]["message"])
         self.files(repair, [card, envelope])
         self.signal(repair)
         self.assertEqual("PASS", self.call("validate")["status"])
         final = self.bind("reviewer")
-        self.call("report", "--dispatch", final, "--file", str(old), ok=False)
+        rejected = self.call("report", "--dispatch", final, "--file", str(old), ok=False)
+        self.assertIn("Stale reviewer request or assignment", rejected["error"]["message"])
         _, after = self.verdict(final, approve=True)
         self.assertNotEqual(before, after)
         op = self.call("prepare-publication")
         target = self.root / op["destination"]
-        shutil.copytree(self.root / op["staged"], target)
+        staged = self.root / op["staged"]
+        staged_inode = staged.stat().st_ino
+        staged_files = {
+            path.relative_to(staged): path.read_bytes()
+            for path in staged.rglob("*")
+            if path.is_file()
+        }
+        shutil.copytree(staged, target)
         inode = target.stat().st_ino
-        self.call("publish", ok=False)
+        rejected = self.call("publish", ok=False)
+        self.assertIn("Foreign output at publication destination", rejected["error"]["message"])
         self.assertEqual(inode, target.stat().st_ino)
-        target.rename(target.with_name("foreign"))
+        foreign = target.with_name("foreign")
+        target.rename(foreign)
         args = cli.build_parser().parse_args(
             ["publish", "--workspace", str(self.root), "--run", self.run_id, "--request", "install"]
         )
@@ -277,10 +315,22 @@ class DecompositionProcessTests(unittest.TestCase):
         ):
             cli.operate(args, "decompose")
         self.assertTrue((target / "epic.md").is_file())
-        receipt = self.call("publish", request="install")
-        self.assertEqual(receipt, self.call("publish", request="install"))
-        self.call("clean")
-        h = self.call("history")
+        receipt = self.call("publish", request="install", fresh_process=True)
+        replay = self.call("publish", request="install", fresh_process=True)
+        self.assertEqual(receipt, replay)
+        self.assertEqual(staged_inode, target.stat().st_ino)
+        self.assertEqual(inode, foreign.stat().st_ino)
+        self.assertEqual(
+            staged_files,
+            {
+                path.relative_to(target): path.read_bytes()
+                for path in target.rglob("*")
+                if path.is_file()
+            },
+        )
+        self.call("clean", fresh_process=True)
+        self.assertFalse(staged.parent.exists())
+        h = self.call("history", fresh_process=True)
         self.assertEqual([before, after], [r["basis"] for r in h["facts"]["reviews"]])
         self.assertEqual([self.first], h["facts"]["gate"]["tasks"][self.second]["depends_on"])
         self.assertEqual("completed", h["status"]["terminal"])
@@ -325,6 +375,7 @@ class DecompositionProcessTests(unittest.TestCase):
         self.assertEqual(self.run_id, state["graph"]["sources"]["request"]["decomposition_run"])
 
     def test_replacement_author_cannot_approve_inherited_material(self) -> None:
+        self.in_process = True
         self.make_tasks([], missing=True)
         self.begin()
         self.files(self.author)
@@ -338,12 +389,18 @@ class DecompositionProcessTests(unittest.TestCase):
         self.assertEqual("PASS", self.call("validate")["status"])
         ticket = self.call("claim")["dispatch"]
         for handle in ("author", "replacement"):
-            self.call("bind", "--dispatch", ticket, "--handle", handle, ok=False)
+            rejected = self.call("bind", "--dispatch", ticket, "--handle", handle, ok=False)
+            self.assertIn(
+                "must be independent of every TaskDecomposer", rejected["error"]["message"]
+            )
         self.call("bind", "--dispatch", ticket, "--handle", "independent")
-        packet = self.call("packet", "--dispatch", ticket, "--handle", "independent")
+        packet = self.call(
+            "packet", "--dispatch", ticket, "--handle", "independent", fresh_process=True
+        )
         self.assertEqual("replacement", packet["review_request"]["author_id"])
 
     def test_confirm_transferred_bytes_after_stop_before_done_signal(self) -> None:
+        self.in_process = True
         self.begin()
         hashes, count = staged_manifest(self.worker_root)
         path = self.root / "observed-hashes"
@@ -365,13 +422,24 @@ class DecompositionProcessTests(unittest.TestCase):
         )
         wrong = self.root / "wrong-hashes"
         wrong.write_text(json.dumps(dict.fromkeys(hashes, "0" * 64)))
-        self.call("confirm-files", "--file", str(wrong), "--evidence", "Wrong capture", ok=False)
-        self.assertEqual(count, self.call("confirm-files", *params)["task_count"])
+        rejected = self.call(
+            "confirm-files",
+            "--file",
+            str(wrong),
+            "--evidence",
+            "Wrong capture",
+            ok=False,
+            fresh_process=True,
+        )
+        self.assertIn("must match every delivered byte", rejected["error"]["message"])
+        confirmed = self.call("confirm-files", *params, fresh_process=True)
+        self.assertEqual(count, confirmed["task_count"])
         self.assertEqual("PASS", self.call("validate")["status"])
         self.verdict(self.bind("reviewer"), approve=True)
-        self.assertEqual(1, len(self.call("history")["attempts"]["generate"]))
+        self.assertEqual(1, len(self.call("history", fresh_process=True)["attempts"]["generate"]))
 
     def test_clean_candidate_skips_repair_and_semantic_gap_returns_to_planning(self) -> None:
+        self.in_process = True
         unrelated = self.execution.init()
         self.begin()
         self.files(self.author)
@@ -379,9 +447,10 @@ class DecompositionProcessTests(unittest.TestCase):
         self.assertEqual("PASS", self.call("validate")["status"])
         self.verdict(self.bind("reviewer"), approve=True)
         self.call("prepare-publication")
-        self.call("publish")
-        history = self.call("history")
+        self.call("publish", fresh_process=True)
+        history = self.call("history", fresh_process=True)
         self.assertNotIn("repair", history["attempts"])
+        self.assertEqual(2, history["subject"]["source_lock"]["plan_revision"])
         self.run_id = self.call(
             "init",
             "--plan",
@@ -402,6 +471,6 @@ class DecompositionProcessTests(unittest.TestCase):
             "Which source owns selection?",
         )
         self.assertEqual("planning", gap["return_to"])
-        self.assertEqual("planning", self.call("status")["action"])
+        self.assertEqual("planning", self.call("status", fresh_process=True)["action"])
         self.assertFalse((self.root / "docs/tasks/new").exists())
         self.assertEqual(unrelated, self.execution.ledger.read())

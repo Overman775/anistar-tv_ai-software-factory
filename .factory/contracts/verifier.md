@@ -15,6 +15,11 @@ available conditions.
 In `auto` and `manual`, the coordinator assigns Verifier after Review returns
 `COMPLETE / APPROVE`. The packet carries the pinned report version and access to
 its underlying evidence. Verify that the version describes the assigned snapshot.
+In `auto`, an explicitly declared inquiry with an entirely no-write graph and no
+Review binding needs no Code Review when HEAD and the clean checkout match the
+pinned Git baseline, excluding only its runtime-owned untracked artifacts. Verify it
+from the task evidence. The engine checks this
+condition again at handoff and acceptance. Judge and registered checks remain required.
 In `disabled`, work from the task's available evidence, without a Review
 reference. Keep requests for evidence in Implement in that route, including on
 resume. A separate owner invocation of `factory-code-review` starts standalone
@@ -52,11 +57,29 @@ screen test based on a seeded record leaves that connection open.
 - For a task-scoped DoD waiver, record the exact clause and the owner's decision
   reference as waived for this task. Assess the remaining obligations.
 
-Submit the conclusion in English with the assigned Implement report command.
+Submit the conclusion with the assigned Implement report command.
 Follow [Implement handoff evidence](common/implement-handoff.md) for identity and
-submissions. When the assignment requests `criterion_assessments`, include the
-conclusion, applicable execution IDs in `receipts`, and any explicitly requested
-registered check IDs in `requested_checks`.
+submissions. Do not include `verdict` in a Verifier report. Use `outcome` and
+`verifier_assessments` for the current independent evidence for
+each obligation. Submit a map keyed by the exact obligation IDs, for example
+`{"AC-01":{"source":"<assigned source>","status":"confirmed","observation":"<observed behavior>","evidence":["<file or execution reference>"]}}`.
+Cite earlier engine executions in the assessment evidence. They belong to the
+engine node. Leave `receipt_ids` empty on the Verifier submission.
+If submission identifies missing assessments, add each assigned ID with its exact
+source and resubmit on the same assignment. Use `missing` for unavailable evidence.
+For PASS, include every blocking Implement ID from `review_findings` in `findings`,
+including prior closures. Use its original task and ID, status `fixed` or
+`dismissed`, and fresh evidence for the current snapshot. Keep identity fields
+unchanged. These IDs are distinct from standalone Code Review findings. If the
+submission identifies omissions, add them and resubmit on the same assignment.
+`criterion_assessments` is optional legacy check evidence. Omit it
+unless the assignment requests it. When requested, include each conclusion and
+applicable execution IDs in `receipts` or specific registered check IDs in
+`requested_checks`. Do not submit an assessment with both lists empty.
+For a PASS, also answer every selected `project_policy.review_criteria` in
+`review_checks` as `{id, result: PASS|NOT_APPLICABLE, evidence}`. Include a
+`reason` for each `NOT_APPLICABLE`. These project gates are distinct from
+`verifier_assessments` and use the exact criterion IDs supplied in the packet.
 
 After a same-snapshot follow-up, reassess the open criterion against the updated
 evidence and the newly pinned report version when present. After a change to the

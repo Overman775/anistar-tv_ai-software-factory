@@ -6,6 +6,8 @@ import unittest
 from copy import deepcopy
 from typing import Any
 
+import pytest
+
 from factory.decisions.decision_contract import (
     DEFINITION,
     preserve_obligations,
@@ -26,6 +28,7 @@ from tests.factory.project.fixture_policy import policy
 
 
 class TypedDecisionTests(unittest.TestCase):
+    @pytest.mark.level("unit")
     def test_predicate_threshold_inclusive_and_symmetric(self) -> None:
         d = definition("predicate")
         for p, expected in [(0, False), (0.3, False), (0.7, True), (1, True)]:
@@ -36,6 +39,7 @@ class TypedDecisionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "UNKNOWN"):
             validate_answer(definition("predicate", 0), answer(probability=0.5))
 
+    @pytest.mark.level("unit")
     def test_typed_threshold_cannot_be_bypassed_by_legacy_boolean(self) -> None:
         for d in [definition("predicate"), dict(id="d", question="Q", min_confidence=0.4)]:
             with self.assertRaises(ValueError):
@@ -45,6 +49,7 @@ class TypedDecisionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_answers(["d"], {})
 
+    @pytest.mark.level("unit")
     def test_choice_accepts_only_unique_winner_and_threshold(self) -> None:
         d = definition("choice", 0.6)
         a = answer(choice="b", probabilities={"a": 0.1, "b": 0.8, "c": 0.1}, confidence=0.7)
@@ -61,6 +66,7 @@ class TypedDecisionTests(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaises(ValueError):
                 validate_answer(d, a | patch)
 
+    @pytest.mark.level("unit")
     def test_score_uses_mean_and_separate_confidence(self) -> None:
         d = definition("score", 0.6)
         a = answer(score=1.1, probabilities={"0": 0, "1": 0.9, "2": 0.1}, confidence=0.85)
@@ -80,6 +86,7 @@ class TypedDecisionTests(unittest.TestCase):
                 d, answer(score=1, probabilities={"0": 0.5, "1": 0, "2": 0.5}, confidence=0)
             )
 
+    @pytest.mark.level("unit")
     def test_invalid_numbers_distributions_and_sources_fail_closed(self) -> None:
         for bad in [True, "0.9", None, float("nan"), float("inf"), -0.1, 1.1, 10**400]:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -113,6 +120,7 @@ class TypedDecisionTests(unittest.TestCase):
             with self.subTest(a=a), self.assertRaises(ValueError):
                 validate_answer(definition("predicate"), a)
 
+    @pytest.mark.level("unit")
     def test_definitions_validate_types_options_levels_and_thresholds(self) -> None:
         for kind in ("predicate", "choice", "score"):
             validate_definition(definition(kind))
@@ -131,6 +139,7 @@ class TypedDecisionTests(unittest.TestCase):
             with self.subTest(d=d), self.assertRaises(ValueError):
                 validate_definition(d)
 
+    @pytest.mark.level("unit")
     def test_all_supplied_answers_checked_even_when_unused(self) -> None:
         p = policy()
         p["decisions"] = [DEFINITION.validate_python(definition("choice", 0.6))]
@@ -148,6 +157,7 @@ class TypedDecisionTests(unittest.TestCase):
             required_checks(p, task)
         validate_answers(p["decisions"], {})
 
+    @pytest.mark.level("unit")
     def test_check_references_reject_choice_and_score(self) -> None:
         for kind in ("choice", "score"):
             p = policy()
@@ -156,6 +166,7 @@ class TypedDecisionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "must be predicate"):
                 validate(p)
 
+    @pytest.mark.level("unit")
     def test_predicate_controls_checks_after_threshold_validation(self) -> None:
         p = policy()
         p["decisions"] = [DEFINITION.validate_python(definition("predicate"))]
@@ -179,6 +190,7 @@ class TypedDecisionTests(unittest.TestCase):
                 p, dict(scope=["src/a.py"], policy_decisions={"d": answer(probability=0.6)})
             )
 
+    @pytest.mark.level("unit")
     def test_revisions_preserve_predicates_and_typed_values(self) -> None:
         yes: dict[str, Any] = {"d": answer(probability=0.9)}
         no: dict[str, Any] = {"d": answer(probability=0.1)}
@@ -205,6 +217,7 @@ class TypedDecisionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "remove"):
                 preserve_obligations(definitions, before, {})
 
+    @pytest.mark.level("integration")
     def test_typed_definitions_roundtrip_and_threshold_drift(self) -> None:
         f = fixture_decision_files.DecisionFileFixture(self.addCleanup)
         f.definitions = [

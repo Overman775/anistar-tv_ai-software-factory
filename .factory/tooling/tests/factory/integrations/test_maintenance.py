@@ -1,12 +1,19 @@
 """Regressions for exact approvals, maintenance and per-component rollback."""
 
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import yaml
 
+from factory.database.sqlite.layout import check_layout, preflight_recovery, preflight_snapshot
+from factory.database.sqlite.workflow_schema import SCHEMA
 from factory.integrations.cli import available
 from factory.integrations.contracts import Backend, Card, Edit, IntegrationError, load_card
 from factory.integrations.service import Component, replace
@@ -26,6 +33,7 @@ from tests.factory.integrations.fixture_integrations import (
 )
 
 
+@pytest.mark.level("integration")
 class MaintenanceTests(unittest.TestCase):
     def setUp(self) -> None:
         folder = tempfile.TemporaryDirectory(prefix="factory maintenance ")
@@ -227,3 +235,74 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(IntegrationError, "Stop the active"):
                 self.run_operation(component, "install")
         self.assertEqual(snapshot_files(self.projects.first), initial)
+
+
+@pytest.mark.level("integration")
+def test_workflow_preflight_retains_the_actual_sqlite_writer_lock(tmp_path: Path) -> None:
+    path = tmp_path / "workflow.sqlite3"
+    competing = """
+import sqlite3, sys
+from contextlib import closing
+with closing(sqlite3.connect(sys.argv[1], timeout=0.05)) as contender:
+    contender.execute('BEGIN EXCLUSIVE')
+"""
+    with closing(sqlite3.connect(path)) as owner:
+        check_layout(owner, SCHEMA, "fixture", initialize=True)
+        owner.commit()
+        owner.execute("BEGIN EXCLUSIVE")
+        assert set(tmp_path.iterdir()) == {path}
+        with pytest.raises(sqlite3.OperationalError) as locked:
+            preflight_recovery(path, SCHEMA, "fixture", 0.25)
+        assert locked.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        refused = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", competing, str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        assert refused.returncode != 0 and "database is locked" in refused.stderr
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            preflight_snapshot(path, lambda db: db.execute("SELECT 1 FROM runs").fetchall(), 0.5)
+        owner.execute("CREATE TABLE newer_layout (id INTEGER)")
+        owner.commit()
+        with pytest.raises(sqlite3.DatabaseError, match="Unsupported fixture"):
+            preflight_recovery(path, SCHEMA, "fixture", 1)
+        owner.execute("DROP TABLE newer_layout")
+        owner.commit()
+    preflight_recovery(path, SCHEMA, "fixture", 1)
+    assert preflight_snapshot(path, lambda db: db.execute("SELECT 1 FROM runs").fetchall(), 1) == []
+
+
+@pytest.mark.level("integration")
+def test_hot_rollback_preflight_reads_only_its_private_copy(tmp_path: Path) -> None:
+    path = tmp_path / "workflow.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        check_layout(db, SCHEMA, "fixture", initialize=True)
+        db.executemany(
+            "INSERT INTO artifact_blobs(sha256,body) VALUES(?,zeroblob(65536))",
+            [(str(index),) for index in range(8)],
+        )
+    cut = """
+import os, sqlite3, sys
+owner = sqlite3.connect(sys.argv[1], isolation_level=None)
+owner.execute('PRAGMA cache_size=4')
+owner.execute('BEGIN IMMEDIATE')
+owner.execute('UPDATE artifact_blobs SET body=randomblob(65536)')
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-I", "-B", "-c", cut, str(path)], check=True, timeout=5)
+    rollback = path.with_suffix(".sqlite3-journal")
+    assert rollback.read_bytes().startswith(bytes.fromhex("d9d505f920a163d7"))
+    originals = {file.name: (file.stat().st_ino, file.read_bytes()) for file in tmp_path.iterdir()}
+    rows = preflight_snapshot(
+        path,
+        lambda db: db.execute(
+            "SELECT DISTINCT body=zeroblob(65536) FROM artifact_blobs"
+        ).fetchall(),
+        1,
+    )
+    assert rows == [(1,)]
+    assert {
+        file.name: (file.stat().st_ino, file.read_bytes()) for file in tmp_path.iterdir()
+    } == originals

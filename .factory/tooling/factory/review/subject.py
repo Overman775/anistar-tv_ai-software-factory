@@ -1,8 +1,8 @@
 """Capture a review subject and check the accepted checkout at each transition."""
 
-import ast
 import json
 import os
+import stat
 import subprocess
 import sys
 import tarfile
@@ -14,11 +14,17 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from factory import file_reader
+from factory.checks import factory_check
 from factory.git_environment import checkout_environment
-from factory.graphs.definition import load
-from factory.isolated_runs.binding import overlay_path, uses_factory_overlay
-from factory.paths import TOOLS
-from factory.project.profile_io import filter_review_snapshot, parse_yaml
+from factory.graphs.definition import closure, load
+from factory.isolated_runs.binding import overlay_path
+from factory.paths import DOCKER_REVIEW_TOOLS, TOOLS
+from factory.project.profile_io import (
+    detached_config_project,
+    filter_review_snapshot,
+    parse_yaml,
+    selected_config_project,
+)
 from factory.project.profile_rules import relative
 from factory.project.project import review_snapshot
 from factory.review import local_snapshot, revision_selection, rule_package, selection
@@ -29,10 +35,20 @@ from factory.review.protocol.artifact_io import Document, load_object
 from factory.review.protocol.contracts import validate_manifest
 from factory.review.protocol.diff import load_diff_context
 from factory.review.protocol.plan import prepare
-from factory.review.protocol.shapes import LocalSnapshot
-from factory.review.review_policy import configured_project, factory_reader, project_reader
+from factory.review.protocol.shapes import ImprovementStart, LocalSnapshot
+from factory.review.review_policy import (
+    configured_project,
+    factory_reader,
+    installed_profile,
+    method_pin,
+    method_root,
+    project_reader,
+    verified_overlay,
+)
+from factory.runtime.commands.boundary import capture_project_command, make_for_project
 from factory.runtime.contracts import ReviewGrouping
 from factory.runtime.workflow_core import require
+from factory.runtime.workspace import ManagedWorktreeCommit
 
 _PYTHON_PROJECT_ENTRY = """\
 import runpy
@@ -73,24 +89,10 @@ print('FACTORY_SUBJECT_MODULE ' + json.dumps({
 sys.exit(not result.wasSuccessful())
 """
 
-_SUBJECT_CHECKER_ENTRY = """\
-import runpy
-import sys
-
-tools, subject, *arguments = sys.argv[1:]
-sys.path.insert(0, tools)
-from pathlib import Path
-from factory import quality
-quality.set_subject(Path(subject))
-sys.argv = ['factory.cli', *arguments]
-runpy.run_module('factory.cli', run_name='__main__')
-"""
-
 
 def prepared_python(
-    runtime_root: Path, *, development: bool = False, runner_tools: Path = TOOLS
+    environment: Path, *, development: bool = False, runner_tools: Path = TOOLS
 ) -> Path:
-    environment = runtime_root / ".factory/.venv"
     interpreter = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     marker = environment / ".factory-ready.json"
     require(
@@ -118,14 +120,17 @@ def prepared_python(
             ruff.is_file() and os.access(ruff, os.X_OK),
             "Factory development environment is missing the ruff executable",
         )
-        ruff_probe = subprocess.run(
-            [str(ruff), "--version"], capture_output=True, text=True, check=False, timeout=30
+        ruff_probe = capture_project_command(
+            [str(ruff), "--version"],
+            environment,
+            project_root=Path.cwd().resolve(),
+            timeout=30,
         )
         require(ruff_probe.returncode == 0, "Factory development ruff executable is not usable")
     modules = ["yaml", "pydantic"]
     if development:
-        modules += ["ruff", "mypy.api", "importlinter.cli", "yamllint", "coverage"]
-    probe = subprocess.run(
+        modules += ["ruff", "mypy.api", "importlinter.cli", "yamllint", "coverage", "pytest"]
+    probe = capture_project_command(
         [
             str(interpreter),
             "-E",
@@ -136,9 +141,8 @@ def prepared_python(
             "import importlib,sys; [importlib.import_module(name) for name in sys.argv[1:]]",
             *modules,
         ],
-        capture_output=True,
-        text=True,
-        check=False,
+        environment,
+        project_root=Path.cwd().resolve(),
         timeout=30,
     )
     require(
@@ -151,7 +155,6 @@ def prepared_python(
 def _record_provenance(
     metadata: PreparedProvenance | None,
     *,
-    kind: Literal["checker", "unittest"],
     interpreter: Path,
     factory: Path,
     runner_tools: Path,
@@ -163,7 +166,7 @@ def _record_provenance(
 
     metadata.update(
         {
-            "kind": kind,
+            "kind": "unittest",
             "runner_revision": revision or "unversioned",
             "runtime": str(interpreter.resolve()),
             "runtime_sha256": sha256(file_reader.read_bytes(interpreter)).hexdigest(),
@@ -172,16 +175,21 @@ def _record_provenance(
             ).hexdigest(),
             "subject": str(factory.resolve()),
             "subject_sha256": source_digest(factory),
-            "runner_sha256": sha256(
-                file_reader.read_bytes(runner_tools / "factory/quality.py")
-                if kind == "checker"
-                else _SUBJECT_UNITTEST_ENTRY.encode()
-            ).hexdigest(),
+            "runner_sha256": sha256(_SUBJECT_UNITTEST_ENTRY.encode()).hexdigest(),
             "requirements_sha256": sha256(
                 file_reader.read_bytes(runner_tools / "requirements.txt")
             ).hexdigest(),
         }
     )
+
+
+def _subject_unittest_index(argv: list[str]) -> int | None:
+    if not argv or Path(argv[0]) != Path(".factory/.venv/bin/python"):
+        return None
+    index = 1
+    while index < len(argv) and argv[index] in {"-E", "-s", "-B"}:
+        index += 1
+    return index if argv[index : index + 2] == ["-m", "unittest"] else None
 
 
 def subject_unittest(
@@ -196,24 +204,19 @@ def subject_unittest(
     selection_mode: Literal["full", "filtered"] = "full",
 ) -> list[str] | None:
     """Bind the declared factory Python and unittest imports to separate roots."""
-    if not argv or Path(argv[0]) != Path(".factory/.venv/bin/python"):
-        return None
-    index = 1
-    while index < len(argv) and argv[index] in {"-E", "-s", "-B"}:
-        index += 1
-    if argv[index : index + 2] != ["-m", "unittest"]:
+    index = _subject_unittest_index(argv)
+    if index is None:
         return None
     require(
         file_reader.read_bytes(subject_root / cwd / ".factory/tooling/requirements.txt")
         == file_reader.read_bytes(runner_tools / "requirements.txt"),
         "Subject dependencies differ from the prepared accepted environment",
     )
-    interpreter = prepared_python(runtime_root, runner_tools=runner_tools)
+    interpreter = prepared_python(runtime_root / ".factory/.venv", runner_tools=runner_tools)
     tools = subject_root / cwd / ".factory/tooling"
     require((tools / "factory/__init__.py").is_file(), f"Missing subject package: {tools}")
     _record_provenance(
         metadata,
-        kind="unittest",
         interpreter=interpreter,
         factory=tools.parent,
         runner_tools=runner_tools,
@@ -231,57 +234,148 @@ def subject_unittest(
     ]
 
 
-def subject_checker(
-    argv: list[str],
-    cwd: str,
-    subject_root: Path,
-    runner_root: Path,
-    runtime_root: Path,
-    *,
-    metadata: PreparedProvenance | None = None,
-    revision: str | None = None,
-) -> list[str] | None:
-    if Path(argv[0]) != Path(".factory/tooling/bin/cli") or argv[1:3] != ["tooling", "check"]:
-        return None
-    runner_tools = runner_root / cwd / ".factory/tooling"
-    subject_tools = subject_root / cwd / ".factory/tooling"
-    for name in ("requirements.txt", "requirements-dev.txt"):
-        require(
-            file_reader.read_bytes(subject_tools / name)
-            == file_reader.read_bytes(runner_tools / name),
-            "Subject dependencies differ from the prepared accepted environment",
-        )
-    checker = ast.parse(
-        file_reader.read_text(runner_tools / "factory/quality.py", encoding="utf-8")
-    )
+def _detached_review_tool_root() -> Path:
+    root = Path(DOCKER_REVIEW_TOOLS)
+    info = root.lstat()
     require(
-        any(
-            isinstance(node, ast.FunctionDef) and node.name == "set_subject"
-            for node in checker.body
-        ),
-        "Accepted checker does not support an explicit subject",
+        root.resolve() == root
+        and stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.geteuid() == 0
+        and info.st_gid != 0
+        and stat.S_IMODE(info.st_mode) == 0o710,
+        "Docker Review tool staging differs from the bound mount",
     )
-    interpreter = prepared_python(runtime_root, development=True, runner_tools=runner_tools)
-    _record_provenance(
-        metadata,
-        kind="checker",
-        interpreter=interpreter,
-        factory=subject_tools.parent,
-        runner_tools=runner_tools,
-        revision=revision,
+    return root
+
+
+@contextmanager
+def accepted_checkout(
+    root: Path, revision: str, *, approved_tools: tuple[Path, ...] = ()
+) -> Iterator[Path]:
+    """Export one accepted revision without executing files from the worktree."""
+    prefix = (
+        subprocess.check_output(
+            ["git", "rev-parse", "--show-prefix"],
+            cwd=root,
+            text=True,
+            env=checkout_environment(),
+        )
+        .strip()
+        .rstrip("/")
     )
-    return [
-        str(interpreter),
-        "-E",
-        "-s",
-        "-B",
-        "-P",
-        "-c",
-        _SUBJECT_CHECKER_ENTRY,
-        str(runner_root / cwd / ".factory/tooling"),
-        str(subject_root / cwd),
-        *argv[1:],
-    ]
+    tree = revision + ":" + prefix if prefix else revision
+    detached_tools = bool(approved_tools) and detached_config_project(root) is not None
+    staging = _detached_review_tool_root() if detached_tools else None
+    with tempfile.TemporaryDirectory(prefix="factory-accepted-review-", dir=staging) as temporary:
+        directory = Path(temporary).resolve()
+        archive = directory / "tools.tar"
+        subprocess.run(
+            [
+                "git",
+                "--no-replace-objects",
+                "--literal-pathspecs",
+                "archive",
+                "--format=tar",
+                "--output",
+                str(archive),
+                tree,
+                *(("--", *(tool.as_posix() for tool in approved_tools)) if detached_tools else ()),
+            ],
+            cwd=root,
+            check=True,
+            env=checkout_environment(),
+            capture_output=True,
+        )
+        installed = directory / "accepted"
+        installed.mkdir()
+        with tarfile.open(archive) as bundle:
+            bundle.extractall(installed, filter="data")
+        if staging is not None:
+            directories = {directory, installed}
+            for path in approved_tools:
+                tool = installed / path
+                require(
+                    tool.resolve() == tool and stat.S_ISREG(tool.lstat().st_mode),
+                    "Approved Docker Review tool must be an accepted regular file",
+                )
+                directories.update(
+                    parent for parent in tool.parents if parent.is_relative_to(installed)
+                )
+            archive.unlink()
+            group = staging.stat().st_gid
+            for parent in directories:
+                os.chown(parent, -1, group)
+                parent.chmod(0o750)
+        yield installed
+
+
+@contextmanager
+def factory_check_arguments(
+    root: Path,
+    cwd: str,
+    revision: str,
+    report: Path,
+    metadata: PreparedProvenance,
+    *,
+    baseline_runtime: Path | None = None,
+) -> Iterator[list[str]]:
+    """Use accepted Make and dev sources with the explicit candidate checkout."""
+    candidate = (root / cwd).resolve()
+    runtime = (baseline_runtime / cwd).resolve() if baseline_runtime else candidate
+    make = make_for_project(root, candidate, factory_check.make_environment())
+
+    def capture(argv: list[str], directory: Path) -> tuple[int, str]:
+        result = capture_project_command(
+            argv,
+            directory,
+            project_root=root,
+            env=factory_check.make_environment(),
+            timeout=30,
+        )
+        return result.returncode, result.stdout
+
+    def prepare(accepted: Path) -> list[str]:
+        runner = (accepted / cwd).resolve()
+        runner_tools = runner / factory_check.FACTORY_DIRECTORY / "tooling"
+        interpreter = prepared_python(
+            runtime / factory_check.DEVELOPMENT_ENVIRONMENT,
+            development=True,
+            runner_tools=runner_tools,
+        )
+        source = factory_check.identify_subject(candidate)
+        metadata.update(
+            {
+                "kind": "factory-check",
+                "runner_revision": revision,
+                "runtime": str(interpreter.resolve()),
+                "runtime_sha256": factory_check.file_sha256(interpreter),
+                "environment_sha256": factory_check.file_sha256(
+                    interpreter.parent.parent / ".factory-ready.json"
+                ),
+                "subject": str(candidate / factory_check.FACTORY_DIRECTORY),
+                "runner_sha256": factory_check.runner_digest(runner),
+                "stages": factory_check.declared_stages(runner, make=make, capture=capture),
+                "requirements_sha256": factory_check.file_sha256(runner_tools / "requirements.txt"),
+                "dev_requirements_sha256": factory_check.file_sha256(
+                    runner_tools / "requirements-dev.txt"
+                ),
+                "subject_sha256": source["source_sha256"],
+                "delivery_entries_sha256": source["delivery_entries_sha256"],
+                "makefile_sha256": source["makefile_sha256"],
+                "installed_tests_sha256": source["installed_tests_sha256"],
+                "integration_tests_sha256": source["integration_tests_sha256"],
+                "devtools_sha256": source["devtools_sha256"],
+            }
+        )
+        return factory_check.check_argv(
+            runner, candidate, interpreter.parent.parent, report, make=make
+        )
+
+    if baseline_runtime:
+        yield prepare(root)
+    else:
+        with accepted_checkout(root, revision) as accepted:
+            yield prepare(accepted)
 
 
 def hashes(paths: Iterable[str]) -> dict[str, str | None]:
@@ -291,11 +385,23 @@ def hashes(paths: Iterable[str]) -> dict[str, str | None]:
     }
 
 
-def accepted_graph(factory_root: Path) -> dict[str, str]:
-    return load(factory_root / "graphs", "code-review")
+def accepted_graph(factory_root: Path, revision: str | None = None) -> dict[str, str]:
+    if revision is None:
+        return load(factory_root / "graphs", "code-review")
+    read = factory_reader(Path.cwd(), factory_root, revision)
+
+    def graph(name: str) -> str:
+        content = read(f"graphs/{name}.yaml")
+        require(content is not None, f"Missing accepted Review graph: {name}")
+        assert content is not None
+        return content.decode("utf-8")
+
+    return closure("code-review", graph)
 
 
 def feature_policy_path(revision: str, supplied: str) -> str | None:
+    if selected_config_project(Path.cwd()) is not None:
+        return installed_profile(Path.cwd(), supplied)
     configuration = subprocess.run(
         ["git", "show", revision + ":./.factory/factory.yaml"],
         check=False,
@@ -326,6 +432,7 @@ def accepted_revision(manifest: dict[str, Any], factory_root: Path) -> str | Non
     root = Path.cwd().resolve()
     pinned = manifest["project_policy"]
     profile = Path(pinned["profile_root"]) / pinned["manifest"]
+    installed_profile(root, profile.as_posix())
 
     def capture_policy(at: str, path: str) -> Any:
         if "selection" not in manifest:
@@ -340,7 +447,7 @@ def accepted_revision(manifest: dict[str, Any], factory_root: Path) -> str | Non
         )
 
     if manifest["mode"] in {"branch", "pr", "local"}:
-        revision = str(manifest["base_sha"])
+        revision = str(manifest.get("policy_base_sha", manifest["base_sha"]))
         policy = capture_policy(revision, profile.as_posix())
         require(
             policy == manifest["project_policy"], "Review policy differs from accepted Git revision"
@@ -354,6 +461,7 @@ def accepted_revision(manifest: dict[str, Any], factory_root: Path) -> str | Non
             text=True,
         )
         if head.returncode:
+            require(selected_config_project(root) is None, "Installed Review needs a Git head")
             return None
         revision = head.stdout.strip()
         require(revision == manifest["head_sha"], "Feature review requires the current Git head")
@@ -396,6 +504,35 @@ def accepted_revision(manifest: dict[str, Any], factory_root: Path) -> str | Non
             "Run review with an independent accepted factory installation for changed review tooling",
         )
     return revision
+
+
+def command_launcher(
+    root: Path, revision: str | None, directory: Path, argv: list[str]
+) -> tuple[str | None, Path | None]:
+    """Identify Review launchers without running preparation or re-exporting accepted tools."""
+    if _subject_unittest_index(argv) is not None:
+        environment = root / ".factory/.venv"
+        interpreter = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        return str(interpreter), environment
+    argument = argv[0]
+    if revision is not None and (Path(argument).is_absolute() or "/" in argument):
+        if _pinned_tool_path(root, directory, argument, verified_overlay(root)) is not None:
+            # The accepted revision authenticates this path. Its extracted location is temporary.
+            return None, None
+    return argument, None
+
+
+def _pinned_tool_path(root: Path, directory: Path, argument: str, overlay: bool) -> Path | None:
+    file = (directory / argument).absolute()
+    require(
+        ".." not in file.parts or file.resolve().is_relative_to(root),
+        "Check program escapes the reviewed workspace",
+    )
+    if file.is_relative_to(root):
+        relative_path = file.relative_to(root)
+        if not overlay or not overlay_path(relative_path.as_posix()):
+            return relative_path
+    return None
 
 
 @contextmanager
@@ -441,17 +578,10 @@ def command_arguments(
                 scripts.append(index)
                 break
     paths = {}
-    overlay = uses_factory_overlay(root)
+    overlay = verified_overlay(root)
     for index in scripts:
-        file = (directory / argv[index]).absolute()
-        require(
-            ".." not in file.parts or file.resolve().is_relative_to(root),
-            "Check program escapes the reviewed workspace",
-        )
-        if file.is_relative_to(root):
-            relative_path = file.relative_to(root)
-            if not overlay or not overlay_path(relative_path.as_posix()):
-                paths[index] = relative_path
+        if path := _pinned_tool_path(root, directory, argv[index], overlay):
+            paths[index] = path
     if not paths:
         targeted = subject_unittest(
             argv,
@@ -463,36 +593,12 @@ def command_arguments(
             revision=revision,
             selection_mode=selection_mode,
         )
-        if targeted is None:
-            targeted = subject_checker(
-                argv, cwd, root, root, root, metadata=metadata, revision=revision
-            )
         if targeted is not None:
             yield targeted
             return
         yield argv
         return
-    prefix = (
-        subprocess.check_output(
-            ["git", "rev-parse", "--show-prefix"], text=True, env=checkout_environment()
-        )
-        .strip()
-        .rstrip("/")
-    )
-    tree = revision + ":" + prefix if prefix else revision
-    with tempfile.TemporaryDirectory(prefix="factory-accepted-review-") as temporary:
-        directory = Path(temporary).resolve()
-        archive = directory / "tools.tar"
-        subprocess.run(
-            ["git", "archive", "--format=tar", "--output", str(archive), tree],
-            check=True,
-            env=checkout_environment(),
-            capture_output=True,
-        )
-        installed = directory / "accepted"
-        installed.mkdir()
-        with tarfile.open(archive) as bundle:
-            bundle.extractall(installed, filter="data")
+    with accepted_checkout(root, revision, approved_tools=tuple(paths.values())) as installed:
         targeted = subject_unittest(
             argv,
             cwd,
@@ -505,12 +611,6 @@ def command_arguments(
         )
         if targeted is not None:
             yield targeted
-            return
-        checker = subject_checker(
-            argv, cwd, root, installed, root, metadata=metadata, revision=revision
-        )
-        if checker is not None:
-            yield checker
             return
         effective = list(argv)
         for index, path in paths.items():
@@ -536,6 +636,27 @@ def command_arguments(
             yield effective
 
 
+def _bound_policy_base(root: Path, raw: dict[str, Any]) -> str | None:
+    from factory.isolated_runs.binding import control_directory, read_binding
+
+    trusted = raw.get("policy_base_sha")
+    if trusted is None:
+        return None
+    control = control_directory()
+    require(control is not None, "A separate Review policy base requires the bound Worktree")
+    assert control is not None
+    binding = read_binding(control)
+    require(
+        binding.mode == "worktree"
+        and Path(binding.workspace) == root
+        and binding.review_policy_base_sha is not None
+        and binding.review_policy_base_sha == trusted
+        and binding.base_sha == raw.get("base_sha"),
+        "Review policy base differs from the trusted Worktree binding",
+    )
+    return binding.review_policy_base_sha
+
+
 def capture(
     request: Document,
     factory_root: Path,
@@ -546,11 +667,21 @@ def capture(
     from factory.runtime.workflow_config import (
         default_profile,
         factory_without_grouping,
+        installed_review_settings,
         review_grouping,
     )
 
     raw = load_object(request)
-    checkout = str(Path.cwd().resolve())
+    require(
+        "implement_verified_checks" not in raw
+        or candidate is not None
+        and raw.get("mode") == "local",
+        "Implement verification evidence requires automatic Review of the bound candidate",
+    )
+    root = Path.cwd().resolve()
+    checkout = str(root)
+    factory_root = method_root(root, factory_root)
+    pinned_method = method_pin(root, factory_root)
     require(
         raw.get("candidate_checkout", checkout) == checkout, "Open the captured candidate checkout"
     )
@@ -558,6 +689,7 @@ def capture(
     comparison_base = None
     feature_identity = None
     if raw.get("mode") == "local":
+        _bound_policy_base(root, raw)
         raw = local_request(raw, candidate, factory_root)
     elif raw.get("mode") in {"pr", "branch"}:
         raw, comparison_base = revision_selection.comparison(raw, Path(checkout), factory_root)
@@ -598,6 +730,8 @@ def capture(
             paths.append(p)
     for c in manifest["followup_checks"]:
         paths.extend(c["execution"].get("inputs", []))
+    selected = selected_config_project(root)
+    engine = selected[0].engine if selected is not None else factory_root / "tooling"
     paths += [
         str(p.resolve())
         for directory, pattern in [
@@ -609,22 +743,18 @@ def capture(
     paths += [
         str((factory_root / p).resolve())
         for p in [
-            "factory.yaml",
             "roles/reviewer.md",
             "contracts/reviewer.md",
             "gates/roles/reviewer.md",
             "gates/common/verification-rules.md",
-            "tooling/factory/context/context.py",
-            "tooling/factory/checks/command.py",
-            "tooling/factory/runtime/commands/process.py",
             "skills/factory-code-review/SKILL.md",
         ]
     ]
-    paths += [str(p.resolve()) for p in (factory_root / "tooling/factory").rglob("*.py")]
-    paths.extend(
-        str(factory_root / path)
-        for path in ("tooling/bootstrap.py", "tooling/bin/cli", "tooling/bin/cli.cmd")
-    )
+    paths += [str(p.resolve()) for p in (engine / "factory").rglob("*.py")]
+    paths.extend(str(engine / path) for path in ("bootstrap.py", "bin/cli", "bin/cli.cmd"))
+    paths.extend([str(factory_root / "factory.yaml")] if pinned_method is None else [])
+    if selected is not None:
+        paths.append(str(engine / "factory/ocr-release.json"))
     paths.append(str(Path(__file__).resolve()))
     if manifest.get("diff_file"):
         paths.append(manifest["diff_file"])
@@ -634,9 +764,12 @@ def capture(
         "workspace": str(Path.cwd().resolve()),
         "tool_revision": revision,
         "source_evidence_identity": pinned_sources,
+        **({"method_pin": pinned_method} if pinned_method is not None else {}),
         **({"comparison_base": comparison_base} if comparison_base else {}),
         **({"feature_identity": feature_identity} if feature_identity else {}),
     }
+    if pinned_method is not None:
+        _, captured["method_settings"] = installed_review_settings(factory_root / "factory.yaml")
     if "selection" in manifest:
         profile = manifest["project_policy"]
         path = (PurePosixPath(profile["profile_root"]) / profile["manifest"]).as_posix()
@@ -654,7 +787,7 @@ def capture(
                 has_scope=bool(manifest["scope_files"]),
                 grouping=captured["review_grouping"],
             )
-    if manifest["mode"] == "local":
+    if manifest["mode"] == "local" or pinned_method is not None:
         fresh(captured)
     return captured
 
@@ -666,13 +799,21 @@ def capture_local(
     base: str | None,
     scope: list[str] | None,
     profile: str | None,
+    policy_base: str | None = None,
+    improvement_start: ImprovementStart | None = None,
 ) -> tuple[LocalSnapshot, str]:
     head, revision = local_snapshot.accepted_base(root, base)
-    factory = factory_reader(root, factory_root, revision)
-    active_profile = profile or configured_project(factory)
-    access = load_policy(factory, project_reader(root, revision), active_profile)
+    trusted = policy_base or revision
+    factory = factory_reader(root, factory_root, trusted)
+    active_profile = installed_profile(root, profile) or configured_project(factory)
+    access = load_policy(factory, project_reader(root, trusted), active_profile)
     return local_snapshot.capture_filtered(
-        root, head=head, base=revision, scope=scope, policy=access
+        root,
+        head=head,
+        base=revision,
+        scope=scope,
+        policy=access,
+        improvement_start=improvement_start,
     ), active_profile
 
 
@@ -689,17 +830,27 @@ def local_request(
     )
     root = Path.cwd()
     request = dict(raw)
+    policy_base = request.get("policy_base_sha")
     profile = request.pop("project_profile", None)
     require(
         profile is None or isinstance(profile, str), "Local Review project_profile must be a path"
     )
-    local, profile_path = capture_local(root, factory_root, base=base, scope=scope, profile=profile)
+    local, profile_path = capture_local(
+        root,
+        factory_root,
+        base=base,
+        scope=scope,
+        profile=profile,
+        policy_base=policy_base,
+        improvement_start=candidate.get("improvement_start") if candidate else None,
+    )
     if candidate is not None:
         require(candidate == local, "Implement candidate differs from the local Review snapshot")
     rows = local["selection"]
+    trusted = policy_base or local["base_sha"]
     access = load_policy(
-        factory_reader(root, factory_root, local["base_sha"]),
-        project_reader(root, local["base_sha"]),
+        factory_reader(root, factory_root, trusted),
+        project_reader(root, trusted),
         profile_path,
     )
     blocked = set(selection.paths(rows, role="excluded"))
@@ -707,7 +858,7 @@ def local_request(
     def permits(path: str) -> bool:
         return path not in blocked and access.classify(path).role != "excluded"
 
-    policy = review_snapshot(root, local["base_sha"], profile_path, permits=permits)
+    policy = review_snapshot(root, trusted, profile_path, permits=permits)
     if "project_policy" in raw:
         raw = {**raw, "project_policy": filter_review_snapshot(raw["project_policy"], permits)}
     sources = raw.get("source_evidence", {})
@@ -772,20 +923,43 @@ def unchanged_sources(
     return result
 
 
-def fresh(subject: dict[str, Any]) -> dict[str, Any]:
+def fresh(
+    subject: dict[str, Any], *, managed_commit: ManagedWorktreeCommit | None = None
+) -> dict[str, Any]:
     from factory.runtime.workflow_config import (
         factory_without_grouping,
+        installed_review_settings,
         matches_factory_grouping_source,
+        settings_match,
         validate_review_grouping_source,
     )
 
     manifest = subject["manifest"]
-    if Path.cwd().resolve() != Path(subject["workspace"]):
+    root = Path.cwd().resolve()
+    if root != Path(subject["workspace"]):
         raise ValueError("Open the reviewed workspace")
+    verified_overlay(root)
+    pinned_method = subject.get("method_pin")
+    require(
+        pinned_method == method_pin(root, Path(subject["workspace"])),
+        "Review method pin changed; start a new Review",
+    )
+    if pinned_method is not None:
+        _, current_settings = installed_review_settings(
+            Path(pinned_method["root"]) / "factory.yaml"
+        )
+        require(
+            settings_match(subject["method_settings"], current_settings),
+            "Review settings changed; start a new Review",
+        )
     if manifest["mode"] == "local" and not local_snapshot.matches_checkout(
-        manifest["local_snapshot"], Path.cwd()
+        manifest["local_snapshot"], Path.cwd(), managed_commit=managed_commit
     ):
         raise ValueError("review local snapshot drift; start a new run")
+    if "improvement_start" in manifest.get("local_snapshot", {}):
+        local_snapshot.check_visibility(
+            Path.cwd(), manifest["local_snapshot"], rule_package.access_of(subject["rules_policy"])
+        )
     if any(
         local_snapshot.working_identity(Path.cwd(), path) != identity
         for path, identity in subject.get("source_evidence_identity", {}).items()

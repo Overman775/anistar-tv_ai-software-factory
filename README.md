@@ -32,7 +32,7 @@
 ## 🚀 Установка проекта
 
 Для подготовки приложения используйте [AniStar Install](.agents/skills/anistar-install/SKILL.md).
-Установка и диагностика самой фабрики описаны в [Factory Install](.factory/skills/factory-install/SKILL.md).
+Для встроенной фабрики подготовьте Python 3.14 и выполните `.factory/tooling/bin/cli setup` из корня репозитория. [Настройки и проверка](docs/07_ai_tooling.md).
 
 **Вручную:** нужны Git, Bash, FVM, Python 3.10+, JDK 17 и настроенный Android SDK. Команды из корня проекта:
 
@@ -60,8 +60,6 @@ fvm dart run melos run run:dev
 
 ## 📄 Лицензия
 
-Код приложения и материалы моей AI Software Factory — скиллы, описания ролей, контракты и скрипты — распространяются по лицензии [MIT](LICENSE). Автор: [Alexey Zdorovich (Overman775)](https://github.com/Overman775).
+[Alexey Zdorovich (Overman775)](https://github.com/Overman775) распространяет код приложения и собственные материалы AI Software Factory по [Apache License 2.0](LICENSE). К ним относятся скиллы, описания ролей, контракты и скрипты. [Уведомление об авторских правах](NOTICE).
 
-При копировании или распространении копий либо существенных частей этих материалов сохраняйте уведомление об авторских правах и текст лицензии MIT.
-
-Сторонние компоненты и материалы могут распространяться на собственных условиях. Их лицензии остаются в силе.
+Сторонние компоненты и материалы сохраняют свои лицензии. См. [лицензии компонентов фабрики](.factory/licenses/), [иконок приложения](lib/packages/ui_kit/assets/icons/LICENSE) и [иконок прототипа](prototype/assets/lucide/LICENSE).

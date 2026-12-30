@@ -37,8 +37,7 @@ the parent. Never select fewer criteria merely to make a failing run pass.
 Every task declares non-empty `acceptance_ids` and `required_checks`.
 Use `independent_review` for an independent verdict, and `owner_review_ref` when the
 owner requested it. For a separately evidenced acceptance observation, set
-`assessor: judge` if it requires independent judgment, or `assessor: tester` if
-it requires Tester. An observation without an assessor is included in full Verify.
+`assessor: judge` for independent Judge judgment, or `assessor: verifier` for a Verifier observation. Programmatic Verify executes registered commands.
 A project review criterion is assessed at its declared review boundary.
 When the source explicitly requires a durable author handoff to a downstream
 task, retain that requirement in the source registry at intake (reuse the
@@ -64,7 +63,10 @@ product verification.
 Separate slice-local acceptance from final run acceptance before dispatch.
 Preserve mandatory focused checks and early independent Judge when applicable.
 Declare full-project tests, build, static checks and combined criteria on final
-integration, or on the sole task of a single-task run. In `auto` and `manual`,
+integration, or on the sole task of a single-task run. For parallel Worktree
+writers, check the actual combined Git tree. A conflict holds its authors'
+separate contributions. Use the accepted archive and then an explicit owner
+apply to return Worktree changes to the original checkout. In `auto` and `manual`,
 Code Review executes applicable full checks on the final candidate. The final
 Verifier reads that exact report and its evidence to assess the whole request.
 In `disabled`, supply the applicable task evidence to Verifier and keep any

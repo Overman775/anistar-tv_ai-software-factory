@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable, Collection, Iterable
+import unicodedata
+from collections.abc import Callable, Collection, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, NotRequired, Unpack, cast
 
@@ -14,6 +17,8 @@ from typing_extensions import TypedDict
 
 from factory import file_reader
 from factory.decisions.decision_contract import DefinitionData
+from factory.locations import Installation, ProjectLocations, resolve_project, resolve_runtime
+from factory.paths import FACTORY_ROOT
 from factory.project.contracts import (
     AcceptedDocument,
     Gate,
@@ -29,24 +34,25 @@ from factory.project.profile_rules import (
     local_policy_files,
     relative,
     require,
+    rule_groups,
     select_rules,
     validate,
 )
 from factory.validation import validation_message
 
 
-@with_config(ConfigDict(strict=True, extra="forbid"))
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class ProfileManifest(ProjectData):
     gate_files: NotRequired[list[str]]
     decision_files: NotRequired[list[str]]
 
 
-@with_config(ConfigDict(strict=True, extra="forbid"))
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class GateFile(TypedDict):
     gates: Annotated[list[Gate], Field(min_length=1)]
 
 
-@with_config(ConfigDict(strict=True, extra="forbid"))
+@with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class DecisionFile(TypedDict):
     decisions: Annotated[list[DefinitionData], Field(min_length=1)]
 
@@ -84,6 +90,24 @@ def safe_path(root: str | Path, rel: str, *, exists: bool = True) -> Path:
     return file
 
 
+def project_path(root: str | Path, rel: str) -> Path:
+    """Check the declared spelling even on case-insensitive filesystems."""
+    file = safe_path(root, rel, exists=False)
+    parent = Path(root).resolve()
+    for part in Path(rel).parts:
+        folded = unicodedata.normalize("NFC", part).casefold()
+        aliases = [
+            entry.name
+            for entry in parent.iterdir()
+            if unicodedata.normalize("NFC", entry.name).casefold() == folded
+        ]
+        require(aliases, f"missing file: {rel}")
+        require(aliases == [part], f"project path has a case or Unicode alias: {rel}")
+        parent /= part
+    require(file.is_file(), f"missing file: {rel}")
+    return file
+
+
 def parse_yaml(data: str | bytes) -> Any:
     class UniqueLoader(yaml.SafeLoader):
         pass
@@ -107,7 +131,7 @@ def parse_yaml(data: str | bytes) -> Any:
 
 
 def compose_profile(
-    raw: str | bytes, read_definition: Callable[[str], str | bytes]
+    raw: str | bytes, read_definition: Callable[[str], str | bytes], *, connected: bool = False
 ) -> tuple[ProjectData, list[str]]:
     """Resolve explicit definition files, then validate the combined policy.
 
@@ -118,6 +142,8 @@ def compose_profile(
         data = PROFILE_MANIFEST.validate_python(parse_yaml(raw))
     except ValidationError as exc:
         raise ValueError(validation_message("Project policy", exc, PROFILE_MANIFEST)) from None
+    if connected:
+        require("factory" in data, "missing factory selector (expected current)")
     gate_files = data.pop("gate_files", None)
     decision_files = data.pop("decision_files", None)
     paths = [*(gate_files or []), *(decision_files or [])]
@@ -149,8 +175,124 @@ def compose_profile(
     return validate(data), paths
 
 
+_bound_project: ContextVar[ProjectLocations | None] = ContextVar("bound_project", default=None)
+_detached_project: ContextVar[tuple[Installation, Path] | None] = ContextVar(
+    "detached_project", default=None
+)
+
+
+@contextmanager
+def use_detached_project(installation: Installation, workspace: Path) -> Iterator[None]:
+    """Use the qualified mounted method for one detached checkout."""
+    require(_bound_project.get() is None, "Conflicting project location binding")
+    require(
+        not installation.is_source and workspace.resolve(strict=True) == workspace,
+        "Invalid detached project selection",
+    )
+    selection = (installation, workspace)
+    require(_detached_project.get() in (None, selection), "Conflicting detached project binding")
+    with _detached_project.set(selection):
+        yield
+
+
+def selected_config_project(
+    workspace: str | Path | None = None,
+) -> tuple[Installation, Path] | None:
+    bound = bound_project_locations(workspace)
+    if bound is not None:
+        return bound.installation, bound.workspace.root.directory
+    return detached_config_project(workspace)
+
+
+def detached_config_project(
+    workspace: str | Path | None = None,
+) -> tuple[Installation, Path] | None:
+    selected = _detached_project.get()
+    if selected is not None and workspace is not None:
+        require(
+            Path(workspace).resolve() == selected[1], "Workspace differs from detached checkout"
+        )
+    return selected
+
+
+@contextmanager
+def _bind_verified_project(locations: ProjectLocations) -> Iterator[None]:
+    """Carry the result of the caller's physical checkout verification."""
+    require(_detached_project.get() is None, "Conflicting detached project binding")
+    require(_bound_project.get() in (None, locations), "Conflicting project location binding")
+    with _bound_project.set(locations):
+        yield
+
+
+@contextmanager
+def use_project_locations(locations: ProjectLocations) -> Iterator[None]:
+    """Carry one validated checkout/installation through command-internal callbacks."""
+    require(_detached_project.get() is None, "Conflicting detached project binding")
+    controller = locations.project.checkout.root.directory
+    active = resolve_project(locations.installation, controller)
+    require(active is not None and active.project == locations.project, "Project binding changed")
+    assert active is not None
+    if locations.run_id is not None:
+        active = resolve_runtime(active, locations.workspace.root.directory, locations.run_id)
+    require(active == locations, "Project location selection changed")
+    with _bind_verified_project(locations):
+        yield
+
+
+def bound_project_locations(workspace: str | Path | None = None) -> ProjectLocations | None:
+    locations = _bound_project.get()
+    if locations is not None and workspace is not None:
+        require(
+            Path(workspace).resolve() == locations.workspace.root.directory,
+            "Workspace differs from the bound project checkout",
+        )
+    return locations
+
+
+def configured_profile(config: str | Path) -> Path:
+    """Resolve an explicit source/development profile reference."""
+    config = Path(config).absolute()
+    settings = parse_yaml(file_reader.read_bytes(config))
+    require(isinstance(settings, dict), "factory settings must be a mapping")
+    return safe_path(config.parent, settings.get("project"))
+
+
+def configured_policy(
+    config: str | Path,
+    workspace: str | Path | None = None,
+    *,
+    installation: Installation | None = None,
+) -> Policy:
+    """Resolve the same profile for every consumer of the selected composition."""
+    selected = selected_config_project(workspace)
+    if selected is not None:
+        require(installation in (None, selected[0]), "Conflicting project installation")
+        installation, workspace = selected
+    if installation is None or installation.is_source:
+        return load_profile(configured_profile(config))
+    require(
+        Path(config).absolute() == installation.method / "factory.yaml",
+        "use the selected method settings",
+    )
+    require(workspace is not None, "select an explicit project checkout")
+    assert workspace is not None
+    return load_installed_profile(installation, workspace)
+
+
+def load_installed_profile(installation: Installation, workspace: str | Path) -> Policy:
+    """Read the project policy of an explicitly selected installed checkout."""
+    manifest = project_path(workspace, ".factory/project.yaml")
+    return load_profile(
+        manifest,
+        workspace_root=workspace,
+        connected=True,
+        resolve=project_path,
+        method_root=installation.method,
+    )
+
+
 def profile_workspace(path: str | Path) -> Path:
-    """Installed profiles belong to the nearest .agents directory's project."""
+    """Installed profiles belong to the nearest .factory directory's project."""
     path = Path(path).absolute()
     return next((p.parent for p in path.parents if p.name == ".factory"), path.parent)
 
@@ -162,6 +304,8 @@ def load_profile(
     resolve: Callable[[str | Path, str], Path] = safe_path,
     workspace_root: str | Path | None = None,
     omit_local_files: Collection[str] = (),
+    connected: bool = False,
+    method_root: Path = FACTORY_ROOT,
 ) -> Policy:
     """Read a profile, explicit gate/decision files and local rules once. Never run project code."""
     path = Path(path).absolute()
@@ -182,19 +326,50 @@ def load_profile(
         files[str(file)] = sha(content)
         return content
 
-    data, _ = compose_profile(raw, read_definition)
+    data, _ = compose_profile(raw, read_definition, connected=connected)
+    for name, rel in data.get("skills", {}).items():
+        require(
+            not any(
+                (method_root / folder / name).exists() for folder in ("skills", "gates/skills")
+            ),
+            f"project skill shadows an installed skill: {name}",
+        )
+        if rel in omit_local_files:
+            continue
+        skill = resolve(path.parent, rel)
+        content = read_bytes(skill)
+        files[str(skill)] = sha(content)
+        lines = content.decode("utf-8").splitlines()
+        closing = next((i for i, line in enumerate(lines[1:], 1) if line == "---"), None)
+        require(
+            lines and lines[0] == "---" and closing is not None,
+            f"missing project skill metadata: {name}",
+        )
+        metadata = parse_yaml("\n".join(lines[1:closing]))
+        require(
+            isinstance(metadata, dict) and metadata.get("name") == name,
+            f"project skill metadata name must match: {name}",
+        )
+    if connected:
+        for document in data.get("documents", {}).values():
+            resolve(workspace, document["path"])
+        for rules in rule_groups(data).values():
+            for rule in rules:
+                if "project_file" in rule:
+                    resolve(workspace, rule["project_file"])
     local_paths = local_policy_files(data, profile_root)
     for rel in local_paths:
         if rel in omit_local_files:
             continue
-        file = resolve(path.parent, rel)
+        file = path.parent / rel
         if str(file) not in files:
+            file = resolve(path.parent, rel)
             files[str(file)] = sha(read_bytes(file))
     composition = {
         "data": data,
         "files": {Path(p).relative_to(path.parent).as_posix(): h for p, h in files.items()},
     }
-    return {
+    policy: Policy = {
         "data": data,
         "path": str(path),
         "workspace": str(workspace),
@@ -202,6 +377,15 @@ def load_profile(
         "files": files,
         "hash": fingerprint(composition),
     }
+    if connected:
+        policy["connected"] = True
+    return policy
+
+
+def project_skills(policy: Policy) -> dict[str, Path]:
+    """Explicit registration inputs. The profile loader has already validated them."""
+    root = Path(policy["path"]).parent
+    return {name: root / rel for name, rel in policy["data"].get("skills", {}).items()}
 
 
 def selected_materials(
@@ -213,6 +397,13 @@ def selected_materials(
 ) -> list[tuple[Path, Rule]]:
     root = Path(policy["path"]).parent
     data = policy["data"]
+    if policy.get("connected"):
+        require(
+            Path(workspace).resolve() == Path(policy["workspace"]),
+            "workspace differs from the pinned project",
+        )
+        if resolve is safe_path:
+            resolve = project_path
     result = []
     for rule in select_rules(data, **selection):
         if "file" in rule:
@@ -229,7 +420,6 @@ def material_entries(
     *,
     read_bytes: Callable[[Path], bytes] = file_reader.read_bytes,
     resolve: Callable[[str | Path, str], Path] = safe_path,
-    user: Path | None = None,
     **selection: Unpack[Selection],
 ) -> list[MaterialEntry]:
     """One read per file, all selection reasons retained; rule scope stays local."""
@@ -238,25 +428,18 @@ def material_entries(
         key = str(file)
         if key not in entries:
             raw = read_bytes(file)
+            digest = sha(raw)
+            require(policy["files"].get(key, digest) == digest, f"policy drift: {file}")
             entries[key] = {
                 "path": key,
                 "content": raw.decode("utf-8"),
-                "sha256": sha(raw),
+                "sha256": digest,
                 "reason": "project profile",
                 "audience": selection["audience"],
                 "rules": [],
             }
         entries[key]["rules"].append(
             cast(Rule, {k: rule[k] for k in ("id", "for", "usage") if k in rule})
-        )
-    if user is not None and str(user) not in entries:
-        raw = read_bytes(user)
-        entries[str(user)] = MaterialEntry(
-            path=str(user),
-            content=raw.decode("utf-8"),
-            sha256=sha(raw),
-            reason="project user instructions",
-            audience=selection["audience"],
         )
     return list(entries.values())
 
@@ -469,6 +652,7 @@ def review_materials(
         "AGENTS.md" in value["documents"] or "AGENTS.md" in withheld,
         "missing accepted AGENTS.md for review",
     )
+    # Historical snapshots can already contain their accepted owner document.
     user_path = ".factory/memory/USER.md"
     key = str(Path(workspace) / user_path)
     if user_path in value["documents"] and key not in entries:

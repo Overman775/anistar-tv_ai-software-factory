@@ -3,11 +3,15 @@
 import json
 import subprocess
 import unittest
+from pathlib import Path
 from typing import Any
+
+import pytest
 
 from factory.runtime import graph_inputs
 from factory.runtime.workflow_core import Invalid
 from tests import CLI
+from tests.factory.cli_invocation import invoke_cli
 from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
 
@@ -31,6 +35,7 @@ class SpecialistTests(unittest.TestCase):
             ],
             text=True,
             capture_output=True,
+            check=False,
         )
         self.assertEqual(ok, result.returncode == 0, result.stdout + result.stderr)
         response = json.loads(result.stdout)
@@ -42,8 +47,18 @@ class SpecialistTests(unittest.TestCase):
         self.f.start(node)
         return self.f.ledger.read()["nodes"][node]["dispatch_id"]
 
+    @pytest.mark.level("integration")
     def test_diagnosis_receipt_returns_to_original_investigation(self) -> None:
         f = self.f
+
+        def setup_call(group: str, *args: str) -> Any:
+            result = invoke_cli(
+                [group, "--workspace", str(f.root), "--config", str(self.config), *args, "--json"],
+                cwd=Path.cwd(),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return json.loads(result.stdout)["result"]
+
         f.g["tasks"]["label"]["inquiry"] = "diagnosis"
         node = "explore-label"
         ticket = self.start(node)
@@ -52,7 +67,7 @@ class SpecialistTests(unittest.TestCase):
             ("setup", "reproduction", "First label read immediately after restart is stale"),
             ("cache", "observation", "Fixture always misses the cache, so this read bypasses it"),
         ]:
-            self.run_cli(
+            setup_call(
                 *args,
                 "--request",
                 reference,
@@ -63,7 +78,7 @@ class SpecialistTests(unittest.TestCase):
                 "--path",
                 "lib/example.dart",
             )
-        resumed = self.run_cli(*args)
+        resumed = setup_call(*args)
         self.assertEqual(["setup", "cache"], [r["request_id"] for r in resumed["records"]])
         self.assertEqual(
             f.ledger.read()["graph"]["sources"]["request"]["hash"], resumed["source_hash"]
@@ -84,29 +99,19 @@ class SpecialistTests(unittest.TestCase):
             "lib/example.dart",
         )
         auth = ("workflow", "authorize-check", node, "--dispatch", ticket, "--request", "trace")
-        check_node = self.run_cli(*auth)["tester_node"]
-        self.assertEqual(check_node, self.run_cli(*auth)["tester_node"])
-        self.assertIn(check_node, self.run_cli("workflow", "status")["runnable"])
-        f.start(check_node)
-        check_ticket = f.ledger.read()["nodes"][check_node]["dispatch_id"]
-        actual = self.run_cli(
-            "checks",
-            "run",
-            check_node,
-            "behavior",
-            "--dispatch",
-            check_ticket,
-            "--request",
-            "trace-check",
-        )
-        f.ledger.finish(check_node, f.report(check_node, checks=[actual]))
-        state = self.run_cli(*args)
+        check_node = self.run_cli(*auth)["verification_node"]
+        self.assertEqual(check_node, self.run_cli(*auth)["verification_node"])
+        self.assertIn(check_node, list(self.run_cli("workflow", "status")["verification_tickets"]))
+        check_ticket = f.ledger.next_actions()["verification_tickets"][check_node]
+        self.assertNotEqual(ticket, check_ticket)
+        result = setup_call("workflow", "verify", check_node, "--ticket", check_ticket)
+        self.assertEqual("PASS", result["outcome"])
+        receipt = result["receipts"]["behavior"]
+        state = setup_call(*args)
         self.assertEqual(ticket, state["dispatch_id"])
-        self.assertEqual(
-            [actual["execution_id"]], state["requested_verification"][check_node]["receipts"]
-        )
+        self.assertEqual([receipt], state["requested_verification"][check_node]["receipts"])
         self.assertEqual("running", f.ledger.read()["nodes"][node]["status"])
-        self.run_cli(
+        setup_call(
             *args,
             "--request",
             "cause",
@@ -117,12 +122,15 @@ class SpecialistTests(unittest.TestCase):
             "--path",
             "lib/example.dart",
             "--receipt",
-            actual["execution_id"],
+            receipt,
         )
         f.ledger.finish(node, f.report(node, stage_result="ROOT_CAUSE_FOUND"))
         self.assertEqual(1, len(f.ledger.read()["executions"]))
-        self.assertEqual(["verify-label"], self.run_cli("workflow", "status")["runnable"])
+        self.assertEqual(
+            ["verify-label"], list(self.run_cli("workflow", "status")["verification_tickets"])
+        )
 
+    @pytest.mark.level("integration")
     def test_diagnosis_can_return_a_named_blocker(self) -> None:
         f = self.f
         f.g["tasks"]["label"]["inquiry"] = "diagnosis"
@@ -137,6 +145,7 @@ class SpecialistTests(unittest.TestCase):
         f.ledger.finish(node, report)
         self.assertEqual(report["evidence"], f.ledger.read()["nodes"][node]["report"]["evidence"])
 
+    @pytest.mark.level("integration")
     def test_implementer_owns_the_accompanying_readme(self) -> None:
         f = self.f
         task = f.g["tasks"]["label"]
@@ -158,9 +167,10 @@ class SpecialistTests(unittest.TestCase):
             ),
         )
         status = self.run_cli("workflow", "status")
-        self.assertEqual(["verify-label"], status["runnable"])
+        self.assertEqual(["verify-label"], list(status["verification_tickets"]))
         self.assertNotIn("doc-writer", status["task_routes"]["label"]["roles"])
 
+    @pytest.mark.level("integration")
     def test_docs_resume_and_verify_both_documents_and_links(self) -> None:
         f = self.f
         docs = ["api.md", "guide.md"]

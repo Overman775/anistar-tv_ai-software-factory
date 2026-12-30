@@ -14,12 +14,14 @@ from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
+import pytest
 import yaml
 from examples import example_workflow, reviewed_slice
 
 from factory.context import context
-from factory.project.contracts import AcceptedDocument, Policy, ProjectData, Selection
+from factory.project.contracts import AcceptedDocument, Policy, Selection
 from factory.project.profile_io import (
     check_frozen,
     freeze_materials,
@@ -34,7 +36,6 @@ from factory.project.profile_rules import (
     matches,
     required_checks,
     review_criteria,
-    select_rules,
     validate,
 )
 from factory.project.project import review_snapshot
@@ -43,40 +44,15 @@ from factory.runtime.workflow_core import Invalid
 from factory.runtime.workflow_graph import expand_intake_checks, validate_graph
 from factory.tasks.contracts import TaskSelection
 from tests import CLI
+from tests.factory.cli_invocation import invoke_cli
+from tests.factory.project.fixture_policy import fixture_profile
 from tests.factory.runtime import workflow_fixture
 from tests.factory.runtime.store_fixture import has_current, overwrite
 
 ROOT = workflow_fixture.ROOT
 
 
-def fixture_profile() -> ProjectData:
-    return {
-        "id": "requests",
-        "rules": {
-            "coordinator": [{"id": "coord", "file": "coordinator.md"}],
-            "worker": [
-                {
-                    "id": "server",
-                    "for": {
-                        "roles": ["implementer", "tester", "judge"],
-                        "paths_any": ["services/api/**"],
-                    },
-                    "file": "backend.md",
-                },
-                {
-                    "id": "browser",
-                    "for": {
-                        "roles": ["implementer", "tester", "judge"],
-                        "paths_any": ["apps/web/**"],
-                    },
-                    "file": "frontend.md",
-                },
-            ],
-        },
-        "gates": [],
-    }
-
-
+@pytest.mark.level("integration")
 class ProjectTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="factory-project-test-")
@@ -95,78 +71,7 @@ class ProjectTests(unittest.TestCase):
         file.write_text(yaml.safe_dump(data or self.data))
         return load_profile(file)
 
-    def test_backend_frontend_and_joint_slice_keep_one_universal_role(self) -> None:
-        policy = self.policy()
-        for scope, expected in [
-            (["services/api/app.py"], {"server"}),
-            (["apps/web/app.ts"], {"browser"}),
-            (["services/api/app.py", "apps/web/app.ts"], {"server", "browser"}),
-        ]:
-            for role in ["implementer", "tester", "judge"]:
-                rules = select_rules(
-                    policy["data"],
-                    process="implement",
-                    audience="worker",
-                    role=role,
-                    stage="work",
-                    scope=scope,
-                )
-                self.assertEqual(expected, {r["id"] for r in rules})
-                self.assertNotIn("Flutter", str(rules))
-                self.assertNotIn("coordinator", str(rules))
-
-    def test_unknown_scope_retains_rules_and_empty_or_invalid_scope_is_error(self) -> None:
-        self.assertEqual(
-            2,
-            len(
-                select_rules(
-                    self.data,
-                    process="implement",
-                    audience="worker",
-                    role="implementer",
-                    scope=None,
-                )
-            ),
-        )
-        for scope in [[], ["../outside"], ["a.py", "a.py"]]:
-            with self.assertRaises(ValueError):
-                select_rules(
-                    self.data,
-                    process="implement",
-                    audience="worker",
-                    role="implementer",
-                    scope=scope,
-                )
-
-    def test_rule_groups_reject_legacy_shapes_and_recipient_overrides(self) -> None:
-        invalid: list[object] = [
-            [],
-            None,
-            {"workers": []},
-            {"worker": {}},
-            {"worker": [{"id": "old", "audience": ["worker"], "file": "backend.md"}]},
-            {
-                "coordinator": [
-                    {"id": "role", "for": {"roles": ["implementer"]}, "file": "backend.md"}
-                ]
-            },
-            {
-                "worker": [{"id": "same", "file": "backend.md"}],
-                "coordinator": [{"id": "same", "file": "backend.md"}],
-            },
-        ]
-        for rules in invalid:
-            with self.subTest(rules=rules), self.assertRaises(ValueError):
-                validate({"id": "fixture", "rules": rules})
-
     def test_optional_groups_and_shared_material_keep_recipients_separate(self) -> None:
-        groups: list[dict[str, list[object]]] = [{}, {"worker": []}, {"coordinator": []}]
-        for rules in groups:
-            data = validate({"id": "fixture", "rules": rules})
-            self.assertEqual([], select_rules(data, process="planning", audience="coordinator"))
-            self.assertEqual(
-                [], select_rules(data, process="implement", audience="worker", role="implementer")
-            )
         data = {
             "id": "fixture",
             "rules": {
@@ -190,18 +95,6 @@ class ProjectTests(unittest.TestCase):
         (self.root / "backend.md").write_text("Changed shared policy")
         self.assertNotEqual(policy["hash"], self.policy(data)["hash"])
 
-    def test_exact_glob_semantics(self) -> None:
-        for pattern, path, expected in [
-            ("a/*.py", "a/x/y.py", False),
-            ("a/**/x.py", "a/x.py", True),
-            ("a/**", "ab/x.py", False),
-            ("**/*.py", "x.py", True),
-            ("a/*.py", "a/x.py", True),
-        ]:
-            self.assertEqual(
-                expected, matches({"paths_any": [pattern]}, process="implement", scope=[path])
-            )
-
     def test_every_coordinator_process_resolves_without_implement_graph(self) -> None:
         policy = self.policy()
         for process in [
@@ -219,53 +112,6 @@ class ProjectTests(unittest.TestCase):
                 policy, self.root, process=process, audience="coordinator", scope=None
             )
             self.assertEqual(["Coordinator project context"], [e["content"] for e in entries])
-
-    def test_unknown_fields_duplicate_ids_bad_selectors_and_cycles_rejected(self) -> None:
-        changes: list[Callable[[Any], object]] = [
-            lambda d: d.update(include=["other.yaml"]),
-            lambda d: d.update(support_files=[]),
-            lambda d: d.update(support_files=["backend.md"]),
-            lambda d: d["rules"]["worker"].append(deepcopy(d["rules"]["worker"][0])),
-            lambda d: d["rules"]["worker"][0]["for"].update(roles=["backend-implementer"]),
-            lambda d: d["rules"]["worker"][0]["for"].update(paths_any=[]),
-            lambda d: d["rules"]["worker"][0].update(file="../outside"),
-            lambda d: d["rules"]["worker"][0].update(forbidden="ignored"),
-            lambda d: d["rules"]["worker"][0].update(audience=["coordinator"]),
-            lambda d: d.update(decomposition={}),
-            lambda d: d["gates"].append(
-                {
-                    "id": "review",
-                    "at": ["code-review.complete"],
-                    "criteria": [
-                        {"id": "SYS-INTENT", "lens": "system-design", "question": "override"}
-                    ],
-                }
-            ),
-        ]
-        for change in changes:
-            data = deepcopy(self.data)
-            change(data)
-            with self.subTest(data=data), self.assertRaises(ValueError):
-                validate(data)
-        data = deepcopy(self.data)
-        data["gates"] = [
-            {
-                "id": "verify",
-                "at": ["implement.verify"],
-                "checks": [
-                    {
-                        "id": c,
-                        "kind": "observation",
-                        "level": "slice",
-                        "method": "observe",
-                        "after": [other],
-                    }
-                    for c, other in [("a", "b"), ("b", "a")]
-                ],
-            }
-        ]
-        with self.assertRaisesRegex(ValueError, "cycle"):
-            validate(data)
 
     def test_duplicate_yaml_key_missing_and_symlink_files_block(self) -> None:
         file = self.root / "project.yaml"
@@ -395,9 +241,8 @@ class ProjectTests(unittest.TestCase):
             task = full["tasks"][task_id]
             self.assertEqual(
                 [
-                    "behavior",
-                    "anistar-check",
                     "anistar-test-e2e",
+                    "anistar-check",
                     "anistar-build-android-prod-apk",
                 ],
                 [c["id"] for c in task["required_checks"]],
@@ -408,8 +253,8 @@ class ProjectTests(unittest.TestCase):
             with self.assertRaisesRegex(Invalid, "missing/changed"):
                 validate_graph(explicit, fixture.config, fixture.root)
             conflict = deepcopy(graph)
-            conflict["tasks"][task_id]["required_checks"].append(task["required_checks"][1])
-            with self.assertRaisesRegex(Invalid, "conflicts"):
+            conflict["tasks"][task_id]["required_checks"][0]["method"] = "Conflicting check"
+            with self.assertRaisesRegex(Invalid, "missing/changed"):
                 expand_intake_checks(conflict, fixture.config)
             saved = fixture.ledger.init(graph, fixture.config)["graph"]
             self.assertEqual(full["tasks"], saved["tasks"])
@@ -422,7 +267,7 @@ class ProjectTests(unittest.TestCase):
         graph["tasks"]["label"]["project_check_inputs"] = {"anistar-check": ["extra.txt"]}
         task = expand_intake_checks(graph, fixture.config)["tasks"]["label"]
         check_task(fixture.config["_project"]["data"], task, final=True)
-        check = task["required_checks"][1]
+        check = next(check for check in task["required_checks"] if check["id"] == "anistar-check")
         assert check["kind"] != "observation"
         self.assertEqual(
             ["pubspec.yaml", "pubspec.lock", "extra.txt"], check["execution"]["inputs"]
@@ -572,7 +417,6 @@ class ProjectTests(unittest.TestCase):
                 revision = git("rev-parse", "HEAD")
                 blob = git("rev-parse", "HEAD:AGENTS.md")
                 (root / "AGENTS.md").write_text("later commit", encoding="utf-8")
-                git("add", ".")
                 git(
                     "-c",
                     "user.name=Fixture",
@@ -581,46 +425,75 @@ class ProjectTests(unittest.TestCase):
                     "-c",
                     "commit.gpgsign=false",
                     "commit",
-                    "-qm",
+                    "-qam",
                     "later",
                 )
                 (root / "AGENTS.md").write_text("working copy", encoding="utf-8")
 
-                def cli(value: str, root: Path = root) -> subprocess.CompletedProcess[str]:
+                def cli(
+                    value: str,
+                    root: Path = root,
+                    *,
+                    profile_path: str = "project.yaml",
+                    launch: bool = True,
+                ) -> subprocess.CompletedProcess[str]:
+                    args = [
+                        "project",
+                        "--workspace",
+                        str(root),
+                        "review-policy",
+                        "--profile-path",
+                        profile_path,
+                        "--revision",
+                        value,
+                    ]
+                    if not launch:
+                        return invoke_cli(args, cwd=Path.cwd())
                     return subprocess.run(
-                        [
-                            *CLI,
-                            "project",
-                            "--workspace",
-                            str(root),
-                            "review-policy",
-                            "--profile-path",
-                            "project.yaml",
-                            "--revision",
-                            value,
-                        ],
+                        [*CLI, *args],
                         capture_output=True,
                         text=True,
+                        check=False,
                     )
 
-                mixed = "".join(c.upper() if i % 2 == 0 else c for i, c in enumerate(revision))
-                for value in (revision, revision.upper(), mixed):
-                    with self.subTest(revision=value):
-                        result = cli(value)
-                        self.assertEqual(0, result.returncode, result.stderr)
-                        pinned = json.loads(result.stdout)
-                        self.assertEqual("git:" + revision, pinned["source"])
-                        self.assertEqual(
-                            "baseline AGENTS.md", pinned["documents"]["AGENTS.md"]["content"]
-                        )
-                for invalid in (
-                    revision[:-1],
-                    revision + "0",
-                    "g" * len(revision),
-                    "0" * len(revision),
-                    blob,
-                ):
-                    self.assertNotEqual(0, cli(invalid).returncode, invalid)
+                result = cli(revision.upper())
+                self.assertEqual(0, result.returncode, result.stderr)
+                pinned = json.loads(result.stdout)
+                self.assertEqual("git:" + revision, pinned["source"])
+                self.assertEqual("baseline AGENTS.md", pinned["documents"]["AGENTS.md"]["content"])
+
+                # Revision validation must win before an invalid policy path is read.
+                truncated = cli(revision[:-1], profile_path="../project.yaml")
+                self.assertEqual(1, truncated.returncode)
+                self.assertEqual("", truncated.stdout)
+                self.assertIn(
+                    "BLOCKED: Project policy: full baseline commit SHA required",
+                    truncated.stderr.splitlines(),
+                )
+
+                zero = "0" * len(revision)
+                for invalid in (blob, zero):
+                    with self.subTest(cli_rejected=invalid):
+                        refused = cli(invalid, launch=False)
+                        self.assertEqual(1, refused.returncode)
+                        self.assertEqual("", refused.stdout)
+                        self.assertIn("BLOCKED: Command", refused.stderr)
+                        self.assertIn(f"'ls-tree', '-z', '{invalid}'", refused.stderr)
+
+                wrong_length = revision + "0" * 24 if object_format == "sha1" else revision[:40]
+                for reason, invalid in (("storage length", wrong_length), ("blob", blob)):
+                    with (
+                        self.subTest(invalid=reason),
+                        self.assertRaisesRegex(
+                            ValueError, "^Project policy: full baseline commit SHA required$"
+                        ),
+                    ):
+                        review_snapshot(root, invalid, "project.yaml")
+                for missing in ("d" * len(revision), zero):
+                    with self.subTest(missing=missing):
+                        with self.assertRaises(subprocess.CalledProcessError) as error:
+                            review_snapshot(root, missing, "project.yaml")
+                        self.assertEqual(["cat-file", "-t", missing], error.exception.cmd[-3:])
 
     def test_review_stage_documents_are_pinned_and_selected_by_cli(self) -> None:
         data: Any = deepcopy(self.data)
@@ -704,6 +577,11 @@ class ProjectTests(unittest.TestCase):
         sibling = child.parent / "sibling"
         sibling.mkdir()
         (sibling / "tracked").write_text("tracked", encoding="utf-8")
+        alias = self.root / "alias"
+        alias.symlink_to(child, target_is_directory=True)
+        reentry = self.root / "reentry"
+        reentry.symlink_to(".", target_is_directory=True)
+        (child / "linked").symlink_to(".", target_is_directory=True)
 
         def git(*args: str) -> str:
             return subprocess.run(
@@ -725,7 +603,13 @@ class ProjectTests(unittest.TestCase):
         )
         revision = git("rev-parse", "HEAD")
         (child / "AGENTS.md").write_text("Candidate policy", encoding="utf-8")
-        nested = review_snapshot(child, revision, "project.yaml")
+        with patch.object(subprocess, "run", wraps=subprocess.run) as git_calls:
+            nested = review_snapshot(child, revision, "project.yaml")
+        lookups = [
+            call.args[0][-1] for call in git_calls.call_args_list if "ls-tree" in call.args[0]
+        ]
+        for name in ("nested", "nested/project", "nested/project/AGENTS.md"):
+            self.assertEqual(lookups.count(":(literal)" + name), 1)
         root = review_snapshot(self.root, revision, "project.yaml")
         self.assertEqual("child", nested["profile"]["id"])
         self.assertEqual("Child policy", nested["documents"]["AGENTS.md"]["content"])
@@ -734,6 +618,9 @@ class ProjectTests(unittest.TestCase):
         )
         self.assertEqual("requests", root["profile"]["id"])
         self.assertEqual("Root policy", root["documents"]["AGENTS.md"]["content"])
+        self.assertEqual(
+            hashlib.sha256(b"Python API rules").hexdigest(), root["files"]["backend.md"]
+        )
         if sys.platform != "win32":
             self.assertEqual(
                 "child", review_snapshot(colon_child, revision, "project.yaml")["profile"]["id"]
@@ -742,6 +629,20 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(
             "child", review_snapshot(via_parent, revision, "project.yaml")["profile"]["id"]
         )
+
+        for workspace, profile_path, blocked in (
+            (alias, "project.yaml", "alias"),
+            (reentry / "nested" / "project", "project.yaml", "reentry"),
+            (alias / ".." / "project", "project.yaml", "alias"),
+            (child, "linked/project.yaml", "nested/project/linked"),
+        ):
+            with (
+                self.subTest(workspace=workspace, profile_path=profile_path),
+                self.assertRaisesRegex(
+                    ValueError, f"^Project policy: missing/symlink baseline policy: {blocked}$"
+                ),
+            ):
+                review_snapshot(workspace, revision, profile_path)
 
         (child / "AGENTS.md").unlink()
         (child / "AGENTS.md").symlink_to("../../AGENTS.md")
@@ -757,51 +658,11 @@ class ProjectTests(unittest.TestCase):
             "-qm",
             "symlink",
         )
-        with self.assertRaisesRegex(ValueError, "symlink"):
+        with self.assertRaisesRegex(
+            ValueError,
+            r"^Project policy: missing/symlink baseline policy: nested/project/AGENTS\.md$",
+        ):
             review_snapshot(child, git("rev-parse", "HEAD"), "project.yaml")
-
-        alias = self.root / "alias"
-        alias.symlink_to(child, target_is_directory=True)
-        reentry = self.root / "reentry"
-        reentry.symlink_to(".", target_is_directory=True)
-        git("add", ".")
-        git(
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "workspace symlink",
-        )
-        with self.assertRaisesRegex(ValueError, "symlink"):
-            review_snapshot(alias, git("rev-parse", "HEAD"), "project.yaml")
-        with self.assertRaisesRegex(ValueError, "symlink"):
-            review_snapshot(
-                reentry / "nested" / "project", git("rev-parse", "HEAD"), "project.yaml"
-            )
-        with self.assertRaisesRegex(ValueError, "symlink"):
-            review_snapshot(alias / ".." / "project", git("rev-parse", "HEAD"), "project.yaml")
-
-        (child / "AGENTS.md").unlink()
-        (child / "AGENTS.md").write_text("Child policy", encoding="utf-8")
-        (child / "linked").symlink_to(".", target_is_directory=True)
-        git("add", ".")
-        git(
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "symlink directory",
-        )
-        with self.assertRaisesRegex(ValueError, "symlink"):
-            review_snapshot(child, git("rev-parse", "HEAD"), "linked/project.yaml")
 
     def test_review_snapshot_git_root_with_trailing_space(self) -> None:
         root = self.root / "repo "
@@ -912,25 +773,6 @@ class ProjectTests(unittest.TestCase):
                     },
                 )
 
-    def test_document_catalog_rejects_bad_references_and_legacy_schema(self) -> None:
-        self.data["documents"] = {"api": {"path": "backend.md"}}
-        self.data["rules"] = {"worker": [{"id": "read", "documents": ["api"]}]}
-        mutations_525: list[Callable[[Any], object]] = [
-            lambda d: d.update(discovery=[]),
-            lambda d: d["documents"].update(api="backend.md"),
-            lambda d: d["documents"]["api"].update(path="../escape"),
-            lambda d: d["documents"]["api"].update(category=[]),
-            lambda d: d["rules"]["worker"][0].update(document="api"),
-            lambda d: d["rules"]["worker"][0].update(documents=[]),
-            lambda d: d["rules"]["worker"][0].update(documents=["unknown"]),
-            lambda d: d["rules"]["worker"][0].update(documents=["api", "api"]),
-        ]
-        for change in mutations_525:
-            data = deepcopy(self.data)
-            change(data)
-            with self.subTest(data=data), self.assertRaises(ValueError):
-                validate(data)
-
     def test_all_selected_documents_are_required_and_frozen(self) -> None:
         self.data["documents"] = {"api": {"path": "backend.md"}, "web": {"path": "frontend.md"}}
         self.data["rules"] = {"worker": [{"id": "read", "documents": ["api", "web"]}]}
@@ -946,13 +788,17 @@ class ProjectTests(unittest.TestCase):
             material_entries(policy, self.root, **selection)
 
 
+@pytest.mark.level("integration")
 class ProjectIntegrationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.f = workflow_fixture.WorkflowFixture(self.addCleanup)
 
-    def install_policy(self, data: object) -> None:
+    def install_policy(self, data: dict[str, Any]) -> None:
         f = self.f
-        f.fixture_profile.write_text(yaml.safe_dump(data))
+        profile = deepcopy(data)
+        gates = yaml.safe_load(f.profile_text()).get("gates", [])
+        profile.setdefault("gates", []).extend(gates)
+        f.fixture_profile.write_text(yaml.safe_dump(profile))
         f.config["_project"] = load_profile(f.fixture_profile)
         f.config["_files"].update(f.config["_project"]["files"])
 
@@ -1214,10 +1060,10 @@ class ProjectIntegrationTests(unittest.TestCase):
         f = self.f
         for name in ("backend.md", "frontend.md", "coordinator.md"):
             (f.root / name).write_text(name + " project rules")
-        self.install_policy(fixture_profile())
+        self.install_policy(dict(fixture_profile()))
         task = deepcopy(f.g["tasks"]["label"])
         task["scope"] = ["services/api/app.py", "apps/web/app.ts"]
-        for role in ["implementer", "tester", "judge"]:
+        for role in ["implementer", "judge"]:
             packet = context.build(
                 f.config,
                 f.root,
@@ -1328,13 +1174,7 @@ class ProjectIntegrationTests(unittest.TestCase):
                 self.assertTrue(baseline["reason"].startswith("accepted baseline: "))
             path.write_text(updated)
         f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label")
-        packet = f.ledger.packet("verify-label")
-        self.assertTrue(
-            {original for original, _ in documents.values()}
-            <= {x["content"] for x in packet["instructions"]}
-        )
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        self.assertEqual("PASS", f.verify()["outcome"])
         f.start("review-label", "independent-judge")
         judge = f.ledger.packet("review-label")
         by_path = {x["path"]: x for x in judge["instructions"]}
@@ -1356,7 +1196,9 @@ class ProjectIntegrationTests(unittest.TestCase):
         for name, (_, updated) in documents.items():
             path = (f.root / name).resolve()
             path.write_text("Unverified candidate")
-            with self.assertRaisesRegex(Invalid, "[Ee]vidence invalidated"):
+            with self.assertRaisesRegex(
+                Invalid, "[Ee]vidence invalidated|stale engine verification"
+            ):
                 f.ledger.accept("accept-label")
             path.write_text(updated)
         f.ledger.accept("accept-label")
@@ -1427,7 +1269,8 @@ class ProjectIntegrationTests(unittest.TestCase):
                     "method": "Fixture " + cid,
                     "after": after,
                     "execution": {
-                        "argv": [sys.executable, "-c", 'print("passed")'],
+                        "argv": [sys.executable, "-c", workflow_fixture.REPORT_FULL_TEST],
+                        "inputs": ["check-input.txt"],
                         "cwd": ".",
                         "timeout_seconds": 10,
                     },
@@ -1438,24 +1281,17 @@ class ProjectIntegrationTests(unittest.TestCase):
             validate(data), f.g["tasks"]["label"], final=True
         )
         (f.root / "check-input.txt").write_text("before")
-        next(c for c in f.g["tasks"]["label"]["required_checks"] if c["id"] == "first")[
-            "execution"
-        ]["inputs"] = ["check-input.txt"]
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label")
-        with self.assertRaisesRegex(Invalid, "dependency"):
-            f.ledger.run_check("verify-label", "second")
-        first = f.ledger.run_check("verify-label", "first")
-        self.assertEqual("PASS", first["result"])
+        result = f.verify()
+        self.assertEqual("PASS", result["outcome"])
+        self.assertEqual(["first", "second"], list(result["receipts"])[-2:])
         (f.root / "check-input.txt").write_text("after")
-        with self.assertRaisesRegex(Invalid, "stale"):
-            f.ledger.run_check("verify-label", "second")
-        self.assertEqual(
-            "PASS", f.ledger.run_check("verify-label", "first", "fresh-input")["result"]
-        )
-        self.assertEqual("PASS", f.ledger.run_check("verify-label", "second")["result"])
+        with self.assertRaisesRegex(Invalid, "[Ss]tale|[Ee]vidence invalidated"):
+            f.ledger.accept("accept-label")
+        (f.root / "check-input.txt").write_text("before")
+        f.ledger.accept("accept-label")
 
     def test_failed_dependency_does_not_unlock_later_project_command(self) -> None:
         f = self.f
@@ -1485,12 +1321,13 @@ class ProjectIntegrationTests(unittest.TestCase):
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label")
-        self.assertEqual("FAIL", f.ledger.run_check("verify-label", "first")["result"])
-        with self.assertRaisesRegex(Invalid, "dependency"):
-            f.ledger.run_check("verify-label", "second")
+        result = f.verify()
+        self.assertEqual("FAIL", result["outcome"])
+        self.assertIn("first", result["receipts"])
+        self.assertNotIn("second", result["receipts"])
+        self.assertIn("first", result["blockers"]["second"])
 
-    def test_final_project_verify_cannot_be_reassigned_from_tester_to_author(self) -> None:
+    def test_final_project_verify_cannot_be_reassigned_from_engine_to_author(self) -> None:
         from factory.runtime.workflow_graph import validate_graph
 
         f = self.f
@@ -1498,7 +1335,7 @@ class ProjectIntegrationTests(unittest.TestCase):
         graph = expand_intake_checks(reviewed_slice.proposal(), config)
         validate_graph(graph, config, f.root)
         next(n for n in graph["nodes"] if n["id"] == "verify")["agent"] = "implementer"
-        with self.assertRaisesRegex(Invalid, "Verification needs Tester|Required checks need"):
+        with self.assertRaisesRegex(Invalid, "belongs to the engine"):
             validate_graph(graph, config, f.root)
 
 

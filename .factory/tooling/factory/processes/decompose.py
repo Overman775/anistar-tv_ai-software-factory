@@ -54,8 +54,9 @@ def subject(root: Path, config: Path, plan: str, name: str, authority: str) -> d
     destination = publication.destination(root, name)
     require(not destination.exists(), "Task bundle requires an unoccupied public destination")
     return {
-        "policy_binding": assemble.policy_binding(config),
-        "source_lock": source_lock.prepare(relative(root, plan), config),
+        "policy_binding": assemble.policy_binding(config, workspace=root),
+        "source_lock": source_lock.prepare(relative(root, plan), config, workspace=root),
+        "workspace": str(root),
         "config": str(config),
         "destination": name,
         "authorization": authority,

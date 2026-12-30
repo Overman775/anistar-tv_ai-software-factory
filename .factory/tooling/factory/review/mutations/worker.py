@@ -18,9 +18,10 @@ from typing import Any
 from pydantic import TypeAdapter, ValidationError
 
 from factory import file_reader
+from factory.database.sqlite.adapter import storage_directory
 from factory.processes.records import ProcessRun
 from factory.review import local_snapshot, subject
-from factory.review.command_execution import _sample_selection, command_environment
+from factory.review.command_execution import _sample_selection
 from factory.review.command_plan import requires_selection, selection_error
 from factory.review.materials import CandidateMaterial
 from factory.review.protocol.contracts import valid_scope_path
@@ -28,6 +29,7 @@ from factory.review.protocol.shapes import LocalSnapshot
 from factory.review.run_tool_checks import run_command
 from factory.runtime.command_worker import group_live, project_check_resource
 from factory.runtime.commands import verification
+from factory.runtime.commands.boundary import command_conditions
 from factory.runtime.workflow_core import (
     atomic_json,
     graph_identity,
@@ -106,7 +108,7 @@ def _candidate(manifest: dict[str, Any], root: Path) -> None:
 
 
 def _journal(root: Path, run: ProcessRun) -> Path:
-    return relative(root, f".factory/memory/review-mutations/{graph_identity(run.run_id)}")
+    return storage_directory(root, f".factory/memory/review-mutations/{graph_identity(run.run_id)}")
 
 
 def _git(root: Path, *args: str) -> bytes:
@@ -307,6 +309,8 @@ def _mutant_command(
             log_dir=log_dir,
             on_started=started,
             declaration_cwd=cwd,
+            project_root=Path(run.subject["workspace"]),
+            writable=(scratch.resolve(),),
         )
     pid = state.pop("child_pid", None)
     if os.name == "posix" and pid is not None and group_live(pid):
@@ -480,7 +484,7 @@ def _run(
         patch_sha256=patch.sha256,
         applied_patch_sha256=applied,
         base_content=base_content,
-        conditions_sha256=graph_identity(command_environment()),
+        conditions_sha256=graph_identity(command_conditions(root, root, sys.executable)),
         baseline=baseline,
         mutant=mutant,
         duration_ms=(time.monotonic() - started) * 1000,

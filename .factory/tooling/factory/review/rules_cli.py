@@ -7,7 +7,6 @@ import subprocess
 from pathlib import Path
 
 from factory.cli_output import emit_error, emit_json
-from factory.ocr import resolve_ocr
 from factory.paths import FACTORY_ROOT
 from factory.review.path_policy import disk_reader, load_policy
 from factory.review.protocol.contracts import valid_scope_path
@@ -15,9 +14,11 @@ from factory.review.review_policy import (
     configured_project,
     factory_reader,
     git,
+    installed_profile,
     map_locations,
     project_reader,
 )
+from factory.review.rule_package import accepted_ocr
 from factory.review.rule_selection import LAYERS, FileSide, load_map, resolve
 
 
@@ -34,7 +35,7 @@ def check(root: Path, path: str, show_text: str | None) -> tuple[dict[str, objec
         raise ValueError("Supply a repository-relative source path")
     revision = git(root, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
     factory = factory_reader(root, FACTORY_ROOT, revision)
-    profile = configured_project(factory)
+    profile = installed_profile(root, None) or configured_project(factory)
     policy = load_policy(factory, project_reader(root, revision), profile)
     decision = policy.classify(path)
     if decision.role == "excluded":
@@ -50,7 +51,7 @@ def check(root: Path, path: str, show_text: str | None) -> tuple[dict[str, objec
         return project(path)
 
     package = resolve(
-        resolve_ocr(root),
+        accepted_ocr(root),
         [FileSide(path, "new", content)],
         [
             ("ocr", lambda: load_map(factory, factory_map)),

@@ -35,11 +35,11 @@ contract. Give workers that contract, not this coordinator lifecycle procedure.
 
 ## Coordinator communication
 
-Read [communication](communication.md). Write compact English assignments with
-purpose, scope, inputs, constraints and expected result; preserve full packets.
-Combine worker updates into useful user-facing progress in the dialogue language.
-Surface material findings, decisions, blockers and questions; do not relay every
-service message or repeat unchanged status. Keep required feedback and handoffs.
+Read [communication](communication.md). Include purpose, scope, inputs,
+constraints, expected result and artifact language in each assignment.
+Preserve original sources and evidence. Summaries and translations supplement them.
+Combine updates for the user. Report material findings, decisions, blockers and
+questions. Keep required feedback and handoffs. Skip unchanged status.
 
 ## Parent Wait Loop
 
@@ -96,9 +96,9 @@ If allowed recovery also returns explicit failure or an invalid handoff, use
 `BLOCKED_AGENT_FAILURE` with role, last valid stage, artifact, recovery attempted,
 and exact resume action. This status never results from elapsed time or silence.
 
-Recovery does not consume semantic revision, review-fix iteration,
-decomposition repair iteration, compile retry, or test-fix counters because no
-valid role result was produced. Track it separately as agent recovery.
+In Implement, technical recovery uses its separate configured budget; it does not
+consume the task's confirmed-defect repair budget. Other processes retain their
+own recovery and revision limits.
 
 ## Same-Run Role Continuation
 
@@ -110,7 +110,7 @@ accepted snapshots block dependent work. Reviewer never shares any author's sess
 
 A new physical session increments its epoch and gets an explicit handoff: goal,
 decisions, completed work, remaining findings/checks and current files. It has
-no automatic memory. Preserve previous handle and all task/stage counters.
+no automatic memory. Preserve previous handle and applicable task budgets.
 Confirm an old writer is terminal before replacing it. Unknown outcome remains
 reserved until runtime/diff/artifacts are reconciled. `retired` bookkeeping is
 not proof a host thread closed or a provider request stopped.

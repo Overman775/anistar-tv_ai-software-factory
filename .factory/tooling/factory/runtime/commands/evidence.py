@@ -3,10 +3,19 @@
 from pathlib import Path
 
 from factory import file_reader
-from factory.runtime.command_worker import selection_error
+from factory.database.sqlite.adapter import storage_file
+from factory.runtime.commands.conditions import environment_current
+from factory.runtime.commands.execution import CheckExecution
+from factory.runtime.commands.verification import (
+    filtered_report_current,
+    is_filtered_make,
+    requires_selection,
+    selection_error,
+)
 from factory.runtime.contracts import CheckResult, ExecutionReceipt, State
 from factory.runtime.reports import finish_requirements
-from factory.runtime.workflow_core import Invalid, digest, relative, require, snapshot
+from factory.runtime.verification import grant_for
+from factory.runtime.workflow_core import Invalid, digest, require, snapshot
 
 
 def check_receipts(
@@ -17,11 +26,12 @@ def check_receipts(
     *,
     complete: bool = True,
     require_pass: bool = True,
+    engine: bool = False,
 ) -> None:
     n = next(n for n in state["graph"]["nodes"] if n["id"] == node_id)
     task = state["graph"]["tasks"][n["task"]]
     v = state["nodes"][node_id]
-    for spec in finish_requirements.for_node(state, n)["allowed_checks"]:
+    for spec in finish_requirements.for_node(state, n, engine=engine)["allowed_checks"]:
         if spec["kind"] == "observation":
             continue
         actual = next((c for c in checks if c.get("id") == spec["id"]), None)
@@ -42,11 +52,12 @@ def check_receipts(
             and record["source_hash"] == state["graph"]["sources"][task["source"]]["hash"],
             "Stale or mismatched runner receipt",
         )
+        parent = record
         parent_id = record.get("composite_parent")
         if parent_id is not None:
-            parent = state["executions"].get(parent_id)
+            parent = state["executions"].get(parent_id) or record
             require(
-                parent is not None
+                parent is not record
                 and parent["run_id"] == record["run_id"]
                 and parent["node_id"] == record["node_id"]
                 and parent["dispatch_id"] == record["dispatch_id"]
@@ -72,16 +83,24 @@ def check_receipts(
                 ),
                 "Invalid composite child execution provenance",
             )
-            if spec["kind"] == "tests" and record["status"] == "PASS":
-                selection = record.get("selection", {})
-                count = selection.get("selected")
-                require(
-                    selection.get("mode") == "full"
-                    and type(count) is int
-                    and count > 0
-                    and selection.get("completed") == count,
-                    "Missing full test stage selection evidence",
-                )
+        require(
+            ("engine_grant" in parent) == engine,
+            "Runner receipt has a different execution authority",
+        )
+        if engine:
+            require(
+                parent["engine_grant"] == grant_for(state, n, parent),
+                "Verification execution grant or source is stale",
+            )
+        original = CheckExecution.request_key(
+            parent["run_id"], node_id, parent["dispatch_id"], parent["request_id"]
+        )
+        require(
+            (parent_id == original and record["request_id"] == parent["request_id"])
+            if parent_id is not None
+            else actual["execution_id"] == original,
+            "Runner receipt does not match its original request",
+        )
         same_check = [
             r
             for r in state["executions"].values()
@@ -110,18 +129,56 @@ def check_receipts(
             ),
             "Runner evidence invalidated by later write",
         )
-        if spec["execution"].get("selection_files") and record["status"] != "BLOCKED":
-            error = selection_error(record.get("selection"), record["files"], files_required=True)
-            require(error is None, error or "")
-        check_output(root, record)
+        require(
+            record["status"] == "BLOCKED" or environment_current(root, parent),
+            "Runner environment changed since execution",
+        )
+        check_output(root, state, record)
 
 
-def check_output(root: Path, record: ExecutionReceipt) -> None:
-    output = relative(root, record["output"])
+def check_output(root: Path, state: State, record: ExecutionReceipt) -> None:
+    spec = record["spec"]
+    passed = record["status"] == "PASS"
+    if record["status"] != "BLOCKED" and requires_selection(spec, passed=passed):
+        error = selection_error(
+            spec,
+            record.get("selection"),
+            record["files"],
+            record.get("verification", []),
+            composite_stage="composite_parent" in record and passed,
+        )
+        require(error is None, error or "")
+    if passed and spec["kind"] == "tests" and spec["execution"].get("stages"):
+        stages = record.get("composite_stages", [])
+        require(
+            [stage["spec"]["id"] for stage in stages] == spec["execution"]["stages"]
+            and any(stage["spec"]["kind"] == "tests" for stage in stages),
+            "Missing passing test stage for composite test command",
+        )
+        parent = CheckExecution.request_key(
+            record["run_id"], record["node_id"], record["dispatch_id"], record["request_id"]
+        )
+        for stage in stages:
+            child = state["executions"].get(stage["execution_id"])
+            require(
+                child is not None
+                and child["status"] == "PASS"
+                and child.get("composite_parent") == parent
+                and child["spec"] == stage["spec"]
+                and child["output"] == stage["output"]
+                and child["files"] == record["files"]
+                and not child["spec"]["execution"].get("stages"),
+                "Missing or mismatched composite stage receipt",
+            )
+            assert child is not None
+            check_output(root, state, child)
+    output = storage_file(root, record["output"])
     require(
         output.is_file() and digest(file_reader.read_bytes(output)) == record.get("output_hash"),
         "Runner output missing or changed",
     )
+    if record["status"] != "BLOCKED" and is_filtered_make(record["spec"]["execution"]):
+        require(filtered_report_current(output), "Filtered Make report missing or changed")
 
 
 def check_generated(root: Path, state: State, node_id: str, checks: list[CheckResult]) -> None:
@@ -143,7 +200,7 @@ def check_generated(root: Path, state: State, node_id: str, checks: list[CheckRe
             "Generator receipt is missing or stale",
         )
         assert receipt is not None
-        check_output(root, receipt)
+        check_output(root, state, receipt)
         declared = sorted(set(execution.get("inputs", []) + outputs))
         require(
             {path: receipt["after_files"][path] for path in declared} == snapshot(root, declared),

@@ -11,9 +11,12 @@ from pathlib import Path
 from threading import Barrier
 from typing import Any
 
+import pytest
+
 from factory.database.provider import current_database
 from factory.database.sqlite.retro_schema import DATABASE
 from factory.runtime.retro.models import (
+    Attempt,
     AttemptUpdate,
     FileVersion,
     FindingDecision,
@@ -25,15 +28,13 @@ from factory.runtime.retro.models import (
     RetroSource,
     VersionEvidence,
 )
-from factory.runtime.workflow_config import load_config
 from factory.runtime.workflow_core import digest
 from tests import CLI
-from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
 VARIANT = "fixture-draft"
 PROCESS = "implement"
-ROLE = ".factory/roles/tester.md"
-CONTRACT = ".factory/contracts/tester.md"
+ROLE = ".factory/roles/implementer.md"
+CONTRACT = ".factory/contracts/implementer.md"
 
 
 def assignment(report: RetroReport, *sources: RetroSource) -> RetroAssignment:
@@ -78,6 +79,88 @@ def source(source_id: str, *, process: str = PROCESS) -> RetroSource:
     )
 
 
+@pytest.mark.level("unit")
+class AttemptAttributionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.before = {ROLE: digest(b"before role"), CONTRACT: digest(b"before contract")}
+        self.after = {ROLE: digest(b"after role"), CONTRACT: digest(b"after contract")}
+        self.active = Attempt(
+            attempt_id="attempt-1",
+            finding_id="finding-1",
+            run_id="parent",
+            status="active",
+            started_at="2026-12-22T00:00:00Z",
+        )
+        self.verified = self.active.with_update(
+            AttemptUpdate(
+                request_id="verified",
+                status="verified",
+                evidence="Pinned comparison",
+                files={
+                    path: FileVersion(before=before, after=self.after[path])
+                    for path, before in self.before.items()
+                },
+            )
+        )
+
+    def test_presence_requires_a_complete_matching_version(self) -> None:
+        self.assertEqual(self.verified.presence(None), "unknown")
+        for files, expected in (
+            (self.before, "absent"),
+            ({ROLE: self.after[ROLE]}, "unknown"),
+            ({**self.after, ROLE: digest(b"third role")}, "unknown"),
+            ({**self.after, ROLE: self.before[ROLE]}, "unknown"),
+            ({**self.after, "lib/example.dart": digest(b"unrelated")}, "present"),
+        ):
+            with self.subTest(files=files):
+                archived = VersionEvidence(ref="workflow:example#pinned-factory-files", files=files)
+                self.assertEqual(self.verified.presence(archived), expected)
+
+    def test_delivery_and_comparable_observations_have_distinct_effects(self) -> None:
+        delivery = "https://example.test/pull/22"
+        delivered = self.verified.with_update(
+            AttemptUpdate(
+                request_id="delivered", status="delivered", evidence=delivery, reference=delivery
+            )
+        )
+        with self.assertRaisesRegex(RetroError, "Deployment needs evidence distinct from delivery"):
+            delivered.with_update(
+                AttemptUpdate(request_id="invalid", status="deployed", evidence=delivery)
+            )
+        self.assertEqual(delivered.status, "delivered")
+        self.assertEqual(delivered.updates[-1].reference, delivery)
+
+        archive = VersionEvidence(ref="workflow:first#pinned-factory-files", files=self.after)
+        item = observation(
+            "first", "outside-comparison", outcome="success", version_evidence=archive.ref
+        )
+        deployed, presence, effect = delivered.observe(
+            item, archive, "obs-first", same_operation=True
+        )
+        self.assertEqual((deployed.status, presence, effect), ("deployed", "present", "unknown"))
+        self.assertEqual(deployed.updates[-1].evidence, archive.ref)
+
+        archive = VersionEvidence(ref="workflow:second#pinned-factory-files", files=self.after)
+        item = observation(
+            "second", "confirmed", outcome="success", comparable=True, version_evidence=archive.ref
+        )
+        confirmed, presence, effect = deployed.observe(
+            item, archive, "obs-second", same_operation=True
+        )
+        self.assertEqual((confirmed.status, presence, effect), ("confirmed", "present", "verified"))
+
+        archive = VersionEvidence(ref="workflow:later#pinned-factory-files", files=self.after)
+        item = observation(
+            "later", "recurrence", outcome="failure", comparable=True, version_evidence=archive.ref
+        )
+        reopened, presence, effect = confirmed.observe(
+            item, archive, "obs-later", same_operation=True
+        )
+        self.assertEqual((reopened.status, presence, effect), ("reopened", "present", "reopened"))
+        for attempt in (self.verified, delivered, deployed, confirmed, reopened):
+            self.assertEqual(attempt.attempt_id, self.active.attempt_id)
+
+
 class RetroRegistryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="retro-control-")))
@@ -115,6 +198,7 @@ class RetroRegistryTests(unittest.TestCase):
             source("initial-run"),
         )
 
+    @pytest.mark.level("integration")
     def test_new_group_counts_distinct_episodes_and_requires_revalidation_on_reuse(self) -> None:
         keys = ("west", "south", "east")
         items = [observation(k, k, new_group="lookup") for k in keys]
@@ -144,6 +228,7 @@ class RetroRegistryTests(unittest.TestCase):
         outsider = self.submit(report("other", another), source("fourth"))
         self.assertNotEqual(fid, outsider.observations[0].finding_id)
 
+    @pytest.mark.level("integration")
     def test_different_operations_cannot_be_grouped_in_one_transaction(self) -> None:
         data = report(
             "invalid",
@@ -156,6 +241,7 @@ class RetroRegistryTests(unittest.TestCase):
             )
         self.assertIsNone(self.registry.find_episode(self.root, VARIANT, "first", "first"))
 
+    @pytest.mark.level("integration")
     def test_unconfirmed_episode_requires_its_own_evidence_backed_selection(self) -> None:
         item = observation("source", "blocked-report", outcome="unknown")
         [episode] = self.submit(report("typed", item), source("source")).observations
@@ -178,6 +264,7 @@ class RetroRegistryTests(unittest.TestCase):
         self.assertEqual(attempt, reserve(*args, "parent"))
         self.assertEqual(attempt.status, "active")
 
+    @pytest.mark.level("integration")
     def test_help_registers_four_commands_and_read_only_effects(self) -> None:
         text = self.launch("submit", "--help")
         self.assertEqual(text.returncode, 0, text.stderr)
@@ -216,6 +303,7 @@ class RetroRegistryTests(unittest.TestCase):
             self.assertEqual(commands[operation]["effects"]["may_write"], [])
         self.assertEqual(list(self.root.iterdir()), [])
 
+    @pytest.mark.level("integration")
     def test_missing_corrupt_and_unsupported_registry_are_distinct(self) -> None:
         self.assertEqual(self.execute("list"), [])
         self.assertEqual(self.execute("search", "ошибка"), [])
@@ -237,6 +325,7 @@ class RetroRegistryTests(unittest.TestCase):
             )
         self.assertEqual(self.path.read_bytes(), original)
 
+    @pytest.mark.level("integration")
     def test_submission_identity_replay_scope_and_rollback(self) -> None:
         first = self.start_finding()
         registered = self.root / "retro report.json"
@@ -341,6 +430,7 @@ class RetroRegistryTests(unittest.TestCase):
         self.assertNotIn("sensitive data", str(invalid_error))
         self.assertNotIn("unknown_secret_key", str(invalid_error))
 
+    @pytest.mark.level("integration")
     def test_analysis_only_and_concurrent_import_and_reservation(self) -> None:
         original = report(
             "analysis-dispatch", observation("original", "episode"), mode="analysis-only"
@@ -395,6 +485,7 @@ class RetroRegistryTests(unittest.TestCase):
         self.assertEqual([attempt["status"] for attempt in history["attempts"]], ["active"])
         self.assertEqual(history["attempts"][0]["attempt_id"], left[1])
 
+    @pytest.mark.level("integration")
     def test_fts_cyrillic_tie_scope_and_rebuild(self) -> None:
         ids = []
         for index in range(5):
@@ -438,6 +529,9 @@ class RetroRegistryTests(unittest.TestCase):
         self.assertEqual(len(self.execute("search", "сбой", variant="different-variant")), 1)
 
     def archived_source(self, role: str, contract: str, *, partial: bool = False) -> RetroSource:
+        from factory.runtime.workflow_config import load_config
+        from tests.factory.runtime.workflow_fixture import WorkflowFixture
+
         fixture = WorkflowFixture(self.addCleanup)
         configuration = fixture.config_file(lambda raw: None).resolve()
         for file, value in ((ROLE, role), (CONTRACT, contract)):
@@ -466,6 +560,7 @@ class RetroRegistryTests(unittest.TestCase):
             versions=(VersionEvidence(ref=ref, files=files),),
         )
 
+    @pytest.mark.level("integration")
     def test_archive_attribution_survives_cleanup_pr_and_unrelated_files(self) -> None:
         receipt = self.start_finding().observations[0]
         finding_id = receipt.finding_id
@@ -584,21 +679,22 @@ class RetroRegistryTests(unittest.TestCase):
                 "reopened",
             ),
         )
+        revision = self.execute("show", finding_id)["finding"]["revision"]
         for key, role, contract, partial, outcome, comparable, presence, effect, status in cases:
             with self.subTest(key=key):
                 src = self.archived_source(role, contract, partial=partial)
-                current = self.execute("show", finding_id)["finding"]
                 item = observation(
                     src.source_id,
                     key,
                     finding_id=finding_id,
-                    expected_revision=current["revision"],
+                    expected_revision=revision,
                     version_evidence=src.versions[0].ref,
                     outcome=outcome,
                     comparable=comparable,
                 )
                 self.submit(report(f"retro-{key}", item), src)
                 result = self.execute("show", finding_id)
+                revision = result["finding"]["revision"]
                 self.assertEqual(result["finding"]["status"], status)
                 self.assertEqual(result["observations"][-1]["presence"], presence)
                 self.assertEqual(result["observations"][-1]["effect"], effect)
@@ -612,6 +708,7 @@ class RetroRegistryTests(unittest.TestCase):
         self.assertEqual(updates[2]["evidence"], history["observations"][5]["version"]["ref"])
         self.assertEqual(self.execute("list", "--status", "reopened")[0]["finding_id"], finding_id)
 
+    @pytest.mark.level("integration")
     def test_two_observations_share_initial_revision_and_keep_decision_history(self) -> None:
         exact = self.start_finding().observations[0]
         decision = FindingDecision(
@@ -645,6 +742,7 @@ class RetroRegistryTests(unittest.TestCase):
             result,
         )
 
+    @pytest.mark.level("integration")
     def test_current_archive_itself_proves_deployment_and_reopens_with_or_without_pr(self) -> None:
         for delivered in (False, True):
             with self.subTest(delivered=delivered):
@@ -731,6 +829,7 @@ class RetroRegistryTests(unittest.TestCase):
                         latest["attempts"][0]["updates"][-1]["reference"], "checked.patch"
                     )
 
+    @pytest.mark.level("integration")
     def test_list_rejects_offsets_outside_sqlite_integer_range(self) -> None:
         self.start_finding()
         self.assertEqual(self.execute("list", "--offset", str(2**63 - 1)), [])

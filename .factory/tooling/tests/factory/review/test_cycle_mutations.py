@@ -8,6 +8,8 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from unittest import TestCase
 
+import pytest
+
 from factory.dependency_graph import run_program
 from factory.graphs.definition import load
 from factory.graphs.program import compile_program
@@ -38,12 +40,13 @@ def quote(price):
 CHECKS = """\
 import json
 import sys
+import tempfile
 from pathlib import Path
 import product
 
 mode = sys.argv[1]
 if mode.startswith("balance"):
-    path = Path(mode + ".sqlite")
+    path = Path(tempfile.gettempdir()) / (mode + ".sqlite")
     assert not path.exists()
     assert product.deliver(path)
     assert product.deliver(path)
@@ -296,6 +299,7 @@ class MutationTests(TestCase):
         assert isinstance(offered, Offer)
         return offered
 
+    @pytest.mark.level("integration")
     def test_batch_preserves_accepted_result_when_sibling_receipt_is_missing(self) -> None:
         s1, s2 = scenario("S1", "balance", "100", "200"), scenario("S2", "threshold", "900", "1000")
         s3, s4 = {**s2, "id": "S3"}, {**s2, "id": "S4"}
@@ -405,6 +409,7 @@ class MutationTests(TestCase):
         self.assertEqual(self.product.read_text(), self.candidate)
         self.assertEqual((self.root / "checks.py").read_text(), CHECKS)
 
+    @pytest.mark.level("integration")
     def test_end_to_end_detection_keeps_explicit_unit_requirement_open(self) -> None:
         s1 = {**scenario("S1", "balance", "100", "200", "unit", "e2e"), "required_level": "unit"}
         state = self.prepare(
@@ -420,6 +425,7 @@ class MutationTests(TestCase):
         self.assertEqual(status["scenarios"]["S1"]["outcome"], "level_missing")
         self.assertEqual(status["open"], ["S1"])
 
+    @pytest.mark.level("integration")
     def test_equal_mutant_balance_does_not_establish_sensitivity(self) -> None:
         s1 = scenario("S1", "balance", "100", "200")
         state = self.prepare([s1], {"S1": answer(1.0)})
@@ -429,6 +435,7 @@ class MutationTests(TestCase):
         self.assertEqual(result["mutant"][0]["activation"]["observed"], "100")
         self.assertEqual(self.record("result", result=result)["scenarios"]["S1"]["outcome"], "open")
 
+    @pytest.mark.level("integration")
     def test_observed_intermittence_and_baseline_failure_are_distinguished(self) -> None:
         s1 = scenario("S1", "balance", "100", "200", "unit", "e2e")
         state = self.prepare([s1], {"S1": answer(1.0)})
@@ -468,6 +475,7 @@ class MutationTests(TestCase):
         self.assertEqual(result["outcome"], "open")
         self.assertIn("unstable", result["reason"])
 
+    @pytest.mark.level("integration")
     def test_approved_exact_test_and_mocked_path_have_distinct_false_dispositions(self) -> None:
         s2 = scenario("S2", "threshold", "900", "1000")
         evidence = {
@@ -507,6 +515,7 @@ class MutationTests(TestCase):
         self.assertEqual(state["open"], ["S3"])
         self.assertFalse(state["active"])
 
+    @pytest.mark.level("integration")
     def test_out_of_scope_patch_and_candidate_drift_preserve_source(self) -> None:
         s1 = scenario("S1", "balance", "100", "200")
         state = self.prepare([s1], {"S1": answer(1.0)})

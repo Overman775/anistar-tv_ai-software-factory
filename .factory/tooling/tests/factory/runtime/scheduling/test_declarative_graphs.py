@@ -6,6 +6,7 @@ import unittest
 from copy import deepcopy
 from typing import Any
 
+import pytest
 import yaml
 
 from factory.runtime.workflow_config import load_config
@@ -15,7 +16,7 @@ from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
 class DeclarativeGraphTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.fixture = WorkflowFixture(self.addCleanup)
+        self.fixture = WorkflowFixture(self.addCleanup, programmatic=True)
         self.config = self.fixture.config_file(lambda c: c["execution"].update(workspace="shared"))
         self.directory = self.config.parent / "graphs"
         self.parent = self.directory / "implement.yaml"
@@ -45,6 +46,7 @@ class DeclarativeGraphTests(unittest.TestCase):
         value = json.loads(run.stdout)
         return value["result"] if ok else value["error"]
 
+    @pytest.mark.level("integration")
     def test_invalid_definitions_rejected_before_intake(self) -> None:
         original = self.child.read_text()
         for old, new, issue in [
@@ -67,8 +69,9 @@ class DeclarativeGraphTests(unittest.TestCase):
                     self.initialize()
                 self.assertFalse(self.fixture.ledger.runs.has_current(self.fixture.root))
 
+    @pytest.mark.level("integration")
     def test_nested_definition_pin_changes_future_cli_route_only(self) -> None:
-        # A confirmed failed attempt permits author correction or a scoped read-only diagnosis.
+        # A confirmed failure is repairable under the original graph.
         original = self.child.read_text()
         first = self.initialize()
         self.fixture.start("write-label")
@@ -83,11 +86,12 @@ class DeclarativeGraphTests(unittest.TestCase):
         )
         self.child.write_text(
             original.replace(
+                "stopped, priority: 50, target: wait_owner",
+                "stopped, priority: 50, target: repair",
+            ).replace(
                 "terminal_worker, priority: 20, target: repair",
-                "terminal_worker, priority: 20, target: diagnose",
+                "terminal_worker, priority: 20, target: wait_owner",
             )
-            .replace("target: retry}", "target: repair}")
-            .replace("  retry: {operation: retry}\n", "")
         )
         # The first run is still attached to its original YAML.
         self.assertIn("retry", self.cli("status")["corrections"]["write-label"])
@@ -105,7 +109,12 @@ class DeclarativeGraphTests(unittest.TestCase):
                 evidence="Reproduced regression",
             ),
         )
-        self.assertEqual(["revise"], self.cli("status")["corrections"]["write-label"])
+        status = self.cli("status")
+        self.assertNotIn("write-label", status["corrections"])
+        self.assertEqual(
+            "Recovery operation resume-task lacks its required evidence",
+            status["blockers"]["write-label"],
+        )
         old = self.cli("diagram", "--view", "orchestrator", "--run", first)["mermaid"]
         new = self.cli("diagram", "--view", "orchestrator", "--run", second)["mermaid"]
         self.assertNotEqual(old, new)
@@ -121,10 +130,13 @@ class DeclarativeGraphTests(unittest.TestCase):
             self.child.read_text(), self.fixture.ledger.read()["definitions"]["implement-recovery"]
         )
 
+    @pytest.mark.level("integration")
     def test_two_calls_and_closed_operation(self) -> None:
         parent = yaml.safe_load(self.parent.read_bytes())
         parent["nodes"]["other_recovery"] = {"call": "implement-recovery"}
-        parent["nodes"]["attempt"]["routes"][0]["target"] = "other_recovery"
+        next(
+            route for route in parent["nodes"]["attempt"]["routes"] if route["outcome"] == "unknown"
+        )["target"] = "other_recovery"
         del parent["nodes"]["reconcile"]
         self.parent.write_text(yaml.safe_dump(parent))
         self.initialize()
@@ -133,30 +145,13 @@ class DeclarativeGraphTests(unittest.TestCase):
         self.assertIn("implement/choose_recovery/blocked_attempt", diagram)
         self.assertIn(
             "Dependencies not complete",
-            str(self.cli("claim", "verify-label", "--dry-run", ok=False)),
+            str(self.cli("verify", "verify-label", "--ticket", "0" * 32, ok=False)),
         )
 
-    def test_equal_priority_holds_branch_with_rule_evidence(self) -> None:
-        parent = yaml.safe_load(self.parent.read_bytes())
-        route = parent["nodes"]["attempt"]["routes"]
-        route.append(
-            {
-                "outcome": "pending",
-                "priority": 20,
-                "requires": ["acceptance"],
-                "target": "authorize",
-            }
-        )
-        self.parent.write_text(yaml.safe_dump(parent))
-        self.initialize()
-        result = self.cli("status")
-        self.assertIn("matched targets", result["blockers"]["accept-label"])
-        self.assertIn("write-label", result["assignment_tickets"])
-        self.assertEqual({}, self.fixture.ledger.read()["counters"])
-
+    @pytest.mark.level("integration")
     def test_no_match_and_conflict_cancel_without_adopting_new_yaml(self) -> None:
         original = self.parent.read_bytes()
-        for conflict in (False, True):
+        for conflict in (True, False):
             with self.subTest(conflict=conflict):
                 graph = yaml.safe_load(original)
                 routes = graph["nodes"]["attempt"]["routes"]
@@ -175,16 +170,25 @@ class DeclarativeGraphTests(unittest.TestCase):
                         "accept_state"
                     )
                     graph["nodes"]["accept_state"] = {
-                        "decision": "tester_state",
+                        "decision": "attempt",
                         "routes": [
-                            {"outcome": "pending", "requires": ["started"], "target": "accept"},
-                            {"outcome": "started", "target": "accept"},
-                            {"outcome": "prerequisite", "target": "accept"},
+                            {
+                                **route,
+                                "target": "accept",
+                                **(
+                                    {"requires": ["started"]}
+                                    if route["outcome"] in {"pending", "acceptance"}
+                                    else {}
+                                ),
+                            }
+                            for route in routes
                         ],
                     }
                 self.parent.write_text(yaml.safe_dump(graph))
                 run = self.initialize()
                 result = self.cli("status")
+                if conflict:
+                    self.assertIn("write-label", result["assignment_tickets"])
                 reason = result["blockers"]["accept-label"]
                 self.assertIn("implement/attempt" if conflict else "implement/accept_state", reason)
                 self.assertIn("matched targets", reason)
@@ -228,7 +232,9 @@ class DeclarativeGraphTests(unittest.TestCase):
                 )
                 self.cli("archive", "cancelled", "End fixture")
                 self.cli("clean")
+                self.assertFalse(self.fixture.ledger.runs.has_current(self.fixture.root))
 
+    @pytest.mark.level("integration")
     def test_failed_reservation_and_executable_change_preserve_ticket(self) -> None:
         self.initialize()
         ticket = self.cli("status")["assignment_tickets"]["write-label"]

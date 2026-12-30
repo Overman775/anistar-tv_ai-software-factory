@@ -2,25 +2,27 @@
 
 from __future__ import annotations
 
-import json
-import os
 import sys
 import tempfile
 import unittest
-from contextlib import chdir, nullcontext
+from contextlib import chdir
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
+import pytest
 import yaml
 
 from factory.paths import FACTORY_ROOT
+from factory.processes import engine
 from factory.project.profile_rules import registered_check as implement_check
 from factory.project.profile_rules import validate
 from factory.review import command_execution, review_run, subject
 from factory.review.command_plan import command_inputs, receipt_errors, scenario_is_covered
 from factory.review.protocol.contracts import canonical_scope_hash, validate_manifest, wire_identity
 from factory.review.protocol.plan import prepare, validate_plan
+from factory.review.run_tool_checks import run_command
 from tests.factory.review.cycle_fixture import ReviewCycleFixture
 from tests.factory.review.fixture_protocol import write_json
 from tests.factory.review.test_review_cycle import assess, lens_results
@@ -30,7 +32,6 @@ SCRIPT = """\
 import json
 import sys
 import unittest
-from pathlib import Path
 
 def record(history, active, response):
     if active:
@@ -50,8 +51,6 @@ class PlayerTests(unittest.TestCase):
 suite = unittest.defaultTestLoader.loadTestsFromName(sys.argv[1], sys.modules[__name__])
 tests = [test.id().removeprefix('__main__.') for test in suite]
 result = unittest.TextTestRunner(stream=sys.stderr).run(suite)
-with Path(sys.argv[2]).open('a', encoding='utf-8') as stream:
-    stream.write(json.dumps(tests) + '\\n')
 print('FACTORY_TEST_SELECTION ' + json.dumps({
     'mode': 'filtered',
     'selected': len(tests),
@@ -63,7 +62,7 @@ sys.exit(0 if result.wasSuccessful() else 1)
 """
 
 
-def profile(log: Path) -> dict[str, Any]:
+def profile(_log: Path) -> dict[str, Any]:
     late = {
         "id": "late-response",
         "level": "slice",
@@ -71,7 +70,7 @@ def profile(log: Path) -> dict[str, Any]:
         "method": "Execute late response after player exit",
         "for": {"paths_any": ["lib/**"]},
         "execution": {
-            "argv": [sys.executable, "-B", "check_player.py", CASE, str(log)],
+            "argv": [sys.executable, "-B", "check_player.py", CASE],
             "cwd": ".",
             "timeout_seconds": 20,
             "mode": "filtered",
@@ -124,10 +123,13 @@ class FollowupRegistryTests(unittest.TestCase):
         }
         return fixture, request, log
 
+    @pytest.mark.level("integration")
     def test_registered_named_check_executes_once_without_joining_mandatory_plan(self) -> None:
         fixture, request, log = self.fixture()
-        git = fixture.git_read_only() if os.name == "posix" else nullcontext()
-        with git, chdir(fixture.root):
+        with (
+            chdir(fixture.root),
+            patch.object(command_execution, "run_command", wraps=run_command) as physical,
+        ):
             opened = review_run.initialize_request(request, "followup-registry-fixture")
             run = review_run.record(opened["run_id"])
             manifest = run.subject["manifest"]
@@ -174,14 +176,20 @@ class FollowupRegistryTests(unittest.TestCase):
                 },
                 receipt["stages"][0]["selection"],
             )
+            [reported] = receipt["stages"][0]["observations"]
+            observation = reported["observation"]
+            assert observation is not None
+            self.assertEqual("filtered", observation["scope"])
+            self.assertEqual(1, observation["counts"]["completed_test_count"])
             self.assertTrue(scenario_is_covered(receipt, key, CASE))
             self.assertFalse(scenario_is_covered(receipt, key, "PlayerTests.test_ordinary_exit"))
             self.assertEqual(
-                [[CASE]],
-                [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()],
+                1,
+                physical.call_count,
             )
 
-    def test_bound_tester_publishes_one_receipt_for_the_open_question(self) -> None:
+    @pytest.mark.level("integration")
+    def test_registered_question_publishes_once_then_reviewer_assesses_receipt(self) -> None:
         fixture, request, log = self.fixture()
         request["context"] = {
             "sources": [
@@ -213,7 +221,6 @@ class FollowupRegistryTests(unittest.TestCase):
                         "-B",
                         "check_player.py",
                         "PlayerTests.test_ordinary_exit",
-                        str(log),
                     ],
                     "cwd": ".",
                     "mode": "filtered",
@@ -224,7 +231,10 @@ class FollowupRegistryTests(unittest.TestCase):
         ]
         output = log.parent / "result.json"
         parser = review_run.build_parser()
-        with chdir(fixture.root):
+        with (
+            chdir(fixture.root),
+            patch.object(command_execution, "run_command", wraps=run_command) as physical,
+        ):
             opened = review_run.initialize_request(request, "targeted-player-registry")
             run_id = opened["run_id"]
 
@@ -277,27 +287,45 @@ class FollowupRegistryTests(unittest.TestCase):
             }
             write_json(output, {"question": question, "assessment": assessment})
             action = call("question", "--input", str(output), "--request", "ask")
-            self.assertEqual(action["action"], "tester")
+            self.assertEqual(action["action"], "registered-check")
             manifest = review_run.record(run_id).subject["manifest"]
             qa = {**wire_identity(manifest), "code_verdict": "APPROVE"}
             write_json(output, qa)
-            first = call("finish", "--input", str(output), "--request", "before-tester")
+            first = call("finish", "--input", str(output), "--request", "before-followup")
             self.assertEqual(first["pipeline_status"], "INCOMPLETE")
 
-            tester = call("assignment", "--id", action["assignment"])
+            self.assertIsNone(action["assignment"])
+            with self.assertRaisesRegex(ValueError, "registered Review question ID"):
+                call("followup-check", "--id", "callback", "--dispatch", "old", "--handle", "old")
+            with self.assertRaisesRegex(ValueError, "open registered Review question"):
+                call("followup-check", "--id", "different")
+            change = engine.change
+
+            def lose_publication(root, process, run_id, request, event, data, apply):  # type: ignore[no-untyped-def]
+                if event == "followup-check":
+                    raise OSError("caller exited after durable physical evidence")
+                return change(root, process, run_id, request, event, data, apply)
+
+            with patch.object(engine, "change", side_effect=lose_publication):
+                with self.assertRaisesRegex(OSError, "after durable physical evidence"):
+                    call("followup-check", "--id", "callback", "--request", "first-delivery")
+            receipt = call("followup-check", "--id", "callback", "--request", "recover")
+            self.assertEqual(
+                receipt, call("followup-check", "--id", "callback", "--request", "second-delivery")
+            )
+            plan = review_run.record(run_id).state.attempts
+            self.assertFalse(any(node.startswith("reviewer-tester:") for node in plan))
+            node = "reviewer-targeted:callback"
+            targeted = call("assignment", "--id", node)
             ticket = (
                 "--id",
-                action["assignment"],
+                node,
                 "--dispatch",
-                tester["dispatch"],
+                targeted["dispatch"],
                 "--handle",
-                "tester",
+                main_ticket[-1],
             )
             call("bind", *ticket)
-            receipt = call("followup-check", *ticket, "--request", "first-delivery")
-            self.assertEqual(
-                receipt, call("followup-check", *ticket, "--request", "second-delivery")
-            )
             self.assertEqual(receipt["snapshot_id"], opened["snapshot_id"])
             self.assertEqual(receipt["status"], "PASS")
             self.assertEqual(receipt["stages"][0]["selection"]["tests"], [CASE])
@@ -314,16 +342,39 @@ class FollowupRegistryTests(unittest.TestCase):
             )
             call("submit", *ticket, "--input", str(output), "--request", "evidence")
             write_json(output, qa)
-            result = call("finish", "--input", str(output), "--request", "after-tester")
+            result = call("finish", "--input", str(output), "--request", "after-followup")
             self.assertEqual(result["pipeline_status"], "COMPLETE")
             self.assertEqual(result["followup_check_receipts"], {"callback": receipt})
             self.assertEqual(call("report", "--version", "1")["reference"], first["report_ref"])
             self.assertEqual(result["report_ref"]["version"], 2)
             self.assertEqual(
-                [["PlayerTests.test_ordinary_exit"], [CASE]],
-                [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()],
+                2,
+                physical.call_count,
             )
 
+    @pytest.mark.level("integration")
+    def test_full_checker_preflight_does_not_register_a_review(self) -> None:
+        fixture, request, _ = self.fixture()
+        request["additional_checks"] = [
+            {
+                "id": "required-full-checker",
+                "kind": "static",
+                "method": "Run the full Factory checker.",
+                "execution": {
+                    "runner": "factory-check",
+                    "argv": ["make", "all"],
+                    "cwd": "tools",
+                    "timeout_seconds": 20,
+                },
+            }
+        ]
+        with chdir(fixture.root):
+            with self.assertRaisesRegex(
+                ValueError, "CHECK_CAPABILITY_UNAVAILABLE: required-full-checker in tools"
+            ):
+                review_run.initialize_request(request, "restricted-checker-preflight")
+
+    @pytest.mark.level("integration")
     def test_followup_definition_and_inputs_are_bound_at_intake(self) -> None:
         fixture, request, log = self.fixture()
         with chdir(fixture.root):
@@ -361,6 +412,7 @@ class FollowupRegistryTests(unittest.TestCase):
                 subject.fresh(captured)
         self.assertFalse(log.exists())
 
+    @pytest.mark.level("unit")
     def test_followup_gate_rejects_broad_and_effectful_declarations(self) -> None:
         for case in ("kind", "full", "decision", "after", "composite", "output", "mixed"):
             with self.subTest(case=case):

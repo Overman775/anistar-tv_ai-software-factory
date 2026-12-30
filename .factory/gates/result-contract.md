@@ -14,6 +14,16 @@ Canonical output fields:
 A confirmed violation wins FAIL; otherwise missing/stale/unavailable evidence gives
 BLOCKED; only all required PASS gives PASS. Retain every reason, including blockers
 alongside failures. Unknown/duplicate check IDs cannot satisfy requirements.
+When inputs, assignment or policy change, reassess applicability against the
+accepted policy. Bind necessary fresh checks to that policy, current bytes and
+identity; retain old receipts and budgets. After all writes, run final applicable
+Implement verification. Immediately before transition recheck preconditions,
+policy and receipts.
+If an applicable limit prevents obtaining mandatory fresh evidence, hold the transition
+and refer the decision to the authorized owner under the configured exhaustion policy.
+Preserve counters, blockers, history and prior receipts; do not reset limits or waive
+the fresh gate. Verification itself does not spend a repair. An exhausted counter
+does not block unrelated checks, and a profile or task revision grants no reset.
 The shared implementation is tooling/factory/gates/gate_contract.py; it does not authenticate
 model output, assess semantic truth or grant execution permissions.
 

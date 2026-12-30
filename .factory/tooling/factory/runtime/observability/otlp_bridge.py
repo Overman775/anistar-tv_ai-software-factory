@@ -5,11 +5,11 @@ import random
 import re
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
-from itertools import batched, islice
+from itertools import batched, chain, islice
 from pathlib import Path
 from typing import Literal, cast
 from urllib.parse import urlsplit
@@ -27,6 +27,7 @@ from opentelemetry.proto.logs.v1.logs_pb2 import SeverityNumber
 from opentelemetry.proto.trace.v1.trace_pb2 import Span
 
 from factory.database.provider import current_database
+from factory.database.sqlite.adapter import storage_lock
 from factory.diagnostics.diagnostic_journal import DiagnosticJournal
 from factory.diagnostics.events import event
 from factory.diagnostics.records import error_code
@@ -34,12 +35,19 @@ from factory.environment import settings
 from factory.logging_config import finish, initialize
 from factory.runtime.observability import export_policy
 from factory.runtime.observability.configuration import SECRET_REFERENCE
-from factory.runtime.observability.export_feed import ExportFeed
+from factory.runtime.observability.export_feed import (
+    ExportEvent,
+    ExportFeed,
+    MissingObservationSource,
+    TraceCursor,
+)
 from factory.runtime.observability.journal_logs import JournalLog, project_log
 from factory.runtime.observability.otlp_fields import attributes
 from factory.runtime.observability.otlp_projection import project
-from factory.runtime.workflow_core import lock, relative, require
+from factory.runtime.workflow_core import relative
 from factory.secret_reader import EnvironmentSecretReader, SecretReader
+
+_BATCH_SIZE = 128
 
 
 class MissingSecret(ValueError):
@@ -84,6 +92,7 @@ class Receiver:
     service: str = "overfactory"
 
     secrets: SecretReader | None = field(default=None, repr=False)
+    scope: export_policy.DeliveryScope | None = field(default=None, repr=False)
 
     def request_headers(self) -> dict[str, str]:
         def substitute(match: re.Match[str]) -> str:
@@ -108,7 +117,7 @@ class Receiver:
         scope.scope.name = "overfactory"
         scope.scope.version = "2"
         scope.spans.extend(spans)
-        return self._post(payload.SerializeToString(), len(spans), _trace_result)
+        return self._post(payload.SerializeToString(deterministic=True), len(spans), _trace_result)
 
     def send_logs(self, logs: list[JournalLog]) -> int:
         payload = ExportLogsServiceRequest()
@@ -147,7 +156,7 @@ class Receiver:
             if response.status != 200:
                 raise SinkError(
                     f"OTLP receiver returned HTTP {response.status}",
-                    transient=response.status in {429, 502, 503, 504},
+                    transient=response.status in {408, 429, 502, 503, 504},
                     code="receiver_auth" if response.status in (401, 403) else "receiver_http",
                     retry_after=retry_after_seconds(response.getheader("Retry-After")),
                 )
@@ -187,52 +196,108 @@ def _log_result(data: bytes) -> tuple[int, str]:
     return reply.rejected_log_records, reply.error_message
 
 
+def _current(root: Path, receiver: Receiver, signal: export_policy.Signal) -> bool:
+    if receiver.scope is not None:
+        receiver.scope.authorize()
+    options = export_policy.signal_settings(root, signal)
+    return (
+        options is not None
+        and options.get("endpoint") == receiver.url
+        and options.get("headers", {}) == receiver.headers
+    )
+
+
+def _trace_projection(item: ExportEvent) -> tuple[str, int, Iterator[Span]]:
+    source = item.event_id.encode()
+    digest = hashlib.sha256(item.sequence.to_bytes(8, "big"))
+    digest.update(len(source).to_bytes(8, "big"))
+    digest.update(source)
+    spans = project(item.observation)
+    first_batch = tuple(islice(spans, _BATCH_SIZE))
+    count = 0
+    for span in chain(first_batch, spans):
+        count += 1
+        encoded = span.SerializeToString(deterministic=True)
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    # Reproject the same snapshot only when it did not fit in the retained batch.
+    return (
+        digest.hexdigest(),
+        count,
+        project(item.observation) if count > _BATCH_SIZE else iter(first_batch),
+    )
+
+
 def drain(root: Path, receiver: Receiver, consumer: str, *, feed: ExportFeed | None = None) -> int:
-    """Advance only after delivery. Never hold a SQLite transaction over the network."""
+    """Bind the pending projection before sending and advance only after a response."""
     feed = current_database().exports if feed is None else feed
-    if not export_policy.enabled(root) or not feed.exists(root):
+    if not _current(root, receiver, "telemetry") or not feed.exists(root):
         return 0
     key = hashlib.sha256((receiver.url + "\x00" + consumer).encode()).hexdigest()
-    with lock(relative(root, f".factory/diagnostics/otlp-{key}.lock")):
-        after, offset, until = feed.checkpoint(root, key)
-        rejected = 0
-        while after < until:
-            item = feed.next_observation(root, after, until)
+    with storage_lock(root, f".factory/diagnostics/otlp-{key}.lock"):
+        cursor, until = feed.checkpoint(root, key)
+        if (
+            cursor.sequence < 0
+            or cursor.span_offset < 0
+            or cursor.span_offset % _BATCH_SIZE
+            or (cursor.span_offset and cursor.pending_digest is None)
+        ):
+            raise SinkError("Invalid telemetry cursor", code="invalid_operation")
+        while cursor.sequence < until or cursor.pending_digest is not None:
+            try:
+                item = feed.next_event(root, cursor.sequence, until)
+            except MissingObservationSource:
+                raise SinkError(
+                    "Telemetry event source is unavailable", code="invalid_operation"
+                ) from None
             if item is None:
+                if cursor.pending_digest is not None:
+                    raise SinkError("Pending telemetry event is missing", code="invalid_operation")
                 break
-            sequence, observation = item
-            require(offset >= 0, "Invalid telemetry cursor")
-            batches = batched(islice(project(observation), offset, None), 128, strict=False)
-            batch = next(batches, ())
-            require(bool(batch), "Invalid telemetry cursor")
-            while batch:
-                if not export_policy.enabled(root):
-                    return rejected
-                following = next(batches, ())
-                rejected += receiver.send(batch)
-                offset += len(batch)
-                feed.acknowledge(
-                    root, key, after if following else sequence, offset if following else 0
+            if receiver.scope is not None and item.observation.project not in (
+                None,
+                receiver.scope.project,
+            ):
+                raise SinkError(
+                    "Queued telemetry belongs to another project",
+                    code="invalid_operation",
                 )
-                batch = following
+            digest, count, spans = _trace_projection(item)
+            if cursor.pending_digest is not None and cursor.pending_digest != digest:
+                raise SinkError("Pending telemetry projection changed", code="invalid_operation")
+            if cursor.span_offset >= count:
+                raise SinkError(
+                    "Invalid telemetry cursor or empty projection", code="invalid_operation"
+                )
+            for batch in batched(
+                islice(spans, cursor.span_offset, None), _BATCH_SIZE, strict=False
+            ):
+                if not _current(root, receiver, "telemetry"):
+                    return 0
+                if cursor.pending_digest is None:
+                    feed.save_cursor(root, key, TraceCursor(cursor.sequence, 0, digest))
+                    if not _current(root, receiver, "telemetry"):
+                        return 0
+                rejected = receiver.send(batch)
+                offset = cursor.span_offset + len(batch)
+                cursor = (
+                    TraceCursor(item.sequence)
+                    if offset == count
+                    else TraceCursor(cursor.sequence, offset, digest)
+                )
+                feed.save_cursor(root, key, cursor)
                 if rejected:
                     return rejected
-            after, offset = sequence, 0
-        return rejected
+    return 0
 
 
 def drain_logs(root: Path, receiver: Receiver, consumer: str, store: DiagnosticJournal) -> int:
     key = hashlib.sha256((receiver.url + "\x00" + consumer).encode()).hexdigest()
-    with lock(relative(root, f".factory/diagnostics/otlp-logs-{key}.lock")):
+    with storage_lock(root, f".factory/diagnostics/otlp-logs-{key}.lock"):
         after, until = store.delivery_window(root, key)
         while after < until:
-            rows = store.delivery_batch(root, after, until, 128)
-            current = export_policy.logs_settings(root)
-            if (
-                not current
-                or current["endpoint"] != receiver.url
-                or current.get("headers", {}) != receiver.headers
-            ):
+            rows = store.delivery_batch(root, after, until, _BATCH_SIZE)
+            if not _current(root, receiver, "logs"):
                 break
             # Eligible sequences are consecutive. Retention can remove a prefix between batches.
             first = rows[0][0] if rows else until + 1
@@ -249,6 +314,8 @@ def drain_logs(root: Path, receiver: Receiver, consumer: str, store: DiagnosticJ
                 print(
                     f"OTLP logs: skipped {len(rows) - len(logs)} invalid records", file=sys.stderr
                 )
+            if not _current(root, receiver, "logs"):
+                break
             rejected = receiver.send_logs(logs) if logs else 0
             after = rows[-1][0]
             store.acknowledge(root, key, after)
@@ -266,7 +333,7 @@ def _deliver(root: Path, traces: Receiver | None, logs: Receiver | None, consume
             rejected = drain(root, traces, consumer)
         except (SinkError, OSError, ValueError) as exc:
             error = exc
-    if logs is not None and export_policy.logs_settings(root):
+    if logs is not None and _current(root, logs, "logs"):
         rejected += drain_logs(root, logs, consumer, current_database().diagnostics)
     if error is not None:
         raise error
@@ -280,9 +347,10 @@ def export(
     env_file: Path | None,
     *,
     secrets: SecretReader | None = None,
+    scope: export_policy.DeliveryScope | None = None,
 ) -> int:
     try:
-        status = export_status(root, follow, consumer, env_file, secrets=secrets)
+        status = export_status(root, follow, consumer, env_file, secrets=secrets, scope=scope)
     except SinkError as exc:
         if exc.code != "receiver_rejected":
             print(str(exc), file=sys.stderr)
@@ -299,6 +367,7 @@ def export_status(
     env_file: Path | None,
     *,
     secrets: SecretReader | None = None,
+    scope: export_policy.DeliveryScope | None = None,
 ) -> Literal["disabled", "completed", "stopped", "interrupted"]:
     try:
         config = export_policy.active_settings(root)
@@ -313,7 +382,7 @@ def export_status(
     failed = True
     try:
         if env_file is None:
-            default = relative(root, ".factory/.env")
+            default = relative(export_policy.settings_directory(root), ".env")
             env_file = default if default.is_file() else None
         env = settings(env_file)
         provider = EnvironmentSecretReader(env) if secrets is None else secrets
@@ -324,13 +393,23 @@ def export_status(
             log_options = config.get("logs")
             traces = (
                 Receiver(
-                    trace_options["endpoint"], trace_options.get("headers", {}), service, provider
+                    trace_options["endpoint"],
+                    trace_options.get("headers", {}),
+                    service,
+                    provider,
+                    scope,
                 )
                 if trace_options
                 else None
             )
             logs = (
-                Receiver(log_options["endpoint"], log_options.get("headers", {}), service, provider)
+                Receiver(
+                    log_options["endpoint"],
+                    log_options.get("headers", {}),
+                    service,
+                    provider,
+                    scope,
+                )
                 if log_options
                 else None
             )

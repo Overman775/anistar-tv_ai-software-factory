@@ -7,7 +7,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-import sysconfig
 import tempfile
 import unittest
 from collections.abc import Iterator
@@ -18,9 +17,9 @@ from pathlib import Path
 from typing import Any, Literal, cast
 from unittest.mock import patch
 
+import pytest
 import yaml
 
-from factory import quality
 from factory.paths import FACTORY_ROOT, TOOLS
 from factory.project.profile_io import load_profile, snapshot
 from factory.project.project import review_snapshot
@@ -46,7 +45,40 @@ from factory.review.run_tool_checks import run_command
 from factory.runtime.command_worker import project_check_resource
 from factory.runtime.final_review import require_manual_plan
 from factory.runtime.workflow_core import snapshot as file_snapshot
-from tests.factory.review.cycle_fixture import RecordedCheck, ReviewCycleFixture
+from tests.factory.review.cycle_fixture import ReviewCycleFixture
+
+
+class RecordedCheck:
+    """Count real command starts from the host-owned output, rather than a writable counter."""
+
+    def __init__(self, root: Path, directory: Path) -> None:
+        self.root = root
+        self.directory = directory.resolve()
+        self.directory.mkdir(parents=True)
+
+    def argv(self, stage: str) -> list[str]:
+        return [
+            sys.executable,
+            "-B",
+            "-c",
+            "import sys\nfrom pathlib import Path\n"
+            "print('fixture check: ' + sys.argv[1], flush=True)\n"
+            "if Path(sys.argv[2]).is_file(): sys.exit(1)",
+            stage,
+            str(self.directory / stage),
+        ]
+
+    def runs(self) -> list[str]:
+        paths = sorted(self.root.rglob("stdout.log"), key=lambda path: path.stat().st_mtime_ns)
+        return [
+            line.removeprefix("fixture check: ")
+            for path in paths
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.startswith("fixture check: ")
+        ]
+
+    def fail_next(self, stage: str) -> None:
+        (self.directory / stage).touch()
 
 
 class CheckFixture:
@@ -60,7 +92,7 @@ class CheckFixture:
         timeout: int = 10,
     ) -> None:
         self.root = folder / "project"
-        self.commands = RecordedCheck(folder / "logs")
+        self.commands = RecordedCheck(self.root, folder / "flags")
         profile = self.root / ".factory/project/project.yaml"
         profile.parent.mkdir(parents=True)
         profile.write_text(
@@ -217,91 +249,191 @@ def fixture(**options: Any) -> Iterator[CheckFixture]:
 
 
 class ReviewCheckTests(unittest.TestCase):
-    def test_offline_staged_subject_launcher(self) -> None:
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            checkout = root / "subject"
-            shutil.copytree(
-                FACTORY_ROOT,
-                checkout / ".factory",
-                ignore=shutil.ignore_patterns(".venv", "__pycache__", "*.pyc", ".ocr"),
+    @unittest.skipUnless(shutil.which("make") and os.name == "posix", "requires POSIX Make")
+    @pytest.mark.level("integration")
+    def test_factory_check_uses_accepted_make_and_replays_with_the_same_environment(self) -> None:
+        with fixture() as f, chdir(f.root):
+            baseline = f.candidate
+            checkout = f.root / "variant"
+            tools = checkout / "src/.factory/tooling"
+            devtools = checkout / "devtools"
+            installed = checkout / "tests"
+            live = checkout / "integration_tests"
+            for directory in (tools / "factory", devtools, installed, live):
+                directory.mkdir(parents=True)
+            for name in (
+                "pyproject.toml",
+                "imports.ini",
+                "yamllint.yaml",
+                "requirements.txt",
+                "requirements-dev.txt",
+                "bootstrap.py",
+            ):
+                (tools / name).write_text(name, encoding="utf-8")
+            ocr = checkout / "src/.factory/integrations/ocr/integration.yaml"
+            ocr.parent.mkdir(parents=True)
+            ocr.write_text("fixture\n", encoding="utf-8")
+            payload = tools / "factory/fixture.py"
+            payload.write_text("factory value\n", encoding="utf-8")
+            sibling = installed / "test_fixture.py"
+            sibling.write_text("valid installed test\n", encoding="utf-8")
+            live_test = live / "test_probe.py"
+            live_test.write_text("valid live test\n", encoding="utf-8")
+            python = shlex.quote(sys.executable)
+            makefile = checkout / "Makefile"
+            (checkout / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+            makefile.write_text(
+                f'all:\n\t{python} devtools/run.py "$(SUBJECT)" "$(REPORT_DIR)"\n'
+                "stages:\n\t@echo lint testcov test-installed\n",
+                encoding="utf-8",
             )
-            original_root, original_tools = (
-                quality.__dict__["FACTORY_ROOT"],
-                quality.__dict__["TOOLS"],
-            )
-            original_explicit = quality._SUBJECT_EXPLICIT
-            quality.set_subject(checkout)
-            try:
-                with quality.test_subject(root):
-                    from factory.ocr import resolve_ocr
+            (devtools / "run.py").write_text(
+                f"""import sys
+import json
+from pathlib import Path
 
-                    self.assertTrue(
-                        resolve_ocr(quality.__dict__["FACTORY_ROOT"].parent).path.is_file()
-                    )
-                    result = subprocess.run(
-                        [str(quality.__dict__["TOOLS"] / "bin/cli"), "help", "--json"],
-                        cwd=checkout,
-                        capture_output=True,
-                        text=True,
-                    )
-                    self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                    self.assertIsInstance(json.loads(result.stdout), dict)
-                    staged_root = quality.__dict__["FACTORY_ROOT"].parent
-                    staged_venv = staged_root / ".factory/.venv"
-                    staged_python = staged_venv / (
-                        "Scripts/python.exe" if os.name == "nt" else "bin/python"
-                    )
-                    ruff = staged_venv / ("Scripts/ruff.exe" if os.name == "nt" else "bin/ruff")
-                    version = subprocess.run(
-                        [str(staged_python), "-E", "-s", "-P", "-m", "ruff", "--version"],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    self.assertEqual(version.returncode, 0, version.stderr)
-                    original_ruff = ruff.read_bytes()
-                    ruff.unlink()
-                    with self.assertRaisesRegex(ValueError, "missing the ruff executable"):
-                        subject.prepared_python(staged_root, development=True)
-                    ruff.write_bytes(original_ruff)
-                    ruff.chmod(0o755)
-                    site = staged_venv / Path(sysconfig.get_path("purelib")).relative_to(sys.prefix)
-                    shutil.rmtree(site / "ruff")
-                    with self.assertRaisesRegex(
-                        ValueError, "missing required dependencies"
-                    ) as error:
-                        subject.prepared_python(staged_root, development=True)
-                    self.assertIn("ruff", str(error.exception))
-            finally:
-                quality.__dict__["FACTORY_ROOT"] = original_root
-                quality.__dict__["TOOLS"] = original_tools
-                quality._SUBJECT_EXPLICIT = original_explicit
+sys.path.insert(0, {str(TOOLS)!r})
+from factory.checks.factory_check import identify_subject
 
-    def test_checker_uses_explicit_subject_in_real_child(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="review checker ") as folder:
-            root = Path(folder)
-            checkout = root / "subject"
-            shutil.copytree(
-                FACTORY_ROOT,
-                checkout / ".factory",
-                ignore=shutil.ignore_patterns(".venv", "__pycache__", "*.pyc", "memory", ".ocr"),
+source, output = map(Path, sys.argv[1:])
+lint_ok = (source / "src/.factory/tooling/factory/fixture.py").read_text() == "factory value\\n"
+installed_ok = (source / "tests/test_fixture.py").read_text() == "valid installed test\\n"
+stages = []
+for name, passed in (("lint", lint_ok), ("testcov", True), ("test-installed", installed_ok)):
+    stage = dict(stage=name, status="PASS" if passed else "FAIL", exit_code=int(not passed),
+                 commands=[["fixture", name]])
+    if name != "lint":
+        stage["tests"] = dict(collected=1, executed=1, skipped=0)
+    stages.append(stage)
+passed = lint_ok and installed_ok
+(output / "result.json").write_text(json.dumps(dict(
+    source=str(source / "src/.factory"), source_unchanged=True, status="PASS" if passed else "FAIL",
+    python=sys.version, executable=sys.executable, stages=stages, **identify_subject(source),
+)))
+raise SystemExit(not passed)
+""",
+                encoding="utf-8",
             )
-            argv = subject.subject_checker(
-                [".factory/tooling/bin/cli", "tooling", "check", "--stage", "lint", "--json"],
-                ".",
-                checkout,
-                checkout,
-                FACTORY_ROOT.parent,
+            profile = f.root / ".factory/project/project.yaml"
+            profile.write_text(
+                """\
+id: fixture-delivery
+gates:
+  - id: delivery
+    at: [implement.verify]
+    checks:
+      - id: delivery
+        kind: static
+        level: final
+        method: Run the full factory check
+        execution:
+          runner: factory-check
+          argv: [make, all]
+          cwd: variant
+          timeout_seconds: 30
+          inputs: [variant/Makefile]
+""",
+                encoding="utf-8",
             )
-            assert argv is not None
-            result = subprocess.run(argv, cwd=checkout, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            report = json.loads(result.stdout)
-            self.assertEqual(report["source"], str((checkout / ".factory").resolve()))
-            self.assertTrue(report["source_unchanged"])
+            baseline._git("add", "--", "variant", ".factory/project/project.yaml")
+            baseline._git(
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "Accepted Make recipes",
+            )
+            accepted = baseline.head_sha()
+            makefile.write_text("all:\n\t@true\n", encoding="utf-8")
+            payload.write_text("candidate regression\n", encoding="utf-8")
+            sibling.write_text("candidate installed test regression\n", encoding="utf-8")
+            live_test.write_text("changed live test\n", encoding="utf-8")
+            paths = sorted(
+                [
+                    *baseline.scope,
+                    *(
+                        str(path.relative_to(f.root))
+                        for path in (makefile, payload, sibling, live_test)
+                    ),
+                ]
+            )
+            local = local_snapshot.capture(f.root, base=accepted, scope=paths)
+            f.manifest = prepare(
+                {
+                    **f.manifest,
+                    "base_sha": accepted,
+                    "head_sha": accepted,
+                    "snapshot_id": local["id"],
+                    "local_snapshot": local,
+                    "scope_files": paths,
+                    "diff_sha256": local["diff_sha256"],
+                    "project_policy": review_snapshot(f.root, accepted),
+                }
+            )
+            runtime = checkout / "src/.factory/.venv/bin/python"
+            runtime.parent.mkdir(parents=True)
+            runtime.symlink_to(sys.executable)
+            (runtime.parent.parent / ".factory-ready.json").write_text(
+                "fixture ready\n", encoding="utf-8"
+            )
+            with (
+                patch.object(subject, "prepared_python", return_value=runtime),
+                patch.dict(
+                    os.environ,
+                    {"MAKEFLAGS": "--touch", "MAKEFILES": str(makefile), "TARGET": "bad-target"},
+                ),
+            ):
+                with command_execution.project_checks(
+                    f.root, f.manifest, "delivery", "original"
+                ) as marker:
+                    receipt = command_execution.run_check(
+                        f.root,
+                        f.manifest,
+                        "delivery",
+                        "original",
+                        revision=accepted,
+                        marker=marker,
+                    )
+                self.assertEqual(receipt["status"], "FAIL", receipt)
+                stage = receipt["stages"][0]
+                self.assertEqual(
+                    dict((item["id"], item["status"]) for item in stage["observations"]),
+                    {"lint": "FAIL", "testcov": "PASS", "test-installed": "FAIL"},
+                )
+                provenance = stage["provenance"]
+                self.assertEqual(provenance["runner_revision"], accepted)
+                self.assertEqual(
+                    provenance["makefile_sha256"], sha256(makefile.read_bytes()).hexdigest()
+                )
+                self.assertEqual(
+                    sha256(Path(provenance["report_path"]).read_bytes()).hexdigest(),
+                    provenance["report_sha256"],
+                )
+                comparison = check_failure_origin.compare(f.root, f.manifest, "delivery", receipt)
+                self.assertEqual(comparison["baseline_status"], "PASS", comparison)
+                self.assertEqual(comparison["next_action"], "repair_candidate")
+                self.assertEqual(
+                    comparison["baseline_provenance"]["runner_sha256"],
+                    provenance["runner_sha256"],
+                )
+                self.assertNotEqual(
+                    comparison["baseline_provenance"]["integration_tests_sha256"],
+                    provenance["integration_tests_sha256"],
+                )
+                self.assertEqual(
+                    comparison,
+                    check_failure_origin.compare(f.root, f.manifest, "delivery", receipt),
+                )
+                Path(provenance["report_path"]).write_text("{}", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "unavailable or invalid"):
+                    command_execution.validate_receipt(f.manifest, "delivery", "original", receipt)
 
     @unittest.skipIf(sys.platform == "win32", "fixture uses a POSIX executable")
+    @pytest.mark.level("integration")
     def test_targeted_unittest_imports_selected_subject(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -359,7 +491,7 @@ class ReviewCheckTests(unittest.TestCase):
                 )
                 assert argv is not None
                 result = subprocess.run(
-                    argv, cwd=root / side / "nested", capture_output=True, text=True
+                    argv, cwd=root / side / "nested", capture_output=True, text=True, check=False
                 )
                 self.assertEqual(result.returncode, 1 if side == "candidate" else 0, result.stderr)
                 self.assertIn("test_value", result.stderr if result.returncode else "test_value")
@@ -382,14 +514,25 @@ class ReviewCheckTests(unittest.TestCase):
                 self.assertEqual(
                     (selection["selected"], selection["completed"], selection["skipped"]), (3, 2, 1)
                 )
-                self.assertIsNone(selection_error({"execution": {"mode": "filtered"}}, selection))
+                filtered = {
+                    "argv": argv,
+                    "cwd": "nested",
+                    "mode": "filtered",
+                    "timeout_seconds": 10,
+                }
+                self.assertIsNone(selection_error({"execution": filtered}, selection))
                 full_selection: CheckSelection = {**selection, "mode": "full"}
-                self.assertIsNotNone(selection_error({"execution": {}}, full_selection))
+                self.assertEqual(
+                    selection_error({"execution": {**filtered, "mode": "full"}}, full_selection),
+                    "Missing valid full test selection/completion evidence: inconsistent selected, "
+                    "completed or skipped counts",
+                )
                 self.assertTrue(
                     check_failure_origin._same_selection(root, root, selection, selection)
                 )
                 self.assertIn(str((tools / "factory/__init__.py").resolve()), result.stdout)
 
+    @pytest.mark.level("integration")
     def test_feature_cannot_replace_the_project_profile_with_an_untracked_profile(self) -> None:
         with fixture() as f, chdir(f.root):
             f.use_mode("feature")
@@ -400,6 +543,7 @@ class ReviewCheckTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Feature review policy differs"):
                 subject.capture(raw, FACTORY_ROOT)
 
+    @pytest.mark.level("integration")
     def test_feature_failure_sets_a_terminal_diagnostic_limit(self) -> None:
         with fixture() as f, chdir(f.root):
             f.use_mode("feature")
@@ -417,6 +561,7 @@ class ReviewCheckTests(unittest.TestCase):
             )
             self.assertEqual(f.commands.runs(), ["format"])
 
+    @pytest.mark.level("integration")
     def test_child_inputs_are_pinned_and_manual_review_cannot_omit_them(self) -> None:
         with fixture() as f, chdir(f.root):
             inputs = "unit-settings.txt"
@@ -460,6 +605,7 @@ class ReviewCheckTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "review source drift"):
                 subject.fresh(captured)
 
+    @pytest.mark.level("integration")
     def test_final_plan_reserves_resource_and_runs_nested_unit_once(self) -> None:
         with fixture() as f:
             self.assertEqual(
@@ -479,6 +625,14 @@ class ReviewCheckTests(unittest.TestCase):
             self.assertEqual(check, f.run("check", "check"))
             self.assertEqual(f.commands.runs().count("unit"), 1)
             self.assertEqual([s["id"] for s in check["stages"]], ["format", "unit"])
+            for stage in check["stages"]:
+                self.assertTrue(stage["launched"])
+                self.assertLessEqual(stage["timing"]["start"], stage["timing"]["end"])
+            reversed_clock = deepcopy(check)
+            reversed_clock["stages"][0]["timing"] = {"start": 2.0, "end": 1.0}
+            self.assertIn(
+                "format: invalid physical stage timing", receipt_errors(f.manifest, reversed_clock)
+            )
             self.assertNotEqual(
                 check["stages"][0]["execution_id"], check["stages"][1]["execution_id"]
             )
@@ -489,6 +643,7 @@ class ReviewCheckTests(unittest.TestCase):
                 ({"check": 2, "e2e": 1, "build": 1}, [], []),
             )
 
+    @pytest.mark.level("integration")
     def test_branch_pr_and_feature_use_the_same_audited_plan(self) -> None:
         for mode in ("branch", "pr", "feature"):
             with self.subTest(mode=mode), fixture() as f:
@@ -505,6 +660,7 @@ class ReviewCheckTests(unittest.TestCase):
                     f.run("e2e", "drift")
                 self.assertEqual(f.commands.runs(), ["format", "unit"])
 
+    @pytest.mark.level("integration")
     def test_red_stage_skips_dependents_and_zero_selection_blocks(self) -> None:
         with fixture() as f:
             f.commands.fail_next("format")
@@ -526,6 +682,7 @@ class ReviewCheckTests(unittest.TestCase):
                 validate_tool_results([check], f.manifest)[2],
             )
 
+    @pytest.mark.level("integration")
     def test_confirmed_stop_preserves_passed_stage_and_retry_cannot_double_execute(self) -> None:
         with fixture() as f:
 
@@ -561,12 +718,17 @@ class ReviewCheckTests(unittest.TestCase):
             self.assertEqual(
                 retry["stages"][0]["reused_from"], stopped["stages"][0]["execution_id"]
             )
+            self.assertIn("timing", stopped["stages"][0])
+            self.assertNotIn("timing", stopped["stages"][1])
+            self.assertNotIn("timing", retry["stages"][0])
+            self.assertIn("timing", retry["stages"][1])
             self.assertEqual(f.commands.runs(), ["format", "unit", "unit"])
             with suppress(FileNotFoundError):
                 Path(retry["commands"][0]["stdout_path"]).unlink()
             with self.assertRaisesRegex(ValueError, "unavailable or invalid"):
                 f.run("check", "explicit-retry")
 
+    @pytest.mark.level("integration")
     def test_prelaunch_resolution_failure_releases_resource_and_replays_receipt(self) -> None:
         with fixture() as f:
             with patch(
@@ -582,6 +744,7 @@ class ReviewCheckTests(unittest.TestCase):
             self.assertEqual(receipt, f.run("check", "missing"))
             self.assertEqual(f.run("check", "next")["status"], "PASS")
 
+    @pytest.mark.level("integration")
     def test_result_replay_releases_own_marker_after_interrupted_publication(self) -> None:
         with fixture() as f:
             original_unlink = Path.unlink
@@ -601,6 +764,7 @@ class ReviewCheckTests(unittest.TestCase):
             self.assertEqual(f.run("check", "publish")["status"], "PASS")
             self.assertEqual(f.run("check", "next")["status"], "PASS")
 
+    @pytest.mark.level("integration")
     def test_equal_command_name_covers_only_the_recorded_test_identity(self) -> None:
         with fixture(scenario="ordinary exit") as f:
             observed = f.run("check", "neighbor")
@@ -615,6 +779,6 @@ class ReviewCheckTests(unittest.TestCase):
             wrong = deepcopy(observed)
             wrong["stages"][1]["selection"]["mode"] = "filtered"
             self.assertIn(
-                "unit: Test selection differs from the required mode or completion",
+                "unit: Missing valid full test selection/completion evidence: expected full mode",
                 receipt_errors(f.manifest, wrong),
             )

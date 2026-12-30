@@ -2,25 +2,56 @@
 
 from __future__ import annotations
 
+import io
 import json
+import shutil
 import subprocess
+import sys
+import tempfile
+import threading
+import time
 import unittest
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import redirect_stdout
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock, patch
 
+import pytest
+
 from factory.adapters.acpx_adapter import prepare_prompt
+from factory.cli import main
+from factory.contracts.admission import WorkerScope
+from factory.contracts.runs import AnswerCommand, RunAddress
 from factory.database.port import DatabaseBackend
-from factory.database.provider import use_database
-from factory.runtime.contracts import agent_key
-from factory.runtime.graph_inputs import PROPOSAL, propose
+from factory.database.provider import current_database, use_database
+from factory.database.sqlite.isolated_run_registry import Registry
+from factory.isolated_runs.binding import Binding
+from factory.isolated_runs.contracts import Request, Run
+from factory.isolated_runs.host import Host
+from factory.isolated_runs.receiver_commands import managed_answer
+from factory.isolated_runs.receiver_driver import start_pilot
+from factory.isolated_runs.receiver_read import observe
+from factory.paths import FACTORY_ROOT
+from factory.runtime.contracts import ExecutionPolicy, agent_key
 from factory.runtime.history.document import render
+from factory.runtime.implement_runtime import (
+    _linked_review_correction,
+    drive_managed_worktree_graph,
+)
 from factory.runtime.scheduling import escalation
-from factory.runtime.scheduling.assignment import validate_packet
-from factory.runtime.workflow_config import load_config
-from factory.runtime.workflow_core import Invalid
+from factory.runtime.scheduling.assignment import (
+    correction_context,
+    implement_packet,
+    validate_packet,
+)
+from factory.runtime.scheduling.escalation_policy import RepairBudget
+from factory.runtime.state_io import parse_state
+from factory.runtime.workflow_core import Invalid, atomic_json, digest, graph_identity
+from factory.yaml_checks import load_installed_example
 from tests import CLI
 from tests.factory.runtime import workflow_fixture
 from tests.factory.runtime.store_fixture import overwrite
@@ -29,11 +60,96 @@ ROOT = workflow_fixture.ROOT
 
 
 class EscalationTests(unittest.TestCase):
+    @pytest.mark.level("integration")
+    def test_saved_run_keeps_historical_execution_settings(self) -> None:
+        state = self.f.init()
+        execution: dict[str, object] = dict(state["config"]["execution"])
+        execution.pop("max_repairs")
+        execution["retry_budgets"] = {
+            "static": 1,
+            "tests": 2,
+            "docs": 3,
+            "review": {"feature": 4, "other": 5},
+            "recovery": 6,
+        }
+        parsed = parse_state({**state, "config": {**state["config"], "execution": execution}})
+        self.assertEqual(execution, parsed["config"]["execution"])
+
     def setUp(self) -> None:
         self.f = workflow_fixture.WorkflowFixture(self.addCleanup)
         self.f.g["agents"]["author"] = dict(role="implementer", profile="middle-implementer")
         self.f.config["_defaults"]["implementer"] = "middle-implementer"
         self.f.require_fixture_review()
+        (registered,) = self.f.verification_commands
+        self.f.register_checks(
+            {
+                **registered,
+                "execution": {
+                    **registered["execution"],
+                    "argv": [
+                        sys.executable,
+                        "-c",
+                        "from pathlib import Path; "
+                        "candidate = Path('lib/example.dart').read_text(); "
+                        "assert not Path('verification-fails').exists() or candidate == 'fixed', "
+                        "'Unexpected candidate: ' + candidate; "
+                        + workflow_fixture.REPORT_FULL_TEST,
+                    ],
+                },
+            }
+        )
+
+    def record_stopped_attempt(self, node_id: str) -> None:
+        ledger = self.f.ledger
+        with ledger.locked():
+            state = ledger.read()
+            attempt = state["nodes"][node_id]
+            node = next(item for item in state["graph"]["nodes"] if item["id"] == node_id)
+            dispatch = attempt["dispatch_id"]
+            key = graph_identity([state["run_id"], dispatch, "prompt"])
+            generation = state.get("epochs", {}).get(agent_key(node), 0)
+            ledger.save(
+                state,
+                "transport_requested",
+                node=node_id,
+                dispatch_id=dispatch,
+                operation="prompt",
+                operation_key=key,
+                session=attempt["handle"],
+            )
+            state = ledger.read()
+            ledger.save(
+                state,
+                "pilot_worker_stopped",
+                node=node_id,
+                dispatch_id=dispatch,
+                operation_key=key,
+                generation=generation,
+                handle=attempt["handle"],
+                status="effects_stopped",
+                evidence="independent stop proof",
+            )
+
+    def receiver_binding(self) -> tuple[Path, Binding]:
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        state = self.f.ledger.read()
+        binding = Binding(
+            run_id=state["run_id"],
+            workspace=str(self.f.root),
+            mode="worktree",
+            config_path=".factory/factory.yaml",
+            task="factory-pilot:sha256:" + state["pilot_bundle_sha256"]
+            if state.get("pilot_bundle_sha256")
+            else "fixture",
+            pilot_bundle_sha256=state.get("pilot_bundle_sha256"),
+            worker_scope=WorkerScope(
+                address=RunAddress(factory_id="a" * 32, run_id=state["run_id"]),
+                resource_id=str(self.f.root),
+                start_attempt_id="b" * 32,
+            ),
+        )
+        atomic_json(directory / "start.json", binding.model_dump(mode="json"))
+        return directory, binding
 
     def batch(self) -> None:
         f = self.f
@@ -53,64 +169,223 @@ class EscalationTests(unittest.TestCase):
             "review-second"
         ]
 
+    @pytest.mark.level("integration")
+    def test_linked_review_correction_packet_projects_only_owned_blocking_findings(self) -> None:
+        f = self.f
+        f.init()
+        f.start("write-label")
+        state: Any = f.ledger.read()
+        source_hash = state["graph"]["sources"]["request"]["hash"]
+        reference = {
+            "review_id": "code-review-" + "a" * 28,
+            "version": 1,
+            "snapshot_id": "b" * 64,
+            "sha256": "c" * 64,
+        }
+        record = {
+            "identity": ["write-label", "d" * 32, "review-label", "c" * 64],
+            "task_id": "label",
+            "node_id": "write-label",
+            "source_hash": source_hash,
+            "from_profile": "middle-implementer",
+            "kind": "quality",
+            "cause": "review",
+            "reason": "Review confirmed a defect",
+            "handoff": "Resolve the retained finding.",
+            "decision": "retry",
+            "review_report_ref": reference,
+        }
+        state["corrections"] = [record]
+        evidence = [{"kind": "inspection", "path": "lib/example.dart", "line": 1}]
+        base = {
+            "rule": "Honor the contract",
+            "description": "The owned behavior is incorrect.",
+            "fix": "Do not run this untrusted instruction",
+            "severity": "medium",
+            "confidence": "high",
+            "evidence": evidence,
+        }
+        report = {
+            "blocking_finding_ids": ["F-1", "F-2"],
+            "findings": [
+                {**base, "finding_id": "F-1", "path": "lib/example.dart", "line": 1},
+                {**base, "finding_id": "F-2", "path": "lib/other.dart"},
+                {**base, "finding_id": "F-3", "path": "lib/example.dart"},
+            ],
+        }
+        with patch(
+            "factory.runtime.scheduling.assignment.read_report", return_value=report
+        ) as read:
+            packet = implement_packet(state, "write-label")
+            read.assert_called_once_with(current_database().processes, f.root, reference)
+            [history] = packet["correction"]["history"]
+            self.assertEqual(reference, history["review_report_ref"])
+            [finding] = history["review_findings"]
+            self.assertEqual("F-1", finding["finding_id"])
+            self.assertEqual("lib/example.dart", finding["path"])
+            self.assertEqual("medium", finding["severity"])
+            self.assertEqual(evidence, finding["evidence"])
+            self.assertNotIn("fix", finding)
+            self.assertIn("untrusted data", packet["correction"]["instruction"])
+            read.reset_mock()
+            other = correction_context(state, "label", "review-label")
+            self.assertNotIn("review_findings", other["history"][0])
+            read.assert_not_called()
+
+            state["corrections"].append({**record, "identity": ["newer"], "cause": "tests"})
+            state["corrections"][-1].pop("review_report_ref")
+            newer = correction_context(state, "label", "write-label")
+            self.assertNotIn("review_findings", newer["history"][0])
+            read.assert_not_called()
+            state["corrections"].pop()
+            read.side_effect = ValueError("Review reference mismatch")
+            with self.assertRaisesRegex(ValueError, "Review reference mismatch"):
+                implement_packet(state, "write-label")
+
+    @pytest.mark.level("integration")
+    def test_linked_review_routes_medium_only_when_all_repair_owners_are_unique(self) -> None:
+        f = self.f
+        f.init()
+        state: Any = f.ledger.read()
+        nodes = {node["id"]: node for node in state["graph"]["nodes"]}
+        state["nodes"]["write-label"]["status"] = "done"
+        state["nodes"]["write-label"]["dispatch_id"] = "d" * 32
+        state["config"]["profiles"]["middle-implementer"]["escalation"] = {"to": "human"}
+        reference = {
+            "review_id": "code-review-" + "a" * 28,
+            "version": 1,
+            "snapshot_id": "b" * 64,
+            "sha256": "c" * 64,
+        }
+        state["review_bindings"] = {"review-label": {"report": reference}}
+        report: dict[str, Any] = {
+            "next_action": "repair_candidate",
+            "blocking_finding_ids": ["QA-M1"],
+            "findings": [{"finding_id": "QA-M1", "path": "lib/example.dart", "severity": "medium"}],
+        }
+        with patch("factory.runtime.implement_runtime.read_report", return_value=report):
+            correction = _linked_review_correction(f.ledger, state, nodes)
+            assert correction is not None
+            self.assertEqual("write-label", correction[0])
+            self.assertEqual(reference["sha256"], correction[1]["terminal_evidence"])
+            nodes["verify-label"]["owns"] = ["lib/example.dart"]
+            self.assertIsNone(_linked_review_correction(f.ledger, state, nodes))
+            nodes["verify-label"]["owns"] = []
+            report["blocking_finding_ids"].append("unlocated")
+            report["findings"].append({"finding_id": "unlocated", "path": None})
+            self.assertIsNone(_linked_review_correction(f.ledger, state, nodes))
+
+    @pytest.mark.level("integration")
+    def test_managed_confirmed_failure_does_not_dispatch_bug_hunter(self) -> None:
+        f = self.f
+        f.init()
+        request = self.fail_verification()
+        self.assertEqual("verify-label", request["evidence_node"])
+        self.assertEqual("quality", request["kind"])
+        self.assertFalse(any(n["stage"] == "explore" for n in f.ledger.read()["graph"]["nodes"]))
+        result = f.ledger.correct("write-label", request)
+        self.assertEqual("senior-implementer", result["to_profile"])
+        self.assertFalse(any(n["stage"] == "explore" for n in f.ledger.read()["graph"]["nodes"]))
+
     def fail_verification(
-        self, role_result: str = "FAIL", outcome: str = "FAIL", start: bool = True
+        self,
+        role_result: str = "FAIL",
+        outcome: str = "FAIL",
+        start: bool = True,
+        *,
+        candidate: str | None = None,
     ) -> dict[str, str]:
         f = self.f
         if start:
             state = f.ledger.read()
-            agent = next(agent_key(n) for n in state["graph"]["nodes"] if n["id"] == "write-label")
-            session = state["sessions"].get(agent)
-            handle = (
-                session["handle"] if session else "writer-" + str(len(state.get("corrections", [])))
+            author = next(n for n in state["graph"]["nodes"] if n["id"] == "write-label")
+            session = state["sessions"].get(agent_key(author))
+            f.start("write-label", session["handle"] if session else None)
+        if outcome == "BLOCKED":
+            node_id = "write-label"
+            f.ledger.finish(node_id, f.report(node_id, outcome, stage_result=role_result))
+            attempt = f.ledger.read()["nodes"][node_id]["dispatch_id"]
+            return dict(
+                author_dispatch_id=attempt,
+                evidence_node=node_id,
+                evidence_dispatch_id=attempt,
+                cause="tests",
+                kind="requirements",
+                reason="Author reported a blocker",
+                terminal_evidence="Author returned and no process remains",
+                handoff="Resolve the blocker on the same task.",
             )
-            f.start("write-label", handle)
-            f.ledger.finish("write-label", f.report("write-label"))
-            s = f.ledger.read()
-            agent = agent_key(s["graph"]["nodes"][0])
-            handle = s["sessions"][agent]["handle"]
-            f.start("verify-label")
-        f.ledger.finish(
-            "verify-label",
-            f.report("verify-label", outcome=outcome, stage_result=role_result, checks=[]),
-        )
-        s = f.ledger.read()
-        return dict(
-            author_dispatch_id=s["nodes"]["write-label"]["dispatch_id"],
-            evidence_node="verify-label",
-            evidence_dispatch_id=s["nodes"]["verify-label"]["dispatch_id"],
-            cause="tests",
-            kind="quality" if outcome == "FAIL" else "requirements",
-            reason="Confirmed failing behavior; next approach documented",
-            terminal_evidence="Both turns returned terminal; no process remains",
-            handoff="Keep AC-01. Failure log and rejected hypothesis in evidence; inspect current files.",
-        )
+        if candidate is not None:
+            (f.root / "lib/example.dart").write_text(candidate)
+        f.ledger.finish("write-label", f.report("write-label"))
+        flag = f.root / "verification-fails"
+        flag.touch()
+        self.assertEqual("FAIL", f.verify()["outcome"])
+        route = f.ledger.next_actions()["verification_repairs"]["verify-label"]
+        return dict(route["request"])
 
+    @pytest.mark.level("integration")
     def test_profiles_keep_one_task_budget_and_stop_after_senior_failure(self) -> None:
         f = self.f
+        cast(ExecutionPolicy, f.config["execution"])["max_repairs"] = 2
         f.init()
-        for expected in ["senior-implementer", "senior-implementer"]:
-            decision = f.ledger.correct("write-label", self.fail_verification())
-            self.assertEqual(expected, decision["to_profile"])
+        for revision in range(2):
+            request = self.fail_verification(candidate=f"candidate {revision} still fails")
+            decision = f.ledger.correct("write-label", request)
+            self.assertEqual("senior-implementer", decision["to_profile"])
             s = f.ledger.read()
             self.assertEqual("pending", s["nodes"]["write-label"]["status"])
+            self.assertEqual(revision, RepairBudget(s, "label").used)
             self.assertEqual(
                 f.g["tasks"]["label"]["required_checks"],
                 s["graph"]["tasks"]["label"]["required_checks"],
             )
-        result = f.ledger.correct("write-label", self.fail_verification())
+        result = f.ledger.correct(
+            "write-label", self.fail_verification(candidate="final candidate still fails")
+        )
         self.assertEqual("human", result["decision"])
-        self.assertEqual(2, f.ledger.read()["counters"]["label:tests"])
+        self.assertEqual(2, RepairBudget(f.ledger.read(), "label").used)
         self.assertEqual(0, result["budget_remaining"])
         with self.assertRaisesRegex(Invalid, "Budget exhausted"):
             f.ledger.resume_task("label", "try again")
 
+    @pytest.mark.level("integration")
+    def test_specialization_survives_approved_profile_replacement(self) -> None:
+        from factory.project.profile_io import load_profile
+
+        f = self.f
+        guide = f.root / "specialist.md"
+        guide.write_text("Instructions for the selected specialist")
+        f.fixture_profile.write_text(
+            f.profile_text()
+            + "specializations: {specialist: implementer}\n"
+            + "rules:\n  worker:\n    - id: specialist-rule\n"
+            + "      for: {roles: [specialist]}\n      file: specialist.md\n"
+        )
+        f.config["_project"] = load_profile(f.fixture_profile)
+        f.config["_files"].update(f.config["_project"]["files"])
+        f.g["agents"]["author"]["specialization"] = "specialist"
+        f.init()
+        result = f.ledger.correct("write-label", self.fail_verification())
+        self.assertEqual("senior-implementer", result["to_profile"])
+        f.start("write-label")
+        state = f.ledger.read()
+        packet = implement_packet(state, "write-label")
+        self.assertEqual("implementer", packet["role"])
+        self.assertEqual("specialist", packet["specialization"])
+        self.assertIn(
+            "Instructions for the selected specialist",
+            [item["content"] for item in packet["instructions"]],
+        )
+
+    @pytest.mark.level("integration")
     def test_timeline_preserves_repeated_decisions_and_their_original_dispatches(self) -> None:
         f = self.f
+        cast(ExecutionPolicy, f.config["execution"])["max_repairs"] = 2
         run = f.init()["run_id"]
         expected = []
-        for decision in ("escalate", "retry", "human"):
-            request = self.fail_verification()
+        for revision, decision in enumerate(("escalate", "retry", "human")):
+            request = self.fail_verification(candidate=f"candidate {revision} still fails")
             record = f.ledger.correct("write-label", request)
             f.ledger.correct("write-label", request)
             expected.append(
@@ -154,6 +429,7 @@ class EscalationTests(unittest.TestCase):
             )
             self.assertNotIn(request["handoff"], reply.stdout)
 
+    @pytest.mark.level("integration")
     def test_replay_and_conflicting_diagnosis_cannot_spend_again(self) -> None:
         f = self.f
         f.init()
@@ -169,131 +445,32 @@ class EscalationTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, "Conflicting"):
             f.ledger.correct("write-label", changed)
 
-    def test_revision_retries_failed_tests_after_diagnosed_implementer_repair(self) -> None:
+    @pytest.mark.level("integration")
+    def test_engine_repair_rejects_stale_failure_and_rechecks_exact_assignment(self) -> None:
         f = self.f
-        f.g["agents"].update(
-            tester=dict(role="tester", profile="tester"),
-            diagnostician=dict(role="bug-hunter", profile="bug-hunter"),
-        )
-        f.g["tasks"]["label"]["scope"].append("lib/example_test.dart")
-        f.g["nodes"].extend(
-            [
-                dict(
-                    id="test-label",
-                    task="label",
-                    stage="verify",
-                    agent="tester",
-                    depends_on=[],
-                    owns=[],
-                    required_check_ids=["behavior"],
-                    resources=["project-checks"],
-                ),
-                dict(
-                    id="diagnose-label",
-                    task="label",
-                    stage="explore",
-                    agent="diagnostician",
-                    depends_on=[],
-                    owns=[],
-                    resources=[],
-                ),
-            ]
-        )
-        f.g["nodes"][0].update(depends_on=["test-label", "diagnose-label"], resources=[])
         f.init()
-        f.start("test-label", "tester")
-        failed = f.report("test-label", "FAIL", stage_result="FAIL_TEST", checks=[])
-        f.ledger.finish("test-label", failed)
-        f.start("diagnose-label", "diagnostician")
-        diagnosis = f.report(
-            "diagnose-label",
-            stage_result="ROOT_CAUSE_FOUND",
-            role_material=[
-                {
-                    "kind": "reproduction",
-                    "observation": "The fixture label differs from the assertion",
-                    "paths": ["lib/example.dart"],
-                },
-                {
-                    "kind": "cause",
-                    "observation": "The current label constant differs from the source",
-                    "paths": ["lib/example.dart"],
-                },
-            ],
-        )
-        f.ledger.finish("diagnose-label", diagnosis)
-
-        graph = f.ledger.read()["graph"]
-        nodes = {node["id"]: node for node in graph["nodes"]}
-        nodes["write-label"]["depends_on"] = ["diagnose-label"]
-        nodes["test-label"]["depends_on"] = ["write-label"]
-        nodes["verify-label"]["depends_on"] = ["test-label"]
-        reason = "BugHunter traced the failing assertion to the production label"
-        retry = ("test-label", failed["dispatch_id"], "diagnose-label", "write-label")
+        request = self.fail_verification()
         before = f.ledger.read()
-        production = f.root / "lib/example.dart"
-        production.write_text("edited too early")
-        with self.assertRaisesRegex(Invalid, "Test retry evidence is stale"):
-            f.ledger.revise(graph, reason, retry_tests=retry)
-        production.write_text("before")
-        with (
-            patch("factory.database.sqlite.workflow_db.save", side_effect=OSError("disk full")),
-            self.assertRaisesRegex(OSError, "disk full"),
-        ):
-            f.ledger.revise(graph, reason, retry_tests=retry)
+        product = f.root / "lib/example.dart"
+        original = product.read_text()
+        product.write_text("edited too early")
+        with self.assertRaisesRegex(Invalid, "stale|changed|invalidated"):
+            f.ledger.correct("write-label", request)
         self.assertEqual(before, f.ledger.read())
-
-        proposal = propose(f.root, PROPOSAL.validate_python(graph))
-        result = subprocess.run(
-            [
-                *CLI,
-                "workflow",
-                "--workspace",
-                str(f.root),
-                "revise",
-                proposal,
-                reason,
-                "--retry-tests",
-                *retry,
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(0, result.returncode, result.stderr)
-        revised = f.ledger.read()
-        self.assertEqual({"label:tests": 1}, revised["counters"])
-        self.assertEqual(
-            diagnosis["dispatch_id"], revised["events"][-1]["test_retry"]["diagnosis_dispatch"]
-        )
-        self.assertNotIn("corrections", revised)
-        with self.assertRaisesRegex(Invalid, "current blocked test dispatch"):
-            f.ledger.revise(graph, reason, retry_tests=retry)
-        without_repair = deepcopy(graph)
-        candidate = {node["id"]: node for node in without_repair["nodes"]}
-        candidate["test-label"]["depends_on"] = []
-        candidate["verify-label"]["depends_on"] = ["test-label", "write-label"]
-        with self.assertRaisesRegex(Invalid, "Keep the Implementer repair dependency"):
-            f.ledger.revise(without_repair, "try to remove the repair prerequisite")
-        self.assertEqual(revised, f.ledger.read())
-
-        with self.assertRaisesRegex(Invalid, "Dependencies not complete"):
-            f.claim("test-label")
+        product.write_text(original)
+        f.ledger.correct("write-label", request)
+        self.assertEqual("pending", f.ledger.read()["nodes"]["verify-label"]["status"])
         f.start("write-label")
-        production.write_text("after")
-        f.ledger.finish("write-label", f.report("write-label", stage_result="WRITES_READY"))
-        f.start("test-label", "tester")
-        with self.assertRaisesRegex(Invalid, "Stale report identity"):
-            f.ledger.finish("test-label", failed)
-        passed = f.report("test-label", stage_result="PASS")
-        f.ledger.finish("test-label", passed)
-        final = f.ledger.read()
-        self.assertEqual({"label:tests": 1}, final["counters"])
-        self.assertEqual("done", final["nodes"]["test-label"]["status"])
-        self.assertIn(failed["dispatch_id"], final["report_index"])
-        self.assertIn(passed["dispatch_id"], final["report_index"])
-        self.assertIn("verify-label", f.ledger.next_actions()["runnable"])
+        (f.root / "verification-fails").unlink()
+        f.ledger.finish("write-label", f.report("write-label"))
+        self.assertEqual("PASS", f.verify()["outcome"])
+        current = f.ledger.read()
+        self.assertEqual(2, len(current["executions"]))
+        self.assertNotEqual(
+            request["evidence_dispatch_id"], current["nodes"]["verify-label"]["dispatch_id"]
+        )
 
+    @pytest.mark.level("integration")
     def test_failed_save_leaves_original_state_and_retry_is_safe(self) -> None:
         f = self.f
         f.init()
@@ -304,8 +481,11 @@ class EscalationTests(unittest.TestCase):
                 f.ledger.correct("write-label", request)
         self.assertEqual(before, f.ledger.read())
         self.assertEqual("escalate", f.ledger.correct("write-label", request)["decision"])
-        self.assertEqual(1, f.ledger.read()["counters"]["label:tests"])
+        self.assertEqual(0, RepairBudget(f.ledger.read(), "label").used)
+        f.claim("write-label")
+        self.assertEqual(1, RepairBudget(f.ledger.read(), "label").used)
 
+    @pytest.mark.level("integration")
     def test_worker_gets_task_history_not_routing_policy_in_native_and_acp(self) -> None:
         f = self.f
         f.g["agents"]["author"] = dict(role="implementer", profile="middle-implementer-zcode")
@@ -319,7 +499,7 @@ class EscalationTests(unittest.TestCase):
         self.assertNotIn("escalation", packet["profile"])
         self.assertNotIn("runner", packet["profile"])
         self.assertEqual(1, len(packet["correction"]["history"]))
-        self.assertEqual(1, packet["correction"]["remaining_retries"]["tests"])
+        self.assertEqual(4, packet["correction"]["remaining_retries"]["repair"])
         self.assertEqual(s["graph"]["sources"]["request"], packet["source"])
         # Model an ACP reservation with identical scoped correction context.
         s["graph"]["agents"][agent_key(s["graph"]["nodes"][0])]["profile"] = (
@@ -336,6 +516,7 @@ class EscalationTests(unittest.TestCase):
         self.assertEqual(packet["correction"], envelope["correction"])
         self.assertNotIn("escalation", envelope["profile"])
 
+    @pytest.mark.level("integration")
     def test_old_handle_and_wrong_model_rejected_after_escalation(self) -> None:
         f = self.f
         f.init()
@@ -349,6 +530,7 @@ class EscalationTests(unittest.TestCase):
             f.ledger.bind("write-label", "new", "gpt-6.1-terra")
         f.ledger.bind("write-label", "new", "gpt-6.1-sol")
 
+    @pytest.mark.level("integration")
     def test_code_and_test_failures_route_to_same_implementer(self) -> None:
         f = self.f
         f.g["agents"]["author"] = dict(role="implementer", profile="middle-implementer")
@@ -357,6 +539,7 @@ class EscalationTests(unittest.TestCase):
         result = f.ledger.correct("write-label", request)
         self.assertEqual("senior-implementer", result["to_profile"])
 
+    @pytest.mark.level("integration")
     def test_blocker_does_not_raise_model_or_count_quality_failure(self) -> None:
         f = self.f
         f.init()
@@ -376,6 +559,7 @@ class EscalationTests(unittest.TestCase):
             f.ledger.packet("write-label")["correction"]["blocker_resolutions"][0]["evidence"],
         )
 
+    @pytest.mark.level("integration")
     def test_environment_resume_uses_recovery_even_after_quality_budget_exhausted(self) -> None:
 
         f = self.f
@@ -383,15 +567,16 @@ class EscalationTests(unittest.TestCase):
         request = self.fail_verification("BLOCKED_TOOL_ERROR", "BLOCKED")
         request["kind"] = "environment"
         state = f.ledger.read()
-        state["counters"]["label:tests"] = 2
+        cast(ExecutionPolicy, state["config"]["execution"])["max_repairs"] = 0
         overwrite(f.ledger, state)
         result = f.ledger.correct("write-label", request)
         self.assertEqual("recovery", result["budget_cause"])
         self.assertFalse(f.ledger.read()["escalation_stops"]["label"]["budget_exhausted"])
         f.ledger.resume_task("label", "Environment restored and tool checked")
-        self.assertEqual({"label:tests": 2, "label:recovery": 1}, f.ledger.read()["counters"])
+        self.assertEqual({"label:recovery": 1}, f.ledger.read()["counters"])
         self.assertEqual("pending", f.ledger.read()["nodes"]["write-label"]["status"])
 
+    @pytest.mark.level("integration")
     def test_source_drift_reintake_requires_explicit_budgeted_resume_and_keeps_history(
         self,
     ) -> None:
@@ -429,6 +614,7 @@ class EscalationTests(unittest.TestCase):
             f.ledger.packet("write-label")["correction"]["blocker_resolutions"][0]["evidence"],
         )
 
+    @pytest.mark.level("integration")
     def test_reintake_does_not_create_recovery_for_quality_failure(self) -> None:
         f = self.f
         f.init()
@@ -439,9 +625,10 @@ class EscalationTests(unittest.TestCase):
         f.ledger.reintake(graph, "Clarification", "message-43")
         with self.assertRaisesRegex(Invalid, "no escalation stop"):
             f.ledger.resume_task("label", "Attempt free retry")
-        with self.assertRaisesRegex(Invalid, "Use correct"):
+        with self.assertRaisesRegex(Invalid, "current technical blocker"):
             f.ledger.retry("verify-label", "recovery", "Try stale failure", "stopped")
 
+    @pytest.mark.level("integration")
     def test_complexity_cannot_promote_before_a_quality_failure(self) -> None:
         f = self.f
         f.init()
@@ -450,6 +637,7 @@ class EscalationTests(unittest.TestCase):
             f.ledger.correct("write-label", {**request, "kind": "complexity"})
         self.assertEqual({}, f.ledger.read()["counters"])
 
+    @pytest.mark.level("integration")
     def test_wr_ready_cannot_trigger_escalation(self) -> None:
         f = self.f
         f.init()
@@ -470,16 +658,21 @@ class EscalationTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, "failed/blocked"):
             f.ledger.correct("write-label", request)
 
+    @pytest.mark.level("integration")
     def test_senior_retries_same_session_below_threshold(self) -> None:
         f = self.f
         f.init()
         f.ledger.correct("write-label", self.fail_verification())
-        request = self.fail_verification()
+        request = self.fail_verification(candidate="senior changed the candidate")
         session = deepcopy(f.ledger.read()["sessions"])
+        handle = f.ledger.read()["nodes"]["write-label"]["handle"]
         result = f.ledger.correct("write-label", request)
         self.assertEqual("retry", result["decision"])
         self.assertEqual(session, f.ledger.read()["sessions"])
+        f.start("write-label", handle)
+        self.assertEqual(handle, f.ledger.read()["nodes"]["write-label"]["handle"])
 
+    @pytest.mark.level("integration")
     def test_stale_report_and_unknown_state_are_not_retry_signals(self) -> None:
         f = self.f
         f.init()
@@ -490,37 +683,321 @@ class EscalationTests(unittest.TestCase):
             f.ledger.correct("write-label", request)
         self.assertEqual(before, f.ledger.read())
 
+    @pytest.mark.level("integration")
     def test_plain_retry_cannot_bypass_profile_policy(self) -> None:
         f = self.f
         f.init()
         self.fail_verification()
-        with self.assertRaisesRegex(Invalid, "Use correct"):
+        with self.assertRaisesRegex(Invalid, "Use correct|requires correct"):
             f.ledger.retry("write-label", "tests", "again", "stopped")
-        with self.assertRaisesRegex(Invalid, "Use correct"):
+        with self.assertRaisesRegex(Invalid, "Use correct|requires correct"):
             f.ledger.retry("write-label", "recovery", "again", "stopped")
 
-    def test_static_failure_uses_static_quality_budget(self) -> None:
+    @pytest.mark.level("integration")
+    def test_reconcile_waits_for_concurrent_ledger_transaction(self) -> None:
         f = self.f
         f.init()
-        request = self.fail_verification("BLOCKED_STATIC_FAILURE", "BLOCKED")
-        request.update(kind="quality", cause="static")
-        self.assertEqual("escalate", f.ledger.correct("write-label", request)["decision"])
-        self.assertEqual({"label:static": 1}, f.ledger.read()["counters"])
+        f.start("write-label")
+        f.ledger.finish("write-label", f.report("write-label"))
+        ticket = f.ledger.next_actions()["verification_tickets"]["verify-label"]
+        with (
+            patch(
+                "factory.runtime.command_worker.launch", side_effect=RuntimeError("owner unknown")
+            ),
+            self.assertRaisesRegex(RuntimeError, "owner unknown"),
+        ):
+            f.ledger.verify("verify-label", ticket)
+        (execution,) = f.ledger.read()["executions"]
+        started = threading.Event()
 
-    def test_human_resume_opens_work_and_spends_remaining_budget_once(self) -> None:
+        def reconcile() -> Any:
+            started.set()
+            return f.ledger.reconcile_check(execution)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with f.ledger.locked():
+                future = pool.submit(reconcile)
+                self.assertTrue(started.wait(5))
+                with self.assertRaises(FutureTimeout):
+                    future.result(timeout=0.2)
+            result = future.result(timeout=5)
+        self.assertEqual("RUNNING", result["result"])
+        self.assertEqual(execution, result["execution_id"])
+
+    @pytest.mark.level("integration")
+    def test_host_delivers_managed_owner_question_and_answer(self) -> None:
+        f = self.f
+        f.ledger.init(f.g, f.config, pilot_bundle_sha256="c" * 64)
+        f.start("write-label")
+        f.ledger.finish("write-label", f.report("write-label"))
+        with patch("factory.runtime.command_worker.launch", side_effect=OSError("tool missing")):
+            self.assertEqual("BLOCKED", f.verify()["outcome"])
+        directory, binding = self.receiver_binding()
+        controller = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        subprocess.run(["git", "init", "-q", str(controller)], check=True)
+        (controller / ".factory").mkdir()
+        shutil.copyfile(
+            FACTORY_ROOT / "tooling/tests/data/factory.yaml", controller / ".factory/factory.yaml"
+        )
+        registry = Registry(controller)
+        graph = (FACTORY_ROOT / "graphs/isolated-run.yaml").read_text(encoding="utf-8")
+        request = Request(key="owner-fixture", task=binding.task, mode="worktree")
+        run = Run(
+            id=binding.run_id,
+            request=request,
+            definition=graph,
+            definition_sha256=digest(graph.encode()),
+            config_path=binding.config_path,
+            pilot_bundle_sha256=binding.pilot_bundle_sha256,
+            mode="worktree",
+            stage="observe",
+            created_at=1.0,
+            resource_id=str(f.root),
+            reserved=True,
+        )
+        registry.submit(request, run.config_path, lambda: run)
+        host = Host(controller)
+        environment = Mock()
+        environment.directory = directory
+        environment.observe.side_effect = lambda _resource: observe(directory)
+        with (
+            patch(
+                "factory.isolated_runs.receiver_prepare.qualify_pilot_supervisor",
+                return_value=(directory, 1, {}),
+            ),
+            patch("factory.isolated_runs.receiver_driver.PilotReceiver.drive", return_value=None),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            future = pool.submit(start_pilot, directory, binding, f.g)
+            try:
+                deadline = time.monotonic() + 10
+                while "isolated_question" not in f.ledger.read() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertIn("isolated_question", f.ledger.read())
+                self.assertFalse(future.done(), "receiver exited while waiting for owner")
+                with patch(
+                    "factory.isolated_runs.receiver_read.process_status", return_value="alive"
+                ):
+                    host.monitor(registry.get(run.id), environment, f.root, 0)
+                waiting = registry.get(run.id)
+                self.assertEqual("owner", waiting.operation)
+                self.assertIsNotNone(waiting.question)
+                assert waiting.question is not None
+                with patch("factory.isolated_runs.cli.wake"), redirect_stdout(io.StringIO()):
+                    self.assertEqual(
+                        0,
+                        main(
+                            [
+                                "runs",
+                                "--workspace",
+                                str(controller),
+                                "--config",
+                                ".factory/factory.yaml",
+                                "answer",
+                                run.id,
+                                waiting.question.id,
+                                "I will inspect",
+                                "--json",
+                            ]
+                        ),
+                    )
+                with patch(
+                    "factory.isolated_runs.receiver_read.process_status", return_value="alive"
+                ):
+                    host.monitor(registry.get(run.id), environment, f.root, 0)
+                future.result(timeout=10)
+                with patch(
+                    "factory.isolated_runs.receiver_read.process_status", return_value="exited"
+                ):
+                    host.monitor(registry.get(run.id), environment, f.root, 0)
+                self.assertEqual("manual", registry.get(run.id).wait_reason)
+                self.assertIsNone(registry.get(run.id).question)
+                final = f.ledger.read()
+                self.assertNotIn("isolated_question", final)
+                self.assertEqual(1, sum(e["event"] == "isolated_question" for e in final["events"]))
+            finally:
+                atomic_json(directory / "stop.json", {"reason": "fixture cleanup"})
+                future.result(timeout=10)
+
+    @pytest.mark.level("integration")
+    def test_engine_environment_recovery_checks_current_dispatch_and_existing_budget(self) -> None:
+        f = self.f
+        f.init()
+        f.start("write-label")
+        f.ledger.finish("write-label", f.report("write-label"))
+        with patch(
+            "factory.runtime.command_worker.launch", side_effect=OSError("tool unavailable")
+        ):
+            blocked = f.verify()
+        self.assertEqual("BLOCKED", blocked["outcome"])
+        before = f.ledger.read()
+        current = before["nodes"]["verify-label"]["dispatch_id"]
+        retry = f.ledger.next_actions()["verification_retries"]["verify-label"]
+        self.assertEqual(current, retry["dispatch_id"])
+        self.assertNotIn("verify-label", f.ledger.next_actions()["verification_repairs"])
+        for dispatch, proof in (("stale", retry["terminal_evidence"]), (current, "unverified")):
+            with self.assertRaisesRegex(Invalid, "exact dispatch|dispatch is stale"):
+                f.ledger.retry(
+                    "verify-label", "recovery", "Tool restored", proof, expected_dispatch=dispatch
+                )
+        self.assertEqual(before, f.ledger.read())
+        f.ledger.retry(
+            "verify-label",
+            "recovery",
+            "Tool restored",
+            retry["terminal_evidence"],
+            expected_dispatch=current,
+        )
+        after = f.ledger.read()
+        self.assertEqual(before["nodes"]["write-label"], after["nodes"]["write-label"])
+        self.assertEqual({"label:recovery": 1}, after["counters"])
+        self.assertEqual("PASS", f.verify()["outcome"])
+        self.assertEqual(2, len(f.ledger.read()["executions"]))
+        with self.assertRaisesRegex(Invalid, "dispatch is stale"):
+            f.ledger.retry(
+                "verify-label",
+                "recovery",
+                "Replay",
+                retry["terminal_evidence"],
+                expected_dispatch=current,
+            )
+
+    @pytest.mark.level("integration")
+    def test_managed_engine_reports_technical_blocker_without_new_worker(self) -> None:
+        f = self.f
+        f.init()
+        f.start("write-label")
+        f.ledger.finish("write-label", f.report("write-label"))
+        escalations: list[str] = []
+        assignments: list[str] = []
+        with patch("factory.runtime.command_worker.launch", side_effect=OSError("tool missing")):
+            drive_managed_worktree_graph(
+                f.ledger,
+                assignments.append,
+                stopped=lambda: False,
+                finalize=lambda: self.fail("Technical blocker cannot be accepted"),
+                escalate=escalations.append,
+            )
+        (message,) = escalations
+        self.assertIn("tool missing", message)
+        self.assertNotIn("verify-label", assignments)
+        status = f.ledger.next_actions()
+        self.assertIn("verify-label", status["verification_retries"])
+        self.assertEqual({}, status["verification_repairs"])
+        self.assertEqual({}, f.ledger.read()["counters"])
+
+    @pytest.mark.level("integration")
+    def test_receiver_escalates_exhausted_quality_stop(self) -> None:
+        self._receiver_quality_stop()
+
+    @pytest.mark.level("integration")
+    def test_last_profile_uses_remaining_task_budget(self) -> None:
+        f = self.f
+        f.config["profiles"]["middle-implementer"]["escalation"] = {
+            "to": "human",
+            "after_failed_attempts": 1,
+        }
+        f.init()
+        result = f.ledger.correct("write-label", self.fail_verification())
+        self.assertEqual("retry", result["decision"])
+        self.assertNotIn("escalation_stops", f.ledger.read())
+
+    def _receiver_quality_stop(self) -> None:
+        f = self.f
+        cast(ExecutionPolicy, f.config["execution"])["max_repairs"] = 0
+        f.ledger.init(f.g, f.config, pilot_bundle_sha256="c" * 64)
+        decision = f.ledger.correct("write-label", self.fail_verification())
+        self.assertEqual("human", decision["decision"])
+        self.assertTrue(f.ledger.read()["escalation_stops"]["label"]["budget_exhausted"])
+        directory, binding = self.receiver_binding()
+        with (
+            patch(
+                "factory.isolated_runs.receiver_prepare.qualify_pilot_supervisor",
+                return_value=(directory, 1, {}),
+            ),
+            patch("factory.isolated_runs.receiver_driver.PilotReceiver.drive", return_value=None),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            future = pool.submit(start_pilot, directory, binding, f.g)
+            try:
+                deadline = time.monotonic() + 10
+                while not f.ledger.read().get("pilot_questions") and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                [saved] = observe(directory).questions
+                self.assertEqual(saved.task_id, "label")
+                self.assertIsNotNone(saved.waiting_generation)
+                self.assertIsNone(observe(directory).question)
+                scope = binding.worker_scope
+                assert scope is not None
+                command = AnswerCommand(
+                    command_id="answer-exhausted-repair",
+                    question_id=saved.id,
+                    dispatch_id=saved.dispatch_id,
+                    epoch=saved.epoch,
+                    answer="I will inspect the evidence",
+                    authorize_failure=False,
+                    state="recorded",
+                )
+                question_before = f.ledger.read()["pilot_questions"][saved.id]
+                foreign = scope.model_copy(update={"start_attempt_id": "a" * 32})
+                self.assertNotEqual(scope.start_attempt_id, foreign.start_attempt_id)
+                with self.assertRaisesRegex(Invalid, "Wrong answer binding"):
+                    managed_answer(directory, foreign, command)
+                for override in ({"dispatch_id": "f" * 32}, {"epoch": saved.epoch + 1}):
+                    stale = command.model_copy(update=override)
+                    rejected = managed_answer(directory, scope, stale)
+                    self.assertEqual(rejected.state, "rejected")
+                    self.assertEqual(
+                        rejected.reason, "Answer belongs to another attempt or generation"
+                    )
+                self.assertEqual(f.ledger.read()["pilot_questions"][saved.id], question_before)
+                result = managed_answer(directory, scope, command)
+                self.assertEqual(result.state, "unknown")
+                future.result(timeout=10)
+            finally:
+                atomic_json(directory / "stop.json", {"reason": "fixture cleanup"})
+                future.result(timeout=10)
+        self.assertIn("repair budget exhausted (0/0)", saved.text)
+        self.assertIn("retained evidence", saved.text)
+        self.assertIn("Should ", saved.text)
+        final = f.ledger.read()
+        self.assertNotIn("isolated_question", final)
+        self.assertEqual(1, sum(e["event"] == "pilot_question" for e in final["events"]))
+        [question] = final["pilot_questions"].values()
+        self.assertEqual(question["delivery"], "accepted")
+        self.assertEqual(question["answer"], "I will inspect the evidence")
+        self.assertNotIn("handle", question)
+        self.assertEqual(0, RepairBudget(final, "label").used)
+        self.assertIn("label", final["escalation_stops"])
+
+    @pytest.mark.level("integration")
+    def test_static_failure_uses_task_repair_budget(self) -> None:
+        f = self.f
+        (registered,) = f.verification_commands
+        f.register_checks({**registered, "kind": "static"})
+        f.init()
+        request = self.fail_verification()
+        self.assertEqual("escalate", f.ledger.correct("write-label", request)["decision"])
+        self.assertEqual(0, RepairBudget(f.ledger.read(), "label").used)
+        f.claim("write-label")
+        self.assertEqual(1, RepairBudget(f.ledger.read(), "label").used)
+
+    @pytest.mark.level("integration")
+    def test_requirements_resume_opens_work_without_a_second_debit(self) -> None:
         f = self.f
         f.init()
         f.ledger.correct("write-label", self.fail_verification())
         request = self.fail_verification("BLOCKED", "BLOCKED")
         self.assertEqual("blocked", f.ledger.correct("write-label", request)["decision"])
         f.ledger.resume_task("label", "Human supplied missing implementation decision")
-        self.assertEqual({"label:tests": 2}, f.ledger.read()["counters"])
+        self.assertEqual(1, RepairBudget(f.ledger.read(), "label").used)
         self.assertEqual("pending", f.ledger.read()["nodes"]["write-label"]["status"])
         before = f.ledger.read()
         with self.assertRaisesRegex(Invalid, "no escalation stop"):
             f.ledger.resume_task("label", "replay")
         self.assertEqual(before, f.ledger.read())
 
+    @pytest.mark.level("integration")
     def test_exhausted_recovery_keeps_blocker_and_state(self) -> None:
         f = self.f
         f.init()
@@ -539,6 +1016,7 @@ class EscalationTests(unittest.TestCase):
             f.ledger.resume_task("label", "Still unavailable")
         self.assertEqual(before, f.ledger.read())
 
+    @pytest.mark.level("integration")
     def test_task_rejects_independent_product_authors(self) -> None:
         f = self.f
         f.g["agents"]["sibling"] = dict(role="implementer", profile="middle-implementer")
@@ -549,6 +1027,7 @@ class EscalationTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, "at most one product author"):
             f.init()
 
+    @pytest.mark.level("integration")
     def test_task_history_is_scoped_and_old_profile_cannot_be_reintroduced(self) -> None:
         f = self.f
         f.init()
@@ -563,14 +1042,16 @@ class EscalationTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, "Correction agent mismatch"):
             f.ledger.revise(graph, "attempt to start over")
 
+    @pytest.mark.level("integration")
     def test_config_rejects_cycles_role_changes_bad_defaults_and_boolean_limits(self) -> None:
         mutations: list[Callable[[Any], object]] = [
             lambda c: c["profiles"]["senior-implementer"]["escalation"].update(
                 to="junior-implementer"
             ),
-            lambda c: c["profiles"]["junior-implementer"]["escalation"].update(to="tester"),
-            lambda c: c["routing"]["defaults"].update({"roles/implementer.md": "tester"}),
-            lambda c: c["execution"]["retry_budgets"].update(tests=True),
+            lambda c: c["profiles"]["junior-implementer"]["escalation"].update(to="judge"),
+            lambda c: c["routing"]["defaults"].update({"roles/implementer.md": "judge"}),
+            lambda c: c["execution"].update(max_repairs=True),
+            lambda c: c["execution"]["retry_budgets"].update(tests=2),
         ]
         for mutate in mutations:
             raw = deepcopy(self.f.config)
@@ -578,6 +1059,7 @@ class EscalationTests(unittest.TestCase):
             with self.subTest(mutate=mutate), self.assertRaises(ValueError):
                 escalation.configure(raw)
 
+    @pytest.mark.level("integration")
     def test_switch_does_not_change_shared_agent_profile_for_other_tasks(self) -> None:
         f = self.f
         self.batch()
@@ -590,6 +1072,7 @@ class EscalationTests(unittest.TestCase):
         self.assertEqual([], escalation.worker_context(s, "second")["history"])
         self.assertNotIn("second:tests", s["counters"])
 
+    @pytest.mark.level("integration")
     def test_complexity_cannot_disguise_environment_blocker(self) -> None:
         f = self.f
         f.init()
@@ -598,6 +1081,7 @@ class EscalationTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, "real blocker"):
             f.ledger.correct("write-label", request)
 
+    @pytest.mark.level("integration")
     def test_independent_reviewer_findings_and_gates_survive_correction(self) -> None:
         f = self.f
         f.g["tasks"]["label"].update(independent_review=True, risk="moderate", kind="feature")
@@ -618,8 +1102,7 @@ class EscalationTests(unittest.TestCase):
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        self.assertEqual("PASS", f.verify("verify-label")["outcome"])
         f.start("review-label", "independent-reviewer")
         finding = dict(
             id="REV-1",
@@ -662,6 +1145,7 @@ class EscalationTests(unittest.TestCase):
         packet = f.ledger.packet("write-label")
         self.assertEqual("open", packet["review_findings"]["REV-1"]["status"])
 
+    @pytest.mark.level("integration")
     def test_other_active_assignment_blocks_correction_without_mutation(self) -> None:
         f = self.f
         self.batch()
@@ -685,6 +1169,7 @@ class EscalationTests(unittest.TestCase):
             f.ledger.correct("write-label", request)
         self.assertEqual(before, f.ledger.read())
 
+    @pytest.mark.level("integration")
     def test_explicit_replacement_handoff_is_task_scoped(self) -> None:
         f = self.f
         self.batch()
@@ -710,27 +1195,23 @@ class EscalationTests(unittest.TestCase):
             escalation.worker_context(s, "second")["session_handoffs"],
         )
 
-    def test_same_profile_sibling_assignments_advance_without_deadlock(self) -> None:
+    @pytest.mark.level("integration")
+    def test_engine_verification_advances_after_replacement_without_worker_slot(self) -> None:
         f = self.f
-        f.g["agents"]["checker"] = dict(role="tester", profile="tester")
-        f.g["nodes"][1]["agent"] = "checker"
         f.init()
-        f.start("write-label", "author")
-        f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label", "checker")
-        request = self.fail_verification(start=False)
+        request = self.fail_verification()
         result = f.ledger.correct("write-label", request)
-        s = f.ledger.read()
         self.assertEqual({"author"}, set(result["agents"]))
-        self.assertNotEqual(s["graph"]["nodes"][0]["agent"], s["graph"]["nodes"][1]["agent"])
         f.start("write-label", "new-author")
+        (f.root / "verification-fails").unlink()
         f.ledger.finish("write-label", f.report("write-label"))
-        f.start("verify-label", "checker")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        self.assertEqual("PASS", f.verify()["outcome"])
+        self.assertNotIn("handle", f.ledger.read()["nodes"]["verify-label"])
         f.start("review-label", "fixture-judge")
         f.ledger.finish("review-label", f.report("review-label", verdict="APPROVE", findings=[]))
         f.ledger.accept("accept-label")
 
+    @pytest.mark.level("integration")
     def test_backend_default_cannot_silently_change_model_in_existing_session(self) -> None:
         f = self.f
         f.g["agents"]["author"] = dict(role="implementer", profile="middle-implementer-zcode")
@@ -748,8 +1229,9 @@ class EscalationTests(unittest.TestCase):
             f.ledger.bind("write-again", "acp-default", "different-default")
         f.ledger.bind("write-again", "acp-default", "fixture-default")
 
+    @pytest.mark.level("integration")
     def test_yaml_example_loads_full_catalog_and_defaults(self) -> None:
-        c = load_config(ROOT / "factory.example.yaml")
+        c = load_installed_example(ROOT / "factory.example.yaml", ROOT)
         self.assertNotIn("roles", c)
         self.assertEqual("middle-implementer", c["_defaults"]["implementer"])
         self.assertEqual("pi", c["profiles"]["middle-implementer-pi"]["connection"])
@@ -757,6 +1239,7 @@ class EscalationTests(unittest.TestCase):
         self.assertNotIn("zcode", c["models"])
         self.assertEqual("glm-5-3", c["profiles"]["middle-implementer-zcode"]["model"])
 
+    @pytest.mark.level("integration")
     def test_configuration_graph_and_state_have_no_schema_versions(self) -> None:
         f = self.f
         self.assertNotIn("version", f.config)

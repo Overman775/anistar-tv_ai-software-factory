@@ -6,11 +6,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import pytest
+
 from factory.integrations import acpx, graphify, visibility
 from factory.integrations.cli import component_result
 from factory.integrations.contracts import Card, Skill, Source
 
 
+@pytest.mark.level("integration")
 class IntegrationAdapters(unittest.TestCase):
     def setUp(self) -> None:
         directory = TemporaryDirectory(prefix="factory integration adapters ")

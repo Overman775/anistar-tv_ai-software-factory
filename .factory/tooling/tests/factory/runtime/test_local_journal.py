@@ -8,46 +8,56 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from contextlib import closing
 from pathlib import Path
+from typing import cast
+from unittest.mock import patch
+
+import pytest
+from pydantic import ValidationError
 
 from factory.database.sqlite import sqlite_diagnostic_journal as journal
 from factory.database.sqlite import workflow_db
+from factory.diagnostics.diagnostic_journal import JournalBusy, LogRow
 from factory.diagnostics.events import event
-from factory.diagnostics.records import OPERATIONS, decode_record, valid_record
-from factory.logging_config import diagnostic_operation
+from factory.diagnostics.records import (
+    EVENTS,
+    JOURNAL_RECORD,
+    OPERATIONS,
+    decode_record,
+    valid_record,
+)
+from factory.logging_config import diagnostic_operation, finish, initialize
 from factory.paths import TOOLING_ROOT
 from factory.runtime import command_worker, graph_inputs
+from factory.runtime.contracts import State
 from factory.runtime.knowledge.cli import command_parser
+from factory.runtime.run_journal import _log_transition
 from factory.runtime.scheduling.orchestrator_graph import assignment_ticket
 from factory.runtime.state_io import parse_report, parse_report_draft
 from factory.runtime.workflow_cli import build_parser
 from factory.runtime.workflow_core import Invalid
 from tests import CLI
+from tests.factory.cli_invocation import invoke_cli
 from tests.factory.runtime import workflow_fixture
 from tests.factory.runtime.store_fixture import overwrite
 
 
-class JournalCliTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
-        self.fixture.init()
-        self.root = self.fixture.root
-        self.run_id = self.fixture.ledger.read()["run_id"]
+def _run_cli(workspace: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    group = "checks" if args[0] == "run" else "workflow"
+    return subprocess.run(
+        [*CLI, group, "--workspace", str(workspace), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
-    def cli(self, *args: str, workspace: Path | None = None) -> subprocess.CompletedProcess[str]:
-        group = "checks" if args[0] == "run" else "workflow"
-        if args[:2] == ("claim", "write-label"):
-            args = (*args, "--ticket", assignment_ticket(self.run_id, 1, "write-label", 1))
-        return subprocess.run(
-            [*CLI, group, "--workspace", str(workspace or self.root), *args],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
 
+@pytest.mark.level("unit")
+class DiagnosticParserTests(unittest.TestCase):
     def test_parsed_workflow_and_lesson_actions_have_diagnostic_names(self) -> None:
         for parser, prefix in (
             (build_parser(), ""),
@@ -64,6 +74,190 @@ class JournalCliTests(unittest.TestCase):
                 names.remove("lessons.search")
                 names.add("lessons.search_lessons")
             self.assertLessEqual(names, OPERATIONS)
+
+
+@pytest.mark.level("integration")
+@pytest.mark.parametrize(
+    "name", ["review_reserved", "review_linked", "unregistered_diagnostic_event"]
+)
+def test_review_transition_journal_allowlist(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    state = cast(
+        State,
+        {
+            "run_id": "run-123456789abc",
+            "graph": {"nodes": [{"id": "verifier-repair", "task": "repair"}]},
+            "nodes": {"verifier-repair": {}},
+        },
+    )
+    invocation = initialize(tmp_path, "review-sync", store=journal)
+    assert invocation.handler is not None
+    invocation_id = invocation.handler.invocation_id
+    _log_transition(
+        state, name, {"node": "verifier-repair", "request_id": "secret", "handoff": "private"}
+    )
+    finish(invocation)
+    stderr = capsys.readouterr().err
+    with closing(sqlite3.connect(journal.database_path(tmp_path))) as db:
+        rows = db.execute(
+            "SELECT payload FROM records WHERE invocation_id = ?", (invocation_id,)
+        ).fetchall()
+    if name == "unregistered_diagnostic_event":
+        assert rows == []
+        assert "Factory diagnostics unavailable" in stderr
+    else:
+        assert stderr == ""
+        (raw,) = rows
+        record = json.loads(raw[0])
+        assert record["event"] == name
+        assert record["operation"] == "review-sync"
+        assert record["invocation_id"] == invocation_id
+        assert record["run_id"] == state["run_id"]
+        assert record["task_id"] == "repair"
+        assert record["node_id"] == "verifier-repair"
+        assert "secret" not in raw[0] and "private" not in raw[0]
+
+
+@pytest.mark.level("integration")
+def test_zero_wait_diagnostic_append_handles_cold_and_changed_witnesses(tmp_path: Path) -> None:
+    journal.prepare(tmp_path)
+    path = journal.database_path(tmp_path)
+    rows = [LogRow(f"append-{index}", None, None) for index in range(65)]
+    after_commit = LogRow("after commit", None, None)
+    writer_code = r"""
+import sqlite3
+import sys
+from contextlib import closing
+
+with closing(sqlite3.connect(sys.argv[1], timeout=0)) as db, db:
+    db.execute("BEGIN EXCLUSIVE")
+    print("locked", flush=True)
+    assert sys.stdin.readline() == "commit\n"
+    db.execute("INSERT INTO records(payload) VALUES('independent writer')")
+"""
+    with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as opens:
+        for row in rows:
+            journal.append(tmp_path, "fixture", [row], 0)
+        with subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", writer_code, str(path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as writer:
+            try:
+                assert writer.stdout is not None
+                assert writer.stdout.readline() == "locked\n"
+                assert set(path.parent.iterdir()) == {path}
+                with pytest.raises(JournalBusy) as busy:
+                    journal.append(tmp_path, "fixture", [after_commit], 0)
+                cause = busy.value.__cause__
+                assert isinstance(cause, sqlite3.OperationalError)
+                assert cause.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                assert set(path.parent.iterdir()) == {path}
+                _, stderr = writer.communicate("commit\n", timeout=5)
+                assert writer.returncode == 0, stderr
+            finally:
+                if writer.poll() is None:
+                    writer.kill()
+        journal.append(tmp_path, "fixture", [after_commit], 0)
+
+    original_opens = [call for call in opens.call_args_list if call.args[0] != ":memory:"]
+    assert [call.kwargs["timeout"] for call in original_opens] == [0] * (2 * len(rows) + 3)
+    assert journal.snapshot(tmp_path) == [
+        *(row.payload for row in rows),
+        "independent writer",
+        after_commit.payload,
+    ]
+
+
+@pytest.mark.level("integration")
+class JournalFailureTests(unittest.TestCase):
+    def test_source_drift_has_safe_error_code(self) -> None:
+        fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
+        (fixture.root / "request.md").write_text("source")
+        fixture.g["sources"]["request"] = {
+            "path": "request.md",
+            "acceptance": fixture.g["sources"]["request"]["acceptance"],
+        }
+        fixture.init()
+        state = fixture.ledger.read()
+        state["graph"]["sources"]["request"]["snapshot"] = "changed secret-canary"
+        overwrite(fixture.ledger, state)
+        result = _run_cli(
+            fixture.root,
+            "claim",
+            "write-label",
+            "--ticket",
+            assignment_ticket(state["run_id"], 1, "write-label", 1),
+        )
+        self.assertEqual(1, result.returncode)
+        self.assertEqual("", result.stdout)
+        match = re.search(r"invocation: ([a-f0-9]+)", result.stderr)
+        assert match is not None
+        page = _run_cli(fixture.root, "diagnostics", "--invocation", match.group(1))
+        self.assertEqual(0, page.returncode, page.stderr)
+        record = json.loads(page.stdout)["records"][0]
+        self.assertEqual(record["error_code"], "SOURCE_DRIFT")
+        self.assertNotIn("secret-canary", page.stdout)
+
+    def test_finish_failure_identifies_only_a_validated_dispatch(self) -> None:
+        fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
+        source = fixture.root / "request.md"
+        source.write_text("source")
+        fixture.g["sources"]["request"] = {
+            "path": source.name,
+            "acceptance": fixture.g["sources"]["request"]["acceptance"],
+        }
+        fixture.init()
+        node = "write-label"
+        fixture.start(node)
+        report = fixture.report(node)
+        state = fixture.ledger.read()
+        state["graph"]["sources"]["request"]["snapshot"] = "corrupt"
+        overwrite(fixture.ledger, state)
+
+        report_id = graph_inputs.publish_report(
+            fixture.root, parse_report({**report, "dispatch_id": "0" * 32})
+        )
+        stale = _run_cli(fixture.root, "finish", node, report_id)
+        self.assertEqual(stale.returncode, 1)
+        self.assertIn("Stale report identity", stale.stderr)
+        invocation = re.search(r"invocation: ([a-f0-9]+)", stale.stderr)
+        assert invocation is not None
+        stale_page = _run_cli(fixture.root, "diagnostics", "--invocation", invocation.group(1))
+        self.assertEqual(stale_page.returncode, 0, stale_page.stderr)
+        self.assertNotIn("dispatch_id", json.loads(stale_page.stdout)["records"][0])
+
+        report_id = graph_inputs.publish_report(fixture.root, parse_report(report))
+        drift = _run_cli(fixture.root, "finish", node, report_id)
+        self.assertEqual(drift.returncode, 1)
+        self.assertIn("SOURCE_DRIFT", drift.stderr)
+
+        dispatch = report["dispatch_id"]
+        page = _run_cli(fixture.root, "diagnostics", "--dispatch", dispatch)
+        self.assertEqual(page.returncode, 0, page.stderr)
+        records = json.loads(page.stdout)["records"]
+        self.assertEqual(
+            [(record["event"], record["error_code"], record["dispatch_id"]) for record in records],
+            [("operation_failed", "SOURCE_DRIFT", dispatch)],
+        )
+        self.assertEqual(fixture.ledger.read()["nodes"][node]["status"], "running")
+
+
+@pytest.mark.level("integration")
+class JournalCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
+        self.fixture.init()
+        self.root = self.fixture.root
+        self.run_id = self.fixture.ledger.read()["run_id"]
+
+    def cli(self, *args: str, workspace: Path | None = None) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ("claim", "write-label"):
+            args = (*args, "--ticket", assignment_ticket(self.run_id, 1, "write-label", 1))
+        return _run_cli(workspace or self.root, *args)
 
     def test_lesson_index_failure_can_be_traced_without_search_text(self) -> None:
         index = self.root / ".factory/memory/cache/lessons.sqlite3"
@@ -170,6 +364,7 @@ class JournalCliTests(unittest.TestCase):
         self.assertIsNotNone(invocation)
         assert invocation is not None
         page = self.cli("diagnostics", "--invocation", invocation.group(1))
+        self.assertEqual(page.returncode, 0, page.stderr)
         records = json.loads(page.stdout)["records"]
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["event"], "operation_failed")
@@ -177,8 +372,20 @@ class JournalCliTests(unittest.TestCase):
         self.assertNotIn("dispatch_id", records[0])
         self.assertEqual(records[0]["level"], "ERROR")
         self.assertNotIn("secret-canary", page.stdout)
-        by_dispatch = self.cli("diagnostics", "--dispatch", dispatch)
-        self.assertEqual(len(json.loads(by_dispatch.stdout)["records"]), 1)
+        self.assertNotIn("secret-canary", page.stderr)
+        by_dispatch = invoke_cli(
+            ["workflow", "--workspace", str(self.root), "diagnostics", "--dispatch", dispatch],
+            cwd=Path.cwd(),
+        )
+        self.assertEqual(by_dispatch.returncode, 0, by_dispatch.stderr)
+        self.assertEqual(by_dispatch.stderr, "")
+        dispatched = json.loads(by_dispatch.stdout)["records"]
+        self.assertEqual(len(dispatched), 1)
+        self.assertEqual(dispatched[0]["event"], "reserved")
+        self.assertEqual(dispatched[0]["operation"], "claim")
+        self.assertEqual(dispatched[0]["dispatch_id"], dispatch)
+        self.assertEqual(dispatched[0]["run_id"], self.run_id)
+        self.assertNotIn("secret-canary", by_dispatch.stdout)
 
     def test_old_journals_are_rejected_without_writes(self) -> None:
         for version in (0, 1):
@@ -205,30 +412,49 @@ class JournalCliTests(unittest.TestCase):
                     journal.delivery_window(workspace, "test")
                 self.assertEqual(path.read_bytes(), original)
 
-    def test_real_check_lifecycle_uses_one_execution_and_dispatch(self) -> None:
+    def test_real_check_lifecycle_uses_one_execution_and_verification_ticket(self) -> None:
         f = self.fixture
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
         node = "verify-label"
-        f.start(node)
-        dispatch = f.ledger.read()["nodes"][node]["dispatch_id"]
-        result = self.cli("run", node, "behavior", "--request", "fixture", "--dispatch", dispatch)
+        status = self.cli("status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        ticket = json.loads(status.stdout)["result"]["verification_tickets"][node]
+        result = self.cli("verify", node, "--ticket", ticket)
         self.assertEqual(result.returncode, 0, result.stderr)
-        execution = json.loads(result.stdout)["result"]["execution_id"]
+        verification = json.loads(result.stdout)["result"]
+        self.assertEqual(verification["outcome"], "PASS")
+        execution = verification["receipts"]["behavior"]
         self.assertRegex(execution, r"^[0-9a-f]{64}$")
-        page = self.cli("diagnostics", "--dispatch", dispatch)
+        page = self.cli("diagnostics", "--dispatch", ticket)
+        self.assertEqual(page.returncode, 0, page.stderr)
         records = json.loads(page.stdout)["records"]
         self.assertEqual(
             [r["event"] for r in records],
-            ["check_finished", "check_returned", "check_process", "check_started"],
+            [
+                "verification_finished",
+                "check_finished",
+                "check_returned",
+                "check_process",
+                "check_started",
+                "verification_started",
+            ],
         )
         self.assertTrue(
-            all(r["execution_id"] == execution and r["run_id"] == self.run_id for r in records)
+            all(r["run_id"] == self.run_id and r["dispatch_id"] == ticket for r in records)
+        )
+        self.assertEqual([r["execution_id"] for r in records[1:-1]], [execution] * 4)
+        self.assertNotIn("execution_id", records[0])
+        self.assertNotIn("execution_id", records[-1])
+        self.assertEqual(
+            [r["operation"] for r in records],
+            ["verify", "verify", "_check-worker", "_check-worker", "verify", "verify"],
         )
         self.assertEqual(records[0]["outcome"], "PASS")
+        self.assertEqual(records[1]["outcome"], "PASS")
         self.assertNotIn("diagnostics unavailable", result.stderr)
         for candidate in (execution[:32], "x" * 64):
-            legacy = dict(records[0], execution_id=candidate)
+            legacy = dict(records[1], execution_id=candidate)
             self.assertFalse(valid_record(legacy))
             self.assertIsNone(decode_record(json.dumps(legacy)))
 
@@ -252,7 +478,21 @@ class JournalCliTests(unittest.TestCase):
                 self.assertEqual(failure.returncode, 1, failure.stdout)
                 match = re.search(r"invocation: ([a-f0-9]+)", failure.stderr)
                 assert match is not None, failure.stderr
-                page = self.cli("diagnostics", "--invocation", match.group(1))
+                before = journal.snapshot(self.root)
+                page = invoke_cli(
+                    [
+                        "workflow",
+                        "--workspace",
+                        str(self.root),
+                        "diagnostics",
+                        "--invocation",
+                        match.group(1),
+                    ],
+                    cwd=Path.cwd(),
+                )
+                self.assertEqual(0, page.returncode, page.stderr)
+                self.assertEqual("", page.stderr)
+                self.assertEqual(before, journal.snapshot(self.root))
                 (record,) = json.loads(page.stdout)["records"]
                 self.assertEqual(record["error_code"], code)
                 self.assertEqual(record.get("dispatch_id"), dispatch if confirmed else None)
@@ -346,97 +586,6 @@ class JournalCliTests(unittest.TestCase):
         records = json.loads(page.stdout)["records"]
         self.assertEqual([record["event"] for record in records], ["retry"])
 
-    def test_source_drift_has_safe_error_code(self) -> None:
-        fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
-        (fixture.root / "request.md").write_text("source")
-        fixture.g["sources"]["request"] = {
-            "path": "request.md",
-            "acceptance": fixture.g["sources"]["request"]["acceptance"],
-        }
-        fixture.init()
-        state = fixture.ledger.read()
-        state["graph"]["sources"]["request"]["snapshot"] = "changed secret-canary"
-        overwrite(fixture.ledger, state)
-        result = subprocess.run(
-            [
-                *CLI,
-                "workflow",
-                "--workspace",
-                str(fixture.root),
-                "claim",
-                "write-label",
-                "--ticket",
-                assignment_ticket(state["run_id"], 1, "write-label", 1),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        match = re.search(r"invocation: ([a-f0-9]+)", result.stderr)
-        assert match is not None
-        page = subprocess.run(
-            [
-                *CLI,
-                "workflow",
-                "--workspace",
-                str(fixture.root),
-                "diagnostics",
-                "--invocation",
-                match.group(1),
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        record = json.loads(page.stdout)["records"][0]
-        self.assertEqual(record["error_code"], "SOURCE_DRIFT")
-        self.assertNotIn("secret-canary", page.stdout)
-
-    def test_finish_failure_identifies_only_a_validated_dispatch(self) -> None:
-        fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
-        source = fixture.root / "request.md"
-        source.write_text("source")
-        fixture.g["sources"]["request"] = {
-            "path": source.name,
-            "acceptance": fixture.g["sources"]["request"]["acceptance"],
-        }
-        fixture.init()
-        node = "write-label"
-        fixture.start(node)
-        report = fixture.report(node)
-        state = fixture.ledger.read()
-        state["graph"]["sources"]["request"]["snapshot"] = "corrupt"
-        overwrite(fixture.ledger, state)
-
-        report_id = graph_inputs.publish_report(
-            fixture.root, parse_report({**report, "dispatch_id": "0" * 32})
-        )
-        stale = self.cli("finish", node, report_id, workspace=fixture.root)
-        self.assertEqual(stale.returncode, 1)
-        self.assertIn("Stale report identity", stale.stderr)
-        invocation = re.search(r"invocation: ([a-f0-9]+)", stale.stderr)
-        assert invocation is not None
-        stale_page = self.cli(
-            "diagnostics", "--invocation", invocation.group(1), workspace=fixture.root
-        )
-        self.assertEqual(stale_page.returncode, 0, stale_page.stderr)
-        self.assertNotIn("dispatch_id", json.loads(stale_page.stdout)["records"][0])
-
-        report_id = graph_inputs.publish_report(fixture.root, parse_report(report))
-        drift = self.cli("finish", node, report_id, workspace=fixture.root)
-        self.assertEqual(drift.returncode, 1)
-        self.assertIn("SOURCE_DRIFT", drift.stderr)
-
-        dispatch = report["dispatch_id"]
-        page = self.cli("diagnostics", "--dispatch", dispatch, workspace=fixture.root)
-        self.assertEqual(page.returncode, 0, page.stderr)
-        records = json.loads(page.stdout)["records"]
-        self.assertEqual(
-            [(record["event"], record["error_code"], record["dispatch_id"]) for record in records],
-            [("operation_failed", "SOURCE_DRIFT", dispatch)],
-        )
-        self.assertEqual(fixture.ledger.read()["nodes"][node]["status"], "running")
-
     def test_bind_rejection_identifies_selected_dispatch(self) -> None:
         claim = self.cli("claim", "write-label")
         dispatch = json.loads(claim.stdout)["result"]["dispatch"]["dispatch_id"]
@@ -486,17 +635,49 @@ class JournalCliTests(unittest.TestCase):
         self.assertEqual(record["error_code"], "executable_unavailable")
         self.assertEqual(record["level"], "ERROR")
 
-    def test_parallel_calls_and_page_bound(self) -> None:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            failures = list(pool.map(lambda _: self.cli("claim", "missing"), range(40)))
+    def test_parallel_calls(self) -> None:
+        barrier = threading.Barrier(4, timeout=10)
+
+        def claim(_: int) -> subprocess.CompletedProcess[str]:
+            barrier.wait()
+            return self.cli("claim", "missing")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            failures = list(pool.map(claim, range(4)))
         ids = [re.search(r"invocation: ([a-f0-9]+)", r.stderr) for r in failures]
         self.assertTrue(all(r.returncode == 1 for r in failures))
         for result, match in zip(failures, ids, strict=True):
             self.assertTrue(match is not None or "diagnostics unavailable" in result.stderr)
-        self.assertEqual(len({match.group(1) for match in ids if match}), sum(bool(m) for m in ids))
-        for _ in range(40):
-            self.cli("claim", "missing")
+        logged_ids = {match.group(1) for match in ids if match}
+        self.assertEqual(len(logged_ids), sum(bool(match) for match in ids))
+        self.assertTrue(logged_ids)
+        path = self.root / ".factory/diagnostics/journal.sqlite3"
+        with closing(sqlite3.connect(path)) as db:
+            payloads = [json.loads(row[0]) for row in db.execute("SELECT payload FROM records")]
+        self.assertTrue(logged_ids <= {row["invocation_id"] for row in payloads})
+
+    def test_page_bound(self) -> None:
+        seed = self.cli("claim", "missing")
+        self.assertEqual(1, seed.returncode, seed.stderr)
+        match = re.search(r"invocation: ([a-f0-9]+)", seed.stderr)
+        self.assertIsNotNone(match, seed.stderr)
+        assert match is not None
+        path = self.root / ".factory/diagnostics/journal.sqlite3"
+        with closing(sqlite3.connect(path)) as db:
+            row = db.execute(
+                "SELECT payload FROM records WHERE invocation_id = ? AND run_id = ? ORDER BY id LIMIT 1",
+                (match.group(1), self.run_id),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        assert row is not None
+        payload = json.loads(row[0])
+        rows = []
+        for i in range(40):
+            payload["node_id"] = f"page-node-{i}"
+            rows.append(LogRow(json.dumps(payload), self.run_id, None))
+        journal.append(self.root, payload["invocation_id"], rows, 1)
         page = self.cli("diagnostics", "--run", self.run_id)
+        self.assertEqual(0, page.returncode, page.stderr)
         self.assertLessEqual(len(page.stdout.encode()), 8192)
         result = json.loads(page.stdout)
         self.assertEqual(len(result["records"]), 30)
@@ -504,7 +685,17 @@ class JournalCliTests(unittest.TestCase):
         second = self.cli(
             "diagnostics", "--run", self.run_id, "--cursor", str(result["next_cursor"])
         )
-        self.assertGreaterEqual(len(json.loads(second.stdout)["records"]), 10)
+        self.assertEqual(0, second.returncode, second.stderr)
+        second_records = json.loads(second.stdout)["records"]
+        self.assertGreaterEqual(len(second_records), 10)
+        self.assertEqual(
+            [f"page-node-{i}" for i in range(39, 9, -1)],
+            [r["node_id"] for r in result["records"]],
+        )
+        self.assertEqual(
+            [f"page-node-{i}" for i in range(9, -1, -1)],
+            [r["node_id"] for r in second_records[:10]],
+        )
 
     def test_unavailable_does_not_change_outcome(self) -> None:
         (self.root / ".factory/diagnostics").write_text("unavailable")
@@ -686,8 +877,19 @@ class JournalCliTests(unittest.TestCase):
                 )
         first = json.loads(self.cli("diagnostics", "--run", self.run_id).stdout)
         self.assertEqual(first["records"][-1]["node_id"], "node-4970")
-        for _ in range(20):
-            self.cli("claim", "missing")
+        payload["node_id"] = "new-node"
+        journal.append(
+            self.root,
+            payload["invocation_id"],
+            [LogRow(json.dumps(payload), self.run_id, None)] * 20,
+            1,
+        )
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM records").fetchone()[0], 5_000)
+            oldest = json.loads(
+                db.execute("SELECT payload FROM records ORDER BY id LIMIT 1").fetchone()[0]
+            )
+        self.assertEqual(oldest["node_id"], "node-20")
         second = json.loads(
             self.cli(
                 "diagnostics", "--run", self.run_id, "--cursor", str(first["next_cursor"])
@@ -699,14 +901,43 @@ class JournalCliTests(unittest.TestCase):
         result = self.cli("claim", "missing")
         match = re.search(r"invocation: ([a-f0-9]+)", result.stderr)
         assert match is not None
+        invocation_id = match.group(1)
+        before = self.cli("diagnostics", "--invocation", invocation_id)
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertNotIn("secret-canary", before.stdout + before.stderr)
+        (original,) = json.loads(before.stdout)["records"]
+        self.assertEqual(original["invocation_id"], invocation_id)
+        self.assertTrue(valid_record(original))
+        self.assertEqual(decode_record(json.dumps(original)), original)
         path = self.root / ".factory/diagnostics/journal.sqlite3"
         with closing(sqlite3.connect(path)) as db, db:
-            payload = json.loads(db.execute("SELECT payload FROM records").fetchone()[0])
+            rows = db.execute(
+                "SELECT id, payload FROM records WHERE invocation_id = ?", (invocation_id,)
+            ).fetchall()
+            self.assertEqual(len(rows), 1)
+            record_id, raw = rows[0]
+            payload = json.loads(raw)
+            self.assertEqual(payload, original)
             payload["prompt"] = "secret-canary"
-            db.execute("UPDATE records SET payload = ?", (json.dumps(payload),))
-        page = self.cli("diagnostics", "--invocation", match.group(1))
+            with self.assertRaises(ValidationError) as rejected:
+                JOURNAL_RECORD.validate_python(payload)
+            self.assertTrue(
+                any(
+                    error["loc"] == ("prompt",) and error["type"] == "extra_forbidden"
+                    for error in rejected.exception.errors()
+                )
+            )
+            self.assertFalse(valid_record(payload))
+            self.assertIsNone(decode_record(json.dumps(payload)))
+            updated = db.execute(
+                "UPDATE records SET payload = ? WHERE id = ? AND invocation_id = ?",
+                (json.dumps(payload), record_id, invocation_id),
+            )
+            self.assertEqual(updated.rowcount, 1)
+        page = self.cli("diagnostics", "--invocation", invocation_id)
+        self.assertEqual(page.returncode, 0, page.stderr)
         self.assertEqual(json.loads(page.stdout)["records"], [])
-        self.assertNotIn("secret-canary", page.stdout)
+        self.assertNotIn("secret-canary", page.stdout + page.stderr)
 
     def test_hardlink_diagnostics_does_not_touch_target(self) -> None:
         source = self.root / "external.sqlite3"
@@ -740,14 +971,38 @@ class JournalCliTests(unittest.TestCase):
         result = self.cli("claim", "missing")
         match = re.search(r"invocation: ([a-f0-9]+)", result.stderr)
         assert match is not None
+        invocation_id = match.group(1)
+        before = self.cli("diagnostics", "--invocation", invocation_id)
+        self.assertEqual(before.returncode, 0, before.stderr)
+        self.assertNotIn("SECRET_CANARY", before.stdout + before.stderr)
+        (original,) = json.loads(before.stdout)["records"]
+        self.assertEqual(original["invocation_id"], invocation_id)
+        self.assertTrue(valid_record(original))
+        self.assertEqual(decode_record(json.dumps(original)), original)
         path = self.root / ".factory/diagnostics/journal.sqlite3"
         with closing(sqlite3.connect(path)) as db, db:
-            payload = json.loads(db.execute("SELECT payload FROM records").fetchone()[0])
+            rows = db.execute(
+                "SELECT id, payload FROM records WHERE invocation_id = ?", (invocation_id,)
+            ).fetchall()
+            self.assertEqual(len(rows), 1)
+            record_id, raw = rows[0]
+            payload = json.loads(raw)
+            self.assertEqual(payload, original)
             payload["event"] = "SECRET_CANARY"
-            db.execute("UPDATE records SET payload = ?", (json.dumps(payload),))
-        page = self.cli("diagnostics", "--invocation", match.group(1))
+            JOURNAL_RECORD.validate_python(payload)
+            self.assertIn(original["event"], EVENTS)
+            self.assertNotIn(payload["event"], EVENTS)
+            self.assertFalse(valid_record(payload))
+            self.assertIsNone(decode_record(json.dumps(payload)))
+            updated = db.execute(
+                "UPDATE records SET payload = ? WHERE id = ? AND invocation_id = ?",
+                (json.dumps(payload), record_id, invocation_id),
+            )
+            self.assertEqual(updated.rowcount, 1)
+        page = self.cli("diagnostics", "--invocation", invocation_id)
+        self.assertEqual(page.returncode, 0, page.stderr)
         self.assertEqual(json.loads(page.stdout)["records"], [])
-        self.assertNotIn("SECRET_CANARY", page.stdout)
+        self.assertNotIn("SECRET_CANARY", page.stdout + page.stderr)
 
     def test_symlink_diagnostics_does_not_touch_target(self) -> None:
         target = self.root / "outside"

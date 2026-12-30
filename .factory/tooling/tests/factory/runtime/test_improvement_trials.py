@@ -6,10 +6,13 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from factory.processes import improvement_trials as trials
 from factory.runtime.workflow_core import Invalid, digest
 
 
+@pytest.mark.level("integration")
 class TrialBudgetTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))

@@ -11,11 +11,15 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+import yaml
+from pydantic import ValidationError
+
 from factory.adapters.acpx_adapter import prepare_prompt
 from factory.context import context
 from factory.decompose.staging.output_safety import review_worker_materials
 from factory.runtime.history.document import render
-from factory.runtime.workflow_config import load_config
+from factory.runtime.workflow_config import RUNTIME_CONFIG, load_config, validate_settings
 from factory.runtime.workflow_core import Invalid
 from tests import CLI
 from tests.factory.runtime import workflow_fixture
@@ -24,6 +28,7 @@ from tests.factory.runtime.store_fixture import has_current
 _TOOLS = Path(__file__).resolve().parents[3] / "bin"
 
 
+@pytest.mark.level("integration")
 class ContextTests(unittest.TestCase):
     def setUp(self) -> None:
         self.f = workflow_fixture.WorkflowFixture(self.addCleanup)
@@ -145,7 +150,7 @@ class ContextTests(unittest.TestCase):
 
     def test_gate_documents_are_role_scoped_not_whole_directory(self) -> None:
         self.f.enable_verifier()
-        owners = {"implementer", "tester", "judge", "reviewer", "verifier"}
+        owners = {"implementer", "judge", "reviewer", "verifier"}
         for process, roles in context.PROCESS_ROLES.items():
             for role in roles:
                 with self.subTest(process=process, role=role):
@@ -231,11 +236,27 @@ class ContextTests(unittest.TestCase):
         self.assertNotIn("contracts/common/implement-result.md", writing)
         self.assertIn("contracts/common/implement-result.md", checking)
 
+    def test_initial_native_writer_packet_explains_documentation_handoff(self) -> None:
+        self.f.init()
+        self.f.claim("write-label")
+        self.f.ledger.prepare_packet("write-label")
+        packet = self.f.stored_packet("write-label")
+        guidance = next(
+            entry["content"]
+            for entry in packet["instructions"]
+            if entry["path"].endswith("/contracts/common/implement-write-result.md")
+        )
+        self.assertIn(b" ".join(guidance.encode().split()), b" ".join(render(packet).split()))
+        self.assertRegex(guidance, r"(?s)`docs_current`.*(?:explain|reason|why)")
+        self.assertRegex(guidance, r"(?s)(?:nonblank|non-empty).*string.*`docs_current`")
+        self.assertRegex(guidance, r"(?s)(?:current|existing) documentation.*(?:appl|valid)")
+        self.assertRegex(guidance, r"(?s)owned.*documentation paths.*`docs`")
+
     def test_principles_delivered_once_to_applicable_profiles_only(self) -> None:
         self.f.enable_verifier()
         recipients: dict[str, Any] = {
             "coding-principles": {"implementer"},
-            "testing-principles": {"implementer", "tester"},
+            "testing-principles": {"implementer"},
             "review-principles": {"reviewer", "judge"},
         }
         for process, roles in context.PROCESS_ROLES.items():
@@ -300,15 +321,22 @@ class ContextTests(unittest.TestCase):
                             {n for n in names if n.startswith("contracts/") and n.count("/") == 1},
                         )
 
-    def test_verify_source_criteria_checks_and_permissions_survive(self) -> None:
-        packet = self.packet("tester", stage="verify", resources=["project-checks"])
-        self.assertEqual(self.f.g["sources"]["request"], packet["source"])
-        self.assertEqual(self.f.g["tasks"]["label"], packet["task"])
-        self.assertEqual(["project-checks"], packet["node"]["resources"])
-        self.assertEqual(
-            self.f.config["profiles"]["tester"]["capabilities"],
-            packet["profile"]["capabilities"],
-        )
+    def test_engine_verification_hands_off_receipt_without_agent_packet(self) -> None:
+        f = self.f
+        f.require_fixture_review()
+        f.init()
+        f.start("write-label")
+        f.ledger.finish("write-label", f.report("write-label"))
+        status = f.ledger.next_actions()
+        self.assertIn("verify-label", status["verification_tickets"])
+        self.assertEqual("PASS", f.verify()["outcome"])
+        f.claim("review-label")
+        packet = f.ledger.packet("review-label")
+        self.assertEqual(f.g["sources"]["request"]["acceptance"], packet["source"]["acceptance"])
+        receipts = packet["dependency_results"]["verify-label"]["verification_receipts"]
+        self.assertEqual(["behavior"], [result["id"] for result in receipts])
+        self.assertTrue(receipts[0]["execution_id"])
+        self.assertNotIn("tester", f.ledger.read()["sessions"])
 
     def test_planning_and_decompose_do_not_inherit_implement_results(self) -> None:
         for role, process in [
@@ -351,11 +379,6 @@ class ContextTests(unittest.TestCase):
         self.assertLessEqual({generation, staging}, author)
         architect = self.names(self.packet("architect", "planning"))
         self.assertIn("skills/factory-planning/references/plan-content.md", architect)
-        for resources in (None, ["project-checks"]):
-            self.assertIn(
-                "contracts/common/implement-handoff.md",
-                self.names(self.packet("tester", resources=resources)),
-            )
 
     def test_standalone_and_integrated_review_have_separate_result_contracts(self) -> None:
         lens = self.names(self.packet("reviewer", "code-review"))
@@ -433,10 +456,54 @@ class ContextTests(unittest.TestCase):
         self.assertTrue(item["sha256"])
         self.assertEqual("Project-specific mandatory constraint", item["content"])
 
-    def test_missing_worker_adapter_blocks_config(self) -> None:
-        file = self.f.config_file(lambda c: c["adapters"]["codex"].pop("worker_instructions"))
-        with self.assertRaises(Invalid):
+    def test_builtin_routes_freeze_both_paths_and_accept_explicit_yaml(self) -> None:
+        file = self.f.config_file(lambda c: None)
+        raw = yaml.safe_load(file.read_bytes())
+        config = load_config(file)
+        for alias, stem in (("codex", "codex"), ("claude", "claude"), ("zcode", "acpx")):
+            paths = {
+                "instructions": f"adapters/{stem}.md",
+                "worker_instructions": f"adapters/worker/{stem}.md",
+            }
+            self.assertTrue(paths.keys().isdisjoint(raw["adapters"][alias]))
+            raw["adapters"][alias].update(paths)
+            self.assertEqual(raw["adapters"][alias], config["adapters"][alias])
+            for path in paths.values():
+                self.assertIn(str(file.parent / path), config["_files"])
+        self.assertEqual(config["adapters"], validate_settings(raw)["adapters"])
+        archived = json.loads(RUNTIME_CONFIG.dump_json(config))
+        RUNTIME_CONFIG.validate_python(archived)
+        del archived["adapters"]["codex"]["worker_instructions"]
+        with self.assertRaises(ValidationError):
+            RUNTIME_CONFIG.validate_python(archived)
+
+    def test_missing_or_invalid_instruction_blocks_config(self) -> None:
+        file = self.f.config_file(lambda c: None)
+        raw = yaml.safe_load(file.read_bytes())
+        adapter = raw["adapters"]["codex"]
+        for key in ("instructions", "worker_instructions"):
+            for value in ("", None, "../outside.md", "missing.md"):
+                with self.subTest(key=key, value=value), self.assertRaises(Invalid):
+                    adapter[key] = value
+                    load_config(file, config_bytes=yaml.safe_dump(raw).encode())
+            del adapter[key]
+        (file.parent / "adapters/worker/codex.md").unlink()
+        with self.assertRaisesRegex(Invalid, "Missing adapter instruction"):
             load_config(file)
+
+    def test_custom_worker_path_is_pinned_without_coordinator_content(self) -> None:
+        def customize(data: dict[str, Any]) -> None:
+            data["adapters"]["codex"]["worker_instructions"] = "custom-worker.txt"
+
+        file = self.f.config_file(customize)
+        worker = file.parent / "custom-worker.txt"
+        worker.write_text("Project worker guidance")
+        self.f.config = load_config(file)
+        packets = self.packet()["instructions"]
+        self.assertIn(str(worker), self.f.config["_files"])
+        self.assertIn("Project worker guidance", [entry["content"] for entry in packets])
+        self.assertFalse(any(entry["path"].endswith("/codex.md") for entry in packets))
+        self.assertEqual("adapters/codex.md", self.f.config["adapters"]["codex"]["instructions"])
 
     def test_worker_adapter_edit_preserves_existing_run(self) -> None:
         f = self.f
@@ -536,7 +603,12 @@ class ContextTests(unittest.TestCase):
 
     def test_orchestrator_material_cannot_enter_worker_packet(self) -> None:
         root = Path(self.f.config["_path"]).parent.resolve()
-        for rel in ("roles/orchestrator.md", "contracts/orchestrator.md"):
+        for rel in (
+            "roles/orchestrator.md",
+            "contracts/orchestrator.md",
+            "adapters/common.md",
+            "adapters/codex.md",
+        ):
             with self.subTest(path=rel):
                 file = root / rel
                 with self.assertRaisesRegex(ValueError, "Coordinator instructions"):
@@ -637,6 +709,7 @@ class ContextTests(unittest.TestCase):
                 str(target),
             ],
             text=True,
+            check=False,
             capture_output=True,
         )
         self.assertEqual(0, result.returncode, result.stderr)
@@ -656,11 +729,13 @@ class ContextTests(unittest.TestCase):
 
     def test_workflow_dependencies_are_handed_off_as_data(self) -> None:
         f = self.f
+        f.require_fixture_review()
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
-        f.claim("verify-label")
-        packet = f.ledger.packet("verify-label")
+        self.assertEqual("PASS", f.verify()["outcome"])
+        f.claim("review-label")
+        packet = f.ledger.packet("review-label")
         self.assertEqual("done", packet["dependency_results"]["write-label"]["status"])
         self.assertEqual(
             "WRITES_READY", packet["dependency_results"]["write-label"]["report"]["stage_result"]
@@ -668,17 +743,19 @@ class ContextTests(unittest.TestCase):
 
     def test_new_assignment_has_full_packet_not_only_delta(self) -> None:
         f = self.f
+        f.require_fixture_review()
         f.init()
         f.start("write-label")
         first = f.ledger.packet("write-label")
         f.ledger.finish("write-label", f.report("write-label"))
-        f.claim("verify-label")
-        second = f.ledger.packet("verify-label")
+        self.assertEqual("PASS", f.verify()["outcome"])
+        f.claim("review-label")
+        second = f.ledger.packet("review-label")
         self.assertNotEqual(first["dispatch_id"], second["dispatch_id"])
         self.assertEqual(first["source"], second["source"])
         self.assertEqual(first["task"], second["task"])
         self.assertIn("roles/implementer.md", self.names(first))
-        self.assertIn("roles/tester.md", self.names(second))
+        self.assertIn("roles/judge.md", self.names(second))
         self.assertNotIn("roles/implementer.md", self.names(second))
         for common in ["contracts/common/worker-rules.md", "contracts/common/communication.md"]:
             self.assertIn(common, self.names(first))

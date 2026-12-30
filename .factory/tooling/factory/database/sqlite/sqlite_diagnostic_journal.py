@@ -2,16 +2,18 @@
 
 import os
 import sqlite3
-import stat
 from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from factory.database.sqlite.layout import check_layout, preflight_recovery
+from factory.database.sqlite.adapter import checked_sqlite_file, storage_file
+from factory.database.sqlite.layout import RecoveryReadTimeout, check_layout, preflight_recovery
 from factory.diagnostics.diagnostic_journal import JournalBusy, LogRow
 from factory.diagnostics.records import MAX_RECORD_BYTES
+from factory.runtime.workflow_core import Invalid
 
 MAX_RECORDS = 5_000
+_ZERO_WAIT_HEADER_SECONDS = 0.1
 SCHEMA = """
 CREATE TABLE records (id INTEGER PRIMARY KEY, invocation_id TEXT, run_id TEXT,
     dispatch_id TEXT, payload TEXT NOT NULL, export_seq INTEGER);
@@ -23,21 +25,12 @@ CREATE TABLE log_offsets (receiver TEXT PRIMARY KEY, seq INTEGER NOT NULL);
 
 
 def database_path(workspace: str | Path) -> Path:
-    root = Path(workspace).resolve()
-    current = root
-    for part in (".factory", "diagnostics"):
-        current = current / part
-        if current.is_symlink():
-            raise OSError("Unsafe diagnostic path")
-    path = current / "journal.sqlite3"
-    for candidate in (path, *(Path(str(path) + suffix) for suffix in ("-journal", "-wal", "-shm"))):
-        try:
-            info = candidate.lstat()
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise OSError("Unsafe diagnostic file")
-    return path
+    try:
+        return checked_sqlite_file(
+            storage_file(Path(workspace), ".factory/diagnostics/journal.sqlite3")
+        )
+    except Invalid as exc:
+        raise OSError(f"Unsafe diagnostic path: {exc}") from exc
 
 
 def prepare(root: Path) -> None:
@@ -63,7 +56,14 @@ def prepare(root: Path) -> None:
 def append(root: Path, invocation_id: str, rows: list[LogRow], timeout: float) -> None:
     path = database_path(root)
     try:
-        preflight_recovery(path, SCHEMA, "diagnostic journal", timeout)
+        # A cold header read needs an isolated process even when SQLite may never wait.
+        preflight_recovery(
+            path,
+            SCHEMA,
+            "diagnostic journal",
+            timeout,
+            header_timeout=_ZERO_WAIT_HEADER_SECONDS if timeout == 0 else None,
+        )
         with (
             closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=timeout)) as conn,
             conn,
@@ -97,6 +97,8 @@ def append(root: Path, invocation_id: str, rows: list[LogRow], timeout: float) -
                 "(SELECT id FROM records ORDER BY id DESC LIMIT 1 OFFSET ?)",
                 (MAX_RECORDS,),
             )
+    except RecoveryReadTimeout as exc:
+        raise JournalBusy("Diagnostic journal busy") from exc
     except sqlite3.Error as exc:
         if getattr(exc, "sqlite_errorcode", 0) & 255 in (
             sqlite3.SQLITE_BUSY,

@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 from factory import yaml_checks
@@ -23,6 +24,7 @@ GATE = """gates:
 """
 
 
+@pytest.mark.level("integration")
 class YamlTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory(prefix="factory YAML ")

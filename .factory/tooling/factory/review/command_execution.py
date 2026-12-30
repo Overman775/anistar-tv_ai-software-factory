@@ -2,21 +2,26 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import signal
 import subprocess
 import tarfile
+import tempfile
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
-from hashlib import file_digest
-from pathlib import Path
-from typing import Any, Literal
+from hashlib import file_digest, sha256
+from pathlib import Path, PurePosixPath
+from typing import Any, BinaryIO, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
 from factory import file_reader
+from factory.checks import factory_check
+from factory.checks.command import literal_make_target
+from factory.database.sqlite.adapter import storage_directory
 from factory.git_environment import checkout_environment
 from factory.review import local_snapshot, subject
 from factory.review.check_receipt_contract import (
@@ -31,20 +36,38 @@ from factory.review.command_plan import (
     mode_for,
     plan_hash,
     receipt_errors,
+    registered_check,
     reported_ids,
     requires_selection,
     selection_error,
     stage_execution_id,
     stages_for,
+    test_failure_error,
+    test_id_matches,
 )
 from factory.review.protocol.contracts import wire_identity
 from factory.review.protocol.evidence import TOOL_RESULT
 from factory.review.protocol.shapes import CommandResult, LocalSnapshot
-from factory.review.run_tool_checks import EXCERPT_BYTES, excerpt, run_command
+from factory.review.retained_evidence import (
+    EXCERPT_BYTES,
+    BaselinePrimary,
+    carry_stage,
+    excerpt,
+    original_stages,
+    stage_paths,
+)
+from factory.review.retained_evidence import (
+    attempt_identity as attempt_identity,
+)
+from factory.review.run_tool_checks import run_command
 from factory.runtime.command_worker import group_live, project_check_resource
 from factory.runtime.commands import verification
+from factory.runtime.commands.boundary import make_for_project, run_project_process
+from factory.runtime.commands.conditions import uses_make_checker, verification_conditions
+from factory.runtime.commands.process import ProcessResult
 from factory.runtime.workflow_core import (
     atomic_json,
+    digest,
     graph_identity,
     read_json,
     relative,
@@ -55,28 +78,15 @@ from factory.runtime.workflow_core import (
 _SELECTION = TypeAdapter[CheckSelection](CheckSelection)
 _LOCAL = TypeAdapter[LocalSnapshot](LocalSnapshot)
 _PROVENANCE = TypeAdapter[CommandProvenance](CommandProvenance)
-_MARKER = b"FACTORY_TEST_SELECTION "
 
 
 class PreparationFailed(Exception):
     """The command could not be resolved before creating a process."""
 
 
-def command_environment() -> dict[str, str]:
-    return {
-        key: value
-        for key, value in os.environ.items()
-        if key not in {"_", "SHLVL", "PWD", "OLDPWD", "CODEX_TOOL_CALL_ID"}
-    }
-
-
-def attempt_identity(manifest: Mapping[str, Any], key: str, request: str) -> str:
-    return graph_identity([manifest["review_id"], manifest["snapshot_id"], key, request])
-
-
 def _directory(root: Path, manifest: Mapping[str, Any], attempt_id: str) -> Path:
     review = graph_identity(manifest["review_id"])
-    return relative(root, f".factory/memory/review-logs/{review}/{attempt_id}")
+    return storage_directory(root, f".factory/memory/review-logs/{review}/{attempt_id}")
 
 
 @contextmanager
@@ -91,10 +101,25 @@ def project_checks(
 def _inputs(
     root: Path, manifest: Mapping[str, Any], key: str, revision: str | None
 ) -> tuple[dict[str, str], str]:
+    # Follow-up validation reloads the canonical workspace even if opened via an alias.
+    root = root.resolve()
     tool_scope = command_inputs(manifest, key)
     scope = _candidate_inputs(root, manifest)
     scope.update(snapshot(root, tool_scope))
-    return scope, graph_identity([manifest["snapshot_id"], revision, scope, command_environment()])
+    identity: list[object] = [manifest["snapshot_id"], revision, scope]
+    for spec in stages_for(manifest, key):
+        execution = spec["execution"]
+        checkout = (root / execution["cwd"]).resolve()
+        launcher, prepared = subject.command_launcher(root, revision, checkout, execution["argv"])
+        identity.append(verification_conditions(root, checkout, execution, launcher=launcher))
+        if prepared is not None:
+            marker = prepared / ".factory-ready.json"
+            identity.append(factory_check.file_sha256(marker) if marker.is_file() else None)
+        if uses_make_checker(execution):
+            marker = checkout / factory_check.DEVELOPMENT_ENVIRONMENT / ".factory-ready.json"
+            identity.append(factory_check.identify_subject(checkout))
+            identity.append(factory_check.file_sha256(marker) if marker.is_file() else None)
+    return scope, graph_identity(identity)
 
 
 def _candidate_inputs(root: Path, manifest: Mapping[str, Any]) -> dict[str, str]:
@@ -158,41 +183,67 @@ def _candidate_inputs(root: Path, manifest: Mapping[str, Any]) -> dict[str, str]
     return snapshot(root, manifest["scope_files"])
 
 
+def require_check_capabilities(manifest: Mapping[str, Any], check: str | None = None) -> None:
+    # All Review process routes currently use the project command sandbox.
+    keys = [check] if check is not None else [item["id"] for item in manifest["checks"]]
+    for key in keys:
+        for spec in [registered_check(manifest, key), *stages_for(manifest, key)]:
+            if spec["execution"].get("runner") == "factory-check":
+                raise ValueError(
+                    f"CHECK_CAPABILITY_UNAVAILABLE: {spec['id']} in {spec['execution']['cwd']} "
+                    "runs the full Factory checker, which requires loopback sockets and "
+                    "process signals denied by the Review command sandbox. "
+                    "This required check needs a qualified execution environment."
+                )
+
+
+def require_followup_selector(spec: dict[str, Any], expected: str) -> None:
+    execution = spec["execution"]
+    if target := literal_make_target(execution):
+        registered = (PurePosixPath(execution["cwd"]) / target).as_posix()
+        require(
+            "::" in registered and test_id_matches(expected, registered),
+            "Registered command does not select the exact requested Review test",
+        )
+    else:
+        require(
+            expected in execution["argv"],
+            "Registered command does not select the exact requested Review test",
+        )
+
+
 def _sample_selection(
-    files: list[Path], observations: list[verification.Verification], spec: Mapping[str, Any]
+    files: list[Path],
+    observations: list[verification.Verification],
+    spec: Mapping[str, Any],
 ) -> CheckSelection | None:
+    if spec["execution"].get("result_format"):
+        runs = [item for item in observations if item.get("complete") is not None]
+        if not runs or any(
+            not item["complete"] or item["scope"] != mode_for(spec) for item in runs
+        ):
+            return None
+        completed = sum(item["counts"]["completed_test_count"] for item in runs)
+        skipped = sum(item["counts"].get("skipped_test_count", 0) for item in runs)
+        return {
+            "mode": mode_for(spec),
+            "selected": completed + skipped,
+            "completed": completed,
+            "skipped": skipped,
+        }
     reported: CheckSelection | None = None
+    marker = b"FACTORY_TEST_SELECTION "
     for path in files:
         with file_reader.open_binary(path) as stream:
             for line in stream:
-                if line.startswith(_MARKER):
+                if line.startswith(marker):
                     if reported is not None:
                         return None
                     try:
-                        reported = _SELECTION.validate_json(line[len(_MARKER) :])
+                        reported = _SELECTION.validate_json(line[len(marker) :])
                     except ValidationError:
                         return None
-    if reported is not None:
-        return reported
-    runs = [
-        item
-        for item in observations
-        if "completed_test_count" in item["counts"]
-        and (item["suite"] != "unknown" or not spec["execution"].get("result_format"))
-    ]
-    if not runs:
-        return None
-    scopes = {item["scope"] for item in runs}
-    if scopes - {mode_for(spec), "unknown"}:
-        return None
-    completed = sum(item["counts"]["completed_test_count"] for item in runs)
-    skipped = sum(item["counts"].get("skipped_test_count", 0) for item in runs)
-    return {
-        "mode": mode_for(spec),
-        "selected": completed + skipped,
-        "completed": completed,
-        "skipped": skipped,
-    }
+    return reported
 
 
 def _observations(
@@ -251,10 +302,26 @@ def _log_hash(path: Path) -> str:
 
 def _matches_logs(result: Mapping[str, Any]) -> bool:
     try:
-        return all(
-            _log_hash(Path(result["commands"][stage["command_index"]][key])) == digest
-            for stage in result["stages"]
-            for key, digest in stage["log_hashes"].items()
+        return (
+            all(
+                _log_hash(Path(result["commands"][stage["command_index"]][key])) == digest
+                for stage in result["stages"]
+                for key, digest in stage["log_hashes"].items()
+            )
+            and all(
+                verification.filtered_report_current(Path(command["stdout_path"]))
+                for stage in result["stages"]
+                if stage["status"] in {"PASS", "FAIL"} and stage["command_index"] is not None
+                if (command := result["commands"][stage["command_index"]])["argv"][:2]
+                == ["make", "test"]
+                and stage.get("selection")
+                and stage["selection"]["mode"] == "filtered"
+            )
+            and all(
+                _log_hash(Path(provenance["report_path"])) == provenance["report_sha256"]
+                for stage in result["stages"]
+                if (provenance := stage.get("provenance")) and "report_path" in provenance
+            )
         )
     except OSError, KeyError, IndexError, TypeError:
         return False
@@ -271,29 +338,93 @@ def _observed_status(
         return "BLOCKED", result.get("error") or "Command stopped without a normal exit"
     if selection is not None and (selection["selected"] == 0 or selection["completed"] == 0):
         return "BLOCKED", "Zero executed tests"
-    if result["exit_code"] != 0:
-        return "FAIL", f"Command exited {result['exit_code']}"
-    if requires_selection(spec) and (error := selection_error(spec, selection)):
+    selection_required = requires_selection(spec)
+    if selection_required and (error := selection_error(spec, selection, scope, observations)):
         return "BLOCKED", error
-    if (
-        selection is not None
-        and spec["execution"].get("selection_files")
-        and any(scope.get(path) in {None, "DELETED"} for path in selection.get("files", []))
-    ):
-        return "BLOCKED", "Executed test files are missing from pinned command inputs"
+    if result["exit_code"] != 0:
+        if error := test_failure_error(spec, observations):
+            return "BLOCKED", error
+        return "FAIL", f"Command exited {result['exit_code']}"
     if any(item["status"] != "PASS" for item in observations):
         return "BLOCKED", "Missing or inconsistent stage results"
     for item in observations:
         observation = item["observation"]
-        if observation is not None and observation.get("complete") is False:
+        if observation is None:
+            continue
+        if observation.get("complete") is False:
             return "BLOCKED", "Incomplete test execution evidence"
-        if (
-            observation is not None
-            and observation.get("complete") is True
-            and observation["scope"] != mode_for(spec)
-        ):
+        if observation["suite"] == "unittest" and observation["scope"] == "unknown":
+            if selection_required and selection is not None:
+                observation["scope"] = selection["mode"]
+        elif observation.get("complete") is True and observation["scope"] != mode_for(spec):
             return "BLOCKED", "Reported test scope differs from the pinned command mode"
     return "PASS", None
+
+
+def _run_filtered_stage(
+    root: Path,
+    cwd: Path,
+    spec: dict[str, Any],
+    log_dir: Path,
+    started: Callable[[int], None],
+) -> tuple[CommandResult, CheckSelection | None, list[verification.Verification]]:
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stdout, stderr = log_dir / "stdout.log", log_dir / "stderr.log"
+    execution = spec["execution"]
+    timeout = execution["timeout_seconds"]
+
+    def launch(argv: list[str], env: dict[str, str], reports: Path) -> ProcessResult:
+        return run_project_process(
+            {"argv": argv, "cwd": str(cwd), "timeout_seconds": timeout},
+            cwd,
+            stdout,
+            started,
+            stderr=stderr,
+            env=env,
+            project_root=root,
+            writable=(reports,),
+        )
+
+    process, selection, observations = verification.run_filtered_make(
+        execution,
+        cwd,
+        stdout,
+        launch,
+        resolve_make=lambda env: make_for_project(root, cwd, env),
+        retain=factory_check.retain_report,
+    )
+    for log in (stdout, stderr):
+        if not log.exists():
+            log.touch()
+    with file_reader.open_binary(stdout) as stream:
+        out, out_truncated = excerpt(stream.read(EXCERPT_BYTES + 1))
+    with file_reader.open_binary(stderr) as stream:
+        err, err_truncated = excerpt(stream.read(EXCERPT_BYTES + 1))
+    return (
+        {
+            **process,
+            "argv": execution["argv"],
+            "cwd": execution["cwd"],
+            "timeout_seconds": timeout,
+            "stdout_path": str(stdout),
+            "stderr_path": str(stderr),
+            "stdout_excerpt": out,
+            "stderr_excerpt": err,
+            "stdout_truncated": out_truncated,
+            "stderr_truncated": err_truncated,
+        },
+        selection,
+        observations,
+    )
+
+
+def _require_process_exit(pid: int | None) -> None:
+    if os.name == "posix" and pid is not None and group_live(pid):
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        raise ValueError("Command left a process group; reconcile the original attempt")
 
 
 def _physical_stage(
@@ -305,61 +436,110 @@ def _physical_stage(
     spec: dict[str, Any],
     *,
     prepared_provenance: PreparedProvenance | None = None,
+    baseline_runtime: Path | None = None,
+    baseline_revision: str | None = None,
+    report_output: Path | None = None,
 ) -> tuple[CheckStageResult, CommandResult]:
     scope, current_hash = _inputs(root, manifest, state["tool_id"], revision)
     require(state["input_hash"] == current_hash, "Review command inputs drifted before launch")
     execution = spec["execution"]
     argv, cwd = execution["argv"], execution["cwd"]
-    directory = root if cwd == "." else relative(root, cwd)
+    directory = (root if cwd == "." else relative(root, cwd)).resolve()
     stage_id = stage_execution_id(state["attempt_id"], spec["id"])
+    launched_at: float | None = None
 
     def started(pid: int) -> None:
+        nonlocal launched_at
+        launched_at = time.time()
         state["pending"]["pid"] = pid
         atomic_json(journal, state)
 
     start = time.time()
     provenance: PreparedProvenance = {**(prepared_provenance or {})}
-    with ExitStack() as stack:
-        try:
-            effective = stack.enter_context(
-                subject.command_arguments(
-                    revision, argv, cwd, metadata=provenance, selection_mode=mode_for(spec)
-                )
-            )
-            verified_provenance = _PROVENANCE.validate_python(provenance) if provenance else None
-        except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
-            raise PreparationFailed(str(exc)) from exc
-        state["pending"] = {"id": stage_id, "pid": None}
-        atomic_json(journal, state)
-        result = run_command(
-            effective,
-            str(directory),
-            execution["timeout_seconds"],
-            log_dir=journal.parent / stage_id,
-            on_started=started,
-            declaration_cwd=cwd,
+    trusted_checker = execution.get("runner") == "factory-check"
+    report_dir = report_output or journal.parent / stage_id / "factory-check"
+    report_path = report_dir / "result.json"
+    filtered = verification.is_filtered_make(execution)
+    state["pending"] = {"id": stage_id, "pid": None}
+    atomic_json(journal, state)
+    if filtered:
+        result, selection, observed = _run_filtered_stage(
+            root, directory, spec, journal.parent / stage_id, started
         )
+    else:
+        with ExitStack() as stack:
+            try:
+                if trusted_checker:
+                    accepted = baseline_revision if baseline_runtime else revision
+                    if accepted is None:
+                        raise ValueError("Factory check requires an accepted Git revision")
+                    if report_dir.exists():
+                        raise ValueError("Factory check report directory already exists")
+                    temporary_reports = Path(
+                        stack.enter_context(
+                            tempfile.TemporaryDirectory(prefix="factory-review-check-")
+                        )
+                    ).resolve()
+                    effective = stack.enter_context(
+                        subject.factory_check_arguments(
+                            root,
+                            cwd,
+                            accepted,
+                            temporary_reports,
+                            provenance,
+                            baseline_runtime=baseline_runtime,
+                        )
+                    )
+                else:
+                    effective = stack.enter_context(
+                        subject.command_arguments(
+                            revision, argv, cwd, metadata=provenance, selection_mode=mode_for(spec)
+                        )
+                    )
+            except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
+                raise PreparationFailed(str(exc)) from exc
+            result = run_command(
+                effective,
+                str(directory),
+                execution["timeout_seconds"],
+                log_dir=journal.parent / stage_id,
+                on_started=started,
+                declaration_cwd=cwd,
+                env=factory_check.make_environment() if trusted_checker else None,
+                project_root=root,
+                writable=(temporary_reports,) if trusted_checker else (),
+            )
+            if trusted_checker:
+                try:
+                    factory_check.retain_report(temporary_reports, report_dir)
+                except (OSError, ValueError) as exc:
+                    result["error"] = (
+                        result["error"] or f"Could not retain factory check report: {exc}"
+                    )
+    ended_at = time.time()
     pid = state["pending"]["pid"]
-    if os.name == "posix" and pid is not None and group_live(pid):
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        raise ValueError("Command left a process group; reconcile the original attempt")
+    _require_process_exit(pid)
     result["argv"] = argv
     logs = [Path(result[name]) for name in ("stdout_path", "stderr_path")]
-    result_format = execution.get("result_format")
-    captured = [
-        item
-        for path in logs
-        for item in verification.capture(
-            path, directory, start, result["exit_code"], result_format=result_format
-        )
-    ]
-    observed = [item for item in captured if item["suite"] != "unknown" or item["counts"]]
-    if not observed and result_format:
-        observed = [captured[0]]
-    selection = _sample_selection(logs, observed, spec)
+    if filtered:
+        report_error = None
+    elif trusted_checker:
+        observed, report_error = _checker_observations(report_path, directory, provenance, result)
+        selection = None
+    else:
+        result_format = execution.get("result_format")
+        captured = [
+            item
+            for path in logs
+            for item in verification.capture(
+                path, directory, start, result["exit_code"], result_format=result_format
+            )
+        ]
+        observed = [item for item in captured if item["suite"] != "unknown" or item["counts"]]
+        if not observed and result_format:
+            observed = [captured[0]]
+        selection = _sample_selection(logs, observed, spec)
+        report_error = None
     observations = _observations(
         observed,
         reported_ids(spec),
@@ -367,12 +547,15 @@ def _physical_stage(
         "command stopped before reported stage" if result["exit_code"] else None,
     )
     status, reason = _observed_status(spec, scope, result, selection, observations)
+    if report_error:
+        status, reason = "BLOCKED", report_error
     try:
         _, after_hash = _inputs(root, manifest, state["tool_id"], revision)
     except OSError, ValueError:
         after_hash = None
     if current_hash != after_hash:
         status, reason = "BLOCKED", "Review command inputs drifted during execution"
+    verified_provenance = _PROVENANCE.validate_python(provenance) if provenance else None
     if verified_provenance:
         from factory.source_digest import source_digest
 
@@ -380,17 +563,6 @@ def _physical_stage(
             Path(verified_provenance["subject"])
         ):
             status, reason = "BLOCKED", "Checked subject changed during execution"
-        if verified_provenance["kind"] == "checker" and "--json" in effective:
-            try:
-                report = json.loads(file_reader.read_text(logs[0], encoding="utf-8"))
-                if (
-                    Path(report["source"]).resolve() != Path(verified_provenance["subject"])
-                    or report["source_sha256"] != verified_provenance["subject_sha256"]
-                    or report["source_unchanged"] is not True
-                ):
-                    status, reason = "BLOCKED", "Checker did not confirm the pinned subject"
-            except OSError, ValueError, KeyError, TypeError:
-                status, reason = "BLOCKED", "Checker did not provide verifiable subject evidence"
     stage: CheckStageResult = {
         "id": spec["id"],
         "execution_id": stage_id,
@@ -402,9 +574,44 @@ def _physical_stage(
         "observations": observations,
         "log_hashes": {"stdout_path": _log_hash(logs[0]), "stderr_path": _log_hash(logs[1])},
     }
+    if launched_at is not None and launched_at <= ended_at:
+        stage["timing"] = {"start": launched_at, "end": ended_at}
     if verified_provenance:
         stage["provenance"] = verified_provenance
     return stage, result
+
+
+def _checker_observations(
+    path: Path, checkout: Path, metadata: PreparedProvenance, result: CommandResult
+) -> tuple[list[verification.Verification], str | None]:
+    exit_code = result["exit_code"]
+    if exit_code is None or exit_code < 0:
+        return [], None
+    try:
+        report = factory_check.read_report(
+            path,
+            checkout,
+            {
+                "source_sha256": metadata["subject_sha256"],
+                "delivery_entries_sha256": metadata["delivery_entries_sha256"],
+                "makefile_sha256": metadata["makefile_sha256"],
+                "devtools_sha256": metadata["devtools_sha256"],
+                "installed_tests_sha256": metadata["installed_tests_sha256"],
+                "integration_tests_sha256": metadata["integration_tests_sha256"],
+            },
+            metadata["stages"],
+            exit_code,
+        )
+        if (
+            Path(report["executable"]).resolve() != Path(metadata["runtime"])
+            or factory_check.file_sha256(Path(metadata["runtime"])) != metadata["runtime_sha256"]
+        ):
+            raise ValueError("Factory check report differs from the prepared Python runtime")
+        digest = _log_hash(path)
+    except (OSError, ValueError) as exc:
+        return [], f"Factory check report could not be verified: {exc}"
+    metadata.update({"report_path": str(path), "report_sha256": digest})
+    return verification.factory_check_observations(report), None
 
 
 def _publish(
@@ -456,21 +663,6 @@ def _prior_stages(
     }
 
 
-def _carry(stage: CheckStageResult, attempt_id: str, index: int) -> CheckStageResult:
-    new = stage_execution_id(attempt_id, stage["id"])
-    return {
-        **stage,
-        "execution_id": new,
-        "launched": False,
-        "command_index": index,
-        "reused_from": stage.get("reused_from", stage["execution_id"]),
-        "observations": [
-            {**item, "execution_id": stage_execution_id(new, item["id"])}
-            for item in stage["observations"]
-        ],
-    }
-
-
 def _new_state(
     root: Path, manifest: Mapping[str, Any], key: str, attempt: str, revision: str | None
 ) -> dict[str, Any]:
@@ -519,7 +711,7 @@ def run_check(
             continue
         if prior_stage := prior_stages.get(spec["id"]):
             prior_result, command = prior_stage
-            stage = _carry(prior_result, attempt, len(state["commands"]))
+            stage = carry_stage(prior_result, attempt, len(state["commands"]))
         else:
             try:
                 stage, command = _physical_stage(root, manifest, revision, state, journal, spec)
@@ -549,6 +741,22 @@ def validate_receipt(
     return dict(validated)
 
 
+def validate_current_receipt(
+    root: Path,
+    manifest: Mapping[str, Any],
+    key: str,
+    request: str,
+    revision: str | None,
+    receipt: Mapping[str, Any],
+) -> dict[str, Any]:
+    result = validate_receipt(manifest, key, request, receipt)
+    require(
+        result["input_hash"] == _inputs(root, manifest, key, revision)[1],
+        "Review command receipt belongs to different inputs",
+    )
+    return result
+
+
 def reconcile(
     root: Path,
     manifest: Mapping[str, Any],
@@ -557,8 +765,10 @@ def reconcile(
     *,
     stopped: str | None = None,
     revision: str | None = None,
+    abandon_unstarted: bool = False,
 ) -> dict[str, Any] | None:
     """Recover original receipts, or record an externally confirmed stopped attempt."""
+    require(not (stopped and abandon_unstarted), "Choose one Review check cessation proof")
     attempt = attempt_identity(manifest, key, request)
     journal = _directory(root, manifest, attempt) / "journal.json"
     with project_checks(root, manifest, key, request) as marker:
@@ -577,6 +787,18 @@ def reconcile(
             )
         ):
             return _reconcile_stopped(manifest, state, journal, marker, "No further stage started")
+        if abandon_unstarted:
+            # The caller owns the check lock and has fenced further launch. The
+            # project lock above also excludes a caller that still owns execution.
+            if state is None:
+                if os.path.lexists(marker) or os.path.lexists(journal.parent):
+                    return None
+                state = _new_state(root, manifest, key, attempt, revision)
+            elif "pending" not in state or state["pending"] is not None:
+                return None
+            return _reconcile_stopped(
+                manifest, state, journal, marker, "Run stopped before further Review execution"
+            )
         if not stopped or not stopped.strip():
             return None
         if state is None:
@@ -658,3 +880,113 @@ def _reconcile_stopped(
     )
     state["pending"] = None
     return _publish(manifest, state, journal, marker)
+
+
+def _bounded_original(stream: BinaryIO, reserve: Callable[[int], None]) -> bytes:
+    size = stream.seek(0, os.SEEK_END)
+    reserve(size)
+    stream.seek(0)
+    body = stream.read(size + 1)
+    require(len(body) == size, "Original Review evidence length changed")
+    return body
+
+
+def _stage_body(
+    path: Path,
+    expected: str | None,
+    complete: bool,
+    reserve: Callable[[int], None] | None = None,
+) -> dict[str, Any]:
+    with file_reader.open_binary(path) as stream:
+        if complete:
+            body = (
+                stream.read()
+                if reserve is None
+                else _bounded_original(stream, lambda size: reserve(((size + 2) // 3) * 4 + 128))
+            )
+            size, actual = len(body), digest(body)
+        else:
+            body = stream.read(EXCERPT_BYTES)
+            if reserve is not None:
+                reserve(((len(body) + 2) // 3) * 4 + 128)
+            size = len(body)
+            checksum = sha256(body)
+            while chunk := stream.read(64 * 1024):
+                size += len(chunk)
+                checksum.update(chunk)
+            actual = checksum.hexdigest()
+    require(expected is None or actual == expected, "Original Review command bytes differ")
+    return {
+        "bytes": base64.b64encode(body).decode("ascii"),
+        "size": size,
+        "sha256": actual,
+        "truncated": len(body) < size,
+    }
+
+
+def capture_command_evidence(
+    root: Path,
+    receipts: list[dict[str, Any]],
+    primaries: Mapping[str, BaselinePrimary],
+    *,
+    reserve: Callable[[int], None] | None = None,
+    inspect_json: Callable[[bytes], None] | None = None,
+) -> dict[str, Any]:
+    """Read original command files only while the worker's protected source is available."""
+
+    def capture_journal(path: Path) -> Any:
+        if reserve is None:
+            return read_json(path)
+        with file_reader.open_binary(path) as stream:
+            body = _bounded_original(stream, reserve)
+        if inspect_json is not None:
+            inspect_json(body)
+        return json.loads(body)
+
+    for receipt in receipts:
+        directory = _directory(root, receipt, receipt["attempt_id"])
+        journal = capture_journal(directory / "journal.json")
+        require(
+            journal.get("pending") is None
+            and journal.get("result") == receipt
+            and all(
+                journal.get(field) == receipt[field]
+                for field in (
+                    "attempt_id",
+                    "tool_id",
+                    "plan_hash",
+                    "input_hash",
+                    "commands",
+                    "stages",
+                )
+            ),
+            "Review command journal does not contain its original complete receipt",
+        )
+    originals = original_stages(receipts)
+    retained = {}
+    for execution, original in originals.items():
+        directory = _directory(root, original.receipt, original.receipt["attempt_id"]).resolve()
+        streams = {}
+        for name, path, expected, complete in stage_paths(original):
+            require(
+                path.is_absolute() and path.resolve().is_relative_to(directory / execution),
+                "Review command original is outside its owning stage",
+            )
+            streams[name] = _stage_body(path, expected, complete, reserve)
+        value = {"attempt_id": original.receipt["attempt_id"], "streams": streams}
+        retained[execution] = value
+    for execution, primary in primaries.items():
+        receipt = primary.receipt
+        directory = _directory(root, receipt, receipt["candidate_attempt_id"]).resolve()
+        journal = directory / "baseline-comparison.json"
+        confirmation = {key: value for key, value in receipt.items() if key != "report_ref"}
+        saved = capture_journal(journal)
+        require(
+            primary.path == journal.with_suffix(".factory-check") / "result.json"
+            and primary.path.resolve().is_relative_to(directory)
+            and saved.get("result") == confirmation
+            and saved.get("sha256") == graph_identity(confirmation),
+            "Review baseline primary differs from the original command journal",
+        )
+        retained[execution] = _stage_body(primary.path, primary.sha256, True, reserve)
+    return retained

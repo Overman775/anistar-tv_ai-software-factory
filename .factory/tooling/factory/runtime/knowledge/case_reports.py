@@ -1,15 +1,17 @@
 """Find current accepted reports in terminal archives from this checkout."""
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from factory.database.provider import current_database
+from factory.database.sqlite.adapter import project_store, use_project_store
 from factory.paths import MEMORY as BASE
 from factory.runtime.contracts import LedgerEvent, Report, ReportRef, State
 from factory.runtime.history import report_history
 from factory.runtime.history.history_repository import HistoryRepository
-from factory.runtime.workflow_core import Invalid, relative, require
+from factory.runtime.workflow_core import Invalid, require
 from factory.runtime.workspace import checkout_ref
 
 
@@ -28,7 +30,6 @@ class AcceptedReport:
             path.startswith(f"{BASE}/history/{self.ref['run_id']}/reports/"),
             "Archived report path has the wrong owner",
         )
-        relative(root, path)
         body = report_history.read(root, self.ref, history=history)
         require(body["report"] == self.report, "Archived report differs from accepted ledger")
 
@@ -89,6 +90,20 @@ def accepted_reports(root: Path, state: State, branch: str | None) -> Iterator[A
         )
 
 
+@contextmanager
+def case_history(root: Path) -> Iterator[Path]:
+    """Use the attached project's terminal history, including from managed runs."""
+    root = root.resolve()
+    selected = project_store(root)
+    if selected is None or selected.run_id is None:
+        yield root
+    else:
+        controller = selected.project.checkout
+        control = replace(selected, workspace=controller, run_id=None)
+        with use_project_store(control):
+            yield controller.root.directory
+
+
 def archived_reference(
     root: Path, run: str, node: str, dispatch: str, *, history: HistoryRepository
 ) -> ReportRef:
@@ -103,12 +118,14 @@ def verified_case(
     root: Path, raw: object, *, history: HistoryRepository | None = None
 ) -> AcceptedReport:
     history = current_database().history if history is None else history
-    root = root.resolve()
     ref = report_history.reference(raw)
-    state = history.archived_state(root, ref["run_id"])
-    require(history.visible(root, ref["run_id"], state["workspace"]), "Foreign history workspace")
-    for case in accepted_reports(Path(state["workspace"]), state, checkout_ref(root)):
-        if case.ref == ref:
-            case.verify(root, history=history)
-            return case
+    with case_history(root) as owner:
+        state = history.archived_state(owner, ref["run_id"])
+        require(
+            history.visible(owner, ref["run_id"], state["workspace"]), "Foreign history workspace"
+        )
+        for case in accepted_reports(Path(state["workspace"]), state, checkout_ref(owner)):
+            if case.ref == ref:
+                case.verify(owner, history=history)
+                return case
     raise Invalid("Report is not current accepted evidence in this checkout")

@@ -10,6 +10,8 @@ import unittest
 from typing import Literal
 from unittest.mock import patch
 
+import pytest
+
 from factory.cli import main as cli_main
 from factory.github.fetch_note import fetch_comments, find_context, main, validate_comments
 from factory.github.fetch_recent_notes import recent
@@ -17,6 +19,7 @@ from tests import CLI
 
 
 class CommentsTest(unittest.TestCase):
+    @pytest.mark.level("unit")
     def test_pagination_retains_late_reply(self) -> None:
         pages = [[{"id": 1}], [{"id": 2, "in_reply_to_id": 1}]]
         with patch(
@@ -30,6 +33,7 @@ class CommentsTest(unittest.TestCase):
         self.assertIn("repos/owner/repo/pulls/8/comments?per_page=100", command)
         self.assertEqual([note["id"] for note in find_context(comments, 2, "review")[1]], [1, 2])
 
+    @pytest.mark.level("unit")
     def test_issue_namespace_never_fetches_review(self) -> None:
         with patch(
             "factory.github.fetch_note.subprocess.run",
@@ -39,24 +43,29 @@ class CommentsTest(unittest.TestCase):
         self.assertEqual(run.call_count, 1)
         self.assertIn("repos/{owner}/{repo}/issues/8/comments?per_page=100", run.call_args.args[0])
 
+    @pytest.mark.level("unit")
     def test_issue_same_id_does_not_join_thread(self) -> None:
         comments = [{"id": 1}, {"id": 2, "in_reply_to_id": 1}]
         self.assertEqual(find_context(comments, 2, "issue")[1], [comments[1]])
 
+    @pytest.mark.level("unit")
     def test_missing_comment_fails(self) -> None:
         with self.assertRaisesRegex(ValueError, "not found"):
             find_context([{"id": 1}], 9, "review")
 
+    @pytest.mark.level("unit")
     def test_incomplete_thread_fails(self) -> None:
         with self.assertRaisesRegex(ValueError, "incomplete"):
             find_context([{"id": 2, "in_reply_to_id": 1}], 2, "review")
 
+    @pytest.mark.level("unit")
     def test_cycle_fails(self) -> None:
         with self.assertRaisesRegex(ValueError, "cyclic"):
             find_context(
                 [{"id": 1, "in_reply_to_id": 2}, {"id": 2, "in_reply_to_id": 1}], 1, "review"
             )
 
+    @pytest.mark.level("unit")
     def test_complete_thread_preserves_full_body_and_position(self) -> None:
         comments = [
             {
@@ -83,6 +92,7 @@ class CommentsTest(unittest.TestCase):
         self.assertIn("side=RIGHT commit=abc", out.getvalue())
         self.assertNotIn("#3", out.getvalue())
 
+    @pytest.mark.level("integration")
     def test_note_json_reads_pipe_and_preserves_comment_thread(self) -> None:
         root = {"id": 1, "body": "First\nSecond", "path": "a.dart", "line": None}
         reply = {"id": 2, "in_reply_to_id": 1, "body": "Ответ"}
@@ -99,6 +109,7 @@ class CommentsTest(unittest.TestCase):
             json.loads(result.stdout),
         )
 
+    @pytest.mark.level("unit")
     def test_recent_notes_json_preserves_newest_order_and_empty_collection(self) -> None:
         latest = {"id": 2, "created_at": "2026-11-24", "body": "Latest"}
         for comments, expected in (([{"id": 1}, latest], [latest]), ([], [])):
@@ -114,6 +125,7 @@ class CommentsTest(unittest.TestCase):
                     {"kind": "issue", "pr": 8, "comments": expected}, json.loads(output.getvalue())
                 )
 
+    @pytest.mark.level("unit")
     def test_api_failure_does_not_claim_not_found_or_fallback(self) -> None:
         with patch(
             "factory.github.fetch_note.subprocess.run",
@@ -126,6 +138,7 @@ class CommentsTest(unittest.TestCase):
         self.assertNotIn("secret-canary", str(failure.exception))
         self.assertEqual(run.call_count, 1)
 
+    @pytest.mark.level("unit")
     def test_invalid_page_fails(self) -> None:
         with patch(
             "factory.github.fetch_note.subprocess.run",
@@ -134,10 +147,12 @@ class CommentsTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "paginated"):
                 fetch_comments("review", 8)
 
+    @pytest.mark.level("unit")
     def test_invalid_comment_fails(self) -> None:
         with self.assertRaisesRegex(ValueError, r"id: .*integer"):
             find_context([{"id": "1"}], 1, "issue")
 
+    @pytest.mark.level("unit")
     def test_recent_orders_before_limit(self) -> None:
         comments = [
             {"id": 1, "created_at": "2026-02"},
@@ -146,10 +161,12 @@ class CommentsTest(unittest.TestCase):
         ]
         self.assertEqual([note["id"] for note in recent(validate_comments(comments), 2)], [2, 1])
 
+    @pytest.mark.level("unit")
     def test_recent_rejects_negative(self) -> None:
         with self.assertRaises(ValueError):
             recent([], -1)
 
+    @pytest.mark.level("unit")
     def test_zero_pr_is_not_pipe_mode(self) -> None:
         with (
             patch("sys.argv", ["fetch_note.py", "review", "1", "0"]),
@@ -161,12 +178,14 @@ class CommentsTest(unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
         stdin.read.assert_not_called()
 
+    @pytest.mark.level("unit")
     def test_repo_cannot_inject_endpoint(self) -> None:
         with patch("factory.github.fetch_note.subprocess.run") as run:
             with self.assertRaises(ValueError):
                 fetch_comments("review", 8, "owner/repo/../bad")
         run.assert_not_called()
 
+    @pytest.mark.level("unit")
     def test_injected_transport_preserves_thread_semantics(self) -> None:
         from factory.github.fetch_note import (
             fetch_comments,
@@ -196,6 +215,7 @@ class CommentsTest(unittest.TestCase):
         self.assertEqual(1, len(calls))
         self.assertIn("repos/owner/repo/pulls/12/comments?per_page=100", calls[0])
 
+    @pytest.mark.level("unit")
     def test_comment_formatting_is_pure(self) -> None:
         from factory.github.fetch_note import render_note
 

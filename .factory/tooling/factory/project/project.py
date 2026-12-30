@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 
 from factory import file_reader
@@ -20,14 +21,17 @@ from factory.project.contracts import (
 )
 from factory.project.profile_io import (
     compose_profile,
+    configured_policy,
     load_profile,
     material_entries,
-    parse_yaml,
     review_materials,
-    safe_path,
+    selected_config_project,
     sha,
     snapshot,
     validate_snapshot,
+)
+from factory.project.profile_io import (
+    configured_profile as configured_profile,
 )
 from factory.project.profile_rules import (
     PROCESSES,
@@ -42,31 +46,34 @@ from factory.project.profile_rules import (
 )
 
 
-def configured_profile(config: str | Path) -> Path:
-    config = Path(config).absolute()
-    data = parse_yaml(file_reader.read_bytes(config))
-    from factory.project.profile_io import safe_path
-
-    return safe_path(config.parent, data.get("project"))
+def normalize_review_revision_argument(revision: str) -> str:
+    revision = revision.lower()
+    require(
+        re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision) is not None,
+        "full baseline commit SHA required",
+    )
+    return revision
 
 
 def review_snapshot(
     workspace: str | Path,
     revision: str,
-    profile_path: str | Path = ".factory/project/project.yaml",
+    profile_path: str | Path | None = None,
     *,
     permits: Callable[[str], bool] | None = None,
 ) -> Snapshot:
     """Read the accepted project revision and its explicitly bound factory installation."""
-    from factory.isolated_runs.binding import overlay_path, uses_factory_overlay
+    from factory.isolated_runs.binding import overlay_path
     from factory.review.path_policy import disk_reader
-    from factory.review.review_policy import verify_overlay
+    from factory.review.review_policy import installed_profile, project_reader, verified_overlay
 
     env = checkout_environment()
-    profile_path = relative(
-        profile_path.as_posix() if isinstance(profile_path, Path) else profile_path
-    )
     workspace = Path(workspace).absolute()
+    selected_project = selected_config_project(workspace)
+    supplied = profile_path.as_posix() if isinstance(profile_path, Path) else profile_path
+    profile_path = relative(
+        installed_profile(workspace, supplied) or ".factory/project/project.yaml"
+    )
     git_root = Path(
         subprocess.run(
             ["git", "-C", str(workspace), "rev-parse", "--show-toplevel"],
@@ -92,7 +99,7 @@ def review_snapshot(
     )
     revision = revision.lower()
     object_type = subprocess.run(
-        ["git", "-C", str(git_root), "cat-file", "-t", revision],
+        ["git", "--no-replace-objects", "-C", str(git_root), "cat-file", "-t", revision],
         check=True,
         env=env,
         capture_output=True,
@@ -110,13 +117,18 @@ def review_snapshot(
     require(anchor is not None, "workspace is outside the Git root")
     assert anchor is not None
     workspace_prefix = workspace.relative_to(anchor)
-    overlay = uses_factory_overlay(workspace)
-    if overlay:
-        verify_overlay(workspace)
+    accepted = project_reader(workspace, revision) if selected_project is not None else None
+    overlay = selected_project is None and verified_overlay(workspace)
     installed = disk_reader(workspace)
+    verified_directories: set[str] = set()
 
     def read(file: Path) -> bytes:
         selected = file.relative_to(workspace).as_posix()
+        if accepted is not None:
+            material = accepted(selected)
+            require(material is not None, f"Missing accepted project policy: {selected}")
+            assert material is not None
+            return material
         if overlay and overlay_path(selected):
             material = installed(selected)
             require(material is not None, f"Missing accepted installation policy: {selected}")
@@ -131,8 +143,19 @@ def review_snapshot(
                 continue
             parts.append(component)
             part = "/".join(parts)
+            if part in verified_directories:
+                continue
             mode = subprocess.run(
-                ["git", "-C", str(git_root), "ls-tree", revision, "--", ":(literal)" + part],
+                [
+                    "git",
+                    "--no-replace-objects",
+                    "-C",
+                    str(git_root),
+                    "ls-tree",
+                    revision,
+                    "--",
+                    ":(literal)" + part,
+                ],
                 check=True,
                 env=env,
                 capture_output=True,
@@ -140,9 +163,11 @@ def review_snapshot(
             require(
                 mode and not mode.startswith(b"120000"), f"missing/symlink baseline policy: {part}"
             )
+            if mode.startswith(b"040000 tree "):
+                verified_directories.add(part)
         rel = "/".join(parts)
         return subprocess.run(
-            ["git", "-C", str(git_root), "show", f"{revision}:{rel}"],
+            ["git", "--no-replace-objects", "-C", str(git_root), "show", f"{revision}:{rel}"],
             check=True,
             env=env,
             capture_output=True,
@@ -165,33 +190,25 @@ def review_snapshot(
         definition_bytes[rel] = read(workspace / path)
         return definition_bytes[rel]
 
-    data, definition_paths = compose_profile(profile_raw, read_definition)
-    project_paths = {"AGENTS.md"}
-    user_path = ".factory/memory/USER.md"
-    user_entry = subprocess.run(
-        [
-            "git",
-            "-C",
-            str(git_root),
-            "ls-tree",
-            revision,
-            "--",
-            ":(literal)" + (workspace_prefix / user_path).as_posix(),
-        ],
-        check=True,
-        env=env,
-        capture_output=True,
+    data, definition_paths = compose_profile(
+        profile_raw, read_definition, connected=selected_project is not None
     )
-    if user_entry.stdout or overlay and installed(user_path) is not None:
-        project_paths.add(user_path)
-    for audience, role in [("worker", "reviewer"), ("worker", "tester"), ("coordinator", None)]:
+    project_paths = {"AGENTS.md"}
+    withheld = set()
+    if (
+        accepted is not None
+        and (permits is None or permits("AGENTS.md"))
+        and accepted("AGENTS.md") is None
+    ):
+        project_paths.remove("AGENTS.md")
+        withheld.add("AGENTS.md")
+    for audience, role in [("worker", "reviewer"), ("coordinator", None)]:
         for rule in select_rules(
             data, process="code-review", audience=audience, role=role, stage="review", scope=None
         ):
             if "file" not in rule:
                 project_paths.update(document_paths(data, rule))
     documents: dict[str, AcceptedDocument] = {}
-    withheld = set()
     for rel in sorted(project_paths):
         if permits is not None and not permits(rel):
             withheld.add(rel)
@@ -219,7 +236,12 @@ def review_snapshot(
                 definition_bytes[rel] if rel in definition_bytes else read(workspace / path)
             )
         return snapshot(
-            load_profile(target, workspace_root=root, omit_local_files=omitted),
+            load_profile(
+                target,
+                workspace_root=root,
+                omit_local_files=omitted,
+                method_root=selected_project[0].method if selected_project else FACTORY_ROOT,
+            ),
             source="git:" + revision,
             documents=documents,
             withheld_materials=withheld,
@@ -233,6 +255,11 @@ def build_parser(
     parser.add_argument("--config", default=".factory/factory.yaml")
     parser.add_argument("--workspace", default=".")
     sub = parser.add_subparsers(dest="action", required=True)
+    from factory.project.initialize import arguments
+
+    arguments(sub.add_parser("init", help="Review and attach an installed Local project"))
+    discover = sub.add_parser("skill", help="Verify an installed integration discovery path")
+    discover.add_argument("path", help="Absolute Graphify SKILL.md discovery path")
     explain = sub.add_parser("context", help="Resolve coordinator or worker project reading")
     explain.add_argument("--process", choices=sorted(PROCESSES), required=True)
     explain.add_argument("--audience", choices=["coordinator", "worker"], required=True)
@@ -251,34 +278,46 @@ def build_parser(
         "review-policy", help="Capture accepted baseline policy before candidate review"
     )
     review.add_argument("--revision", required=True)
-    review.add_argument("--profile-path", default=".factory/project/project.yaml")
+    review.add_argument("--profile-path")
     return parser
+
+
+def _accepted_review_policy(workspace: Path, revision: str, profile: str | None) -> Snapshot:
+    from factory.review.path_policy import load_policy
+    from factory.review.review_policy import factory_reader, installed_profile, project_reader
+
+    revision = normalize_review_revision_argument(revision)
+    profile = installed_profile(workspace, profile) or ".factory/project/project.yaml"
+    access = load_policy(
+        factory_reader(workspace, FACTORY_ROOT, revision),
+        project_reader(workspace, revision),
+        profile,
+    )
+    return review_snapshot(
+        workspace,
+        revision,
+        profile,
+        permits=lambda path: access.classify(path).role != "excluded",
+    )
 
 
 def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     result: object
     try:
-        with diagnostic_operation(args.workspace, "project." + args.action):
+        require(
+            args.action not in {"init", "skill"},
+            "Run this project command using the installed Factory launcher",
+        )
+        selected_project = selected_config_project(args.workspace)
+        diagnostics = (
+            diagnostic_operation(args.workspace, "project." + args.action)
+            if selected_project is None
+            else nullcontext()
+        )
+        with diagnostics:
             if args.action == "review-policy":
-                from factory.review.path_policy import load_policy
-                from factory.review.review_policy import factory_reader, project_reader
-
-                workspace = Path(args.workspace).resolve()
-                revision = args.revision.lower()
-                require(
-                    re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision) is not None,
-                    "full baseline commit SHA required",
-                )
-                access = load_policy(
-                    factory_reader(workspace, FACTORY_ROOT, revision),
-                    project_reader(workspace, revision),
-                    args.profile_path,
-                )
-                result = review_snapshot(
-                    workspace,
-                    revision,
-                    args.profile_path,
-                    permits=lambda path: access.classify(path).role != "excluded",
+                result = _accepted_review_policy(
+                    Path(args.workspace).resolve(), args.revision, args.profile_path
                 )
             elif args.action == "context" and args.process == "code-review":
                 require(
@@ -289,6 +328,15 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                     file_reader.read_text(Path(args.policy_snapshot), encoding="utf-8")
                 )
                 data = validate_snapshot(pinned)
+                if selected_project is not None:
+                    source = pinned["source"]
+                    require(source.startswith("git:"), "Installed Review needs accepted Git policy")
+                    expected = _accepted_review_policy(
+                        selected_project[1],
+                        source.removeprefix("git:"),
+                        (PurePosixPath(pinned["profile_root"]) / pinned["manifest"]).as_posix(),
+                    )
+                    require(pinned == expected, "Review policy differs from accepted Git revision")
                 result = {
                     "project": data["id"],
                     "policy_hash": pinned["sha256"],
@@ -312,7 +360,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                     args.action != "context" or not args.policy_snapshot,
                     "review snapshot only belongs to code-review",
                 )
-                policy = load_profile(configured_profile(args.config))
+                policy = configured_policy(args.config, args.workspace)
                 if args.action == "checks":
                     result = required_checks(
                         policy["data"],
@@ -320,9 +368,6 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                         final=args.final,
                     )
                 else:
-                    user = safe_path(
-                        Path(args.config).resolve().parent, "memory/USER.md", exists=False
-                    )
                     instructions = material_entries(
                         policy,
                         args.workspace,
@@ -331,7 +376,6 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                         role=args.role,
                         stage=args.stage,
                         scope=args.scope,
-                        user=user if user.is_file() else None,
                     )
                     result = {
                         "project": policy["data"]["id"],

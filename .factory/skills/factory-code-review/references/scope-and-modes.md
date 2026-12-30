@@ -14,6 +14,10 @@ patch and line evidence contain the sides admitted by the accepted policy.
 An absent side marks an addition or deletion. A change to an excluded file can
 still change `snapshot_id` under the same `HEAD`. Restart on snapshot drift.
 
+For automatic Review inside self-improvement, read the supplied diff and old
+sides relative to the parent's saved files. Git still pins project policy and
+commands. A standalone local request cannot select this comparison.
+
 ## Branch
 
 Resolve the full verified base and immutable head. Keep the checkout at that

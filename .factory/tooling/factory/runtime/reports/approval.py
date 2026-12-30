@@ -4,18 +4,25 @@ import re
 from copy import deepcopy
 from pathlib import Path
 
+from pydantic import TypeAdapter, ValidationError
+
 from factory.project.profile_rules import project_check_graph, project_checks
 from factory.runtime.commands.evidence import check_receipts
 from factory.runtime.contracts import (
     ApprovalRequest,
+    CheckResult,
     ExecutionReceipt,
     LockedGraph,
     Node,
     Report,
     State,
 )
+from factory.runtime.reports import finish_requirements
 from factory.runtime.workflow_core import Invalid, graph_identity, require, snapshot
 from factory.tasks.contracts import Task
+from factory.validation import validation_message
+
+APPROVAL_REQUEST = TypeAdapter[ApprovalRequest](ApprovalRequest)
 
 
 def bind_request(root: Path, state: State, node: Node, task: Task, report: Report) -> None:
@@ -27,7 +34,7 @@ def bind_request(root: Path, state: State, node: Node, task: Task, report: Repor
         and not report.get("observed_source_drift"),
         "Approval requires a current blocked verification",
     )
-    action, evidence, files = request["action"], request["evidence"], request["files"]
+    action = request["action"]
     require(
         not ({"revision", "added_preimages", "id"} & request.keys()),
         "Approval request runtime identity is assigned by the ledger",
@@ -56,20 +63,6 @@ def bind_request(root: Path, state: State, node: Node, task: Task, report: Repor
     )
     if policy is None:
         raise Invalid("Failed check does not allow this approval action")
-    added = sorted(set(files) - set(task["scope"]))
-    pattern = policy.get("approval_path_regex")
-    require(
-        all(
-            pattern is not None and re.fullmatch(pattern, path)
-            for path in (files if pattern is not None else added)
-        ),
-        "Approval candidate outside allowed scope",
-    )
-    preimages = snapshot(root, added)
-    require(
-        all(({**before, **preimages})[path] != sha for path, sha in files.items()),
-        "Approval request must identify changed files",
-    )
     result = failed[0].get("result")
     require(
         result is not None
@@ -95,24 +88,120 @@ def bind_request(root: Path, state: State, node: Node, task: Task, report: Repor
                 raise Invalid(f"Missing runner result before approval: {check_id}")
             checks.append(current)
     check_receipts(root, state, node["id"], checks, complete=False, require_pass=False)
+    report["approval_request"] = _bind_candidate(
+        root, state, node, task, request, before, policy.get("approval_path_regex")
+    )
+
+
+def _bind_candidate(
+    root: Path,
+    state: State,
+    node: Node,
+    task: Task,
+    request: ApprovalRequest,
+    before: dict[str, str],
+    pattern: str | None,
+) -> ApprovalRequest:
+    files = request["files"]
+    added = sorted(set(files) - set(task["scope"]))
+    require(
+        all(
+            pattern is not None and re.fullmatch(pattern, path)
+            for path in (files if pattern is not None else added)
+        ),
+        "Approval candidate outside allowed scope",
+    )
+    preimages = snapshot(root, added)
+    require(
+        all(({**before, **preimages})[path] != sha for path, sha in files.items()),
+        "Approval request must identify changed files",
+    )
     bound: ApprovalRequest = {
-        "action": action,
-        "evidence": evidence,
-        "files": files,
-        "execution_id": request["execution_id"],
+        **request,
         "revision": state["revision"],
         "added_preimages": preimages,
     }
-    identity = [
-        report["run_id"],
-        report["node_id"],
-        report["dispatch_id"],
-        report["source_hash"],
-        before,
-        bound,
+    bound["id"] = _identity(state, node, task, before, bound)
+    return bound
+
+
+def _identity(
+    state: State, node: Node, task: Task, before: dict[str, str], bound: ApprovalRequest
+) -> str:
+    return graph_identity(
+        [
+            state["run_id"],
+            node["id"],
+            state["nodes"][node["id"]]["dispatch_id"],
+            state["graph"]["sources"][task["source"]]["hash"],
+            before,
+            {key: value for key, value in bound.items() if key != "id"},
+        ]
+    )
+
+
+def _retained_engine_receipts(state: State, node: Node) -> dict[str, ExecutionReceipt]:
+    attempt = state["nodes"][node["id"]].get("engine_verification")
+    require(attempt is not None, "Approval needs the current failed verification")
+    assert attempt is not None
+    records = state.get("executions", {})
+    retained: dict[str, ExecutionReceipt] = {}
+    for check_id, execution_id in attempt["receipts"].items():
+        receipt = records.get(execution_id)
+        require(
+            receipt is not None and "result" in receipt,
+            f"Approval needs retained receipt for check {check_id}: {execution_id}",
+        )
+        assert receipt is not None
+        retained[check_id] = receipt
+    return retained
+
+
+def bind_engine_request(
+    root: Path, state: State, node: Node, task: Task, raw: object
+) -> ApprovalRequest:
+    try:
+        request = APPROVAL_REQUEST.validate_python(raw)
+    except ValidationError as exc:
+        raise Invalid(
+            validation_message("Invalid approval request", exc, APPROVAL_REQUEST)
+        ) from None
+    require(
+        not ({"revision", "added_preimages", "id"} & request.keys()),
+        "Approval identity belongs to the ledger",
+    )
+    retained = _retained_engine_receipts(state, node)
+    failures = finish_requirements.controlled_failures(state, node)
+    require(len(failures) == 1, "Approval needs one current approval-controlled failure")
+    cid = next(iter(failures))
+    failed = failures[cid]
+    policy = finish_requirements.for_node(state, node, engine=True)
+    configured = policy.get("approval_policies", {}).get(cid)
+    require(
+        configured is not None
+        and configured["action"] == request["action"]
+        and failed.get("result", {}).get("execution_id") == request["execution_id"],
+        "Approval request must name the selected failed check and registered action",
+    )
+    assert configured is not None
+    profile = state["config"]["_project"]["data"]
+    required = finish_requirements.independent_approval_checks(profile, node, task, cid)
+    observed: list[CheckResult] = [
+        record["result"]
+        for check_id, record in retained.items()
+        if check_id in required or check_id == cid
     ]
-    bound["id"] = graph_identity(identity)
-    report["approval_request"] = bound
+    missing = required - {check["id"] for check in observed if check["result"] == "PASS"}
+    require(
+        not missing,
+        "Approval needs passing receipts from every independent required check: "
+        + ", ".join(sorted(missing)),
+    )
+    check_receipts(
+        root, state, node["id"], observed, complete=False, require_pass=False, engine=True
+    )
+    before = {path: failed["after_files"][path] for path in task["scope"]}
+    return _bind_candidate(root, state, node, task, request, before, configured.get("path_regex"))
 
 
 def protect_scope(state: State, task_id: str, added_paths: set[str]) -> None:
@@ -138,8 +227,8 @@ def protect_scope(state: State, task_id: str, added_paths: set[str]) -> None:
             )
 
 
-def expanded_graph(state: State, node: Node, report: Report) -> LockedGraph:
-    added = report["approval_request"].get("added_preimages", {})
+def expanded_graph(state: State, node: Node, request: ApprovalRequest) -> LockedGraph:
+    added = request.get("added_preimages", {})
     if not added:
         return state["graph"]
     require(
@@ -157,24 +246,47 @@ def expanded_graph(state: State, node: Node, report: Report) -> LockedGraph:
 
 def validate_resume(
     root: Path, state: State, node: Node, task: Task, request_id: str, evidence: str
-) -> None:
+) -> ApprovalRequest:
     dispatch = state["nodes"][node["id"]]
-    report = dispatch.get("report", {})
-    request = report.get("approval_request", {})
+    request = dispatch.get("engine_approval")
+    if request is not None:
+        _retained_engine_receipts(state, node)
+        receipt = state.get("executions", {}).get(request["execution_id"])
+        require(receipt is not None, "Approval needs the retained failed check receipt")
+        assert receipt is not None
+        before = {path: receipt["after_files"][path] for path in task["scope"]}
+        require(
+            receipt["dispatch_id"] == dispatch.get("dispatch_id")
+            and receipt in finish_requirements.controlled_failures(state, node).values()
+            and request_id == _identity(state, node, task, before, request),
+            "Approval no longer belongs to the current failed verification",
+        )
+    else:
+        report = dispatch.get("report")
+        require(
+            report is not None
+            and report["outcome"] == "BLOCKED"
+            and report["stage_result"] == "APPROVAL_REQUIRED"
+            and report["dispatch_id"] == dispatch.get("dispatch_id")
+            and report["source_hash"] == state["graph"]["sources"][task["source"]]["hash"],
+            "Need current approval request and explicit authorization evidence",
+        )
+        assert report is not None
+        before = report["files"]
+        request = report.get("approval_request")
     require(
         evidence.strip()
         and dispatch["status"] == "blocked"
         and node["stage"] == "verify"
-        and report.get("outcome") == "BLOCKED"
-        and report.get("stage_result") == "APPROVAL_REQUIRED"
+        and request is not None
         and request.get("id") == request_id
-        and request.get("revision") == state["revision"]
-        and report.get("dispatch_id") == dispatch.get("dispatch_id")
-        and report.get("source_hash") == state["graph"]["sources"][task["source"]]["hash"],
+        and request.get("revision") == state["revision"],
         "Need current approval request and explicit authorization evidence",
     )
+    assert request is not None
     require(
         snapshot(root, [*task["scope"], *request.get("added_preimages", {})])
-        == {**report["files"], **request["files"]},
+        == {**before, **request["files"]},
         "Approved files do not match the authorized candidate or other scoped files changed",
     )
+    return request

@@ -50,9 +50,7 @@ unresolved subfact keeps its own `EXT-{NN}` and handling.
 
 ## Human-first Rules
 
-Ordinary prose follows task/project language, otherwise the dialogue language.
-Exact identifiers, machine values, paths, commands and required headings stay intact.
-Use natural wording in the chosen language; `loading/error/retry/empty` and similar
+Use natural wording in the assigned artifact language. `loading/error/retry/empty` and similar
 state words are ordinary prose unless they are exact identifiers.
 Run one wording pass on the rendered candidate only; do not count language ratios,
 maintain a glossary, or search code solely for wording.

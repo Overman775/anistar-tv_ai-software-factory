@@ -64,6 +64,9 @@ report the blocker outside policy_decisions. Coordinator gathers evidence or ass
 reassessment. Never invent probabilities, reasons or source attribution to pass a
 threshold. Agent estimates remain agent estimates; no external service is required.
 Confidence never replaces evidence, check results, permissions or publication approval.
+Keep the known failed source and observed reason separately from accepted answers.
+Substitute an evaluator only under an explicit process rule; retain both origins and
+block dependent work until an admissible justified answer is accepted.
 
 Checks can reference predicate only. Choice/score answers do not automatically select checks, roles or actions; an explicit consumer may validate and use them. No expression DSL.
 The shared validator returns id, type, value, confidence, source and reason for

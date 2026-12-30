@@ -13,6 +13,7 @@ from factory.cli_output import CLI_ERROR_GUIDANCE, emit_error, emit_json, json_m
 from factory.database.provider import current_database
 from factory.diagnostics.records import error_code
 from factory.paths import FACTORY_ROOT
+from factory.runtime.observability.cli import display_usage, project_usage
 from factory.runtime.retro.models import (
     Decision,
     FindingStatus,
@@ -21,6 +22,7 @@ from factory.runtime.retro.models import (
     RetroReport,
 )
 from factory.runtime.workflow_config import load_config
+from factory.runtime.workflow_core import Invalid
 from factory.validation import validation_message
 
 IDENTIFIER = TypeAdapter[Identifier](Identifier)
@@ -72,6 +74,7 @@ def build_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
     show = operations.add_parser("show")
     show.add_argument("finding_id", type=_identifier, nargs="?", help="Exact finding ID")
+    show.add_argument("--run", help="Read local measured usage for an exact run")
     show.add_argument("--source", type=_identifier, help="Look up an exact episode in this source")
     show.add_argument("--episode", help="Stable episode key; requires --source")
 
@@ -94,6 +97,8 @@ def _read_report(path: Path) -> RetroReport:
 
 def _execute(args: argparse.Namespace) -> tuple[object, str]:
     root = args.workspace.resolve()
+    if args.operation == "show" and args.run is not None:
+        return _show(args, root, args.variant)
     variant = args.variant
     if variant is None:
         variant = load_config(args.config)["_project"]["data"]["id"]
@@ -144,7 +149,19 @@ def _execute(args: argparse.Namespace) -> tuple[object, str]:
     )
 
 
-def _show(args: argparse.Namespace, root: Path, variant: str) -> tuple[object, str]:
+def _show(args: argparse.Namespace, root: Path, variant: str | None) -> tuple[object, str]:
+    if args.run is not None:
+        if any(
+            value is not None for value in (args.finding_id, args.source, args.episode, variant)
+        ):
+            raise RetroError("retro_arguments", "--run selects usage in the controlling project")
+        config = None if args.config == FACTORY_ROOT / "factory.yaml" else str(args.config)
+        try:
+            usage = project_usage(root, args.run, config)
+        except Invalid as exc:
+            raise RetroError("retro_usage_unavailable", str(exc)) from None
+        return usage.model_dump(mode="json"), display_usage(usage)
+    assert variant is not None
     repository = current_database().retro
     if args.finding_id is not None and args.source is None and args.episode is None:
         result = repository.show(root, variant, args.finding_id)
@@ -156,7 +173,7 @@ def _show(args: argparse.Namespace, root: Path, variant: str) -> tuple[object, s
         if episode is None:
             raise RetroError("retro_not_found", "Episode does not exist in the selected source")
         return episode.model_dump(mode="json"), episode.finding_id
-    raise RetroError("retro_arguments", "Use a finding ID or both --source and --episode")
+    raise RetroError("retro_arguments", "Use a finding ID, --run, or both --source and --episode")
 
 
 def run(args: argparse.Namespace) -> int:

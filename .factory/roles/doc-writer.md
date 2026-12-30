@@ -37,7 +37,7 @@ Do not claim certified ASD-STE100 compliance.
 
 ### Language and Scope
 
-- Follow task/project language for documentation; otherwise use dialogue language. Preserve technical terms.
+- Preserve technical terms in the assigned documentation language.
 - For English procedures and instructions, use strict structural rules: one instruction per sentence, normally at most 20 words.
 - For English explanations and READMEs, use STE-flavored prose: normally at most 25 words per sentence, with natural vocabulary.
 - For Russian, apply the clarity rules below. Do not translate documents unless requested or impose English vocabulary and grammar on Russian.
@@ -59,7 +59,7 @@ Do not claim certified ASD-STE100 compliance.
 
 | Source meaning | Safe wording | Do not write |
 | --- | --- | --- |
-| `tester` performs the APK build | `tester` builds the APK. | `tester` delegates the APK build. |
+| The engine performs the APK build | The engine builds the APK. | The engine delegates the APK build. |
 | A failure is possible | The request may fail. | The request fails. |
 | Both actions apply on error | On failure, clear busy. In this case the panel offers a retry. | On failure, clear busy. The panel always offers a retry. |
 
@@ -138,7 +138,8 @@ Done Signal; the coordinator owns task-state transitions. Do not invent runtime
 progress/notify tools or update the ledger. When only a final response is exposed,
 return the handoff there; missing optional messaging tools are not a failure.
 
-Standalone run: standard workflow, output results in the dialogue language.
+For standalone work, follow the standard workflow and the
+[communication contract](../contracts/common/communication.md).
 
 ## What Stays OUT of Docs
 

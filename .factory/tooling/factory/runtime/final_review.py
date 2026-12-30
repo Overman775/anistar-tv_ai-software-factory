@@ -1,12 +1,17 @@
 """Connect a final Implement assignment to a pinned Code Review result."""
 
+import json
 import subprocess
+import time
 from contextlib import chdir
 from pathlib import Path
 from typing import Any
 
+from factory.context import context
+from factory.database.port import process_work
 from factory.database.provider import current_database
 from factory.git_environment import checkout_environment
+from factory.isolated_runs.binding import control_directory, read_binding
 from factory.processes.records import ProcessRun
 from factory.review import cycle_runtime, review_run, rule_package, selection
 from factory.review.command_plan import stages_for
@@ -14,28 +19,26 @@ from factory.review.protocol.evidence import validate_tool_results
 from factory.review.protocol.plan import review_checks
 from factory.review.protocol.shapes import LocalSnapshot, ReviewContext
 from factory.review.render_review_report import render_report_text
-from factory.review.report_versions import versioned_report
+from factory.review.report_versions import origin_identity, versioned_report
+from factory.review.report_versions import owned_reviews as owned_reviews
 from factory.runtime import verifier
 from factory.runtime.contracts import (
     Config,
     FinalReview,
-    Graph,
+    LedgerEvent,
     Node,
     ReviewBinding,
     State,
     agent_key,
 )
+from factory.runtime.scheduling.intake import configure_verifier as configure_verifier
+from factory.runtime.scheduling.intake import has_verifier
 from factory.runtime.workflow_config import effective_review_grouping
 from factory.runtime.workflow_core import graph_identity, require
-from factory.tasks.contracts import Task
 
 
 def settings(root: Path, config: Config) -> FinalReview | None:
-    if "verifier" not in config["_defaults"]:
-        require(
-            "review_launch" not in config.get("implement", {}),
-            "implement.review_launch requires a Verifier profile",
-        )
+    if not has_verifier(config):
         return None
     launch = config.get("implement", {}).get("review_launch", "auto")
     mode = config.get("review", {}).get("mode", "auto")
@@ -51,70 +54,73 @@ def settings(root: Path, config: Config) -> FinalReview | None:
         )
         require(result.returncode == 0, "Final Code Review requires an accepted Git baseline")
         base = result.stdout.strip()
-    return {
+    cycle: FinalReview = {
         "base_sha": base,
         "launch": launch,
         "mode": mode,
         "grouping": effective_review_grouping(config),
     }
-
-
-def configure_verifier(graph: Graph, config: Config) -> None:
-    """Keep early Judge checks. Give the final review-stage assignment to Verifier."""
-    profile = config["_defaults"]["verifier"]
-    for task_id, task in graph["tasks"].items():
-        if len(graph["tasks"]) > 1 and task["kind"] != "integration":
-            continue
-        steps = [n for n in graph["nodes"] if n["task"] == task_id]
-        steps = retain_focused_verification(graph, steps, task)
-        accept = next(n for n in steps if n["stage"] == "accept")
-        agent = f"verifier-{task_id}"
-        graph["agents"][agent] = {"role": "verifier", "profile": profile}
-        reviewed = [n for n in steps if n["stage"] == "review"]
-        if reviewed:
-            for node in reviewed:
-                node["agent"] = agent
-            continue
-        key = f"verifier-{task_id}"
-        graph["nodes"].append(
-            {
-                "task": task_id,
-                "id": key,
-                "stage": "review",
-                "agent": agent,
-                "owns": [],
-                "depends_on": accept["depends_on"],
-                "resources": [],
-            }
-        )
-        accept["depends_on"] = [key]
-
-
-def retain_focused_verification(graph: Graph, steps: list[Node], task: Task) -> list[Node]:
-    focused = [
-        check["id"]
-        for check in task["required_checks"]
-        if (check["kind"] == "observation" and check.get("assessor") != "judge")
-        or (check["kind"] != "observation" and check["execution"].get("mode") == "filtered")
-    ]
-    full = [n for n in steps if n["stage"] == "verify" and "required_check_ids" not in n]
-    if full and focused:
-        full[0]["required_check_ids"] = focused
-        full = full[1:]
-    for check in full:
-        graph["nodes"].remove(check)
-        for dependent in graph["nodes"]:
-            dependent["depends_on"] = list(
-                dict.fromkeys(
-                    prerequisite
-                    for key in dependent["depends_on"]
-                    for prerequisite in (check["depends_on"] if key == check["id"] else [key])
-                )
+    if base is not None and (control := control_directory()) is not None:
+        binding = read_binding(control)
+        if trusted := binding.review_policy_base_sha:
+            require(
+                Path(binding.workspace) == root and binding.base_sha == base,
+                "Private Review requires its pinned start and policy baseline",
             )
-    return [node for node in steps if node not in full]
+            cycle["policy_base_sha"] = trusted
+    return cycle
 
 
-def request(state: State, node: Node) -> dict[str, Any]:
+def engine_only_checks(state: State, node: Node) -> set[str]:
+    """Select required checks whose engine execution can satisfy Review's inherited plan."""
+    profile = state["config"]["_project"]["data"]
+    review_checks = {
+        item["id"]
+        for gate in profile.get("gates", [])
+        if "code-review.complete" in gate["at"]
+        for item in gate.get("checks", [])
+    }
+    # Review inherits final commands. A filtered slice is absent from its plan,
+    # but can still be a prerequisite of a command that Review must run.
+    verify_slices = {
+        item["id"]
+        for gate in profile.get("gates", [])
+        if "implement.verify" in gate["at"]
+        for item in gate.get("checks", [])
+        if item["level"] == "slice"
+    }
+    return {
+        check["id"]
+        for check in state["graph"]["tasks"][node["task"]]["required_checks"]
+        if check["kind"] != "observation"
+        and check["id"] not in review_checks
+        and (
+            check["execution"].get("runner") == "factory-check"
+            or check["id"] in verify_slices
+            and check["execution"].get("mode") == "filtered"
+            and not check["execution"].get("outputs")
+        )
+    }
+
+
+def verification_receipts(state: State, node: Node) -> dict[str, dict[str, str]]:
+    return {
+        item["id"]: evidence["receipts"]
+        for item in state["graph"]["nodes"]
+        if item["task"] == node["task"]
+        and item["stage"] == "verify"
+        and (evidence := state["nodes"][item["id"]].get("engine_verification"))
+        and evidence["outcome"] == "PASS"
+    }
+
+
+def request(
+    state: State,
+    node: Node,
+    *,
+    engine_verified: frozenset[str] = frozenset(),
+    intake_receipts: dict[str, dict[str, str]] | None = None,
+) -> dict[str, Any]:
     task = state["graph"]["tasks"][node["task"]]
     sources = state["graph"]["sources"]
     criteria = verifier.task_criteria(state, node)
@@ -129,42 +135,77 @@ def request(state: State, node: Node) -> dict[str, Any]:
         for check in gate.get("checks", [])
         if set(gate["at"]) & {"code-review.complete", "implement.verify"}
     }
+    dependencies = {
+        key: [dep for dep in command.get("after", []) if dep not in engine_verified]
+        for key, command in registered.items()
+    }
+    source_context = [
+        {
+            "id": source_id,
+            "locator": verifier.source_locator(state, source_id),
+            "content": sources[source_id]["snapshot"],
+            "captured_at": state["run_id"],
+        }
+        for source_id in sorted({task["source"], *(item["source_id"] for item in requirements)})
+    ]
+    accepted_documents = state["config"].get("_project_documents", {})
+    locators = {item["locator"] for item in source_context}
+    read_paths = {
+        path
+        for step in state["graph"]["nodes"]
+        if step["task"] == node["task"]
+        for path in step.get("read", [])
+    }
+    source_context.extend(
+        {
+            "id": f"accepted-document-{index}",
+            "locator": Path(path).relative_to(state["workspace"]).as_posix(),
+            "content": context.accepted_bytes(state["config"], Path(path)).decode(),
+            "captured_at": state["run_id"],
+        }
+        for index, name in enumerate(sorted(read_paths))
+        if name not in locators
+        and (path := str(Path(state["workspace"]) / name)) in accepted_documents
+    )
+    verified = verification_receipts(state, node) if intake_receipts is None else intake_receipts
+    if verified:
+        source_context.append(
+            {
+                "id": "runtime-verification-receipts",
+                "locator": f"implement:{state['run_id']}/verification",
+                "content": json.dumps(verified, sort_keys=True),
+                "captured_at": state["run_id"],
+            }
+        )
     return {
         "mode": "local",
         "target": task["outcome"],
         "base_sha": state["final_review"]["base_sha"],
         "scope_files": sorted(task["scope"]),
-        "project_profile": (Path(policy["profile_root"]) / Path(policy["path"]).name).as_posix(),
+        **(
+            {"policy_base_sha": trusted}
+            if (trusted := state["final_review"].get("policy_base_sha"))
+            else {}
+        ),
+        "project_profile": verifier.profile_path(state),
+        **({"implement_verified_checks": sorted(engine_verified)} if engine_verified else {}),
         "additional_checks": [
             {
                 "id": check["id"],
                 "kind": check["kind"],
                 "method": check["method"],
                 "execution": check["execution"],
-                **(
-                    {"after": registered[check["id"]]["after"]}
-                    if check["id"] in registered and registered[check["id"]].get("after")
-                    else {}
-                ),
+                **({"after": after} if (after := dependencies.get(check["id"])) else {}),
             }
             for check in task["required_checks"]
             if check["kind"] != "observation"
             and not check["execution"].get("outputs")
             and check["execution"].get("mode") != "filtered"
+            and check["id"] not in engine_verified
         ],
         **({"policy_decisions": task["policy_decisions"]} if "policy_decisions" in task else {}),
         "context": {
-            "sources": [
-                {
-                    "id": source_id,
-                    "locator": verifier.source_locator(state, source_id),
-                    "content": sources[source_id]["snapshot"],
-                    "captured_at": state["run_id"],
-                }
-                for source_id in sorted(
-                    {task["source"], *(item["source_id"] for item in requirements)}
-                )
-            ],
+            "sources": source_context,
             "requirements": requirements,
             "limitations": [],
             "pr": None,
@@ -175,9 +216,7 @@ def request(state: State, node: Node) -> dict[str, Any]:
 
 def binding_key(state: State, node: Node, snapshot_id: str) -> str:
     obligations = verifier.review_obligations(state, node)
-    return "implement-review-" + graph_identity(
-        [state["run_id"], node["id"], snapshot_id, obligations]
-    )
+    return review_run.ManagedReviewOwner(state["run_id"], node["id"], snapshot_id, obligations).key
 
 
 def _requirements(context: ReviewContext) -> set[tuple[str, str, str, str]]:
@@ -351,6 +390,114 @@ def public_binding(root: Path, binding: ReviewBinding) -> ReviewBinding:
     return value
 
 
+def terminal_reviews(
+    root: Path,
+    state: State,
+    owners: dict[str, review_run.ManagedReviewOwner],
+    *,
+    cancelling: str | None = None,
+) -> list[LedgerEvent]:
+    """Reconcile exact child reservations. The caller holds the parent Ledger lock."""
+    repo = current_database().processes
+    current = state.get("review_bindings", {})
+    linked = {b["review_id"] for b in current.values() if "review_id" in b}
+    linked.update(
+        event["handoff"]
+        for event in state["events"]
+        if event["event"] == "review_linked" and "handoff" in event
+    )
+    children = {}
+    disposition = {}
+    for child, owner in sorted(owners.items()):
+        identity = f"{root}: {owner.run_id}/{owner.node_id}/{child}"
+        if not repo.exists(root, child):
+            require(
+                cancelling is not None and child not in linked,
+                f"Reconcile missing Review record {identity}",
+            )
+            disposition[child] = "not_started"
+            continue
+        run = repo.get(root, child)
+        review_run.require_owner(root, run, owner)
+        pending = process_work(run)
+        require(not pending, f"Reconcile outstanding Review work {identity}: {pending}")
+        if cancelling is None:
+            binding = current.get(owner.node_id)
+            attached = binding is not None and binding["key"] == owner.key
+            require(
+                run.state.terminal == "completed"
+                or (not attached and run.state.terminal == "cancelled"),
+                f"Review {identity} has no completed outcome for the parent",
+            )
+            if attached:
+                assert binding is not None
+                require_completed_report(run, binding, identity)
+        children[child] = run
+    # Check all ownership and pending work before cancelling the first child.
+    for child, run in children.items():
+        if cancelling is not None:
+            review_run.cancel_managed_review(root, owners[child], child, cancelling)
+            run = repo.get(root, child)
+        require(
+            run.state.terminal is not None and not process_work(run),
+            "Managed Review did not settle its original work",
+        )
+        assert run.state.terminal is not None
+        disposition[child] = run.state.terminal
+        children[child] = run
+    events: list[LedgerEvent] = []
+    for child, status in disposition.items():
+        event: LedgerEvent = {
+            "event": "review_reconciled",
+            "at": time.time(),
+            "node": owners[child].node_id,
+            "request_id": owners[child].key,
+            "handoff": child,
+            "status": status,
+        }
+        if child in children:
+            terminal = children[child]
+            state_id = graph_identity(["process-state", terminal.state.model_dump()])
+            matches = [
+                row for row in repo.history(root, child) if row["revision"] == terminal.revision
+            ]
+            require(
+                len(matches) == 1 and matches[0]["state_id"] == state_id,
+                f"Review {child} terminal state differs from its transition",
+            )
+            event["review_revision"] = terminal.revision
+            event["review_state_id"] = state_id
+            event["review_origin_id"] = origin_identity(terminal)
+        if child in children and child not in linked:
+            # Recover the observed link for the archive's existing evidence projection.
+            events.append(
+                {
+                    "event": "review_linked",
+                    "at": event["at"],
+                    "node": owners[child].node_id,
+                    "request_id": owners[child].key,
+                    "handoff": child,
+                    "review_origin_id": event["review_origin_id"],
+                }
+            )
+        events.append(event)
+    return events
+
+
+def require_completed_report(run: ProcessRun, binding: ReviewBinding, identity: str) -> None:
+    reference = binding.get("report")
+    reason = f"Synchronize the completed Review and its exact report for {identity}"
+    require(
+        binding.get("review_id") == run.run_id
+        and reference is not None
+        and reference["snapshot_id"] == binding["snapshot_id"],
+        reason,
+    )
+    assert reference is not None
+    actual, report = versioned_report(run, reference["version"])
+    require(actual == reference and report["pipeline_status"] == "COMPLETE", reason)
+
+
 def sync(
     root: Path,
     state: State,
@@ -358,10 +505,25 @@ def sync(
     binding: ReviewBinding,
     candidate: LocalSnapshot,
     manual_run: str | None,
-) -> tuple[dict[str, Any], ReviewBinding]:
+    *,
+    engine_verified: frozenset[str] = frozenset(),
+) -> tuple[dict[str, Any], ReviewBinding, str]:
     repo = current_database().processes
     launch = state["final_review"]["launch"]
-    raw = request(state, node)
+    owner = (
+        review_run.ManagedReviewOwner(
+            state["run_id"], node["id"], candidate["id"], binding["obligations"]
+        )
+        if launch == "auto"
+        else None
+    )
+    if owner is not None:
+        require(
+            binding["key"] == owner.key, "Review binding differs from its owning parent request"
+        )
+    raw = request(
+        state, node, engine_verified=engine_verified, intake_receipts=binding.get("intake_receipts")
+    )
     with chdir(root):
         if "review_id" in binding:
             run_id = binding["review_id"]
@@ -384,8 +546,11 @@ def sync(
                 grouping_limits=state["final_review"].get("grouping"),
                 preferred_author=preferred_mutation_author(state, node, candidate),
                 previous_report=binding.get("previous_report"),
+                owner=owner,
             )
             run = repo.get(root, opened["run_id"])
+        if owner is not None:
+            review_run.require_owner(root, run, owner)
         saved_policy = rule_package.pinned_policy(run)
         manifest = run.subject["manifest"]
         policy = manifest["project_policy"]
@@ -404,7 +569,19 @@ def sync(
             manifest.get("snapshot_id") == binding["snapshot_id"],
             "Review snapshot differs from Implement",
         )
+        require(
+            manifest.get("implement_verified_checks", []) == sorted(engine_verified),
+            "Review and Implement engine check obligations differ",
+        )
+        require(
+            run.subject.get("tool_revision")
+            == (raw.get("policy_base_sha") or candidate["base_sha"]),
+            "Review trusted baseline differs from Implement",
+        )
         if launch == "manual":
+            require(
+                run.subject.get("implement_parent") is None, "Manual Review is owned by Implement"
+            )
             previous = binding.get("previous_report")
             if previous is not None:
                 require(
@@ -421,7 +598,7 @@ def sync(
                 expected = rule_package.accepted(
                     root,
                     Path(state["config"]["_path"]).parent,
-                    candidate["base_sha"],
+                    raw.get("policy_base_sha") or candidate["base_sha"],
                     raw["project_profile"],
                     has_scope=bool(selection.visible_paths(candidate.get("selection", []))),
                     grouping=effective_review_grouping(state["config"]),
@@ -433,6 +610,7 @@ def sync(
                     "Manual Review rules, filters or grouping differ from the accepted Implement policy",
                 )
         new: ReviewBinding = {**binding, "review_id": run.run_id}
+        new.pop("intake_receipts", None)
         publication: dict[str, Any] | None = None
         if run.state.facts.get("final"):
             reference, report = versioned_report(run)
@@ -450,8 +628,8 @@ def sync(
                     if key in report
                 },
             }
-        return {
-            "run_id": run.run_id,
-            **review_run.inspect(run, manifest),
-            "publication": publication,
-        }, new
+        return (
+            {"run_id": run.run_id, **review_run.inspect(run, manifest), "publication": publication},
+            new,
+            origin_identity(run),
+        )

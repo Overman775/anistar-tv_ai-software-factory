@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import subprocess
+from contextlib import chdir
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Literal
@@ -12,6 +14,8 @@ from factory.project.profile_io import load_profile, snapshot
 from factory.review.command_plan import plan_hash, stage_execution_id, stages_for
 from factory.review.protocol.contracts import expected_gates as resolve_gates
 from factory.review.protocol.contracts import wire_identity
+from factory.review.protocol.shapes import ProtocolResult
+from factory.review.validate_review_protocol import validate_protocol
 from factory.runtime.workflow_core import graph_identity
 from tests import CLI
 from tests.fixture_bundle import ROOT as FIXTURE_ROOT
@@ -67,10 +71,11 @@ class ProtocolFixture:
         mode: str = "feature",
         path: str = "lib/sample.dart",
         diff_kind: str = "addition",
+        provision_ocr: bool = True,
     ) -> None:
         self.evidence: dict[str, Any]
         self.root = root
-        if mode == "feature":
+        if mode == "feature" and provision_ocr:
             provision(root)
         self.path = path
         self.mode = mode
@@ -345,6 +350,18 @@ class ProtocolFixture:
         self.tools = [self._tool(check["id"]) for check in self.manifest["checks"]]
         for artifact in [*self.lenses, self.qa]:
             artifact.update(identity(self.manifest))
+
+    def validate(self) -> tuple[ProtocolResult, int]:
+        with chdir(self.root):
+            return validate_protocol(
+                argparse.Namespace(
+                    manifest=self.manifest,
+                    qa_output=self.qa,
+                    lens_output=self.lenses,
+                    tool_result=self.tools,
+                    read_source=None,
+                )
+            )
 
     def execute(self) -> tuple[subprocess.CompletedProcess[str], dict[str, Any], str]:
         manifest_path = self.root / "manifest.json"

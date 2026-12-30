@@ -8,7 +8,6 @@ from typing import Any, Final
 from factory.cli_output import emit_error, emit_json
 from factory.database.provider import current_database
 from factory.graphs.program import Operations
-from factory.paths import FACTORY_ROOT
 from factory.processes import (
     engine,
     improvement_evidence,
@@ -18,9 +17,9 @@ from factory.processes import (
     retro_sources,
 )
 from factory.processes.cli import control
+from factory.processes.configuration import load_process_config
 from factory.processes.records import ProcessRun
 from factory.runtime.retro.models import RetroReport
-from factory.runtime.workflow_config import load_config
 from factory.runtime.workflow_core import graph_identity, require
 
 PROCESS: Final = "self-improvement"
@@ -73,7 +72,6 @@ def build_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     parser.add_argument(
         "--config",
         type=Path,
-        default=FACTORY_ROOT / "factory.yaml",
         help="Factory configuration to pin at intake",
     )
     parser.add_argument("--variant", help="Registry variant, defaults to configured project")
@@ -117,7 +115,7 @@ def build_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         action="store_true",
         help="Owner authorizes delegated Capture of a selected lesson",
     )
-    parser.add_argument("--base", help="Approved comparison revision")
+    parser.add_argument("--base", help="Commit hash of the approved comparison base")
     parser.add_argument("--target-branch", help="Approved delivery branch")
     parser.add_argument(
         "--usage-file",
@@ -125,9 +123,9 @@ def build_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
         help="Optional JSON list of provider measurements for the bound worker report",
     )
     parser.add_argument("--run", help="Self-improvement process ID")
-    parser.add_argument("--request", help="Stable intake or transition request ID")
+    parser.add_argument("--request", help="Stable ID for each transition, including claim and bind")
     parser.add_argument("--dispatch", help="Issued role ticket")
-    parser.add_argument("--handle", help="Observed worker session for this ticket")
+    parser.add_argument("--handle", help="Bind the observed session before requesting its packet")
     parser.add_argument(
         "--evidence", help="Observed transport result, pause, or cancellation reason"
     )
@@ -358,7 +356,8 @@ def _control(
             "Judge must use a session independent of Retro",
         )
     result = control(root, record, selected, action, data)
-    if action == "cancel" and selected.action == "child":
+    # Cancellation bypasses graph resolution, including after handler drift.
+    if action == "cancel" and record.state.phase == "implementation":
         from factory.processes import improvement_child
 
         improvement_child.cancel_reservation(root, record, data["evidence"])
@@ -386,7 +385,7 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
         require(
             args.request and args.payload, "Supply stable request ID and referenced evidence JSON"
         )
-        project = load_config(args.config)["_project"]["data"]["id"]
+        project = load_process_config(root, args.config)["_project"]["data"]["id"]
         source = (args.source_workspace or root).resolve()
         scope = improvement_evidence.scope_key(source, project, args.variant or project)
         ref = improvement_evidence.receive(

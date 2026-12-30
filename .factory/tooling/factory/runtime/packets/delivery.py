@@ -1,8 +1,31 @@
 """Monotonic delivery progress for one packet and recipient."""
 
 from dataclasses import dataclass
+from typing import TypedDict
 
+from pydantic import ConfigDict, with_config
+
+from factory.runtime.contracts import PacketRef
 from factory.runtime.workflow_core import require
+
+
+@dataclass(frozen=True)
+class VerifiedContinuity:
+    """Trusted adapter observation of retained context for the bound new dispatch."""
+
+    parent: PacketRef
+    dispatch_id: str
+    recipient: str
+    epoch: int
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class CorrectionDelivery(TypedDict):
+    parent: PacketRef
+    recipient: str
+    epoch: int
+    retained_paths: list[str]
+    removed_paths: list[str]
 
 
 @dataclass(frozen=True)
@@ -26,6 +49,6 @@ class PacketDelivery:
     def confirm(self, final: int) -> PacketDelivery:
         require(
             final >= 1 and self.served == final and self.acknowledged >= final - 1,
-            "Packet chunks must be received in order before confirmation",
+            "Packet delivery must be complete before confirmation",
         )
         return PacketDelivery(final, final)

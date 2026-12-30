@@ -5,11 +5,12 @@ from typing import Literal, NotRequired, TypedDict
 
 from factory import file_reader
 from factory.database.provider import current_database
+from factory.database.sqlite.adapter import storage_file
 from factory.paths import MEMORY as BASE
 from factory.runtime.contracts import FindingView, Report
 from factory.runtime.history.history_repository import HistoryRepository
 from factory.runtime.reports.review_findings import view
-from factory.runtime.workflow_core import Invalid, relative, require
+from factory.runtime.workflow_core import Invalid, require
 
 
 class MemoryStep(TypedDict):
@@ -28,13 +29,21 @@ class TaskMemory(TypedDict):
 
 
 def _evidence_path(path: str) -> str:
-    require(path.startswith(".factory/memory/"), "Expected a memory evidence path")
+    logical = Path(path)
+    require(
+        path.startswith(".factory/memory/")
+        and logical.as_posix() == path
+        and ".." not in logical.parts
+        and "\\" not in path
+        and "\0" not in path,
+        "Expected a canonical memory evidence path",
+    )
     return path
 
 
 def resolve_evidence(workspace: str | Path, path: str) -> Path:
     """Resolve an existing loose memory reference without following links."""
-    result = relative(Path(workspace).resolve(), _evidence_path(path))
+    result = storage_file(Path(workspace).resolve(), _evidence_path(path))
     require(result.is_file(), f"Memory evidence not found: {path}")
     return result
 
@@ -50,20 +59,21 @@ def read_evidence(
     history = current_database().history if history is None else history
     root = Path(workspace).resolve()
     name = _evidence_path(path)
-    result = relative(root, name)
+    logical = Path(name)
     if run_id is not None:
         require(
             name.startswith(f"{BASE}/history/{run_id}/")
-            or (result.parent == root / BASE / "state" and result.name.startswith(run_id + "-")),
+            or (logical.parent == Path(BASE) / "state" and logical.name.startswith(run_id + "-")),
             "Wrong artifact owner",
         )
         allow_loose = not (
             name.startswith(f"{BASE}/history/{run_id}/reports/")
-            or (result.parent == root / BASE / "state" and name.endswith(".packet.md"))
+            or (logical.parent == Path(BASE) / "state" and logical.name.endswith(".packet.md"))
         )
         data = history.stored_evidence(root, run_id, name, allow_loose=allow_loose)
         if data is not None:
             return data
+    result = storage_file(root, name)
     if result.is_file():
         return file_reader.read_bytes(result)
     raise Invalid(f"Memory evidence not found: {path}")

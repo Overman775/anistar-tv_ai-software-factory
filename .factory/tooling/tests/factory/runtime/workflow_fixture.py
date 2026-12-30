@@ -5,18 +5,24 @@ import tempfile
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import patch
 
 from examples.example_workflow import proposal
 
-from factory.runtime.contracts import State, agent_key
+from factory.project.contracts import ProjectCommand
+from factory.project.profile_io import load_profile
+from factory.project.profile_rules import required_checks
+from factory.runtime.contracts import EngineVerification, State, agent_key
 from factory.runtime.scheduling.assignment import ImplementPacket, validate_packet
 from factory.runtime.scheduling.orchestrator_graph import assignment_ticket
 from factory.runtime.workflow import Ledger
 from factory.runtime.workflow_config import load_config
 from factory.runtime.workflow_core import digest, snapshot
 from tests.fixture_bundle import ROOT as ROOT
+
+FULL_TEST_SELECTION = 'FACTORY_TEST_SELECTION {"mode":"full","selected":1,"completed":1}'
+REPORT_FULL_TEST = f"print({FULL_TEST_SELECTION!r})"
 
 
 def bound_teacher(root: Path, key: str) -> str | None:
@@ -37,7 +43,12 @@ def bound_teacher(root: Path, key: str) -> str | None:
 
 
 class WorkflowFixture:
-    def __init__(self, add_cleanup: Callable[[Callable[[], object]], object]) -> None:
+    def __init__(
+        self,
+        add_cleanup: Callable[[Callable[[], object]], object],
+        *,
+        programmatic: Literal[True] = True,
+    ) -> None:
         acpx = patch(
             "factory.runtime.observability.acpx_usage.acpx_session_probe",
             side_effect=FileNotFoundError,
@@ -46,18 +57,14 @@ class WorkflowFixture:
         add_cleanup(acpx.stop)
         self.temp = tempfile.TemporaryDirectory(prefix="factory-workflow-test-")
         add_cleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         (self.root / "lib").mkdir()
         (self.root / "lib/example.dart").write_text("before")
         (self.root / "AGENTS.md").write_text("Fixture workspace. No real external calls.")
         self.config = load_config(ROOT / "factory.yaml")
-        from factory.project.profile_io import load_profile
-
         self.fixture_policy = "id: unit-fixture\n"
+        self.verification_commands: tuple[ProjectCommand, ...] = ()
         self.fixture_profile = self.root / "fixture-project.yaml"
-        self.fixture_profile.write_text(self.fixture_policy)
-        self.config["_project"] = load_profile(self.fixture_profile)
-        self.config["_files"].update(self.config["_project"]["files"])
         self.config["profiles"]["implementer"] = deepcopy(
             self.config["profiles"]["middle-implementer"]
         )
@@ -65,21 +72,66 @@ class WorkflowFixture:
         self.config["_roles"]["implementer"].append("implementer")
         self.config["_defaults"]["implementer"] = "implementer"
         self.g: Any = cast(dict[str, Any], deepcopy(proposal()))
-        self.g["agents"]["author"]["profile"] = "implementer"
+        self.g["agents"] = {"author": {"role": "implementer", "profile": "implementer"}}
         self.g["tasks"]["label"].pop("project_check_inputs", None)
         self.g["tasks"]["label"].pop("policy_decisions", None)
         for node in self.g["nodes"]:
             if node["stage"] == "work":
                 node["resources"] = []
-        self.g["tasks"]["label"]["required_checks"] = [
-            c for c in self.g["tasks"]["label"]["required_checks"] if c["category"] == "acceptance"
-        ]
-        self.g["tasks"]["label"]["required_checks"][0]["execution"] = {
-            "argv": [sys.executable, "-c", "print('fixture check')"],
-            "cwd": ".",
-            "timeout_seconds": 10,
-        }
         self.ledger = Ledger(self.root)
+        for node in self.g["nodes"]:
+            if node["stage"] == "verify":
+                node["agent"] = None
+        self.register_checks(
+            {
+                "id": "behavior",
+                "kind": "tests",
+                "level": "slice",
+                "method": "Direct behavior regression for the declared criteria",
+                "execution": {
+                    "argv": [sys.executable, "-c", "print('fixture check'); " + REPORT_FULL_TEST],
+                    "cwd": ".",
+                    "timeout_seconds": 10,
+                },
+            }
+        )
+
+    def profile_text(self) -> str:
+        import yaml
+
+        from factory.project.profile_io import parse_yaml
+
+        if not self.verification_commands:
+            return self.fixture_policy
+        profile = parse_yaml(self.fixture_policy)
+        profile.setdefault("gates", []).append(
+            {
+                "id": "fixture-verify",
+                "at": ["implement.verify"],
+                "checks": list(self.verification_commands),
+            }
+        )
+        return yaml.safe_dump(profile, sort_keys=False)
+
+    def register_checks(self, *commands: ProjectCommand) -> None:
+        self.verification_commands = commands
+        self.fixture_profile.write_text(self.profile_text())
+        policy = self.config["_project"] = load_profile(self.fixture_profile)
+        self.config["_files"].update(policy["files"])
+        tasks = self.g["tasks"]
+        for task in tasks.values():
+            registered = required_checks(
+                policy["data"], task, final=len(tasks) == 1 or task["kind"] == "integration"
+            )
+            task["required_checks"] = [
+                {**check, "criteria": list(task["acceptance_ids"])} for check in registered
+            ]
+
+    def verify(self, node: str = "verify-label") -> EngineVerification:
+        ticket = self.ledger.next_actions()["verification_tickets"][node]
+        result = self.ledger.verify(node, ticket)
+        assert "outcome" in result, result
+        return cast(EngineVerification, result)
 
     def init(self) -> State:
         return self.ledger.init(self.g, self.config)
@@ -138,29 +190,7 @@ class WorkflowFixture:
             ),
             "files": snapshot(self.root, task["scope"]),
             "stage_result": "WRITES_READY" if n.get("owns") else "VERIFIED",
-            "checks": (
-                (
-                    [self.ledger.run_check(node, check["id"])]
-                    if check["kind"] != "observation"
-                    else [
-                        {
-                            **check,
-                            "result": "PASS",
-                            "evidence": "fixture observation",
-                        }
-                    ]
-                )
-                if "checks" not in extra
-                and n["stage"] == "verify"
-                and "project-checks" in n.get("resources", [])
-                else []
-            ),
-            "not_applicable": {
-                kind: "Fixture lacks this evidence kind"
-                for kind in ("static", "tests", "docs")
-                if n["stage"] == "verify"
-                and kind not in {c["kind"] for c in task["required_checks"]}
-            },
+            "checks": [],
             **(
                 {"evidence": "Fixture inspected the reported behavior"} if outcome != "PASS" else {}
             ),
@@ -181,8 +211,7 @@ class WorkflowFixture:
     def complete(self) -> None:
         self.start("write-label")
         self.ledger.finish("write-label", self.report("write-label"))
-        self.start("verify-label")
-        self.ledger.finish("verify-label", self.report("verify-label"))
+        assert self.verify()["outcome"] == "PASS"
         self.ledger.accept("accept-label")
 
     def config_file(self, mutate: Callable[[dict[str, Any]], object]) -> Path:
@@ -207,7 +236,7 @@ class WorkflowFixture:
             symlinks=True,
         )
         raw["project"] = "project/fixture.yaml"
-        (dest / "project/fixture.yaml").write_text(self.fixture_policy)
+        (dest / "project/fixture.yaml").write_text(self.profile_text())
         (dest / "factory.yaml").write_text(yaml.safe_dump(raw))
         return dest / "factory.yaml"
 
@@ -261,7 +290,7 @@ class WorkflowFixture:
                         "id": f"verify-{aid}",
                         "task": tid,
                         "stage": "verify",
-                        "agent": "tester",
+                        "agent": None,
                         "depends_on": [aid],
                         "owns": [],
                         "resources": ["project-checks"],
@@ -291,7 +320,7 @@ class WorkflowFixture:
                     "id": "verify-all",
                     "task": "integrated",
                     "stage": "verify",
-                    "agent": "tester",
+                    "agent": None,
                     "depends_on": [f"accept-worker{i}" for i in range(8)],
                     "owns": [],
                     "resources": ["project-checks"],
@@ -377,7 +406,7 @@ class WorkflowFixture:
                 "id": "verify-second",
                 "task": "second",
                 "stage": "verify",
-                "agent": "tester",
+                "agent": None,
                 "depends_on": ["write-second"],
                 "owns": [],
                 "resources": ["project-checks"],
@@ -395,7 +424,7 @@ class WorkflowFixture:
                 "id": "verify-all",
                 "task": "integrated",
                 "stage": "verify",
-                "agent": "tester",
+                "agent": None,
                 "depends_on": ["accept-label", "accept-second"],
                 "owns": [],
                 "resources": ["project-checks"],

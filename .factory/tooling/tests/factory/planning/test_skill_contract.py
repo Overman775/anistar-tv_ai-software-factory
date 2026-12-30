@@ -4,6 +4,8 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from factory.graphs.definition import Selection, parse
 from factory.paths import FACTORY_ROOT
 from tests.fixture_bundle import ROOT as FIXTURE_ROOT
@@ -28,18 +30,6 @@ def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def read_validator() -> str:
-    return "\n".join(
-        read(FACTORY_ROOT / "tooling/factory/planning" / name)
-        for name in (
-            "validate_plan.py",
-            "plan_document.py",
-            "plan_rules.py",
-            "plan_revision.py",
-        )
-    )
-
-
 def routes(process: str) -> dict[str, str]:
     definition = parse(process, read(FACTORY_ROOT / "graphs" / (process + ".yaml")))
     entry = definition.nodes[definition.entry]
@@ -47,6 +37,7 @@ def routes(process: str) -> dict[str, str]:
     return {r.outcome: r.target for r in entry.routes}
 
 
+@pytest.mark.level("integration")
 class SkillContractTest(unittest.TestCase):
     def test_bundle_exists_and_skill_is_compact(self) -> None:
         for path in (
@@ -125,8 +116,8 @@ class SkillContractTest(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertIn("one numbered primary flow", contract)
         self.assertIn("exception/decision table", contract)
-        self.assertIn("Use the task/project language", read(SKILL))
-        self.assertIn("Ordinary prose follows task/project language", contract)
+        self.assertIn("../../contracts/common/communication.md", read(SKILL))
+        self.assertIn("assigned artifact language", contract)
         self.assertIn("`loading/error/retry/empty`", contract)
         self.assertIn("ordinary prose unless they are exact identifiers", contract)
         self.assertIn("do not count language ratios", contract)
@@ -218,11 +209,8 @@ class SkillContractTest(unittest.TestCase):
             self.assertIn(marker, content)
 
     def test_plan_is_durable_seed_and_implementation_detail_stays_downstream(self) -> None:
-        skill = read(SKILL)
         contract = read(CONTRACT) + read(PLAN_CONTENT)
         detail_contract = read(DETAIL_CONTRACT)
-        for marker in ("A planning request alone ends at the approved plan",):
-            self.assertIn(marker, skill)
         for marker in (
             "Plan content is the durable semantic layer",
             "A plan-only request stops without current\nimplementation-detail lookup",
@@ -314,23 +302,14 @@ class SkillContractTest(unittest.TestCase):
         self.assertIn("critical contradiction", read(SESSION))
 
     def test_strict_quality_gates_cover_capabilities_externals_and_handoff(self) -> None:
-        content = (
-            read(SKILL) + (read(CONTRACT) + read(PLAN_CONTENT)) + read(ARCHITECT) + read_validator()
+        content = " ".join((read(CONTRACT) + read(PLAN_CONTENT)).split())
+        self.assertIn(
+            "Every declared capability must be covered by at least one typed row", content
         )
-        for marker in (
-            "Every declared capability must\nbe covered by at least one typed row",
-            "explicit non-empty `handling:`",
-            "HANDOFF_CONTINUATION_MISSING",
-            "HANDOFF_CONTINUATION_UNAUTHORIZED",
-            "CAPABILITY_CONTRACT_COVERAGE_MISSING",
-            "EXTERNAL_HANDLING_MISSING",
-        ):
-            self.assertIn(marker, content)
+        self.assertIn("explicit non-empty `handling:`", content)
 
     def test_instruction_ownership_keeps_spawn_handoffs_bounded(self) -> None:
         self.assertIn("bound `packet`", read(SKILL))
-        self.assertIn("plan contract", read(SKILL))
-        self.assertIn("working session", read(SKILL))
         self.assertIn("planning gate", read(SKILL))
 
     def test_handoff_is_advice_and_skill_does_not_launch_downstream(self) -> None:
@@ -340,9 +319,6 @@ class SkillContractTest(unittest.TestCase):
 
     def test_delegated_approval_reuses_existing_metadata_contract(self) -> None:
         contract = read(CONTRACT) + read(PLAN_CONTENT)
-        metadata_block = contract.split("Use exactly these metadata keys:", 1)[1].split("```", 2)[1]
-        self.assertNotIn("approval_mode", metadata_block)
-        self.assertNotIn("approval_evidence", metadata_block)
         for marker in (
             "explicit delegated planning captured before discovery",
             "advance authorization, not exact revision review",

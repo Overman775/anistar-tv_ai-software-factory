@@ -10,20 +10,23 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 from factory.database.provider import current_database
 from factory.paths import FACTORY_ROOT
 from factory.processes import improvement_run, retro_run
 from factory.runtime.knowledge.teacher_models import TeacherJob
-from factory.runtime.retro.overview import Overview, SourceEvent, select
+from factory.runtime.retro.overview import Overview
 from factory.runtime.workflow_config import load_config
+from tests.fixture_bundle import ROOT as FIXTURE_ROOT
 
 
+@pytest.mark.level("integration")
 class ManualOverviewTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.config = FACTORY_ROOT / "factory.yaml"
+        self.config = FIXTURE_ROOT / "factory.yaml"
         self.project = load_config(self.config)["_project"]["data"]
         (self.root / "AGENTS.md").write_text("Fixture project rules.", encoding="utf-8")
         for doc in self.project["documents"].values():
@@ -264,16 +267,17 @@ class ManualOverviewTests(unittest.TestCase):
         self.assertEqual(
             (packet["profile"], packet["sources"]), (other["profile"], other["sources"])
         )
-        expected_model = {"id": "gpt-6.2-sol", "effort": "medium"}
-        self.assertEqual(expected_model, packet["context"]["model"])
-        self.assertEqual(expected_model, other["context"]["model"])
+        expected_retro = {"id": "gpt-6.1-terra", "effort": "high"}
+        self.assertEqual(expected_retro, packet["context"]["model"])
+        self.assertEqual(expected_retro, other["context"]["model"])
         self.assertEqual(self.submit(bound, other, [], [observation])["finding_ids"], [expected])
         self.assertEqual(self.call("status", "--run", embedded["run_id"])["role"], "judge")
         imported = self.call("init", "--request", "imported", "--report-run", standalone["run_id"])
         self.assertEqual((imported["role"], imported["finding_ids"]), ("judge", [expected]))
         judge = self.call("claim", "--run", imported["run_id"], "--request", "judge-reserve")
         self.assertEqual(
-            ("judge", "judge", expected_model), (judge["role"], judge["profile"], judge["model"])
+            ("judge", "judge", {"id": "gpt-6.1-sol", "effort": "high"}),
+            (judge["role"], judge["profile"], judge["model"]),
         )
         with self.assertRaisesRegex(ValueError, "independent"):
             self.call(
@@ -306,24 +310,27 @@ class ManualOverviewTests(unittest.TestCase):
         self.assertEqual(next_batch["selected"], [f"source-{i:02}" for i in range(5, 10)])
 
     def test_alternate_profiles_change_tickets_with_same_graph(self) -> None:
-        from tests.fixture_bundle import ROOT
-
         data = yaml.safe_load(self.config.read_text(encoding="utf-8"))
         for role in ("retro", "judge"):
             group = data["agent_workers"][role]
             group["profiles"] = {
                 role: {"model": group.pop("model")},
-                f"other-{role}": {"model": "terra"},
+                f"other-{role}": {"model": "sol-medium"},
             }
             group["default_profile"] = role
         data["self_improvement"] = {"retro": "other-retro", "selection_judge": "other-judge"}
         config = self.enterContext(
-            tempfile.NamedTemporaryFile(dir=ROOT, suffix=".yaml", mode="w", encoding="utf-8")
+            tempfile.NamedTemporaryFile(
+                dir=FIXTURE_ROOT, suffix=".yaml", mode="w", encoding="utf-8"
+            )
         )
         yaml.safe_dump(data, config)
         config.flush()
         (self.root / "sample.md").write_text("Actual sample", encoding="utf-8")
         expected = {"main": ("retro", "judge"), "other": ("other-retro", "other-judge")}
+        alternate_model = {"id": "gpt-6.2-sol", "effort": "medium"}
+        retro_model = {"id": "gpt-6.1-terra", "effort": "high"}
+        judge_model = {"id": "gpt-6.1-sol", "effort": "high"}
         for name, profiles in expected.items():
             if name == "other":
                 self.config = Path(config.name)
@@ -339,21 +346,16 @@ class ManualOverviewTests(unittest.TestCase):
                 )
                 identity, retro = self.bind(standalone["run_id"], standalone=True)
                 self.assertEqual("other-retro", retro["profile"])
-                self.assertEqual(
-                    {"id": "gpt-6.1-terra", "effort": "high"}, retro["context"]["model"]
-                )
+                self.assertEqual(alternate_model, retro["context"]["model"])
                 self.submit(identity, retro, [], standalone=True)
             opened = self.call(
                 "init", "--request", name, "--variant", "test", "--source-file", "sample.md"
             )
             bound, packet = self.bind(opened["run_id"])
             self.assertEqual(packet["profile"], profiles[0])
-            expected_model = (
-                {"id": "gpt-6.1-terra", "effort": "high"}
-                if name == "other"
-                else {"id": "gpt-6.2-sol", "effort": "medium"}
+            self.assertEqual(
+                alternate_model if name == "other" else retro_model, packet["context"]["model"]
             )
-            self.assertEqual(expected_model, packet["context"]["model"])
             source = packet["sources"][0]
             obs = {
                 "source_id": source["source_id"],
@@ -369,7 +371,7 @@ class ManualOverviewTests(unittest.TestCase):
             self.submit(bound, packet, [], [obs])
             judge = self.call("claim", "--run", opened["run_id"], "--request", "selection")
             self.assertEqual((judge["role"], judge["profile"]), ("judge", profiles[1]))
-            self.assertEqual(expected_model, judge["model"])
+            self.assertEqual(alternate_model if name == "other" else judge_model, judge["model"])
             identity = [
                 "--run",
                 opened["run_id"],
@@ -467,8 +469,19 @@ class ManualOverviewTests(unittest.TestCase):
         from factory.runtime.observability.export_feed import RunObservation
         from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
-        fixture = WorkflowFixture(self.addCleanup)
-        source = fixture.init()["run_id"]
+        fixture = WorkflowFixture(self.addCleanup, programmatic=True)
+        state = fixture.init()
+        source = state["run_id"]
+        ticket = {"node": "write-label", "dispatch_id": "a"}
+        volume = {
+            "bytes": 200,
+            "delivery_bytes": 150,
+            "chunks": 3,
+            "retained_instruction_bytes": 50,
+        }
+        fixture.ledger.save(state, "packet_prepared", **ticket)
+        fixture.ledger.save(state, "bound", **ticket, handle="one")
+        fixture.ledger.save(state, "packet_confirmed", **ticket, handle="one", delivery=volume)
         scoped = ["--source-workspace", str(fixture.root), "--source-run", source]
 
         def session(ticket: str, tokens: int) -> Session:
@@ -481,8 +494,8 @@ class ManualOverviewTests(unittest.TestCase):
                     Attempt(
                         node_id="verify",
                         dispatch_id=ticket,
-                        agent="tester",
-                        role="tester",
+                        agent="author",
+                        role="implementer",
                         transport="acp",
                     )
                 ],
@@ -532,6 +545,10 @@ class ManualOverviewTests(unittest.TestCase):
                     bound, packet = self.bind(opened["run_id"], standalone=standalone)
                     material = packet["sources"][0]
                     usage = material["facts"]["usage"]
+                    delivery = material["facts"]["packet_delivery"]
+                    self.assertEqual(delivery["bind_to_confirm"]["measured"], 1)
+                    self.assertEqual(delivery["volume"], dict(volume, measured=1, eligible=1))
+                    self.assertIsNone(usage["accepted_tasks"])
                     self.assertEqual(
                         (usage["tokens"], usage["measured_dispatches"], usage["total_dispatches"]),
                         expected,
@@ -545,7 +562,7 @@ class ManualOverviewTests(unittest.TestCase):
                         "operation": "measure",
                         "condition": "test",
                         "symptom": "missing coverage",
-                        "evidence": material["evidence"][0],
+                        "evidence": delivery["slowest"]["refs"]["confirmed"],
                         "rationale": "Selected primary input",
                         "outcome": "failure",
                     }
@@ -563,12 +580,13 @@ class ManualOverviewTests(unittest.TestCase):
                         self.call("bind", *ident, "--request", "bound-judge")
                         primary = self.call("packet", *ident)["sources"][0]
                         self.assertEqual(primary["facts"]["usage"], usage)
+                        self.assertEqual(primary["facts"]["packet_delivery"], delivery)
 
     def test_native_current_stop_resolution_and_cancelled_archive(self) -> None:
         from factory.processes.improvement_intake import census
         from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
-        fixture = WorkflowFixture(self.addCleanup)
+        fixture = WorkflowFixture(self.addCleanup, programmatic=True)
         state = fixture.init()
         db = current_database()
         source = fixture.root.resolve()
@@ -604,28 +622,6 @@ class ManualOverviewTests(unittest.TestCase):
         )
         self.assertEqual(len({e.run_id for e in closed.events}), 1)
         self.assertEqual(db.history.census(source, "another-variant").events, [])
-
-    def test_time_window_only_on_first_successful_listing(self) -> None:
-        day = 86400
-        stamps = [(0, 0), (1, 4 * day), (2, 10 * day), (3, 10 * day)]
-        events = [
-            SourceEvent(run_id=str(i), sequence=i, at=at, kind="archived", reference="ref" + str(i))
-            for i, at in stamps
-        ]
-        queue = select(Overview(events=events), [], 10 * day)
-        self.assertEqual([e.run_id for e in queue.events], ["1", "2", "3"])
-        prior = [
-            {
-                "ignored": queue.ignored,
-                "accepted": ["ref1"],
-                "enumerated": True,
-                "arrivals": ["ref2", "ref3"],
-            }
-        ]
-        late = SourceEvent(run_id="4", sequence=4, at=1, kind="incident", reference="late")
-        for gap in (1, 3, 10):
-            q = select(Overview(events=[*events, late]), prior, (10 + gap) * day)
-            self.assertEqual([e.run_id for e in q.events], ["2", "3", "4"])
 
     def test_missing_checkout_remains_missing_on_init_and_status(self) -> None:
         missing = self.root / "never-created"
@@ -665,13 +661,11 @@ class ManualOverviewTests(unittest.TestCase):
         self.assertEqual(self.cli("init", "--request", "complete")["outcome"], "no-new-events")
 
     def test_native_supplement_order_and_partial_native_archive(self) -> None:
-        from factory.project.profile_io import load_profile
         from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
-        fixture = WorkflowFixture(self.addCleanup)
-        fixture.fixture_profile.write_text("id: " + self.project["id"] + "\n", encoding="utf-8")
-        fixture.config["_project"] = load_profile(fixture.fixture_profile)
-        fixture.config["_files"].update(fixture.config["_project"]["files"])
+        fixture = WorkflowFixture(self.addCleanup, programmatic=True)
+        fixture.fixture_policy = "id: " + self.project["id"] + "\n"
+        fixture.register_checks(*fixture.verification_commands)
         source = ["--source-workspace", str(fixture.root)]
         self.assertEqual(
             self.call("init", "--request", "first", *source)["outcome"], "no-new-events"

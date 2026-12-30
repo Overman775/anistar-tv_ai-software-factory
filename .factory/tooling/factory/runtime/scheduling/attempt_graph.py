@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import cache, partial
 from typing import Literal, cast
-from uuid import NAMESPACE_URL, uuid5
 
 from pydantic_graph import Graph, GraphBuilder, StepContext
 from pydantic_graph.step import StepFunction
@@ -14,14 +13,9 @@ from factory.dependency_graph import run_program
 from factory.runtime.contracts import Dispatch, DispatchStatus
 from factory.runtime.workflow_core import Invalid
 
-
-def assignment_ticket(run_id: str, revision: int, node_id: str, attempt: int) -> str:
-    """The same permitted attempt has the same identity in every CLI process."""
-    return uuid5(NAMESPACE_URL, f"overfactory/{run_id}/{revision}/{node_id}/{attempt}").hex
-
-
 type Action = Literal[
     "claim",
+    "start_verification",
     "bind",
     "lost",
     "recover_reserved",
@@ -43,6 +37,7 @@ class Change:
 # Domain-specific evidence, budgets and ownership are checked inside the caller's transaction.
 ROUTES: dict[Action, tuple[tuple[DispatchStatus, ...], DispatchStatus]] = {
     "claim": (("pending",), "reserved"),
+    "start_verification": (("pending",), "running"),
     "accept": (("pending",), "done"),
     "bind": (("reserved",), "running"),
     "lost": (("reserved", "running", "unknown"), "unknown"),

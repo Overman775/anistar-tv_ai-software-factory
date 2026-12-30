@@ -1,6 +1,6 @@
 # Maintain the lesson catalog
 
-Use `.factory/tooling/bin/cli lessons` in the assigned checkout. Read `packet EVENT` and compare the request, current cards and source evidence.
+Use `factory lessons` in the attached checkout. In source mode use `.factory/tooling/bin/cli lessons`. Read `packet EVENT` and compare the request, current cards and source evidence.
 
 For a reported retrieval or application failure, review the implicated card against the actual query or example. If a correction is warranted, hand the ID and failing example to the coordinator for targeted Edit with the original symptom or example. Leave the originating review pending for the coordinator to close after queuing the edit. For a catalog audit, review the rest only within the requested scope.
 
@@ -26,3 +26,14 @@ intended changes are durable.
 
 Publish updates through `publish EVENT LESSON_ID --dispatch DISPATCH --revision HASH` with the ID from `graph_inputs.propose_lesson(workspace, Lesson(...))`. Omit runtime-owned sources and edits. If the evidence calls for
 a procedure change, return the cited cases to the coordinator for factory self-improvement.
+
+Project cards live in `<checkout>/.factory/lessons/`; common cards live in
+`~/.factory/factories/current/lessons/` in the installed factory (or `factories/current/lessons/` in the source). For a selected transfer,
+review the entire card, including metadata and links, and retain an approved
+source link that the receiving project can access. Remove private incident
+details, local paths and event identifiers. Resolve an ID collision by comparing
+both cards and deciding whether to edit the existing lesson or use a distinct ID;
+do not overwrite either silently. Review and commit project cards through the
+project's normal Git route. Propose common cards or amendments through the
+factory's normal Git review, then update the installation. Machine settings,
+archives, raw incidents and user instructions are not distribution material.

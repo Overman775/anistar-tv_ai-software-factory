@@ -2,14 +2,21 @@
 
 import errno
 import os
-from contextlib import ExitStack
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING
 
 from pydantic import TypeAdapter, ValidationError
 
 from factory.integrations.contracts import ID, Card, IntegrationError, Record, local_directory
+from factory.runtime.workflow_core import lock, relative
+
+if TYPE_CHECKING:
+    from factory.locations import Installation
+
 
 HOSTS = (".agents", ".claude")
 
@@ -135,9 +142,10 @@ def publish_links(
         prepare_host(item.path.parent, undo)
         try:
             item.path.symlink_to(item.target, target_is_directory=True)
-        except FileExistsError:
-            states[item.name] = "conflict"
-            continue
+        except FileExistsError as error:
+            raise IntegrationError(
+                "integration_changed", f"Project skill link appeared at {item.path}."
+            ) from error
         undo.callback(remove_created, item, created)
         current = identity(item.path)
         if current is None or current.target != item.target:
@@ -181,6 +189,8 @@ def apply(
     original: bytes | None,
     links: dict[str, Link],
     visible: bool,
+    *,
+    finalize: Callable[[], None] | None = None,
 ) -> None:
     restored = links.copy()
     updated = links.copy()
@@ -211,6 +221,8 @@ def apply(
             attempted = encode_receipt(updated)
             write_receipt(receipt, original, attempted)
             hide_links(plan, states, restored, undo)
+        if finalize is not None:
+            finalize()
     except (OSError, ValueError) as error:
         try:
             undo.close()
@@ -222,13 +234,20 @@ def apply(
         raise
 
 
-def report(root: Path, id: str, card: Card, skill_dir: Path, *, write: bool) -> dict[str, object]:
+def report(
+    root: Path,
+    id: str,
+    card: Card,
+    skill_dir: Path,
+    *,
+    write: bool,
+    finalize: Callable[[], None] | None = None,
+) -> dict[str, object]:
     if not card.skill or not ID.fullmatch(id):
         raise IntegrationError(
             "integration_skill", "Skill discovery requires a valid integration ID and skill card."
         )
-    directory = local_directory(root, ".factory", "integrations", id)
-    receipt = directory / ".skill-links.json"
+    receipt = _integration_receipt(root, id)
     raw = receipt_bytes(receipt)
     links = decode_receipt(receipt, raw)
     states = {}
@@ -247,7 +266,9 @@ def report(root: Path, id: str, card: Card, skill_dir: Path, *, write: bool) -> 
         if write and state in ("missing", "stale"):
             plan.append(Placement(name, path, target))
     if plan:
-        apply(plan, states, receipt, raw, links, card.skill.visible)
+        apply(plan, states, receipt, raw, links, card.skill.visible, finalize=finalize)
+    elif finalize is not None:
+        finalize()
     return {"visible": card.skill.visible, "skill": str(skill_dir / "SKILL.md"), "links": states}
 
 
@@ -256,4 +277,199 @@ def inspect(root: Path, id: str, card: Card, skill_dir: Path) -> dict[str, objec
 
 
 def sync(root: Path, id: str, card: Card, skill_dir: Path) -> dict[str, object]:
-    return report(root, id, card, skill_dir, write=True)
+    from factory.project.profile_io import bound_project_locations
+
+    bound = bound_project_locations(root)
+    if bound is None:
+        return report(root, id, card, skill_dir, write=True)
+    checkout = bound.project.checkout
+    if bound.workspace != checkout or checkout.linked:
+        raise IntegrationError(
+            "integration_skill_links", "Register skills in the controlling checkout."
+        )
+    git_dir = checkout.git_dir.directory
+    with discovery_lock(git_dir):
+        finalize = _prepare_exclusions(root, git_dir, bound.control_state)
+        return report(root, id, card, skill_dir, write=True, finalize=finalize)
+
+
+def discovery_lock(git_dir: Path) -> AbstractContextManager[None]:
+    return lock(relative(git_dir, "factory-project-init.lock"), wait=True)
+
+
+def _placements(root: Path, targets: dict[str, Path]) -> list[Placement]:
+    return [
+        Placement(
+            f"{host}/skills/{name}",
+            root / host / "skills" / name,
+            os.path.relpath(target, root / host / "skills"),
+        )
+        for host in HOSTS
+        for name, target in sorted(targets.items())
+    ]
+
+
+def register_project(
+    root: Path, git_dir: Path, targets: dict[str, Path], receipt: Path | None, *, write: bool
+) -> dict[str, str]:
+    """Keep discovery ownership and exact ignore rules in this checkout."""
+    from factory.review.review_policy import git
+
+    raw = receipt_bytes(receipt) if receipt is not None else None
+    links = decode_receipt(receipt, raw) if receipt is not None else {}
+    placements = _placements(root, targets)
+    for name, link in links.items():
+        parts = Path(name).parts
+        if (
+            len(parts) != 3
+            or parts[0] not in HOSTS
+            or parts[1] != "skills"
+            or not ID.fullmatch(parts[2])
+        ):
+            raise IntegrationError(
+                "integration_skill_links", f"Invalid owned discovery path: {name}."
+            )
+        if parts[2] not in targets:
+            placements.append(Placement(name, root / name, link.target))
+    states = {}
+    pending = []
+    obsolete = []
+    tracked = set(
+        git(root, "ls-files", "-z", "--", *(item.name for item in placements)).split(b"\0")
+    )
+    for item in placements:
+        wanted = item.path.name in targets
+        try:
+            item.check_folder()
+        except IntegrationError:
+            states[item.name] = "conflict"
+            continue
+        path = os.fsencode(item.name)
+        if any(name == path or name.startswith(path + b"/") for name in tracked):
+            states[item.name] = "conflict"
+            continue
+        state = status(item.path, item.target, links.get(item.name), wanted)
+        states[item.name] = state
+        if state == "missing":
+            pending.append(item)
+        if not wanted and state == "stale":
+            obsolete.append(item)
+    if not write:
+        return states
+    if "conflict" in states.values() or receipt is None:
+        raise IntegrationError(
+            "integration_skill_links", "Skill discovery conflict. Check project init --preview."
+        )
+    finalize = _prepare_exclusions(root, git_dir, receipt.parent)
+    if obsolete:
+        apply(obsolete, states, receipt, raw, links, visible=False)
+        raw = receipt_bytes(receipt)
+    if pending:
+        apply(pending, states, receipt, raw, decode_receipt(receipt, raw), visible=True)
+    finalize()
+    return states
+
+
+def _prepare_exclusions(root: Path, git_dir: Path, control: Path) -> Callable[[], None]:
+    info = local_directory(git_dir, "info")
+    exclude = info / "exclude"
+    before = receipt_bytes(exclude)
+    _project_exclusions(before, set(), exclude)
+
+    def publish() -> None:
+        owned_paths = set()
+        receipts = [control / "skill-links.json", *control.glob("integration-*-skill-links.json")]
+        for receipt in receipts:
+            for name, owned in decode_receipt(receipt, receipt_bytes(receipt)).items():
+                path = PurePosixPath(name)
+                if (
+                    path.as_posix() != name
+                    or len(path.parts) != 3
+                    or path.parts[0] not in HOSTS
+                    or path.parts[1] != "skills"
+                    or not ID.fullmatch(path.name)
+                ):
+                    raise IntegrationError(
+                        "integration_skill_links", f"Invalid owned discovery path: {name}."
+                    )
+                if receipt.name not in {
+                    "skill-links.json",
+                    f"integration-{path.name}-skill-links.json",
+                }:
+                    raise IntegrationError(
+                        "integration_skill_links", f"Unexpected discovery receipt at {receipt}."
+                    )
+                try:
+                    folder = local_directory(root, *path.parts[:-1])
+                except IntegrationError:
+                    continue
+                if identity(folder / path.name) == owned:
+                    owned_paths.add(name)
+        after = _project_exclusions(before, owned_paths, exclude)
+        info.mkdir(exist_ok=True)
+        if after or before is not None:
+            write_receipt(exclude, before, after)
+
+    return publish
+
+
+def _project_exclusions(before: bytes | None, names: set[str], exclude: Path) -> bytes:
+    start = b"# Factory project skill links\n"
+    end = b"# End Factory project skill links\n"
+    retained = before or b""
+    if start in retained:
+        prefix, _, tail = retained.partition(start)
+        _, present, suffix = tail.partition(end)
+        if not present or start in suffix:
+            raise IntegrationError(
+                "integration_skill_links", f"Malformed Factory block at {exclude}."
+            )
+        retained = prefix + suffix
+    wanted = b"".join(b"/" + os.fsencode(path) + b"\n" for path in sorted(names))
+    if wanted:
+        retained = retained + (b"\n" if retained and not retained.endswith(b"\n") else b"")
+        retained += start + wanted + end
+    return retained
+
+
+def _integration_receipt(root: Path, id: str) -> Path:
+    from factory.project.profile_io import bound_project_locations
+
+    bound = bound_project_locations(root)
+    if bound is None:
+        directory = local_directory(root, ".factory", "integrations", id)
+        return directory / ".skill-links.json"
+    return bound.control_state / f"integration-{id}-skill-links.json"
+
+
+def check_shared_graphify(installation: Installation, root: Path, skill: Path) -> None:
+    from factory.locations import resolve_project
+    from factory.project.profile_io import use_project_locations
+
+    bound = resolve_project(installation, root)
+    if bound is None:
+        raise IntegrationError(
+            "integration_skill_links", "Attach this checkout before using Graphify."
+        )
+    root = bound.workspace.root.directory
+    if not Path.cwd().resolve().is_relative_to(root):
+        raise IntegrationError(
+            "integration_skill_links", "Use the Graphify skill from its own checkout."
+        )
+    target = local_directory(
+        installation.home.directory, "integrations", "graphify", "installed", "skill"
+    )
+    with use_project_locations(bound):
+        receipt = _integration_receipt(root, "graphify")
+        owned = decode_receipt(receipt, receipt_bytes(receipt))
+        for host in HOSTS:
+            folder = local_directory(root, host, "skills")
+            link = folder / "graphify"
+            if skill == link / "SKILL.md":
+                rel = link.relative_to(root).as_posix()
+                if status(link, os.path.relpath(target, folder), owned.get(rel), True) == "linked":
+                    return
+                break
+    raise IntegrationError(
+        "integration_skill_links", "Graphify discovery link is not owned by this checkout."
+    )

@@ -46,10 +46,6 @@ class ArgumentParser(argparse.ArgumentParser):
         super().exit(status, message)
 
 
-def add_setup_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--dev", action="store_true", help="Include checker dependencies")
-
-
 class SetupParser(ArgumentParser):
     """Publish the same setup contract before the project dependencies exist."""
 
@@ -62,7 +58,24 @@ class SetupParser(ArgumentParser):
 
 def setup_parser() -> SetupParser:
     parser = SetupParser(prog=f"{LAUNCHER} setup", allow_abbrev=False)
-    add_setup_options(parser)
+    describe(parser)
+    return parser
+
+
+def installation_parser() -> ArgumentParser:
+    from factory.installation import install_arguments
+
+    parser = SetupParser(prog=f"{LAUNCHER} install")
+    install_arguments(parser)
+    describe(parser)
+    return parser
+
+
+def update_parser() -> ArgumentParser:
+    from factory.installation import update_arguments
+
+    parser = SetupParser(prog="factory update", allow_abbrev=False)
+    update_arguments(parser)
     describe(parser)
     return parser
 
@@ -87,6 +100,31 @@ def topic_names() -> tuple[str, ...]:
 
 def path_for(parser: argparse.ArgumentParser) -> tuple[str, ...]:
     return tuple(parser.prog.split()[1:])
+
+
+def _project_launcher(parser: argparse.ArgumentParser) -> str:
+    path = path_for(parser)
+    if parser.prog.startswith("factory ") and (
+        path[:1] in {("project",), ("telemetry",)}
+        or path
+        in {
+            ("runs", "artifacts"),
+            ("runs", "export"),
+            ("runs", "export-artifact"),
+            ("runs", "logs"),
+            ("runs", "report"),
+            ("runs", "status"),
+            ("runs", "usage"),
+            ("runs", "verify"),
+        }
+    ):
+        return "factory"
+    return LAUNCHER
+
+
+def _command_examples(parser: argparse.ArgumentParser, examples: tuple[str, ...]) -> list[str]:
+    launcher = _project_launcher(parser)
+    return [launcher + example.removeprefix(LAUNCHER) for example in examples]
 
 
 def describe(
@@ -131,7 +169,9 @@ def describe(
     sections = []
     if ancestors and group_actions(ancestors[-1]):
         group = " ".join(path[:-1])
-        sections.append(f"Group options go before the command. See `{LAUNCHER} {group} --help`.")
+        sections.append(
+            f"Group options go before the command. See `{_project_launcher(parser)} {group} --help`."
+        )
     if details.requirements:
         sections.append(fill("Requires: " + details.requirements, width=86))
     if details.effects:
@@ -139,7 +179,7 @@ def describe(
     if has_dry_run(parser):
         sections.append(f"Dry run: supported with --dry-run. See `{LAUNCHER} help dry-run`.")
     if details.examples:
-        sections.append("Examples:\n  " + "\n  ".join(details.examples))
+        sections.append("Examples:\n  " + "\n  ".join(_command_examples(parser, details.examples)))
     if sections:
         parser.formatter_class = argparse.RawDescriptionHelpFormatter
         parser.epilog = "\n\n".join(sections)
@@ -167,6 +207,13 @@ def entry(
 ) -> dict[str, object]:
     path = path_for(parser)
     details = help_details(path)
+    writes = details.writes
+    if _project_launcher(parser) == "factory" and path in {
+        ("project", "checks"),
+        ("project", "context"),
+        ("project", "review-policy"),
+    }:
+        writes = ()
     return {
         "path": list(path),
         "usage": parser.format_usage().strip(),
@@ -202,10 +249,10 @@ def entry(
         "requirements": details.requirements,
         "effects": {
             "description": details.effects,
-            "may_write": list(details.writes),
+            "may_write": list(writes),
             "may_contact_or_run": list(details.external),
         },
-        "examples": list(details.examples),
+        "examples": _command_examples(parser, details.examples),
         "supports_dry_run": has_dry_run(parser),
         "output": {
             "default": details.default_output or ("text" if children(parser) else "json"),

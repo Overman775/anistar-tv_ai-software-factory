@@ -69,13 +69,26 @@ def _fields(db: sqlite3.Connection, key: str, event: TeacherJob) -> None:
     )
 
 
-def insert_event(db: sqlite3.Connection, event: TeacherJob) -> None:
+def insert_event(
+    db: sqlite3.Connection, event: TeacherJob, *, eligible: bool | None = None
+) -> None:
     key = event.key()
     event.user_sha256 = digest(event.user_instructions.encode())
     values = event.model_dump()
+    if eligible is None:
+        eligible = workflow_db.direct_collection(db) and (
+            event.kind != "accept"
+            or bool(
+                db.execute(
+                    "SELECT 1 FROM runs WHERE run_id=? AND origin='direct' AND otlp_eligible=1",
+                    (event.incident,),
+                ).fetchone()
+            )
+        )
     inserted = db.execute(
-        f"INSERT INTO teacher_jobs(id,{','.join(COLUMNS)}) VALUES (?,{','.join('?' for _ in COLUMNS)}) ON CONFLICT(id) DO NOTHING",
-        (key, *(values[col] for col in COLUMNS)),
+        f"""INSERT INTO teacher_jobs(id,{",".join(COLUMNS)},otlp_eligible)
+        VALUES (?,{",".join("?" for _ in COLUMNS)},?) ON CONFLICT(id) DO NOTHING""",
+        (key, *(values[col] for col in COLUMNS), eligible),
     )
     if inserted.rowcount:
         _fields(db, key, event)
@@ -83,20 +96,51 @@ def insert_event(db: sqlite3.Connection, event: TeacherJob) -> None:
         load_job(db, key)
 
 
+def _still_allowed(db: sqlite3.Connection, root: Path, event: TeacherJob) -> bool:
+    if event.kind == "accept":
+        run = db.execute(
+            """SELECT r.origin,r.accepted_collection,json_extract(i.record,'$.config_path')
+            FROM runs r LEFT JOIN isolated_runs i USING(run_id) WHERE r.run_id=?""",
+            (event.incident,),
+        ).fetchone()
+        if run is None:
+            return False
+        if run[0] == "managed":
+            return (
+                bool(run[1])
+                and isinstance(run[2], str)
+                and workflow_db.host_collection(root, run[2])
+            )
+    return workflow_db.direct_collection(db)
+
+
 def update(root: Path, key: str, event: TeacherJob) -> None:
     require(event.key() == key, "Teacher event identity mismatch")
     data = event.model_dump()
     with workflow_db.database(root) as db:
+        db.execute("BEGIN IMMEDIATE")
+        before = db.execute(
+            "SELECT done,otlp_eligible FROM teacher_jobs WHERE id=?", (key,)
+        ).fetchone()
+        require(before is not None, "Unknown Teacher event")
+        assert before is not None
+        done, eligible = before
+        eligible = bool(eligible) and _still_allowed(db, root, event)
         changes = ",".join(col + "=?" for col in COLUMNS)
-        require(
-            db.execute(
-                f"UPDATE teacher_jobs SET {changes},updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?",
-                (*(data[col] for col in COLUMNS), key),
-            ).rowcount
-            == 1,
-            "Unknown Teacher event",
-        )
+        (at,) = db.execute(
+            f"""UPDATE teacher_jobs SET {changes},otlp_eligible=?,
+            updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? RETURNING updated_at""",
+            (*(data[col] for col in COLUMNS), eligible, key),
+        ).fetchone()
         _fields(db, key, event)
+        if eligible and event.done and not done:
+            workflow_db.enqueue_trace(
+                db,
+                "teacher",
+                key,
+                at=at,
+                event_id=f"teacher:{key}" if event.kind == "accept" else None,
+            )
 
 
 def pending(root: Path, waiting: bool, checkout: Callable[[], str | None]) -> list[str]:

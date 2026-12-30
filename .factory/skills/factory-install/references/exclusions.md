@@ -1,5 +1,19 @@
 # Git and Graphify exclusions
 
+For installed Local, keep `.factory/project.yaml`, its reviewed inputs and
+`.factory/lessons/` under project version control as appropriate. The engine,
+integrations and per-project history live under `~/.factory/`, outside the
+checkout. Project init registers only exact managed discovery links in the
+local Git exclude. Preserve existing ignore rules, host links and hooks; do not
+run Graphify or alter its corpus without authorization. Inspect actual project
+paths and verify exclusions separately from physical file retention.
+
+## Source-development layout
+
+The examples below apply only to the source-development layout. They are not
+an installation recipe for a Local project.
+
+
 These are different policies. Keep shared factory files and project configuration
 in Git by default. Keep factory implementation out of the application's graph,
 but index factory settings and project-specific factory instructions.
@@ -142,7 +156,6 @@ discovery aliases if present. Existing application exclusions stay outside the b
 /.factory/skills/factory-code-debt/
 /.factory/skills/factory-pr/
 /.factory/skills/factory-meta-retro/
-/.factory/skills/factory-meta-develop-tooling/
 
 # Tool documentation and disposable output.
 /.factory/memory/

@@ -7,6 +7,7 @@ from factory.cli_output import LAUNCHER, emit_error, emit_json
 from factory.integrations.cli import REJECTED_STATUSES, component_result
 from factory.integrations.ocr import BACKEND
 from factory.paths import FACTORY_ROOT
+from factory.project.profile_io import bound_project_locations
 
 
 def build_install_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -19,8 +20,9 @@ def build_diagnose_parser(parser: argparse.ArgumentParser) -> argparse.ArgumentP
 
 
 def run(args: argparse.Namespace, *, install: bool) -> int:
+    bound = bound_project_locations()
     row = component_result(
-        FACTORY_ROOT.parent,
+        bound.workspace.root.directory if bound else FACTORY_ROOT.parent,
         "ocr",
         BACKEND,
         "install" if install else "diagnose",

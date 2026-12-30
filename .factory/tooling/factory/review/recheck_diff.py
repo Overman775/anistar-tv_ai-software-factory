@@ -59,6 +59,11 @@ def permitted_snapshot(
     visible = set(selection.visible_paths(snapshot["selection"]))
     if not visible or not all(permits(path) for path in visible):
         return None
+    observed = {
+        name: identity
+        for name, identity in snapshot["observed"].items()
+        if permits(name) and (name in visible or name not in snapshot["files"])
+    }
     basis = {
         "workspace": snapshot["workspace"],
         "base_sha": snapshot["base_sha"],
@@ -68,16 +73,17 @@ def permitted_snapshot(
             name: identity for name, identity in snapshot["files"].items() if name in visible
         },
     }
+    if start := snapshot.get("improvement_start"):
+        basis["improvement_start"] = {
+            **start,
+            "files": {name: start["files"][name] for name in observed},
+        }
     return _SNAPSHOT.validate_python(
         {
             **basis,
             "id": graph_identity(basis),
             "diff_base64": snapshot["diff_base64"],
-            "observed": {
-                name: identity
-                for name, identity in snapshot["observed"].items()
-                if permits(name) and (name in visible or name not in snapshot["files"])
-            },
+            "observed": observed,
             "entire_checkout": snapshot["entire_checkout"],
         }
     )
@@ -161,6 +167,7 @@ def candidate_delta(
         require(
             str(root) == previous["workspace"] == current["workspace"]
             and previous["base_sha"] == base_sha
+            and previous.get("improvement_start") == current.get("improvement_start")
             and previous["entire_checkout"] == current["entire_checkout"]
             and (
                 current["entire_checkout"]
@@ -175,10 +182,18 @@ def candidate_delta(
             "Accepted local base is unavailable",
         )
         paths = sorted(previous["observed"].keys() | current["observed"].keys())
-        base = {
-            name: Blob(mode, git(root, "cat-file", "blob", oid))
-            for name, (mode, oid) in local_snapshot._base_tree(root, base_sha, paths).items()
-        }
+        if start := current.get("improvement_start"):
+            require(start["files"].keys() == set(paths), "Incomplete self-improvement inputs")
+            base = {
+                name: local_snapshot.saved_blob(root, start, name)
+                for name in paths
+                if start["files"][name] is not None
+            }
+        else:
+            base = {
+                name: Blob(mode, git(root, "cat-file", "blob", oid))
+                for name, (mode, oid) in local_snapshot._base_tree(root, base_sha, paths).items()
+            }
         files: dict[str, LocalFileSides] = {}
         with tempfile.TemporaryDirectory(prefix="factory-recheck-") as temporary:
             folder = Path(temporary).resolve()

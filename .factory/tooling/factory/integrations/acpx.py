@@ -9,10 +9,26 @@ from tempfile import TemporaryDirectory
 
 import yaml
 
-from factory.integrations.contracts import Backend, Card, Edit, IntegrationError, Source
+from factory.integrations.contracts import (
+    Backend,
+    Card,
+    Edit,
+    Installed,
+    IntegrationError,
+    Source,
+    load_card,
+    local_directory,
+)
+from factory.integrations.files import (
+    matches_pin,
+    read_installation,
+    shared_component_definition,
+    shared_component_directory,
+    verify_inventory,
+)
 from factory.integrations.sources import fetch, field_node, latest
 from factory.ocr import isolated_environment
-from factory.project.profile_io import parse_yaml
+from factory.project.profile_io import bound_project_locations, parse_yaml
 
 CLIENT_DIRECTORY = Path("integrations/acpx/installed")
 CLIENT_BIN = Path("node_modules/.bin/acpx")
@@ -38,6 +54,55 @@ def client_executable(installed: Path) -> Path:
             "integration_path", f"ACPX executable escapes its installation: {path}."
         )
     return path
+
+
+def pinned_client(command: str, config_dir: Path) -> Path:
+    bound = bound_project_locations()
+    if bound is None:
+        return client_executable(config_dir.absolute() / CLIENT_DIRECTORY)
+    if command != CLIENT_COMMAND:
+        raise IntegrationError(
+            "acpx_pin", "Installed Factory requires the selected shared ACPX command."
+        )
+    definition = shared_component_definition(bound.installation, "acpx")
+    card = load_card(definition / "integration.yaml")
+    installed = local_directory(shared_component_directory(bound.installation, "acpx"), "installed")
+    receipt = read_installation(installed)
+    if receipt is None:
+        raise IntegrationError(
+            "integration_missing",
+            f"ACPX has no installation at {installed}. Run integrations install acpx.",
+        )
+    return verify_client(installed, card, receipt)
+
+
+def verify_client(installed: Path, card: Card, receipt: Installed) -> Path:
+    expected = validate(card)
+    if not matches_pin(card, receipt) or receipt.hooks or card.hooks is not None:
+        raise IntegrationError("acpx_pin", f"ACPX receipt differs from the pin at {installed}.")
+    client = client_executable(installed)
+    manifest = installed / "node_modules/acpx/package.json"
+    verify_inventory(installed, receipt)
+    for entry in {client, client.resolve(strict=True), manifest}:
+        if entry.relative_to(installed).as_posix() not in receipt.files:
+            raise IntegrationError("integration_receipt", f"No installed identity for {entry}.")
+    if manifest.resolve() != manifest:
+        raise IntegrationError("integration_path", f"ACPX package manifest is a link: {manifest}.")
+    try:
+        package = json.loads(manifest.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise IntegrationError("acpx_pin", f"Invalid ACPX package identity at {manifest}.") from exc
+    if not isinstance(package, dict) or (package.get("name"), package.get("version")) != (
+        "acpx",
+        expected,
+    ):
+        raise IntegrationError("acpx_pin", f"ACPX package at {manifest} does not match {expected}.")
+    return client
+
+
+def client_migration(root: Path) -> tuple[Edit, ...]:
+    # A different per-project command is local policy. Shared maintenance must not replace it.
+    return tuple(edit for edit in migrate(root) if not edit.conflict)
 
 
 def validate(card: Card) -> str:

@@ -3,21 +3,28 @@
 import argparse
 import json
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from factory.cli_output import json_mode
 from factory.database.port import DatabaseBackend
 from factory.database.provider import current_database
+from factory.database.sqlite.adapter import project_store, use_project_store
 from factory.diagnostics.events import event
+from factory.locations import Installation, resolve_project
 from factory.logging_config import diagnostic_operation
+from factory.project.profile_io import use_project_locations
 from factory.runtime import teacher
 from factory.runtime.knowledge.case_reports import archived_reference
 from factory.runtime.knowledge.case_search import search_cases
+from factory.runtime.knowledge.teacher_models import PublicationApproval
 from factory.runtime.lessons import Lesson, search_lessons
 from factory.runtime.observability import lesson_telemetry
 from factory.runtime.scheduling.teacher_dispatch import deliver
 from factory.runtime.teacher import owner_instructions as owner_instructions
 from factory.runtime.workflow_config import load_config
+from factory.runtime.workflow_core import require
 from factory.runtime.workspace import checkout_ref
 
 
@@ -61,7 +68,7 @@ def command_parser(
     search.add_argument(
         "--include-history",
         action="store_true",
-        help="Also search accepted archived task reports from this checkout",
+        help="Also search accepted archived task reports from this project",
     )
     capture = sub.add_parser("capture-case", help="Send demonstrated reuse to Teacher")
     capture.add_argument("run_id")
@@ -121,11 +128,17 @@ def command_parser(
             mode.add_argument("--audit", dest="operation", action="store_const", const="audit")
             mode.add_argument("--capture", dest="operation", action="store_const", const="capture")
             mode.add_argument("--delete", metavar="LESSON_ID", help="Explicit deletion target")
+            intake.add_argument(
+                "--proposal",
+                nargs=2,
+                metavar=("EVENT_ID", "PROPOSAL_ID"),
+                help="Approve a closed analysis proposal with --capture or --edit",
+            )
     delete = sub.add_parser("delete")
     delete.add_argument("event")
     delete.add_argument("--dispatch", help="Bound Teacher dispatch ID")
     delete.add_argument("--revision", required=True)
-    for command in ("packet", "complete", "publish"):
+    for command in ("packet", "complete", "publish", "propose"):
         child = sub.add_parser(command)
         child.add_argument("event")
         if command == "complete":
@@ -135,11 +148,11 @@ def command_parser(
             child.add_argument(
                 "--cancelled-by", help="Owner message resolving an outstanding deletion"
             )
-        if command == "publish":
+        if command in {"publish", "propose"}:
             child.add_argument("--incident", help="Incident ID from a completed run packet")
             child.add_argument("lesson", help="Lesson proposal ID from graph_inputs.propose_lesson")
             child.add_argument("--revision", help="Expected current lesson hash for updates")
-        if command in {"complete", "publish"}:
+        if command in {"complete", "publish", "propose"}:
             child.add_argument("--dispatch", help="Bound Teacher dispatch ID")
     return parser
 
@@ -147,6 +160,41 @@ def command_parser(
 def main() -> None:
     parser = command_parser()
     run(parser.parse_args(), parser)
+
+
+def _intake(root: Path, args: argparse.Namespace) -> teacher.TeacherJob:
+    approval = getattr(args, "proposal", None)
+    if approval and not (args.edit or args.operation == "capture"):
+        raise ValueError("Proposal approval requires explicit --capture or --edit")
+    return teacher.TeacherJob(
+        kind=args.command,
+        operation=(
+            "capture"
+            if args.command == "retro"
+            else "edit"
+            if args.edit
+            else args.operation or "capture"
+        ),
+        edit_target=getattr(args, "edit", None),
+        new_observation=getattr(args, "new_observation", None),
+        delete_target=getattr(args, "delete", None),
+        incident=args.incident,
+        source=args.source,
+        observation=args.observation,
+        checkout=checkout_ref(root),
+        user_instructions=owner_instructions(root),
+        approval=PublicationApproval(event=approval[0], document=approval[1]) if approval else None,
+    )
+
+
+@contextmanager
+def installed_controller(installation: Installation, root: Path) -> Iterator[None]:
+    """Select an existing project attachment for owner-facing lessons commands."""
+    selected = resolve_project(installation, root)
+    require(selected is not None, "Lessons require an attached project checkout")
+    assert selected is not None
+    with use_project_store(selected), use_project_locations(selected):
+        yield
 
 
 def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
@@ -196,7 +244,13 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                         root, args.event, args.ticket, args.bind, args.stopped, database.teacher
                     )
                     if args.event
-                    else teacher.launch_profile(load_config(root / ".factory/factory.yaml"))
+                    else teacher.launch_profile(
+                        load_config(
+                            selected.installation.method / "factory.yaml", workspace_root=root
+                        )
+                        if (selected := project_store(root)) is not None
+                        else load_config(root / ".factory/factory.yaml")
+                    )
                 )
             elif args.command in {"pending", "waiting"}:
                 result = teacher.pending(
@@ -223,28 +277,7 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                 )
                 result = {"waiting": True}
             elif args.command in {"retro", "user"}:
-                result = teacher.enqueue(
-                    root,
-                    teacher.TeacherJob(
-                        kind=args.command,
-                        operation=(
-                            "capture"
-                            if args.command == "retro"
-                            else "edit"
-                            if args.edit
-                            else args.operation or "capture"
-                        ),
-                        edit_target=getattr(args, "edit", None),
-                        new_observation=getattr(args, "new_observation", None),
-                        delete_target=getattr(args, "delete", None),
-                        incident=args.incident,
-                        source=args.source,
-                        observation=args.observation,
-                        checkout=checkout_ref(root),
-                        user_instructions=owner_instructions(root),
-                    ),
-                    jobs=database.teacher,
-                )
+                result = teacher.enqueue(root, _intake(root, args), jobs=database.teacher)
             elif args.command == "feedback":
                 result = [
                     row.model_dump()
@@ -263,9 +296,10 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
                     dispatch_id=args.dispatch,
                 )
                 result = {"deleted": True}
-            elif args.command == "publish":
+            elif args.command in {"publish", "propose"}:
                 raw = database.runs.read_input(root, "lesson", args.lesson)
-                result = teacher.apply(
+                action = teacher.apply if args.command == "publish" else teacher.propose
+                result = action(
                     root,
                     args.event,
                     Lesson.model_validate(raw),

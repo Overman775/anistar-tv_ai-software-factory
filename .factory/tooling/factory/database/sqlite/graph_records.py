@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import groupby
+from operator import itemgetter
 from typing import Any, Literal
 
 from factory.runtime.workflow_core import Invalid
@@ -172,15 +173,22 @@ def read(
         key: {} if shape == "map" else [] if shape == "list" else None
         for key, shape in layouts.items()
     }
+    # Stream fields in index order. A replaced record can have a new ID at the
+    # same logical position, so order the decoded records within each collection.
     cursor = db.execute(
-        f"""SELECT r.domain,r.collection,r.name,f.ordinal,f.parent,f.name,f.kind,f.value
-        FROM (SELECT g.* FROM graph_records g JOIN (SELECT domain,name AS collection FROM graph_collections WHERE {query}) USING(domain,collection) WHERE g.run_id=?) r JOIN graph_fields f ON f.record_id=r.id
-        ORDER BY r.domain,r.collection,r.ordinal,f.ordinal""",
+        f"""SELECT g.ordinal,g.domain,g.collection,g.name,f.ordinal,f.parent,f.name,f.kind,f.value
+        FROM graph_records g
+        JOIN (SELECT domain,name AS collection FROM graph_collections WHERE {query}) USING(domain,collection)
+        JOIN graph_fields f ON f.record_id=g.id
+        WHERE g.run_id=? ORDER BY g.id,f.ordinal""",
         (*params, run),
     )
-
-    for (d, n, key), fields in groupby(cursor, lambda row: (row[0], row[1], row[2])):
-        value = inflate([tuple(row[3:]) for row in fields])
+    records = [
+        (ordinal, d, n, key, inflate([row[4:] for row in fields]))
+        for (ordinal, d, n, key), fields in groupby(cursor, itemgetter(0, 1, 2, 3))
+    ]
+    records.sort(key=itemgetter(0))
+    for _, d, n, key, value in records:
         match layouts[d, n]:
             case "map":
                 result[d, n][key] = value

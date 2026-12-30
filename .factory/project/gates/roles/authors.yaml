@@ -1,4 +1,4 @@
-# Tester: implement.verify
+# Standalone checks for implement.verify
 # Paths/cwd/inputs refer to the application root, not this directory.
 gates:
   - id: implementation-ready

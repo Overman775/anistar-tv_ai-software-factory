@@ -18,13 +18,8 @@ orchestration: workflow/orchestration.md
 # Retry budgets follow the task across worker changes.
 execution:
   workspace: shared
+  max_repairs: 10
   retry_budgets:
-    static: 2
-    tests: 2
-    docs: 2
-    review:
-      feature: 2
-      other: 1
     recovery: 1
   on_budget_exhausted: human
 
@@ -57,7 +52,7 @@ agent_workers:
         model: terra
         escalation:
           to: senior-implementer
-          after_failed_attempts: 1
+          after_failed_attempts: 6
       junior-implementer:
         model: luna
         escalation:
@@ -67,7 +62,7 @@ agent_workers:
         model: sol
         escalation:
           to: human
-          after_failed_attempts: 2
+          after_failed_attempts: 4
       implementer-deepseek:
         model: deepseek-flash-1017
       implementer-glm:
@@ -76,13 +71,6 @@ agent_workers:
     mcp:
       - context7.resolve-library-id
       - context7.query-docs
-
-  tester:
-    model: luna
-    capabilities: {read: true, edit: false, commands: true, web: false}
-    mcp:
-      - dart.analyze_files
-      - dcm.dcm_analyze
 
   teacher:
     model: sol-medium
@@ -160,7 +148,7 @@ models:
     effort: medium
     adapter: codex
   astra:
-    id: gpt-6.2-astra
+    id: gpt-6.3-astra
     effort: medium
     adapter: codex
   glm-5-3:
@@ -198,7 +186,7 @@ adapters:
 
 # Local native-worker limit excludes the coordinator.
 native:
-  max_parallel_agents: 3
+  max_parallel_agents: 1
 
 # Each ACP connection has its own worker pool.
 acpx:
@@ -213,6 +201,6 @@ acpx:
     opencode:
       command: opencode
       args: [acp]
-      max_parallel_agents: 8
+      max_parallel_agents: 1
       permissions: approve-all
       usage_basis: opencode-acp-usage-v1  # OpenCode 2.2.6–2.2.7

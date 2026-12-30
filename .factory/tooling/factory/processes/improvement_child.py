@@ -8,15 +8,27 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from factory.database.provider import current_database
+from factory.database.sqlite.adapter import project_store, storage_directory
 from factory.processes import improvement_patch, improvement_trials
+from factory.processes.configuration import load_process_config
 from factory.processes.records import ProcessRun
+from factory.review.local_snapshot import improvement_identity
+from factory.review.protocol.shapes import ImprovementStart, LocalFile, LocalSnapshot
+from factory.runtime import verifier
 from factory.runtime.contracts import Config, Graph, State
 from factory.runtime.knowledge.retune import ProbeResult, compare
 from factory.runtime.retro.models import AttemptUpdate, FileVersion, Identifier, RepoPath, Text
 from factory.runtime.scheduling.escalation_policy import limits
 from factory.runtime.workflow import Ledger
-from factory.runtime.workflow_config import load_config, verify_instruction_pin
-from factory.runtime.workflow_core import digest, graph_identity, relative, require, snapshot
+from factory.runtime.workflow_config import verify_instruction_pin
+from factory.runtime.workflow_core import (
+    Invalid,
+    digest,
+    graph_identity,
+    relative,
+    require,
+    snapshot,
+)
 from factory.runtime.workflow_graph import expand_intake_checks
 
 
@@ -58,16 +70,17 @@ class Collect(Request):
     candidate_control: Identifier
 
 
-def _paths(run: ProcessRun) -> tuple[Path, Path, str]:
+def _paths(root: Path, run: ProcessRun) -> tuple[Path, Path, str]:
     repo = Path(run.subject["intake"]["repository"])
     name = f".factory/memory/self-improvement/{run.run_id}"
-    return repo, relative(repo, name) / "blobs", name + "/task.md"
+    state_root = root if project_store(root) is not None else repo
+    return repo, storage_directory(state_root, f"{name}/blobs"), name + "/task.md"
 
 
 def _prepare(root: Path, run: ProcessRun, args: Prepare) -> dict[str, Any]:
     selected = run.state.facts["selection"]["selected"]
     require(selected["route"] == "selected", "Implement needs a selected factory finding")
-    repo, storage, task = _paths(run)
+    repo, storage, task = _paths(root, run)
     allowed = [PurePosixPath(p) for p in run.subject["intake"]["allowed_paths"]]
     require(
         all(any(PurePosixPath(p).is_relative_to(a) for a in allowed) for p in args.files),
@@ -110,7 +123,7 @@ def _prepare(root: Path, run: ProcessRun, args: Prepare) -> dict[str, Any]:
     }
     instructions = (
         "# Factory finding\n\nUse ordinary single_task in the selected shared checkout. "
-        "Tester records the baseline and allowed control before the candidate. "
+        "Record the baseline and allowed control through registered verification before the candidate. "
         "Record the implementer's predicted effect before testing their candidate. "
         "Repeat the same checks with the same inputs. The final Judge reviews the checked file hashes. "
         "Leave delivery to the parent.\n\n"
@@ -121,21 +134,37 @@ def _prepare(root: Path, run: ProcessRun, args: Prepare) -> dict[str, Any]:
     if file.exists():
         require(file.read_bytes() == instructions, "Previously persisted child source differs")
     else:
-        with file.open("xb") as output:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        with relative(repo, task).open("xb") as output:
             output.write(instructions)
     child = {"task": task, "source_sha256": digest(instructions), **source}
     run.state.facts["child"] = child
     return {"action": "prepare-workflow-proposal", "child": child}
 
 
+def _identities(files: dict[str, Any]) -> dict[str, LocalFile | None]:
+    return {
+        name: None if item == {"sha256": "DELETED", "mode": "absent"} else item
+        for name, item in files.items()
+    }
+
+
+def _comparison(child: dict[str, Any]) -> ImprovementStart:
+    return {
+        "parent": child["parent"],
+        "source_sha256": child["source_sha256"],
+        "files": _identities(child["before"]),
+    }
+
+
 def _matches(state: State, child: dict[str, Any]) -> bool:
-    sources = list(state["graph"]["sources"].values())
-    return (
-        len(sources) == 1
-        and sources[0].get("path") == child["task"]
-        and sources[0]["kind"] == "local_task"
-        and sources[0]["execution_mode"] == "single_task"
-        and sources[0]["content_hash"] == child["source_sha256"]
+    return "improvement_start" in state and state["improvement_start"] == _comparison(child)
+
+
+def _owns_source(state: State, child: dict[str, Any]) -> bool:
+    return state["run_id"] == child.get("run_id") or any(
+        source.get("path") == child["task"] and source["content_hash"] == child["source_sha256"]
+        for source in state["graph"]["sources"].values()
     )
 
 
@@ -147,7 +176,7 @@ def cancel_reservation(root: Path, run: ProcessRun, reason: str) -> None:
         if db.runs.has_current(repo):
             state = db.runs.get_current(repo)
             require(
-                state["status"] != "active" or not _matches(state, child),
+                state["status"] != "active" or not _owns_source(state, child),
                 f"Stop the active Implement {state['run_id']} before cancelling its parent",
             )
     # Preparation can reserve the finding before its response is saved in the parent.
@@ -200,9 +229,10 @@ def _graph(proposal: object, config: Config, child: dict[str, Any]) -> Graph:
     return graph
 
 
-def _start(run: ProcessRun, args: Start, child: dict[str, Any]) -> dict[str, Any]:
-    repo, _, _ = _paths(run)
-    config = load_config(Path(run.subject["intake"]["config"]))
+def _start(root: Path, run: ProcessRun, args: Start, child: dict[str, Any]) -> dict[str, Any]:
+    repo, _, task = _paths(root, run)
+    require(child["task"] == task and child["parent"] == run.run_id, "Wrong child source")
+    config = load_process_config(root, Path(run.subject["intake"]["config"]))
     verify_instruction_pin(config, run.subject["config_pin"])
     require(
         config["execution"]["workspace"] == "shared",
@@ -215,7 +245,10 @@ def _start(run: ProcessRun, args: Start, child: dict[str, Any]) -> dict[str, Any
         "Pinned local task changed",
     )
     if ledger.runs.has_current(repo):
-        state = ledger.read()
+        try:
+            state = ledger.read()
+        except FileNotFoundError:
+            raise Invalid("The current Implement awaits accepted history") from None
         require(_matches(state, child), "Another Implement owns this checkout; resume it first")
     else:
         # Recover a lost init response even when the ordinary workflow was already cleaned.
@@ -225,17 +258,22 @@ def _start(run: ProcessRun, args: Start, child: dict[str, Any]) -> dict[str, Any
             archived = ledger.history.archived_state(repo, rid)
             if _matches(archived, child):
                 found.append(archived)
+            elif _owns_source(archived, child):
+                raise Invalid("An archived run uses the child source without its approved start")
         require(len(found) <= 1, "Conflicting children point to this source")
         if found:
             state = found[0]
         else:
             require("run_id" not in child, "The recorded child is unavailable; recover its archive")
+            start = _comparison(child)
             require(
-                snapshot(repo, child["approved_files"])
-                == {p: v["sha256"] for p, v in child["before"].items()},
+                {p: improvement_identity(repo, p) for p in child["approved_files"]}
+                == start["files"],
                 "Candidate changed before child intake",
             )
-            state = ledger.init(graph, config, config_pin=run.subject["config_pin"])
+            state = ledger.init(
+                graph, config, config_pin=run.subject["config_pin"], improvement_start=start
+            )
     require(_matches(state, child), "Child source identity mismatch")
     require(child.get("run_id", state["run_id"]) == state["run_id"], "Wrong recovered Implement")
     child.update(
@@ -262,10 +300,22 @@ def _observed(
     )
     assert receipt is not None
     node = next(n for n in state["graph"]["nodes"] if n["id"] == receipt["node_id"])
-    agent = node["agent"]
+    original = state["executions"].get(receipt.get("composite_parent", ""), receipt)
     require(
-        agent and state["graph"]["agents"][agent]["role"] == "tester",
-        "Effect evidence belongs to the assigned Tester",
+        node["stage"] == "verify"
+        and node["agent"] is None
+        and "engine_grant" in original
+        and original["run_id"] == state["run_id"]
+        and original["node_id"] == receipt["node_id"]
+        and original["dispatch_id"] == receipt["dispatch_id"]
+        and receipt["run_id"] == state["run_id"]
+        and any(
+            event["event"] == "verification_started"
+            and event.get("node") == receipt["node_id"]
+            and event.get("dispatch_id") == receipt["dispatch_id"]
+            for event in state["events"]
+        ),
+        "Effect evidence belongs to a scheduled verification",
     )
     expected = {p: v["sha256"] for p, v in stamps.items()}
     for path, value in expected.items():
@@ -288,8 +338,10 @@ def _observed(
     )
 
 
-def _predict(run: ProcessRun, child: dict[str, Any], args: Prediction) -> dict[str, Any]:
-    repo, _, _ = _paths(run)
+def _predict(
+    root: Path, run: ProcessRun, child: dict[str, Any], args: Prediction
+) -> dict[str, Any]:
+    repo, _, _ = _paths(root, run)
     state = Ledger(repo).read()
     require(state["run_id"] == child.get("run_id") and _matches(state, child), "Wrong child")
     require(
@@ -317,7 +369,7 @@ def _predict(run: ProcessRun, child: dict[str, Any], args: Prediction) -> dict[s
 
 
 def _stop(root: Path, run: ProcessRun, child: dict[str, Any], args: Stop) -> dict[str, Any]:
-    repo, _, _ = _paths(run)
+    repo, _, _ = _paths(root, run)
     db = current_database()
     rid = child.get("run_id")
     require(isinstance(rid, str), "A child run ID is required")
@@ -360,8 +412,33 @@ def _stop(root: Path, run: ProcessRun, child: dict[str, Any], args: Stop) -> dic
     return result
 
 
+def _require_reviewed_files(repo: Path, state: State, after: dict[str, dict[str, str]]) -> None:
+    cycle = state.get("final_review")
+    if cycle is None or cycle["launch"] == "disabled":
+        return
+    required = [n["id"] for n in state["graph"]["nodes"] if verifier.is_verifier(state, n)]
+    bindings = state.get("review_bindings", {})
+    require(required, "Missing final child Verifier")
+    expected = _identities(after)
+    for key in required:
+        require(key in bindings and "report" in bindings[key], f"Missing final child Review: {key}")
+        binding = bindings[key]
+        report = binding["report"]
+        review = current_database().processes.get(repo, report["review_id"])
+        snapshot: LocalSnapshot = review.subject["manifest"]["local_snapshot"]
+        require(
+            snapshot["id"] == report["snapshot_id"] == binding["snapshot_id"]
+            and snapshot["observed"] == expected
+            and (
+                cycle["launch"] != "auto"
+                or snapshot.get("improvement_start") == state["improvement_start"]
+            ),
+            "Candidate files or modes differ from the approved Review",
+        )
+
+
 def _collect(root: Path, run: ProcessRun, child: dict[str, Any], args: Collect) -> dict[str, Any]:
-    repo, storage, _ = _paths(run)
+    repo, storage, task = _paths(root, run)
     db = current_database()
     rid = child.get("run_id")
     require(rid, "Start the ordinary child before collecting its result")
@@ -410,6 +487,7 @@ def _collect(root: Path, run: ProcessRun, child: dict[str, Any], args: Collect) 
     if outcome == "verified":
         require(state["status"] == "completed", "A verified change requires a completed child")
         require(accepted, "Final independent Judge approval is not bound to this candidate")
+        _require_reviewed_files(repo, state, after)
     judge = accepted[-1]["dispatch_id"] if accepted else None
     result: dict[str, Any] = {
         "outcome": outcome,
@@ -441,7 +519,9 @@ def _collect(root: Path, run: ProcessRun, child: dict[str, Any], args: Collect) 
         )
         path = storage.parent / "checked.patch"
         path.write_bytes(patch)
-        result.update(patch=str(path.relative_to(repo)), sha256=digest(patch))
+        result.update(
+            patch=(PurePosixPath(task).parent / path.name).as_posix(), sha256=digest(patch)
+        )
     db.retro.update_attempt(
         root,
         run.subject["variant"],
@@ -469,13 +549,13 @@ def advance(root: Path, run: ProcessRun, payload: dict[str, Any]) -> dict[str, A
     require(child is not None, "Prepare the child's pinned source and working preimages first")
     assert child is not None
     if payload.get("action") == "start":
-        return _start(run, Start.model_validate(payload), child)
+        return _start(root, run, Start.model_validate(payload), child)
     if payload.get("action") in {"reserve-trial", "trial-result"}:
         require(
             child.get("run_id") and child["verification"] == "behavior",
             "Only an active behavioral comparison accepts eval attempts",
         )
-        repo, _, _ = _paths(run)
+        repo, _, _ = _paths(root, run)
         if payload["action"] == "reserve-trial":
             return improvement_trials.reserve(
                 repo, child, improvement_trials.Reserve.model_validate(payload)
@@ -484,7 +564,7 @@ def advance(root: Path, run: ProcessRun, payload: dict[str, Any]) -> dict[str, A
             repo, child, improvement_trials.Result.model_validate(payload)
         )
     if payload.get("action") == "predict":
-        return _predict(run, child, Prediction.model_validate(payload))
+        return _predict(root, run, child, Prediction.model_validate(payload))
     if payload.get("action") == "stop":
         return _stop(root, run, child, Stop.model_validate(payload))
     return _collect(root, run, child, Collect.model_validate(payload))

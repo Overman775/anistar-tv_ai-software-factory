@@ -19,22 +19,31 @@ from factory.decompose.staging.output_safety import (
 )
 from factory.gates.gate_contract import GateCheck, digest, evidence
 from factory.paths import FACTORY_ROOT
-from factory.project.contracts import Selection
+from factory.project.contracts import PolicyEvidence, Selection
 from factory.project.profile_io import (
+    bound_project_locations,
+    configured_policy,
     freeze_materials,
-    load_profile,
+    project_path,
     sha,
 )
-from factory.project.project import configured_profile
 from factory.validation import validation_message
 
 REVIEW_CRITERIA = ["plan-coverage", "task-cohesion", "architecture", "verification"]
 
 
-def policy_binding(config: str | Path, selected: dict[str, str] | None = None) -> str:
-    policy = load_profile(configured_profile(config))
+def policy_evidence(
+    config: str | Path, selected: dict[str, str] | None = None, *, workspace: Path | None = None
+) -> PolicyEvidence:
+    policy = configured_policy(config, workspace)
+    bound = bound_project_locations(workspace)
+    method = bound.installation.method if bound else FACTORY_ROOT
     core = {
-        p.relative_to(FACTORY_ROOT).as_posix(): sha(file_reader.read_bytes(p))
+        (
+            ("tooling/" + p.relative_to(bound.installation.engine).as_posix())
+            if bound and p.is_relative_to(bound.installation.engine)
+            else p.relative_to(method).as_posix()
+        ): sha(file_reader.read_bytes(p))
         for p in sorted(review_inputs())
     }
     selections: list[Selection] = [dict(process="decompose", audience="coordinator", scope=None)]
@@ -44,10 +53,15 @@ def policy_binding(config: str | Path, selected: dict[str, str] | None = None) -
     ]
     documents = freeze_materials(policy, policy["workspace"], selections)
     agents = Path(policy["workspace"]) / "AGENTS.md"
-    agents_hash = sha(file_reader.read_bytes(agents)) if agents.exists() else None
-    workers = review_worker_materials(config, selected or {})
+    agents_hash = None
+    if agents.exists() or agents.is_symlink():
+        if bound is not None:
+            agents = project_path(policy["workspace"], "AGENTS.md")
+        agents_hash = sha(file_reader.read_bytes(agents))
+    settings = file_reader.read_bytes(Path(config))
+    workers = review_worker_materials(config, selected or {}, config_bytes=settings)
     coordinator = {
-        rel: sha(file_reader.read_bytes(FACTORY_ROOT / rel))
+        rel: sha(file_reader.read_bytes(method / rel))
         for rel in (
             "gates/skills/decompose/gate.md",
             "skills/factory-decompose/SKILL.md",
@@ -56,7 +70,7 @@ def policy_binding(config: str | Path, selected: dict[str, str] | None = None) -
             "contracts/common/project-policy.md",
         )
     }
-    return digest(
+    identity = digest(
         {
             "project": policy["hash"],
             "core": core,
@@ -66,6 +80,21 @@ def policy_binding(config: str | Path, selected: dict[str, str] | None = None) -
             "coordinator": coordinator,
         }
     )
+    method_files = {
+        str(Path(config).resolve().parent / rel): expected
+        for worker in workers.values()
+        for rel, expected in worker["instructions"].items()
+    }
+    files = method_files | documents | {str(Path(config).absolute()): sha(settings)}
+    if agents_hash is not None:
+        files[str(agents)] = agents_hash
+    return PolicyEvidence(identity, policy["hash"], files)
+
+
+def policy_binding(
+    config: str | Path, selected: dict[str, str] | None = None, *, workspace: Path | None = None
+) -> str:
+    return policy_evidence(config, selected, workspace=workspace).identity
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))

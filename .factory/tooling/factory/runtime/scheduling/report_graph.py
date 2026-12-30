@@ -56,7 +56,11 @@ async def external_approval(ctx: StepContext) -> Verdict:
     h = cast(Handoff, ctx.inputs)
     require("approval_request" in h.report, "Invalid approval request: field required")
     approval.bind_request(h.root, h.state, h.node, h.task, h.report)
-    validate_graph(approval.expanded_graph(h.state, h.node, h.report), h.state["config"], h.root)
+    validate_graph(
+        approval.expanded_graph(h.state, h.node, h.report["approval_request"]),
+        h.state["config"],
+        h.root,
+    )
     return Verdict(h, "fail", "await_approval")
 
 

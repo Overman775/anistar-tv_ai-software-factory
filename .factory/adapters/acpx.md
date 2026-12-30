@@ -3,14 +3,14 @@
 Read [shared coordinator adapter rules](common.md) before dispatch.
 
 This adapter implements configured `runner: acpx` through
-`.factory/tooling/bin/cli acpx`; it shares the same orchestration/role contracts
+`factory acpx`; it shares the same orchestration/role contracts
 as native agents. ACP is the protocol, acpx is the client, and `opencode acp`
 is the configured OpenCode entry point. None is a replacement for workflow policy.
 
 Syntax is based on acpx v0.21.0 at
 `c0b9dfdfad12ed4fc000b8ef2efc4b5644f1c3dc` ([CLI](https://github.com/openclaw/acpx/blob/c0b9dfdfad12ed4fc000b8ef2efc4b5644f1c3dc/docs/CLI.md)).
-Install the pinned ACPX client with `cli integrations install acpx`. It uses
-`.factory/integrations/acpx/installed/node_modules/.bin/acpx` (`acpx.cmd` on
+Install the pinned ACPX client with `factory integrations install acpx`. It uses
+`~/.factory/integrations/acpx/installed/node_modules/.bin/acpx` (`acpx.cmd` on
 Windows). Backend installation, setup and authentication are separate project
 operations. Check backend capabilities before dispatch. The configured slot
 limit represents factory capacity.
@@ -18,8 +18,8 @@ limit represents factory capacity.
 ## Setup and preflight
 
 ```bash
-.factory/tooling/bin/cli acpx doctor
-.factory/tooling/bin/cli acpx setup opencode
+factory acpx doctor
+factory acpx setup opencode
 ```
 
 Setup validates executable and merges only `agents.opencode.argv` into the consumer
@@ -44,6 +44,8 @@ assignment. A failed set blocks prompt delivery and records an unknown attempt
 for reconciliation. Other harnesses require their own confirmed mapping.
 
 ## Dispatch
+
+The following `cli` workflow and ACPX dispatch examples describe the source-development layout (`.factory/tooling/bin/cli`); installed Local dispatch routes are not qualified here.
 
 The current helper dispatches Implement graph nodes. Other processes keep their
 own dispatch/staging; a context packet alone does not provide an ACP session driver.
@@ -85,7 +87,7 @@ process/session. Completion of one does not establish the others' completion.
 Use the exposed command wait mechanism; inspect backend status when reconciliation
 requires it. Do not resend a prompt merely to request a progress update.
 
-Use `cli acpx run NODE status --dispatch DISPATCH_ID` or `cli acpx run NODE show --dispatch DISPATCH_ID` to inspect.
+In source development, use `.factory/tooling/bin/cli acpx run NODE status --dispatch DISPATCH_ID` or `.factory/tooling/bin/cli acpx run NODE show --dispatch DISPATCH_ID` to inspect.
 The `cancel` action requests cancellation, and `close` soft-closes the saved session. Parent uses cancel/close only when authorized by
 checkpoint contract. These commands never release workflow ownership by
 themselves. Local PID/session status is not definitive proof of backend
@@ -105,7 +107,7 @@ local ledger is not a distributed semaphore. Do not enable acpx flows as a
 parallel/durable scheduler without separate verified support.
 
 The adapter returns live stdout/stderr paths plus `run_id`, `dispatch_id`, `stdout_ref` and
-`stderr_ref`. Use the refs with `cli workflow export-artifact RUN REF NEW_FILE` after
+`stderr_ref`. In source development, use the refs with `.factory/tooling/bin/cli workflow export-artifact RUN REF NEW_FILE` after
 cleanup. The journal stores the original output, including partial output from an interrupted
 call. Raw output and frozen assignments can contain sensitive source. The separate usage
 snapshot includes only session IDs, attempt metadata and provider counters. While a transport

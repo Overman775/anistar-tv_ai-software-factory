@@ -12,6 +12,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+import pytest
 from markdown_it import MarkdownIt
 
 from factory.paths import FACTORY_ROOT
@@ -101,6 +102,7 @@ def link_errors(root: Path, files: list[Path]) -> list[str]:
     return errors
 
 
+@pytest.mark.level("integration")
 class DocumentationTests(unittest.TestCase):
     def test_shipped_links(self) -> None:
         files = sorted((FACTORY_ROOT / "workflow").rglob("*.md"))
@@ -120,7 +122,7 @@ class DocumentationTests(unittest.TestCase):
             for token in tokens
             if token.type == "fence" and token.info in {"sh", "bash"}
         ]
-        args = [".factory/tooling/bin/cli", "help", "--json"]
+        args = ["factory", "help", "--json"]
         self.assertIn(args, examples)
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
@@ -136,7 +138,10 @@ class DocumentationTests(unittest.TestCase):
         output = json.loads(result.stdout)
         self.assertEqual(output["schema_version"], 1)
         paths = {tuple(command["path"]) for command in output["commands"]}
-        self.assertTrue({("workflow", "config"), ("checks", "run"), ("tooling", "check")} <= paths)
+        self.assertTrue(
+            {("workflow", "config"), ("checks", "run"), ("project", "context")} <= paths
+        )
+        self.assertNotIn(("tooling", "check"), paths)
 
     def test_linked_yaml_profile(self) -> None:
         rules = FACTORY_ROOT / "skills/factory-project-configure/references/rules.md"

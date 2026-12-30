@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import re
@@ -9,14 +10,16 @@ import ssl
 import sys
 import tempfile
 import time
+from codecs import lookup
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing, asynccontextmanager
 from contextvars import ContextVar
 from datetime import timedelta
+from email.message import Message
 from functools import partial
-from io import IOBase
+from io import BytesIO, IOBase
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO
+from typing import BinaryIO, Literal, TypedDict
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -28,16 +31,63 @@ from opensandbox.api.lifecycle.models import PolicyStatusResponse
 from opensandbox.api.lifecycle.types import Unset
 from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import SandboxApiException, SandboxException
-from opensandbox.models.execd import RunCommandOpts
-from opensandbox.models.sandboxes import NetworkPolicy, NetworkRule, SandboxFilter, SandboxInfo
+from opensandbox.models.execd import (
+    Execution,
+    ExecutionComplete,
+    ExecutionHandlers,
+    ExecutionInit,
+    OutputMessage,
+    RunCommandOpts,
+)
+from opensandbox.models.sandboxes import (
+    Host,
+    NetworkPolicy,
+    NetworkRule,
+    SandboxFilter,
+    SandboxInfo,
+    Volume,
+)
+from opensandbox.services.command import Commands
 from pydantic import ValidationError
 from pydantic_ai.workspaces import WorkspaceError, WorkspaceRef
 from pydantic_ai_harness.opensandbox_sandbox import OpenSandboxBackend
 
 from factory.environment import settings
 from factory.isolated_runs.binding import Binding
-from factory.isolated_runs.docker import OWNER_LABEL, RUN_LABEL, SCRATCH, WORKSPACE
-from factory.isolated_runs.observer import check_observer_output, observer_command
+from factory.isolated_runs.contracts import COLLECT_OUTPUT, Run
+from factory.isolated_runs.docker import (
+    OWNER_LABEL,
+    RUN_LABEL,
+    RUNTIME_PYTHON,
+    SANDBOX_CODEX_HOME,
+    SANDBOX_GROUPS,
+    SCRATCH,
+    WORKSPACE,
+)
+from factory.isolated_runs.observation_stream import (
+    OBSERVATION_CHUNK_BYTES,
+    OBSERVATION_OUTER_EVENT_BYTES,
+    ObservationError,
+    ObservationRequest,
+    _constant,
+    _unique,
+)
+from factory.isolated_runs.observation_transport import (
+    FIRST_FRAME_SECONDS,
+    OPEN_SECONDS,
+    REMOTE_REAP_SECONDS,
+    ObservationRetirementUnknown,
+    ObservationSession,
+    ReceiverOutput,
+    check_file_cancellation,
+    file_cancellation,
+)
+from factory.isolated_runs.observer import (
+    SUPERVISED_EXITS,
+    check_observer_output,
+    observer_command,
+    supervised_observer,
+)
 from factory.isolated_runs.opensandbox_contracts import (
     OpenSandboxAccessError,
     OpenSandboxCommandError,
@@ -50,9 +100,13 @@ from factory.isolated_runs.opensandbox_contracts import (
     OpenSandboxPolicyError,
     OpenSandboxUnavailable,
     SandboxResource,
+    SandboxRuntime,
 )
-from factory.isolated_runs.opensandbox_transfer import install_base
+from factory.isolated_runs.opensandbox_transfer import install_base, runtime_receiver_command
 from factory.isolated_runs.probe_deadline import probe_deadline, time_left
+from factory.isolated_runs.sandbox_qualification import SandboxQualification
+from factory.isolated_runs.worktree import receiver_command, source_observation_command
+from factory.runtime.history.artifact_ref import ARTIFACT_CHUNK_BYTES
 
 __all__ = [
     "OpenSandboxAccessError",
@@ -67,6 +121,7 @@ __all__ = [
     "OpenSandboxPolicyError",
     "OpenSandboxUnavailable",
     "SandboxResource",
+    "SandboxRuntime",
 ]
 
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}")
@@ -89,7 +144,7 @@ _REJECTED = {
     "SANDBOX::INVALID_METADATA_LABEL",
     "DOCKER::INVALID_ENTRYPOINT",
 }
-_ARCHIVE_OUTPUTS = {"journal.sqlite3", "review.sqlite3", "receiver.log"}
+_ARCHIVE_OUTPUTS = {"receiver.log"}
 _ARCHIVE_BUNDLE = re.compile(r"overfactory-git\.[A-Za-z0-9]{10}/result\.bundle")
 _CONTROL_READS = {"start-receipt.json", "answer.json", "transport-probe.txt"}
 _LEASE_REQUEST = re.compile(r"leases/[a-f0-9]{32}\.request")
@@ -106,6 +161,7 @@ _STATES = {
 }
 _SDK_LOG_PREFIXES = ("opensandbox", "pydantic_ai_harness.opensandbox_sandbox", "httpx", "httpcore")
 _SDK_REQUEST = ContextVar("factory_opensandbox_sdk_request", default=False)
+_SDK_CLOSE_SECONDS: ContextVar[float | None] = ContextVar("factory_opensandbox_close", default=None)
 
 
 class _SDKLogFilter(logging.Filter):
@@ -120,14 +176,179 @@ class _Redirect(ValueError):
     pass
 
 
+def _utf8_event_stream(headers: httpx.Headers) -> bool:
+    content_types = headers.get_list("content-type")
+    if len(content_types) != 1:
+        return False
+    content_type = Message()
+    content_type["content-type"] = content_types[0]
+    if content_type.get_content_type() != "text/event-stream":
+        return False
+    try:
+        return all(
+            isinstance(value, str) and lookup(value).name == "utf-8"
+            for name, value in content_type.get_params(failobj=[])
+            if name == "charset"
+        )
+    except LookupError:
+        return False
+
+
+def _event_data(record: bytes) -> bytes | None:
+    data = bytearray()
+    has_data = False
+    for raw in BytesIO(record):
+        line = raw.removesuffix(b"\n").removesuffix(b"\r")
+        if not line or line.startswith(b":"):
+            continue
+        field, _, value = line.partition(b":")
+        value = value.removeprefix(b" ")
+        if field == b"data":
+            if has_data:
+                data.extend(b"\n")
+            data.extend(value)
+            has_data = True
+        elif field not in {b"event", b"id", b"retry"}:
+            raise ObservationError("invalid")
+    return bytes(data) if has_data else None
+
+
+def _validate_outer_event(record: bytes, *, legacy: bool) -> None:
+    """Refuse input the pinned SDK could otherwise ignore or silently coerce."""
+    try:
+        text = record.decode("utf-8")
+        # HTTPX's line iterator also splits these characters. The capped wire
+        # gate and the SDK must agree on LF/CRLF boundaries before decoding data.
+        if any(separator in text for separator in "\v\f\x1c\x1d\x1e\x85\u2028\u2029") or (
+            "\r" in text.replace("\r\n", "")
+        ):
+            raise ObservationError("invalid")
+        raw = record.strip() if legacy else _event_data(record)
+        if raw is None:
+            return  # Standard SSE comments and metadata carry no observation data.
+        if legacy and (b"\n" in raw or b"\r" in raw):
+            raise ObservationError("invalid")
+        event = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_constant)
+    except ObservationError:
+        raise
+    except ValueError, RecursionError:
+        raise ObservationError("invalid") from None
+    if not isinstance(event, dict) or type(event.get("timestamp")) is not int:
+        raise ObservationError("invalid")
+    kind = event.get("type")
+    if not isinstance(kind, str) or kind not in {
+        "init",
+        "stdout",
+        "stderr",
+        "execution_complete",
+        "execution_count",
+        "ping",
+        "error",
+    }:
+        raise ObservationError("invalid")
+    if kind in {"init", "stdout", "stderr"} and not isinstance(event.get("text"), str):
+        raise ObservationError("invalid")
+    if event.get("text") is not None and not isinstance(event["text"], str):
+        raise ObservationError("invalid")
+    if event.get("results") is not None or kind != "error" and event.get("error") is not None:
+        raise ObservationError("invalid")
+    for key in ("execution_count", "execution_time"):
+        value = event.get(key)
+        if value is not None and type(value) is not int:
+            raise ObservationError("invalid")
+    if kind == "error":
+        details = event.get("error")
+        if not isinstance(details, dict):
+            raise ObservationError("invalid")
+        exit_code = details.get("exit_code")
+        if exit_code is not None and type(exit_code) is not int:
+            raise ObservationError("invalid")
+        if any(
+            value is not None and not isinstance(value, str)
+            for value in (details.get("ename"), details.get("evalue"))
+        ):
+            raise ObservationError("invalid")
+        trace = details.get("traceback")
+        if (
+            trace is not None
+            and not isinstance(trace, str)
+            and (not isinstance(trace, list) or any(not isinstance(line, str) for line in trace))
+        ):
+            raise ObservationError("invalid")
+
+
+class _ObservationBody(httpx.AsyncByteStream):
+    """Limit the raw bytes before the SDK accumulates an event or body."""
+
+    def __init__(self, stream: httpx.AsyncByteStream, *, observer: _Transport | None):
+        self._stream = stream
+        self._observer = observer
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if self._observer is None:
+            size = 0
+            async for data in self._stream:
+                size += len(data)
+                if size > OBSERVATION_OUTER_EVENT_BYTES:
+                    raise ObservationError("limit")
+                yield data
+            return
+
+        record = bytearray()
+        line_size = 0
+        legacy: bool | None = None
+        carriage_return = False
+        first = True
+        async for data in self._stream:
+            received_at = time.monotonic()
+            for byte in data:
+                if not record:
+                    # The SDK consumes a single event at a time, even when several
+                    # arrived together. Preserve the first read across split events.
+                    self._observer.observation_received_at = received_at
+                if len(record) >= OBSERVATION_OUTER_EVENT_BYTES:
+                    raise ObservationError("limit")
+                record.append(byte)
+                if byte != 10:
+                    line_size += 1
+                    carriage_return = byte == 13
+                    if legacy is None and byte not in b" \t\r\v\f\xef\xbb\xbf":
+                        legacy = byte in b"{["
+                    continue
+                if legacy is not None and (
+                    line_size == 0 or not legacy and line_size == 1 and carriage_return
+                ):
+                    event = bytes(record)
+                    _validate_outer_event(
+                        event.removeprefix(b"\xef\xbb\xbf") if first else event, legacy=legacy
+                    )
+                    first = False
+                    record.clear()
+                    yield event
+                line_size = 0
+        if record:
+            raise ObservationError("interrupted")
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
 async def _close[T](close: Callable[[], Awaitable[T]]) -> T:
     try:
-        remaining = time_left()
+        remaining = time_left(_SDK_CLOSE_SECONDS.get())
     except TimeoutError:
         # Cancellation of the request may already be unwinding. Bound cleanup independently.
         remaining = 0
     async with asyncio.timeout(remaining):
-        return await close()
+        stop = file_cancellation.get()
+        if remaining is None or stop is None or stop.owner is not asyncio.current_task():
+            return await close()
+        # Preserve the original task and deadline, including nested response closes.
+        previous, stop.closing = stop.closing, True
+        try:
+            return await close()
+        finally:
+            stop.closing = previous
 
 
 @asynccontextmanager
@@ -152,6 +373,88 @@ class _Transport(httpx.AsyncHTTPTransport):
         self.create_status: int | None = None
         self.create_unsent = False
         self.cleaned_id: str | None = None
+        self.observation_resource: str | None = None
+        self.observation_admission: asyncio.Future[None] | None = None
+        self.reap_deadline: float | None = None
+        self.observation_execution: str | None = None
+        self.observation_received_at: float | None = None
+        self.observation_sent = False
+        self.observation_retired = False
+        self.collect_output: tuple[str, int] | None = None
+        self.collect_get_sent = False
+        self.collect_stream: _CollectBody | None = None
+
+    def collect_reader_closed(self) -> bool:
+        return not self.collect_get_sent or (
+            self.collect_stream is not None and self.collect_stream.closed
+        )
+
+    async def _guard_collect_response(self, response: httpx.Response, size: int) -> None:
+        assert isinstance(response.stream, httpx.AsyncByteStream)
+        self.collect_stream = _CollectBody(response.stream, closed=response.is_closed)
+        response.stream = self.collect_stream
+        length = response.headers.get("content-length")
+        if (
+            response.status_code != 200
+            or response.headers.get("content-encoding", "identity") != "identity"
+            or length is not None
+            and length != str(size)
+        ):
+            await response.aclose()
+            raise OpenSandboxPolicyError("OpenSandbox collect response size or encoding changed")
+
+    def _observe_request(self, request: httpx.Request, resource: str) -> bool:
+        lifecycle = f"/v1/sandboxes/{resource}"
+        entry = f"{lifecycle}/proxy/44772/command"
+        path = request.url.path
+        execution = self.observation_execution
+        if request.method == "POST" and path == entry and not request.url.query:
+            if self.observation_sent:
+                raise ObservationError("binding")
+            return True
+        if request.method == "GET":
+            if (
+                self.observation_retired
+                and self.collect_output is not None
+                and path == f"{lifecycle}/proxy/44772/files/download"
+            ):
+                return False
+            if path == lifecycle and not request.url.query:
+                return False
+            if path in {f"{lifecycle}/endpoints/44772", f"{lifecycle}/endpoints/18080"} and (
+                request.url.params.multi_items() == [("use_server_proxy", "true")]
+            ):
+                return False
+        if execution and (
+            request.method == "GET"
+            and path == f"{entry}/status/{execution}"
+            and not request.url.query
+            or request.method == "DELETE"
+            and path == entry
+            and request.url.params.multi_items() == [("id", execution)]
+        ):
+            return False
+        raise ObservationError("binding")
+
+    async def _guard_observation_response(self, response: httpx.Response, *, follows: bool) -> None:
+        if (
+            response.is_redirect
+            or response.headers.get("content-encoding", "identity") != "identity"
+        ):
+            await response.aclose()
+            raise ObservationError("binding")
+        events = follows and response.status_code == 200
+        if events and not _utf8_event_stream(response.headers):
+            await response.aclose()
+            raise ObservationError("invalid")
+        if response.is_stream_consumed:
+            if len(response.content) > OBSERVATION_OUTER_EVENT_BYTES:
+                raise ObservationError("limit")
+            if events:
+                self.observation_received_at = time.monotonic()
+        else:
+            assert isinstance(response.stream, httpx.AsyncByteStream)
+            response.stream = _ObservationBody(response.stream, observer=self if events else None)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if (request.url.scheme, request.url.host, request.url.port) != (
@@ -160,15 +463,51 @@ class _Transport(httpx.AsyncHTTPTransport):
             self.origin.port,
         ):
             raise _Redirect("OpenSandbox endpoint differs from the pinned origin")
+        observer = self.observation_resource is not None
+        follows = False
+        if self.observation_resource is not None:
+            follows = self._observe_request(request, self.observation_resource)
+            request.headers["accept-encoding"] = "identity"
+        collect = self.collect_output if request.url.path.endswith("/files/download") else None
+        if collect is not None:
+            collect_resource, _ = collect
+            if (
+                request.method != "GET"
+                or request.url.path
+                != f"/v1/sandboxes/{collect_resource}/proxy/44772/files/download"
+                or request.url.params.multi_items() != [("path", f"{SCRATCH}/{COLLECT_OUTPUT}")]
+                or "range" in request.headers
+                or self.collect_get_sent
+            ):
+                raise OpenSandboxPolicyError("OpenSandbox collect path or range changed")
+            request.headers["accept-encoding"] = "identity"
         create = request.method == "POST" and request.url.path == "/v1/sandboxes"
         try:
             # A shielded SDK cancellation can try a cleanup request after the deadline.
             async with asyncio.timeout(time_left()):
+                if follows:
+                    if (
+                        self.observation_admission is not None
+                        and self.observation_admission.cancelled()
+                    ):
+                        raise asyncio.CancelledError
+                    self.observation_sent = True
+                if collect is not None:
+                    check_file_cancellation()
+                    self.collect_get_sent = True
                 response = await super().handle_async_request(request)
         except httpx.ConnectError, httpx.ConnectTimeout:
             if create:
                 self.create_unsent = True
+            if follows:
+                self.observation_sent = False
+            if collect is not None:
+                self.collect_get_sent = False
             raise
+        if collect is not None:
+            await self._guard_collect_response(response, collect[1])
+        elif observer:
+            await self._guard_observation_response(response, follows=follows)
         if create:
             self.create_status = response.status_code
         if (
@@ -181,6 +520,19 @@ class _Transport(httpx.AsyncHTTPTransport):
             if _ID.fullmatch(sandbox_id):
                 self.cleaned_id = sandbox_id
         return response
+
+
+class _CollectBody(httpx.AsyncByteStream):
+    def __init__(self, stream: httpx.AsyncByteStream, *, closed: bool) -> None:
+        self._stream = stream
+        self.closed = closed
+
+    def __aiter__(self) -> AsyncIterator[bytes]:
+        return self._stream.__aiter__()
+
+    async def aclose(self) -> None:
+        await _close(self._stream.aclose)
+        self.closed = True
 
 
 def _access(error: BaseException) -> bool:
@@ -202,6 +554,183 @@ def _failure(error: BaseException) -> OpenSandboxError:
     return OpenSandboxUnavailable("OpenSandbox did not confirm the requested operation")
 
 
+def _observation_failure(error: BaseException) -> ObservationError:
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ObservationError):
+            return ObservationError(current.code)
+        current = current.__cause__ or current.__context__
+    return ObservationError("binding" if _access(error) else "interrupted")
+
+
+async def _retire_command(
+    commands: Commands,
+    execution: str | None,
+    initialized_at: float | None,
+    *,
+    deadline: float | None,
+) -> None:
+    if execution is None or initialized_at is None:
+        raise ObservationRetirementUnknown()
+    try:
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        remaining = time_left(REMOTE_REAP_SECONDS)
+        assert remaining is not None
+        limit = now + remaining
+        deadline = limit if deadline is None else min(deadline, limit)
+        if deadline <= now:
+            raise ObservationRetirementUnknown()
+        async with asyncio.timeout_at(deadline):
+            # Init identifies the command before its supervisor may handle signals.
+            # Leave at least half the reap budget for status, interrupt and exit proof.
+            grace = REMOTE_REAP_SECONDS / 2
+            delay = min(initialized_at + grace, deadline - grace) - now
+            if delay > 0:
+                await asyncio.sleep(delay)
+            status = await commands.get_command_status(execution)
+            if status.id != execution or status.running is None:
+                raise ObservationRetirementUnknown()
+            if status.running:
+                await commands.interrupt(execution)
+            while status.running is True:
+                await asyncio.sleep(0.025)
+                status = await commands.get_command_status(execution)
+                if status.id != execution:
+                    raise ObservationRetirementUnknown()
+            if status.running is False and status.exit_code in SUPERVISED_EXITS:
+                return
+    except TimeoutError, SandboxException, httpx.HTTPError, ObservationError:
+        raise ObservationRetirementUnknown() from None
+    raise ObservationRetirementUnknown()
+
+
+async def _await_command(
+    command: asyncio.Task[Execution], transport: _Transport, admission: asyncio.Future[None]
+) -> Execution:
+    # Up to init, the SDK is the only source of the identity required for retirement.
+    def ended(_: asyncio.Task[Execution]) -> None:
+        if not admission.done():
+            admission.set_result(None)
+
+    command.add_done_callback(ended)
+    try:
+        await admission
+    except asyncio.CancelledError:
+        if not transport.observation_sent or transport.observation_execution is not None:
+            command.cancel()
+        else:
+            # Share the original reap window with the exact status check. The init
+            # callback stops the stream before data even if both arrive together.
+            try:
+                remaining = time_left(REMOTE_REAP_SECONDS)
+            except TimeoutError:
+                remaining = 0.0
+            assert remaining is not None
+            transport.reap_deadline = asyncio.get_running_loop().time() + remaining
+        async with asyncio.timeout_at(transport.reap_deadline):
+            await command
+        raise
+    return await command
+
+
+async def _follow_command(
+    commands: Commands,
+    argv: tuple[str, ...],
+    output: ReceiverOutput,
+    transport: _Transport,
+    duration: float,
+    record_execution: Callable[[str], Awaitable[None]] | None,
+    *,
+    collect: bool = False,
+) -> int:
+    execution: str | None = None
+    initialized_at: float | None = None
+    complete = False
+    admission: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    transport.observation_admission = admission
+    transport.reap_deadline = None
+
+    async def initialized(event: ExecutionInit) -> None:
+        nonlocal execution, initialized_at
+        if execution is not None or not _ID.fullmatch(event.id):
+            raise ObservationError("binding")
+        transport.observation_execution = execution = event.id
+        initialized_at = asyncio.get_running_loop().time()
+        if record_execution is not None:
+            await record_execution(execution)
+        if admission.cancelled():
+            raise asyncio.CancelledError
+        admission.set_result(None)
+
+    async def stdout(message: OutputMessage) -> None:
+        received_at = transport.observation_received_at
+        if execution is None or received_at is None:
+            raise ObservationError("binding")
+        raw = message.text.encode("utf-8")
+        for start in range(0, len(raw), OBSERVATION_CHUNK_BYTES):
+            await output.stdout(
+                raw[start : start + OBSERVATION_CHUNK_BYTES], received_at=received_at
+            )
+
+    async def stderr(message: OutputMessage) -> None:
+        output.stderr(message.text.encode("utf-8"))
+
+    async def completed(_event: ExecutionComplete) -> None:
+        nonlocal complete
+        if complete or execution is None:
+            raise ObservationError("invalid")
+        complete = True
+
+    retired = False
+    try:
+        output.started()
+        command = commands.run(
+            list(argv),
+            opts=RunCommandOpts(working_directory=WORKSPACE, timeout=timedelta(seconds=duration)),
+            handlers=ExecutionHandlers(
+                on_init=initialized,
+                on_stdout=stdout,
+                on_stderr=stderr,
+                on_execution_complete=completed,
+                skip_accumulation=True,
+            ),
+        )
+        received = await _await_command(asyncio.create_task(command), transport, admission)
+        if execution is None or received.id != execution:
+            raise ObservationError("binding")
+        status = await commands.get_command_status(execution)
+        retired = (
+            status.id == execution
+            and status.running is False
+            and status.exit_code in SUPERVISED_EXITS
+        )
+        transport.observation_retired = retired
+        if (
+            not retired
+            or status.exit_code != received.exit_code
+            or status.exit_code == 0
+            and not complete
+        ):
+            raise ObservationError("interrupted")
+        assert status.exit_code is not None
+        if received.error is not None and status.exit_code == 0:
+            raise ObservationError("invalid")
+        return status.exit_code
+    finally:
+        if (transport.observation_sent or execution is not None) and not retired:
+            await _retire_command(
+                commands, execution, initialized_at, deadline=transport.reap_deadline
+            )
+            transport.observation_retired = True
+        if not collect and (
+            transport.observation_retired or not transport.observation_sent and execution is None
+        ):
+            output.retired()
+
+
 def _remote_path(path: str) -> str:
     parsed = PurePosixPath(path)
     if (
@@ -217,6 +746,10 @@ def _remote_path(path: str) -> str:
 
 def _file_check(path: str) -> tuple[str, ...]:
     return ("sh", "-ec", 'test -f "$1" && test "$(realpath -e -- "$1")" = "$1"', "sh", path)
+
+
+class _WorkerExchangeVolume(TypedDict, total=False):
+    volumes: list[Volume]
 
 
 class OpenSandboxAdapter:
@@ -305,7 +838,7 @@ class OpenSandboxAdapter:
         ):
             raise OpenSandboxOwnershipError("OpenSandbox resource identity or ownership changed")
         image = info.image.image if info.image is not None else ""
-        _, _, digest = image.partition("@")
+        digest = image.rsplit("@", maxsplit=1)[-1]
         platform = info.platform
         state = info.status.state.lower()
         return SandboxResource(
@@ -386,9 +919,43 @@ class OpenSandboxAdapter:
         return asyncio.run(inspect())
 
     def create(self, run_id: str, image: str) -> SandboxResource:
-        return asyncio.run(self._create(run_id, image))
+        return asyncio.run(self._create(run_id, image, {}))
 
-    async def _create(self, run_id: str, image: str) -> SandboxResource:
+    def create_qualified(self, run: Run, qualification: SandboxQualification) -> SandboxResource:
+        target = qualification.target
+        if str(self._origin).rstrip("/") != target.origin or self._egress_policy.egress != [
+            NetworkRule(action="allow", target=name) for name in target.egress_targets
+        ]:
+            raise OpenSandboxAccessError(
+                "OpenSandbox qualification differs from the selected server"
+            )
+        try:
+            exchange, login = qualification.create_mounts(run, self.project_id)
+        except (OSError, ValueError) as exc:
+            raise OpenSandboxAccessError("OpenSandbox qualification was rejected") from exc
+        volumes = [
+            Volume(
+                name="factory-worker-groups",
+                host=Host(path=str(exchange)),
+                mountPath=SANDBOX_GROUPS,
+                readOnly=True,
+            )
+        ]
+        if login is not None:
+            volumes.append(
+                Volume(
+                    name="factory-stand-codex",
+                    host=Host(path=str(login)),
+                    mountPath=SANDBOX_CODEX_HOME,
+                    readOnly=True,
+                )
+            )
+        assert run.image is not None
+        return asyncio.run(self._create(run.id, run.image, {"volumes": volumes}))
+
+    async def _create(
+        self, run_id: str, image: str, mounts: _WorkerExchangeVolume
+    ) -> SandboxResource:
         labels = self._labels(run_id)
         if not image.strip():
             raise OpenSandboxCreateRejected("OpenSandbox requires an image reference")
@@ -401,6 +968,7 @@ class OpenSandboxAdapter:
                     metadata=labels,
                     network_policy=self._egress_policy,
                     connection_config=connection,
+                    **mounts,
                 )
             except (SandboxException, httpx.HTTPError) as exc:
                 if transport.cleaned_id is not None and await self._confirmed_cleaned(
@@ -604,6 +1172,184 @@ class OpenSandboxAdapter:
 
         return asyncio.run(observe())
 
+    async def follow_observation(
+        self,
+        resource: SandboxResource,
+        request: ObservationRequest,
+        output: ObservationSession,
+        *,
+        runtime: str | None,
+        record_execution: Callable[[str], Awaitable[None]] | None = None,
+    ) -> int:
+        duration = FIRST_FRAME_SECONDS + request.lease_ms / 1_000
+        if runtime is None:
+            receiver = source_observation_command(SCRATCH, *request.arguments())
+        else:
+            receiver = runtime_receiver_command(
+                runtime,
+                "--detached-runtime",
+                runtime,
+                "observe",
+                SCRATCH,
+                *request.arguments(),
+                installed=True,
+            )
+        command = supervised_observer(receiver[0], receiver, duration)
+        deadline = time.monotonic() + OPEN_SECONDS + request.lease_ms / 1_000 + REMOTE_REAP_SECONDS
+        async with self._scoped_receiver(resource, deadline) as (sandbox, transport):
+            return await _follow_command(
+                sandbox.commands, command, output, transport, duration, record_execution
+            )
+
+    async def execute_collect(
+        self,
+        resource: SandboxResource,
+        request: str,
+        output: ReceiverOutput,
+        *,
+        runtime: str | None,
+        deadline: float,
+        record_execution: Callable[[str], Awaitable[None]] | None,
+    ) -> int:
+        return await self._execute_bounded_receiver(
+            resource, "collect", (request,), output, runtime, deadline, record_execution
+        )
+
+    async def execute_terminal_observe(
+        self,
+        resource: SandboxResource,
+        request: str,
+        output: ReceiverOutput,
+        *,
+        runtime: str | None,
+        deadline: float,
+        record_execution: Callable[[str], Awaitable[None]] | None,
+    ) -> int:
+        return await self._execute_bounded_receiver(
+            resource, "observe", ("terminal", request), output, runtime, deadline, record_execution
+        )
+
+    async def confirm_supervised_command_exit(
+        self, resource: SandboxResource, execution: str, *, deadline: float, wait: bool = False
+    ) -> bool:
+        """Read exact command status using the same resource-scoped SDK authority."""
+        if not _ID.fullmatch(execution):
+            return False
+        async with (
+            asyncio.timeout(deadline - time.monotonic()),
+            self._scoped_receiver(resource, deadline) as (sandbox, transport),
+        ):
+            transport.observation_execution = execution
+            while True:
+                status = await sandbox.commands.get_command_status(execution)
+                if status.id != execution:
+                    return False
+                if status.running is False:
+                    return status.exit_code in SUPERVISED_EXITS
+                if status.running is not True or not wait:
+                    return False
+                await asyncio.sleep(0.25)
+
+    async def _execute_bounded_receiver(
+        self,
+        resource: SandboxResource,
+        action: Literal["collect", "observe"],
+        arguments: tuple[str, ...],
+        output: ReceiverOutput,
+        runtime: str | None,
+        deadline: float,
+        record_execution: Callable[[str], Awaitable[None]] | None,
+    ) -> int:
+        duration = output.command_seconds
+        if runtime is None:
+            receiver = receiver_command(action, SCRATCH, *arguments, posix=True)
+            python = ".factory/.venv/bin/python"
+        else:
+            receiver = runtime_receiver_command(
+                runtime, "--detached-runtime", runtime, action, SCRATCH, *arguments, installed=True
+            )
+            python = receiver[0]
+        command = supervised_observer(python, receiver, duration)
+        async with self._collect_receiver(resource, deadline, output) as (sandbox, transport):
+            return await _follow_command(
+                sandbox.commands,
+                command,
+                output,
+                transport,
+                duration,
+                record_execution,
+                collect=True,
+            )
+
+    @asynccontextmanager
+    async def _collect_receiver(
+        self, resource: SandboxResource, deadline: float, output: ReceiverOutput
+    ) -> AsyncIterator[tuple[Sandbox, _Transport]]:
+        # Command retirement does not close the SDK response and transport. Keep
+        # the permit through their confirmed teardown, including a failed read.
+        check_file_cancellation()
+        transport = None
+        failure: BaseException | None = None
+        try:
+            async with self._scoped_receiver(resource, deadline) as (sandbox, transport):
+                try:
+                    check_file_cancellation()
+                    yield sandbox, transport
+                except (Exception, asyncio.CancelledError) as exc:
+                    failure = exc
+        except Exception, asyncio.CancelledError:
+            if transport is not None:
+                raise ObservationRetirementUnknown() from None
+            raise
+        assert transport is not None
+        if (
+            isinstance(failure, ObservationRetirementUnknown)
+            or not transport.collect_reader_closed()
+        ):
+            raise ObservationRetirementUnknown() from None
+        if transport.observation_retired or (
+            not transport.observation_sent and transport.observation_execution is None
+        ):
+            output.retired()
+        if isinstance(failure, (SandboxException, WorkspaceError, httpx.HTTPError, _Redirect)):
+            raise _observation_failure(failure) from None
+        if failure is not None:
+            raise failure
+
+    @asynccontextmanager
+    async def _scoped_receiver(
+        self, resource: SandboxResource, deadline: float
+    ) -> AsyncIterator[tuple[Sandbox, _Transport]]:
+        close_limit = _SDK_CLOSE_SECONDS.set(REMOTE_REAP_SECONDS)
+        transport: _Transport | None = None
+        try:
+            with probe_deadline(deadline):
+                async with self._session() as scoped_transport:
+                    transport = scoped_transport
+                    transport.observation_resource = resource.id
+                    connection = self._connection(transport)
+                    await self._running(connection, resource)
+                    client = await Sandbox.connect(
+                        resource.id,
+                        connection_config=connection,
+                        connect_timeout=timedelta(seconds=FIRST_FRAME_SECONDS),
+                        skip_health_check=True,
+                    )
+                    async with _sdk_context(client) as sandbox:
+                        yield sandbox, transport
+        except OpenSandboxOwnershipError, OpenSandboxPolicyError, OpenSandboxAccessError:
+            raise ObservationError("binding") from None
+        except (SandboxException, WorkspaceError, httpx.HTTPError, _Redirect) as exc:
+            raise _observation_failure(exc) from None
+        finally:
+            _SDK_CLOSE_SECONDS.reset(close_limit)
+            if (
+                transport is not None
+                and transport.observation_sent
+                and not transport.observation_retired
+            ):
+                raise ObservationRetirementUnknown() from None
+
     def verify_egress(self, resource: SandboxResource) -> None:
         if resource.expires_at is not None:
             raise OpenSandboxPolicyError("OpenSandbox imposed an automatic deletion deadline")
@@ -708,18 +1454,46 @@ class OpenSandboxAdapter:
         checkpoint: Callable[[], None],
         record: Callable[[dict[str, object]], None] | None = None,
         overlay: Mapping[str, bytes] | None = None,
+        runtime: SandboxRuntime | None = None,
     ) -> dict[str, object]:
         if (
             binding.run_id != resource.run_id
             or binding.workspace != WORKSPACE
             or binding.resource_id != resource.id
+            or binding.worker_scope is not None
+            and (
+                not binding.opensandbox
+                or binding.worker_scope.address.factory_id != self.project_id
+            )
         ):
             raise OpenSandboxOwnershipError(
                 "OpenSandbox preparation binding differs from its resource"
             )
+        if runtime is not None:
+            image_id = runtime.image.rsplit("@", maxsplit=1)[-1]
+            if (
+                resource.image != runtime.image
+                or not _DIGEST.fullmatch(image_id)
+                or resource.image_id != image_id
+            ):
+                raise OpenSandboxPolicyError("OpenSandbox Runtime image differs from its pin")
+            intake, scope = binding.intake, binding.worker_scope
+            if (
+                binding.mode != "container"
+                or intake is None
+                or scope is None
+                or (scope.address.run_id, scope.resource_id, scope.start_attempt_id)
+                != (binding.run_id, binding.resource_id, binding.start_attempt_id)
+                or binding.base_sha != base_commit
+                or (runtime.payload.graph_sha256, runtime.payload.policy_sha256)
+                != (intake.graph_sha256, intake.policy_sha256)
+            ):
+                raise OpenSandboxPolicyError("OpenSandbox Runtime payload differs from its intake")
+            if self._credential_names:
+                raise OpenSandboxPolicyError("OpenSandbox Runtime requires server-side credentials")
         self.verify_egress(resource)
         checkpoint()
-        credentials = self._credentials()
+        credentials = {} if binding.worker_scope is not None else self._credentials()
         return install_base(
             self,
             resource,
@@ -733,6 +1507,7 @@ class OpenSandboxAdapter:
             checkpoint=checkpoint,
             record=record,
             overlay=overlay,
+            runtime=runtime,
         )
 
     def _upload(
@@ -858,3 +1633,71 @@ class OpenSandboxAdapter:
             temporary.replace(target)
         finally:
             temporary.unlink(missing_ok=True)
+
+    async def download_collect(
+        self,
+        resource: SandboxResource,
+        file: BinaryIO,
+        size: int,
+        output: ReceiverOutput,
+        *,
+        installed: bool,
+        deadline: float,
+        record_execution: Callable[[str], Awaitable[None]] | None,
+    ) -> None:
+        source = f"{SCRATCH}/{COLLECT_OUTPUT}"
+        duration = min(output.command_seconds, 8)
+        stat_command = (
+            "sh",
+            "-ec",
+            'test -f "$1" && test "$(realpath -e -- "$1")" = "$1" && '
+            'test "$(stat -c "%h:%a:%s" -- "$1")" = "1:600:$2"',
+            "sh",
+            source,
+            str(size),
+        )
+        python = RUNTIME_PYTHON if installed else ".factory/.venv/bin/python"
+        async with (
+            self._collect_receiver(resource, deadline, output) as (sandbox, transport),
+            asyncio.timeout(time_left()) as phase,
+        ):
+            status = await _follow_command(
+                sandbox.commands,
+                supervised_observer(python, stat_command, duration),
+                output,
+                transport,
+                duration,
+                record_execution,
+                collect=True,
+            )
+            if status != 0:
+                raise OpenSandboxPolicyError("OpenSandbox collect output metadata differs")
+            check_file_cancellation()
+            transport.collect_output = (resource.id, size)
+            received = 0
+            # Once GET is sent, a session stop needs the actual response to prove closure.
+            stop = file_cancellation.get()
+            if stop is not None and stop.owner is asyncio.current_task():
+                stop.acquiring = phase
+            try:
+                chunks = await sandbox.files.read_bytes_stream(
+                    source, chunk_size=ARTIFACT_CHUNK_BYTES
+                )
+            finally:
+                if stop is not None and stop.acquiring is phase:
+                    stop.acquiring = None
+            try:
+                check_file_cancellation()
+                async for chunk in chunks:
+                    received += len(chunk)
+                    if received > size:
+                        raise OpenSandboxPolicyError("OpenSandbox collect output exceeds its size")
+                    file.write(chunk)
+            finally:
+                try:
+                    await _close(chunks.aclose)
+                except Exception, asyncio.CancelledError:
+                    raise ObservationRetirementUnknown() from None
+            if received != size:
+                raise OpenSandboxPolicyError("OpenSandbox collect output is incomplete")
+        check_file_cancellation()

@@ -10,16 +10,19 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from factory.ocr import resolve_ocr
 from factory.paths import FACTORY_ROOT
 from factory.review import policy_import
 from factory.review.path_policy import disk_reader, load_policy
-from factory.review.rule_selection import Entry, FileSide, RuleMap, decode, resolve
+from factory.review.rule_selection import Entry, FileSide, Rule, RuleMap, decode, resolve
 from tests import CLI
 from tests.ocr_fixture import provision
 
 
 class PolicyImportTests(unittest.TestCase):
+    @pytest.mark.level("unit")
     def test_repeated_text_import_does_not_duplicate_an_extension(self) -> None:
         source = b"Upstream guidance.\n"
         for before, after in (
@@ -47,6 +50,28 @@ class PolicyImportTests(unittest.TestCase):
                     self.assertEqual(
                         policy_import._text(updated, [choice], Path("."), "upstream"), updated
                     )
+
+
+class OcrDecodeTests(unittest.TestCase):
+    @pytest.mark.level("unit")
+    def test_delegate_requires_a_system_rule_for_each_requested_file(self) -> None:
+        row = {"source": "system", "pattern": "default", "rule": "Text", "files": ["one"]}
+        valid = {"schema_version": "1", "groups": [row]}
+        self.assertEqual(
+            decode(json.dumps(valid).encode(), "1", ["one"], "ocr", []),
+            {"one": Rule("ocr", "default", "built-in", "Text")},
+        )
+        for spec, message in (
+            ({"schema_version": "0", "groups": [row]}, "does not use schema"),
+            (
+                {"schema_version": "1", "groups": [{**row, "source": "project"}]},
+                "unexpected source",
+            ),
+            ({"schema_version": "1", "groups": [row, row]}, "duplicate path"),
+            ({"schema_version": "1", "groups": []}, "did not cover"),
+        ):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, message):
+                decode(json.dumps(spec).encode(), "1", ["one"], "ocr", [])
 
 
 class OcrRuleTests(unittest.TestCase):
@@ -87,6 +112,7 @@ class OcrRuleTests(unittest.TestCase):
         )
         return json.loads(done.stdout), done.returncode
 
+    @pytest.mark.level("integration")
     def test_working_order_partial_failure_and_future_paths(self) -> None:
         broad = '  - {paths: ["**/*.dart"], file: instructions/general.md}\n'
         narrow = '  - {paths: ["lib/refunds/**", "**/*.m"], file: instructions/payment.md}\n'
@@ -100,9 +126,10 @@ class OcrRuleTests(unittest.TestCase):
         self.assertEqual(0, code)
         self.assertEqual("name", result["basis"])
         self.assertFalse((self.root / path).exists())
-        self.assertEqual(
-            ["default", "**/*.dart", "**/*.dart"], [rule["pattern"] for rule in result["rules"]]
-        )
+        self.assertEqual(["ocr", "factory", "project"], [rule["layer"] for rule in result["rules"]])
+        self.assertEqual("default", result["rules"][0]["pattern"])
+        self.assertEqual("unmatched", result["rules"][1]["status"])
+        self.assertEqual("**/*.dart", result["rules"][2]["pattern"])
         self.assertFalse(any("text" in rule for rule in result["rules"]))
 
         rule_map.write_text("rules:\n" + narrow + broad)
@@ -126,7 +153,7 @@ class OcrRuleTests(unittest.TestCase):
         partial, code = self.rules(path)
         self.assertEqual(1, code)
         self.assertEqual("⚠️ **Проверка неполная**", partial["heading"])
-        self.assertEqual(2, partial["calls"])
+        self.assertEqual(1, partial["calls"])
         self.assertIn("instructions/payment.md", partial["rules"][2]["reason"])
         rule_map.write_text(
             "rules:\n" + broad + '  - {paths: ["lib/[abc"], file: instructions/payment.md}\n'
@@ -135,6 +162,7 @@ class OcrRuleTests(unittest.TestCase):
         self.assertEqual(1, code)
         self.assertIn("rules[2].paths[1]", partial["rules"][2]["reason"])
 
+    @pytest.mark.level("integration")
     def test_real_delegate_preserves_provenance_and_isolates_other_git_settings(self) -> None:
         sibling = self.root / "sibling"
         sibling.mkdir()
@@ -201,17 +229,7 @@ class OcrRuleTests(unittest.TestCase):
         )
         self.assertEqual(6, pack["calls"])
 
-    def test_invalid_delegate_cannot_be_accepted(self) -> None:
-        row = {"source": "system", "pattern": "default", "rule": "Text", "files": ["one"]}
-        for spec in (
-            {"schema_version": "0", "groups": [row]},
-            {"schema_version": "1", "groups": [{**row, "source": "project"}]},
-            {"schema_version": "1", "groups": [row, row]},
-            {"schema_version": "1", "groups": []},
-        ):
-            with self.subTest(spec=spec), self.assertRaises(ValueError):
-                decode(json.dumps(spec).encode(), "1", ["one"], "ocr", [])
-
+    @pytest.mark.level("integration")
     def test_project_policy_never_opens_other_secrets(self) -> None:
         (self.project / "review-filters.yaml").write_text(
             "include_patterns: ['.factory/.env.example', '**/.env.sample', '.private/.env.example']\n"

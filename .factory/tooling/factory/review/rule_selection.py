@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 import tempfile
 from collections.abc import Callable, Sequence
@@ -15,6 +17,7 @@ from factory.ocr import OcrInstallation, git_executable, isolated_environment
 from factory.project.profile_io import fingerprint, parse_yaml
 from factory.review.path_policy import Reader, checked_glob
 from factory.review.protocol.contracts import valid_scope_path
+from factory.runtime.commands.boundary import capture_project_command
 
 RULE_FILE = "review-rules.yaml"
 LAYERS = ("ocr", "factory", "project")
@@ -193,18 +196,26 @@ def path_chunks(paths: Sequence[str], limit: int) -> list[list[str]]:
     return result
 
 
-def _execute(argv: list[str], repo: Path, env: dict[str, str]) -> bytes:
+def _execute(
+    argv: list[str], repo: Path, env: dict[str, str], *, ocr_context: Path | None = None
+) -> bytes:
     try:
-        process = subprocess.run(
-            argv, cwd=repo, env=env, capture_output=True, timeout=60, check=False
+        process = capture_project_command(
+            argv,
+            repo,
+            env=env,
+            project_root=Path.cwd().resolve(),
+            timeout=60,
+            output_limit=8_000_000,
+            ocr_context=ocr_context,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
         raise ValueError(f"OCR rule context command failed: {exc}") from None
     if process.returncode:
-        reason = (process.stderr or process.stdout).decode("utf-8", errors="replace").strip()
+        reason = (process.stderr or process.stdout).strip()
         detail = f": {reason[:1000]}" if reason else ""
         raise ValueError(f"OCR rule context command failed (exit {process.returncode}){detail}")
-    return process.stdout
+    return process.stdout.encode()
 
 
 def _prepare_file(repo: Path, path: str, content: bytes | None) -> None:
@@ -224,6 +235,23 @@ def _prepare_file(repo: Path, path: str, content: bytes | None) -> None:
         file.write_bytes(content)
 
 
+def _expose_detached_ocr_inputs(folder: Path, repo: Path) -> None:
+    from factory.isolated_runs.linux_supervisor import DOCKER_WORKER_ID
+
+    entries = [folder, repo, *repo.rglob("*")]
+    mapping = folder / "rules.json"
+    if mapping.is_file():
+        entries.append(mapping)
+    for path in entries:
+        info = path.lstat()
+        if info.st_uid != os.geteuid() or not (
+            stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)
+        ):
+            raise ValueError("Detached OCR inputs require controller-owned files and directories")
+        os.chown(path, -1, DOCKER_WORKER_ID)
+        path.chmod(0o750 if stat.S_ISDIR(info.st_mode) else 0o640)
+
+
 def resolve(
     installation: OcrInstallation,
     sides: Sequence[FileSide],
@@ -231,6 +259,9 @@ def resolve(
     *,
     allow_partial: bool = False,
 ) -> dict[str, Any]:
+    from factory.project.profile_io import detached_config_project
+
+    detached = detached_config_project(Path.cwd()) is not None
     matches: dict[tuple[str, Side], list[Rule]] = {(item.path, item.side): [] for item in sides}
     versions: dict[str, dict[str, str | None]] = {}
     errors = {}
@@ -243,14 +274,21 @@ def resolve(
             if layer != "ocr" and not rules.entries:
                 continue
             for batch in grouped:
-                with tempfile.TemporaryDirectory(prefix="factory-ocr-rule-") as temporary:
+                with tempfile.TemporaryDirectory(
+                    prefix="factory-ocr-rule-", dir="/tmp" if detached else None
+                ) as temporary:
                     folder = Path(temporary)
                     repo, home = folder / "repo", folder / "home"
                     repo.mkdir()
                     home.mkdir()
                     env = isolated_environment(home)
-                    _execute(
-                        [git_executable(env["PATH"]), "init", "--quiet", "--template="], repo, env
+                    subprocess.run(
+                        [git_executable(env["PATH"]), "init", "--quiet", "--template="],
+                        cwd=repo,
+                        env=env,
+                        capture_output=True,
+                        timeout=60,
+                        check=True,
                     )
                     files = {item.path: item.content for item in batch}
                     for path, content in files.items():
@@ -271,11 +309,18 @@ def resolve(
                             encoding="utf-8",
                         )
                         args.extend(["--rule", str(mapping)])
+                    if detached:
+                        _expose_detached_ocr_inputs(folder, repo)
                     selected = {}
                     limit = 12_000 if installation.platform.startswith("windows") else 96_000
                     for paths in path_chunks(list(files), limit):
                         passes += 1
-                        response = _execute([*args, "--", *paths], repo, env)
+                        response = _execute(
+                            [*args, "--", *paths],
+                            repo,
+                            env,
+                            ocr_context=folder if detached else None,
+                        )
                         selected.update(
                             decode(
                                 response, installation.schema_version, paths, layer, rules.entries
@@ -284,7 +329,7 @@ def resolve(
                     for item in batch:
                         if rule := selected[item.path]:
                             matches[item.path, item.side].append(rule)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
             if not allow_partial:
                 raise ValueError(f"{layer}: {exc}") from None
             errors[layer] = str(exc)

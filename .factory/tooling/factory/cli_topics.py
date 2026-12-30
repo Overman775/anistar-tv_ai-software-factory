@@ -30,8 +30,9 @@ Resuming coordinator
   checking for changes in the same run.
 
 Agent worker with an assignment
-  Run the packet's read_command in its read_shell. Follow its instructions for
-  reading each chunk and supplying the final acknowledgement to confirm_command.
+  For a Native file bootstrap, run read_command in read_shell. Read the complete
+  file at read_path and retry any truncated ranges. Append --ack and the returned
+  acknowledgement to confirm_command once ready. Wait for success before work.
   Follow the assigned role and scope. Delegate registered checks to the command
   worker using the issued run_command with the
   provided node, dispatch, check and request IDs. Review result.result before
@@ -70,7 +71,7 @@ work. Use {cli} help COMMAND SUBCOMMAND for exact arguments or
 1. If the launcher reports that its Python environment needs setup, run
    {cli} setup
    This requires Python 3.14 and can install hash-locked dependencies into
-   .factory/.venv. Use `{cli} setup --dev` when developing the tooling.
+   .factory/.venv.
 2. When resuming, start with {cli} workflow status. Continue from the
    returned run. For a fresh checkout a missing-current-run error indicates
    that there is no run to resume.
@@ -100,9 +101,9 @@ snapshot. A node is a graph step. A dispatch identifies one attempt at that
 node. A check execution identifies one request for an assigned check in that
 dispatch. Use the IDs returned by the CLI.
 
-Assignment packets carry inputs and the recipient. Read packet chunks in order,
-acknowledge the previous chunk, and confirm the required materials when reading
-is complete. Validate reports and verify receipts through the CLI. Accepted
+Assignment packets carry inputs and the recipient. Follow the assigned transport.
+Confirm the snapshot and required materials after reading them in full.
+Validate reports and verify receipts through the CLI. Accepted
 history keeps the verified evidence for a terminal run.
 
 Read current workflow status:
@@ -202,7 +203,7 @@ ERROR_GUIDANCE = {
     "packet_chunk_invalid": "Use the available packet ordinals beginning at chunk 1.",
     "packet_ack_mismatch": "Copy the previous chunk's exact ordinal and digest.",
     "packet_out_of_order": "Read the packet sequentially. Restart at chunk 1 when the delivery receipt was lost.",
-    "packet_confirmation_invalid": "Confirm the final chunk's ordinal and digest and the exact mandatory materials.",
+    "packet_confirmation_invalid": "Read this assignment and all mandatory materials, then confirm with its exact receipt.",
     "packet_recipient_mismatch": "Use the intended recipient from the current prepared packet.",
     "packet_bootstrap_mismatch": "Use current bootstrap fields from workflow prepare-packet.",
     "database_busy": "Wait for the current SQLite writer, then read status before retrying.",

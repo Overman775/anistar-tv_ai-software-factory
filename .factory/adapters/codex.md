@@ -6,7 +6,7 @@ Codex runtime source:
 
 - no project role wrappers: use a generic spawned agent with the selected profile
 - hooks/config, when configured: `.codex/hooks.json`, `.codex/config.toml`
-- canonical personas: `.factory/roles/*.md`
+- canonical personas: `~/.factory/factories/current/roles/*.md`
 
 ## Tool Mapping
 
@@ -37,19 +37,23 @@ Distinguish logical agent, physical agent handle, model turn and shell command
 session ID. A returned turn does not prove an outstanding command ended or the
 physical session released host capacity. Preserve command handles until completion.
 
-Read `.factory/factory.yaml`; resolve role → profile → adapter. The adapter entry
+Read the accepted installed `~/.factory/factories/current/factory.yaml` for an
+installed project, or the accepted source configuration for authorized source
+development. Resolve the reserved profile and its model alias as in
+[orchestration](../workflow/orchestration.md#sessions-and-recovery); the role default
+does not override a selected escalation profile. The adapter entry
 owns harness, runner, connection and instructions; the profile owns role files,
 model, capabilities, MCP allowlist and enforcement. For native use a generic
 spawned agent, never assume a registered named role. For Implement, after claim
-use `cli workflow prepare-packet NODE --with-diagnostics` and inspect diagnostics.
+use source-development `.factory/tooling/bin/cli workflow prepare-packet NODE --with-diagnostics` and inspect diagnostics.
 Spawn the intended worker with a wait-only instruction. Bind the returned actual
 handle and model, prepare the same packet again, then send its bound `bootstrap`
 to that handle. Start a fresh turn with `followup_task` if the worker is idle.
-The worker uses `read_command` within the stated display budget and confirms
-delivery before work. Wait for all outstanding confirmations before coordinator
-checks. Full inline `cli workflow packet NODE` remains available when its entire
+The worker uses `read_command`, reads the [complete snapshot](worker/native-packet.md)
+and confirms readiness once. Wait for all outstanding confirmations before coordinator
+checks. Full inline source-development `.factory/tooling/bin/cli workflow packet NODE` remains available when its entire
 contents can be delivered.
-Planning/Decompose/Code Review use their owning skill’s `cli context` assignment
+Planning/Decompose/Code Review use their owning skill’s source-development `cli context` assignment
 route and staging; do not add Implement claim/ledger to those processes.
 Use the configured exact model/effort through actual supported spawn fields.
 An ACP adapter routes to its configured instruction file and ACP helper.
@@ -74,7 +78,7 @@ explicit model/harness request. Record requested/effective model and effort.
 
 - Canonical `.factory` instructions stay runtime-neutral and wrapper-free.
 - Verify tool inventory; do not invent tools from another runtime.
-- Subagents receive configured worker_instructions and their canonical persona; this file is coordinator-only.
+- Subagents receive resolved worker instructions and their canonical persona. Keep this file with the coordinator.
 - Dispatch requires reading `AGENTS.md`, the persona, role contract, common
   assignment contract and actual applicable project documents before dependent
   action. Pass concrete paths, locked source/run identity, allowed writes and

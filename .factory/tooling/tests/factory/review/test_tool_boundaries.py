@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from factory.review.protocol.contracts import SCHEMA_VERSION
 from factory.review.protocol.evidence import validate_tool_results
 from factory.review.protocol.plan import review_checks
@@ -31,6 +33,7 @@ class ReviewBoundaryTests(unittest.TestCase):
             checks=[{"id": "tests", "execution": {"argv": ["check"], "cwd": "."}}],
         )
 
+    @pytest.mark.level("unit")
     def test_invalid_later_command_cannot_execute_earlier_command(self) -> None:
         calls: list[tuple[object, ...]] = []
 
@@ -47,6 +50,7 @@ class ReviewBoundaryTests(unittest.TestCase):
             )
         self.assertEqual([], calls)
 
+    @pytest.mark.level("unit")
     def test_injected_runner_failure_cannot_be_reported_as_pass(self) -> None:
         def run(argv: list[str], cwd: Any, timeout_seconds: int) -> Any:
             return dict(
@@ -64,6 +68,7 @@ class ReviewBoundaryTests(unittest.TestCase):
         self.assertEqual(self.manifest["scope_hash"], result["scope_hash"])
         self.assertEqual(3, result["commands"][0]["exit_code"])
 
+    @pytest.mark.level("unit")
     def test_not_applicable_never_invokes_runner(self) -> None:
         result = collect_results(
             self.manifest,
@@ -75,6 +80,7 @@ class ReviewBoundaryTests(unittest.TestCase):
         self.assertEqual("NOT_APPLICABLE", result["status"])
         self.assertEqual([], result["commands"])
 
+    @pytest.mark.level("unit")
     def test_inconsistent_runner_result_is_rejected_before_publication(self) -> None:
         def run(argv: list[str], cwd: str, timeout_seconds: int) -> Any:
             return dict(
@@ -95,6 +101,7 @@ class ReviewBoundaryTests(unittest.TestCase):
             ):
                 collect_results(self.manifest, "tests", ['{"argv": ["check"]}'], run=run)
 
+    @pytest.mark.level("unit")
     def test_composite_stage_without_declaration_cannot_enter_plan(self) -> None:
         profile = {
             "gates": [
@@ -124,6 +131,7 @@ class ReviewBoundaryTests(unittest.TestCase):
         ):
             review_checks(manifest)
 
+    @pytest.mark.level("unit")
     def test_runner_cannot_report_a_different_command(self) -> None:
         def run(argv: list[str], cwd: str, timeout_seconds: int) -> Any:
             return dict(
@@ -139,6 +147,7 @@ class ReviewBoundaryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "command differs from request"):
             collect_results(self.manifest, "tests", ['{"argv": ["check"]}'], run=run)
 
+    @pytest.mark.level("integration")
     def test_missing_command_is_blocked_and_cannot_complete_review(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with fixture(overrides={"format": [str(Path(tmp) / "missing")]}) as f:
@@ -153,6 +162,7 @@ class ReviewBoundaryTests(unittest.TestCase):
                 self.assertTrue(any("FileNotFoundError" in error for error in errors))
                 self.assertEqual([], failures)
 
+    @pytest.mark.level("integration")
     def test_failed_command_and_timeout_remain_distinct(self) -> None:
         timeout = [sys.executable, "-c", "import time; time.sleep(20)"]
         with fixture(
@@ -172,6 +182,7 @@ class ReviewBoundaryTests(unittest.TestCase):
             self.assertTrue(any("TimeoutExpired" in error for error in errors))
             self.assertEqual([], failures)
 
+    @pytest.mark.level("integration")
     def test_full_output_persists_beyond_report_excerpt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             result = run_command([sys.executable, "-c", 'print("x"*50000)'], tmp)
@@ -180,6 +191,7 @@ class ReviewBoundaryTests(unittest.TestCase):
             self.assertEqual(EXCERPT_BYTES, len(result["stdout_excerpt"]))
             self.assertEqual(50001, Path(result["stdout_path"]).stat().st_size)
 
+    @pytest.mark.level("unit")
     def test_invalid_timeout_in_later_command_prevents_all_execution(self) -> None:
         calls: list[tuple[object, ...]] = []
 
@@ -200,6 +212,7 @@ class ReviewBoundaryTests(unittest.TestCase):
                 )
         self.assertEqual([], calls)
 
+    @pytest.mark.level("unit")
     def test_report_text_has_no_filesystem_effect(self) -> None:
         with patch.object(Path, "write_text", side_effect=AssertionError("Unexpected write")):
             text = render_report_text(

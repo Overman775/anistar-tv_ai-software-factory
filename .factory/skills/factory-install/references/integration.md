@@ -2,57 +2,32 @@
 
 ## Bundle and host
 
-Identify owned files from the selected source bundle and its documentation/version.
-Install its roles, contracts, gates, workflow, own tools and factory skills with
-required references/scripts/licenses and selected integration cards. Copy the
-tracked ignore rules and hook scripts with the cards. Preserve existing project
-settings, other skills, caches and credentials. Take the bundle files for a Lab
-variant from `src/`. Prepare local copies in the target using its launcher.
+Select a trusted downloaded source and its pinned revision. From its `src/`
+run `.factory/tooling/bin/cli install --preview`, inspect the destination and
+prerequisites, then run `install`. The personal installation is `~/.factory/`;
+its command is `~/.factory/bin/factory`. Never copy the source tree into a
+project. Preserve unrelated user settings and files. The developer checkout's
+Makefile and tests remain outside the installed bundle.
 
 ## Project-local scope
 
-Require a selected project root, which may be empty before the application is
-formed. Integration cards live in `.factory/integrations/ID/integration.yaml`.
-The launcher prepares the pinned copy in `.factory/integrations/ID/installed/`
-and verifies it before use. Supply only the IDs selected for this project.
-Register MCP in the host's supported project configuration.
+From the Git project root run `factory project init --preview`. If there is no
+profile, choose an ID and use `--preview --id ID`, then `--id ID`. Review the
+new `.factory/project.yaml` and every listed command input. The owner commits
+those exact files, reviews the next preview, and approves its hash with
+`factory project init --trust SHA256`. For an already tracked profile start
+with preview; do not recreate it. A second clone attaches the same way, with
+its own project data, without another engine installation. A legacy
+`.factory/factory.yaml` needs controlled transition. Resolve discovery conflicts
+without overwriting unowned links.
 
-Do not run global/user-wide package installs, register global MCP servers, or edit
-user-wide host settings and shell PATH profiles. Existing host applications and base
-interpreters may be used without changing them; this does not replace project-local
-packages/configuration. If a required runtime or supported local method is absent,
-report that prerequisite/blocker instead of silently installing globally.
-
-Use the installed launcher for the selected project and its exact integration
-paths. Preserve other projects and global settings. Configure connections using
-the host's documented project scope and avoid duplicate registrations.
-If the host cannot scope a required connection to this project, report it blocked.
-If the host disables project configuration until the user trusts the directory,
-explain the supported trust step and wait for the user to complete it in the host.
-Do not bypass trust or change user-wide settings. Recheck the effective project
-configuration after trust/reload; a file on disk or a global plugin is not proof.
-A remote MCP endpoint may remain remote: its registration belongs to this project;
-local scope does not require self-hosting the remote service. Use supported secret
-storage without committing credentials; global registration is not a substitute.
-
-
-Compare existing target files before replacing them. Preserve local changes;
-show conflicts rather than overwriting. Do not use AniStar project/runtime settings
-as defaults for another application. Preserve existing `factory.yaml`; for a new
-configuration use the example as a schema guide. Set the shared adapters and
-model aliases, then choose a model alias per worker role or profile. Remove inapplicable sample MCP grants instead of
-installing the sample's application tools. Never invent project commands or gates.
-Finish this step with an explicit result: selected runtime profiles configured and
-validated, or pending with missing inputs listed (host, model, permissions, project
-profile). Do not fill gaps with sample AniStar settings. A project profile may remain
-pending while factory files are installed; neither fixture PASS nor installed files
-mean the actual profiles are runnable.
-
-Read only the selected adapter. Check actual skill discovery in the host. Where
-supported, use one canonical skill copy and host discovery links; preserve existing
-`.claude/skills` and other host files. Do not generate persistent role wrappers.
-Merge a necessary project entrypoint into existing instructions; never replace an
-existing AGENTS.md or user host configuration. Explain a required host reload.
+Settings live in `~/.factory/factories/current/factory.yaml`, common lessons
+in that factory's `lessons/`, and per-checkout state in
+`~/.factory/projects/<local-id>/`. Project lessons live in
+`<checkout>/.factory/lessons/`. Inspect selected profiles and report missing
+configuration before running a task. Do not invent models, commands or gates.
+The host's project-scoped MCP registration is separate and requires authorization.
+Do not modify shell startup, global host settings, permissions or other projects.
 
 ## Installation hooks
 
@@ -85,38 +60,13 @@ and repair.
 
 ## Interpreter
 
-Inventory Python first. If 3.14 is absent, follow the official [Python installation
-instructions](https://www.python.org/downloads/) or provision it with an installed
-uv. On Linux, ensure the interpreter has venv and pip support. Do not assume
-Homebrew, a Python launcher, sudo or an existing PATH entry. Explain any required
-user/system action and preserve system Python. Runtime installation requires
-authorized scope.
-
-For project-local uv provisioning, set `UV_PYTHON_INSTALL_DIR` to the absolute
-path of the project's `.factory/.python`, run
-`uv python install --no-bin --no-registry 3.14`, then locate the executable with
-`uv python find --managed-python 3.14`. Use the same environment variable for both
-commands and exclude `.factory/.python` from Git and indexing.
-
-From the target root, run `.factory/tooling/bin/cli setup` on macOS/Linux or
-`.\.factory\tooling\bin\cli.cmd setup` on native Windows. Setup uses
-`python3.14` on macOS/Linux or `py -3.14` on Windows. For another installation,
-set `FACTORY_SETUP_PYTHON` to the verified absolute Python 3.14 executable.
-With the interpreter available, `setup --help` works before the venv exists.
-Setup creates or refreshes the factory-owned `.factory/.venv/` and can download
-the hash-locked dependencies in `tooling/requirements.txt`. Exclude the venv and
-`.factory/.venv.setup.lock` from Git and indexing. Run setup again after a
-requirements change. Stop active runs and preserve any misplaced data before
-recreating an incompatible or relocated venv.
-This setup prepares the factory interpreter. Install OCR, ACPX, Graphify and
-external skills separately using `cli integrations install`.
-
-Run factory commands from the project root. In instructions, the shorthand `cli`
-means `.factory/tooling/bin/cli` on macOS/Linux or `.\.factory\tooling\bin\cli.cmd`
-on native Windows, followed by the command and its arguments. Record this
-convention in the project's agent entry point alongside its existing instructions.
-Use project-relative paths. From a fresh agent command session, run the applicable
-launcher with `help --json` and report the result for the platform tested.
+Local requires Python 3.14 with venv and pip, macOS or Linux, Git and a shell.
+Use the official Python instructions if the interpreter is unavailable; do not
+replace system Python. The downloaded launcher selects `python3.14` on PATH or
+the explicit absolute `FACTORY_SETUP_PYTHON`. `install` prepares the personal
+`.venv` and pinned dependencies. Installed commands use `factory`, or the full
+`~/.factory/bin/factory` in a fresh shell. Source-development `cli setup` is a
+separate route, not a project installation step. Windows Local is unsupported.
 
 ## MCP
 
@@ -168,29 +118,29 @@ Select `ocr` for manual Code Review and Review from Implement. OCR requires Git
 and can be installed before a project profile is configured.
 
 ```sh
-.factory/tooling/bin/cli integrations install ocr --dry-run --json
-.factory/tooling/bin/cli integrations install ocr --json
+factory integrations install ocr --dry-run --json
+factory integrations install ocr --json
 ```
 
 The card pins the release tag and commit. The
-[release manifest](../../../tooling/factory/ocr-release.json) supplies the platform
+release manifest in the installed `engine/factory/ocr-release.json` supplies the platform
 hashes. Changes to the staged `release.json` during postinstall fail preparation.
 The launcher verifies the binary hash and Delegate rule output before committing
-the installation. Review resolves `.factory/integrations/ocr/installed/ocr`
-(`ocr.exe` on Windows) relative to the selected project. A repeat install reuses
+the installation. Review resolves `~/.factory/integrations/ocr/installed/ocr`
+(`ocr.exe` on Windows) in the selected installation. A repeat install reuses
 a matching verified copy. For distribution, include the
 [upstream license](../../../licenses/open-code-review/LICENSE).
 
 ## ACP
 
 Select `acpx` for the ACP protocol client and check the Node and package manager
-prerequisites. The [adapter](../../../adapters/acpx.md) uses the project executable
-at `.factory/integrations/acpx/installed/node_modules/.bin/acpx` (`acpx.cmd` on
+prerequisites. The [adapter](../../../adapters/acpx.md) uses the shared executable
+at `~/.factory/integrations/acpx/installed/node_modules/.bin/acpx` (`acpx.cmd` on
 Windows).
 
 ```sh
-.factory/tooling/bin/cli integrations install acpx --json
-.factory/tooling/bin/cli integrations diagnose acpx --json
+factory integrations install acpx --json
+factory integrations diagnose acpx --json
 ```
 
 Installation checks the local ACPX executable and its pinned version. The owner
@@ -208,8 +158,8 @@ Check for `uv` on PATH. Inspect existing patches, repository hooks and corpus
 settings before changing its setup.
 
 ```sh
-.factory/tooling/bin/cli integrations install graphify --json
-.factory/tooling/bin/cli integrations diagnose graphify --json
+factory integrations install graphify --json
+factory integrations diagnose graphify --json
 ```
 
 The install hook prepares the pinned Python environment and uses its project-local
@@ -219,10 +169,10 @@ generated agents skill. The adapter validates this path, the official repository
 URL and the reviewed version and commit before preparation or reuse. The install
 hook obtains the skill and references from the pinned wheel. The postinstall
 hook checks those files against the reviewed upstream catalog and binds them to
-the project-local CLI and Python. Diagnose rejects an unsupported card even if
+the installed CLI and Python. Diagnose rejects an unsupported card even if
 an existing receipt records the same values.
 
-Under `.factory/integrations/graphify/installed/`, the skill is `skill/SKILL.md`,
+Under `~/.factory/integrations/graphify/installed/`, the skill is `skill/SKILL.md`,
 the launcher is `bin/graphify`, and Python is `venv/bin/python`. On Windows the
 launcher is `bin/graphify.cmd` and Python is `venv/Scripts/python.exe`. With
 the skill visible, both host discovery links point to `installed/skill/`.
@@ -232,27 +182,22 @@ resolved launcher and Python from the consuming host. Apply
 
 ## Skill discovery
 
-Install factory-owned skills under `.factory/skills/`. Keep `.agents/skills/`
-and `.claude/skills/` as real directories. For each selected factory skill create
-a relative link directly to `../../.factory/skills/NAME`. Preserve other skills.
-When replacing a legacy `.claude/skills -> ../.agents/skills` link, first inventory
-all entries and create individual Claude links to every previously visible
-third-party entry at `../../.agents/skills/NAME`; do not move it. Refuse occupied
-conflicting names or unavailable symlink support and report each failure separately.
-Test opening a skill, its linked contract and a script from each selected host.
-If Markdown resolution follows the visible link rather than the real skill path,
-open the canonical `.factory/skills/NAME/...` path explicitly. Scripts resolve
-their own real path before deriving roots.
+`factory project init` registers standard skills in the checkout's
+`.agents/skills/` and `.claude/skills/`, targeting the canonical installed
+`~/.factory/factories/current/skills/NAME`. It preserves unrelated entries and
+reports conflicts instead of adopting or overwriting unowned links. Check the
+actual host after any reload and open the canonical skill and references. Link
+existence alone does not prove an action works.
 
 For an external skill, use the ID from its
 [card](dependencies.md#git-skill-card):
 
 ```sh
-.factory/tooling/bin/cli integrations install fixture-guide --json
+factory integrations install fixture-guide --json
 ```
 
 The launcher copies the selected directory at the pinned commit. The installed
-copy is `.factory/integrations/fixture-guide/installed/SKILL.md`. Relative
+copy is `~/.factory/integrations/fixture-guide/installed/SKILL.md`. Relative
 references and scripts retain their paths under `installed/`.
 
 With `skill.visible: true`, `.agents/skills/fixture-guide` and
@@ -263,7 +208,7 @@ For an internal dependency requested for `factory-pr`, use this instruction in
 the project's PR instructions consumed by that skill:
 
 > When preparing the PR description, read
-> `.factory/integrations/fixture-guide/installed/SKILL.md` and follow its linked
+> `~/.factory/integrations/fixture-guide/installed/SKILL.md` and follow its linked
 > `references/version.md` relative to that file.
 
 Keep existing user folders and links for occupied discovery names and report

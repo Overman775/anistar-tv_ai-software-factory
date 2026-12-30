@@ -4,14 +4,46 @@ from hashlib import file_digest
 from pathlib import Path
 
 from factory import file_reader
+from factory.database.sqlite.adapter import storage_directory, storage_file
 from factory.runtime.contracts import LedgerEvent, State
 from factory.runtime.transport import streams as transport_streams
-from factory.runtime.workflow_core import lock, relative, require
+from factory.runtime.workflow_core import lock, require
 
 
 def file_hash(path: Path) -> str:
     with file_reader.open_binary(path) as stream:
         return file_digest(stream, "sha256").hexdigest()
+
+
+def prompt_request(state: State, dispatch: str) -> LedgerEvent | None:
+    return next(
+        (
+            event
+            for event in reversed(state["events"])
+            if event["event"] == "transport_requested"
+            and event.get("dispatch_id") == dispatch
+            and event.get("operation") == "prompt"
+        ),
+        None,
+    )
+
+
+def recorded_prompt_return(state: State, request: LedgerEvent) -> LedgerEvent | None:
+    return next(
+        (
+            event
+            for event in reversed(state["events"])
+            if event["event"] == "transport_returned"
+            and event.get("status") != "stale"
+            and all(
+                event.get(key) == request.get(key)
+                for key in ("node", "dispatch_id", "operation", "session", "stdout", "stderr")
+            )
+            and event.get("operation_key", request.get("operation_key"))
+            == request.get("operation_key")
+        ),
+        None,
+    )
 
 
 def accepted_prompt(state: State, dispatch: str) -> LedgerEvent | None:
@@ -30,10 +62,10 @@ def accepted_prompt(state: State, dispatch: str) -> LedgerEvent | None:
 
 
 def transport_paths(root: Path, state: State) -> list[Path]:
-    directory = root / ".factory/memory/state"
+    directory = storage_directory(root, ".factory/memory/state")
     paths = []
     for name in sorted(set(state.get("transport_artifacts", []))):
-        path = relative(root, name)
+        path = storage_file(root, name)
         require(
             path.parent == directory and path.name.startswith(state["run_id"] + "-"),
             "Invalid cleanup ownership",
@@ -63,13 +95,13 @@ def pending_transports(
         if mutating_only and event.get("operation") not in {"create", "prompt", "cancel", "close"}:
             continue
         require(stdout in state.get("transport_artifacts", []), "Unknown transport output")
-        lease = relative(root, stdout + ".lock")
+        lease = storage_file(root, stdout + ".lock")
         if lease.exists():
             with lock(lease):
                 pass
             if dispatch_id is None:
                 lease.unlink(missing_ok=True)
         for kind, name in (("stdout", stdout), ("stderr", event["stderr"])):
-            transport_streams.require_idle(relative(root, name))
+            transport_streams.require_idle(storage_file(root, name))
             streams[name] = (kind, event["node"], event["dispatch_id"])
     return streams

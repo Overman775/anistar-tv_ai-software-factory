@@ -52,11 +52,18 @@ def operation(
 AMBIGUOUS_MOVE = "Cannot separate an unpaired deletion and addition across secret scope"
 
 
-def uncertain_operations(rows: list[SelectedOperation]) -> set[str]:
+def uncertain_operations(
+    rows: list[SelectedOperation],
+    *,
+    outside_additions: frozenset[bool] = frozenset(),
+    outside_deletions: frozenset[bool] = frozenset(),
+) -> set[str]:
     added = [row for row in rows if row["kind"] == "add"]
     deleted = [row for row in rows if row["kind"] == "delete"]
     new_secrecy = {row["new_access"]["secret"] for row in added if row["new_access"] is not None}
     old_secrecy = {row["old_access"]["secret"] for row in deleted if row["old_access"] is not None}
+    new_secrecy.update(outside_additions)
+    old_secrecy.update(outside_deletions)
     return {
         row["id"]
         for row in added

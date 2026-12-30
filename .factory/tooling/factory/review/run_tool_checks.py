@@ -7,7 +7,7 @@ import argparse
 import json
 import sys
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -15,14 +15,15 @@ from pydantic import TypeAdapter, ValidationError
 
 from factory import file_reader
 from factory.cli_output import emit_error
+from factory.database.sqlite.adapter import storage_directory
 from factory.review.protocol.contracts import wire_identity
 from factory.review.protocol.evidence import COMMAND_RESULT, TOOL_RESULT, command_outcome
 from factory.review.protocol.shapes import CommandResult, Manifest, ReviewCommand
-from factory.runtime.commands.process import run_process
+from factory.review.retained_evidence import EXCERPT_BYTES as EXCERPT_BYTES
+from factory.review.retained_evidence import excerpt as excerpt
+from factory.runtime.commands.boundary import run_project_process
 from factory.runtime.workflow_core import graph_identity
 from factory.validation import validation_message
-
-EXCERPT_BYTES = 24 * 1024
 
 
 def build_parser(
@@ -73,10 +74,6 @@ def parse_command(raw: str) -> tuple[list[str], str, int]:
     return value["argv"], value.get("cwd", "."), value.get("timeout_seconds", 600)
 
 
-def excerpt(value: bytes) -> tuple[str, bool]:
-    return value[:EXCERPT_BYTES].decode("utf-8", errors="replace"), len(value) > EXCERPT_BYTES
-
-
 def run_command(
     argv: list[str],
     cwd: str,
@@ -85,17 +82,27 @@ def run_command(
     log_dir: str | Path | None = None,
     on_started: Callable[[int], None] | None = None,
     declaration_cwd: str | None = None,
+    env: Mapping[str, str] | None = None,
+    project_root: Path | None = None,
+    writable: Sequence[Path] = (),
 ) -> CommandResult:
-    log_dir = Path(log_dir or Path(cwd) / ".factory/memory/state/review-logs").resolve()
+    log_dir = (
+        Path(log_dir).resolve()
+        if log_dir is not None
+        else storage_directory(Path(cwd).resolve(), ".factory/memory/state/review-logs")
+    )
     log_dir.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="command-", dir=log_dir))
     stdout, stderr = folder / "stdout.log", folder / "stderr.log"
-    result = run_process(
+    result = run_project_process(
         {"argv": argv, "cwd": cwd, "timeout_seconds": timeout_seconds},
         Path(cwd),
         stdout,
         on_started,
         stderr=stderr,
+        env=env,
+        project_root=project_root or Path(cwd).resolve(),
+        writable=writable,
     )
     # Bound memory as well as the report; full output remains in the log files.
     with file_reader.open_binary(stdout) as stream:

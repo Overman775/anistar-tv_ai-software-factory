@@ -1,7 +1,7 @@
 # Fix guidance
 
 For a specified low-risk local copy/style/asset/inert-config edit, prefer an Implementer
-and a Tester with focused verification. No root-only editing
+and a focused registered Verify check. No root-only editing
 exception and no universal rule based on line count. If runtime behavior, public
 contract, security, data, lifecycle or verification uncertainty appears, revise
 the graph to stronger composition before continuing. Required project checks stay.

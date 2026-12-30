@@ -2,13 +2,16 @@
 
 import unittest
 
+import pytest
+
+from factory.runtime.scheduling.escalation_policy import RepairBudget
 from factory.runtime.workflow_core import Invalid
 from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
 
 class VerifierRepairRouteTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.fixture = WorkflowFixture(self.addCleanup)
+        self.fixture = WorkflowFixture(self.addCleanup, programmatic=True)
         self.fixture.enable_verifier()
         self.fixture.config["implement"] = {"review_launch": "disabled"}
 
@@ -19,6 +22,7 @@ class VerifierRepairRouteTests(unittest.TestCase):
             if node.get("owns"):
                 f.start(node["id"])
                 f.ledger.finish(node["id"], f.report(node["id"]))
+        self.assertEqual("PASS", f.verify()["outcome"])
         self.submit_verifier("verifier-label", status, finding_owner=finding_owner)
 
     def submit_verifier(
@@ -89,12 +93,16 @@ class VerifierRepairRouteTests(unittest.TestCase):
         next(n for n in f.g["nodes"] if n["id"] == "write-second")["owns"] = [path]
         f.init()
         for task in ("label", "second"):
-            for stage in ("write", "verify"):
-                key = f"{stage}-{task}"
-                f.start(key)
-                f.ledger.finish(key, f.report(key))
+            key = f"write-{task}"
+            f.start(key)
+            f.ledger.finish(key, f.report(key))
+            self.assertEqual("PASS", f.verify(f"verify-{task}")["outcome"])
             f.ledger.accept(f"accept-{task}")
+        self.assertEqual("PASS", f.verify("verify-all")["outcome"])
+        f.start("review-all")
+        f.ledger.finish("review-all", f.report("review-all", verdict="APPROVE"))
 
+    @pytest.mark.level("integration")
     def test_confirmed_defect_retries_author_with_exact_evidence_and_existing_budget(self) -> None:
         self.submit("defect")
         ledger = self.fixture.ledger
@@ -144,12 +152,15 @@ class VerifierRepairRouteTests(unittest.TestCase):
             evidence_dispatch=ref_dispatch,
         )
         repaired = ledger.read()
-        self.assertEqual(repaired["counters"]["label:review"], 1)
+        self.assertEqual(RepairBudget(repaired, "label").used, 0)
         self.assertEqual(repaired["nodes"]["write-label"]["status"], "pending")
         self.assertEqual(repaired["nodes"]["verifier-label"]["status"], "pending")
         self.assertEqual(repaired["report_index"][ref_dispatch], report_ref)
         self.assertIn("write-label", ledger.next_actions()["runnable"])
+        self.fixture.claim("write-label")
+        self.assertEqual(RepairBudget(ledger.read(), "label").used, 1)
 
+    @pytest.mark.level("integration")
     def test_confirmed_defect_uses_quality_correction_for_escalating_profile(self) -> None:
         f = self.fixture
         f.g["agents"]["author"]["profile"] = "middle-implementer"
@@ -172,8 +183,11 @@ class VerifierRepairRouteTests(unittest.TestCase):
         correction = ledger.correct(target["node_id"], request)
         self.assertEqual(ledger.correct(target["node_id"], request), correction)
         self.assertEqual(correction["report_ref"], target["evidence"])
-        self.assertEqual(ledger.read()["counters"]["label:review"], 1)
+        self.assertEqual(RepairBudget(ledger.read(), "label").used, 0)
+        f.claim("write-label")
+        self.assertEqual(RepairBudget(ledger.read(), "label").used, 1)
 
+    @pytest.mark.level("integration")
     def test_missing_evidence_offers_neither_retry_nor_repair(self) -> None:
         self.submit("missing")
         ledger = self.fixture.ledger
@@ -193,6 +207,7 @@ class VerifierRepairRouteTests(unittest.TestCase):
             )
         self.assertEqual(state, ledger.read())
 
+    @pytest.mark.level("integration")
     def test_multiple_owned_assignments_without_finding_hold_for_coordinator(self) -> None:
         self.add_second_write_assignment()
         self.submit("defect")
@@ -201,6 +216,7 @@ class VerifierRepairRouteTests(unittest.TestCase):
         self.assertNotIn("verifier-label", status["corrections"])
         self.assertNotIn("verifier-label", status["repair_routes"])
 
+    @pytest.mark.level("integration")
     def test_multiple_owned_assignments_route_only_to_typed_finding_owner(self) -> None:
         f = self.fixture
         f.g["agents"]["author"]["profile"] = "senior-implementer"
@@ -233,19 +249,20 @@ class VerifierRepairRouteTests(unittest.TestCase):
         updated = ledger.read()
         self.assertEqual(updated["nodes"]["write-other"]["status"], "pending")
         self.assertEqual(updated["nodes"]["write-label"]["status"], "done")
-        self.assertEqual(updated["counters"]["label:review"], 1)
+        self.assertEqual(RepairBudget(updated, "label").used, 0)
 
+    @pytest.mark.level("integration")
     def test_integration_defect_routes_only_to_recorded_predecessor_owner(self) -> None:
         self.accept_integration_predecessors()
         self.submit_verifier(
-            "review-all", "defect", finding_owner="write-label", finding_task="label"
+            "verifier-integrated", "defect", finding_owner="write-label", finding_task="label"
         )
         ledger = self.fixture.ledger
         state = ledger.read()
         status = ledger.next_actions()
-        (target,) = status["repair_routes"]["review-all"]
+        (target,) = status["repair_routes"]["verifier-integrated"]
         self.assertEqual((target["action"], target["node_id"]), ("correct", "write-label"))
-        self.assertEqual(target["evidence"], state["nodes"]["review-all"]["report_ref"])
+        self.assertEqual(target["evidence"], state["nodes"]["verifier-integrated"]["report_ref"])
         request = dict(
             author_dispatch_id=state["nodes"]["write-second"]["dispatch_id"],
             evidence_node=target["evidence"]["node_id"],
@@ -264,15 +281,18 @@ class VerifierRepairRouteTests(unittest.TestCase):
         self.assertEqual(ledger.correct(target["node_id"], request), decision)
         self.assertEqual(decision["report_ref"], target["evidence"])
         repaired = ledger.read()
-        self.assertEqual(repaired["counters"]["label:review"], 1)
+        self.assertEqual(RepairBudget(repaired, "label").used, 0)
         self.assertEqual(repaired["nodes"]["write-label"]["status"], "pending")
-        self.assertEqual(repaired["nodes"]["review-all"]["status"], "pending")
+        self.assertEqual(repaired["nodes"]["verifier-integrated"]["status"], "pending")
         self.assertIn("write-label", ledger.next_actions()["runnable"])
+        self.fixture.claim("write-label")
+        self.assertEqual(RepairBudget(ledger.read(), "label").used, 1)
 
+    @pytest.mark.level("integration")
     def test_integration_defect_without_scoped_finding_holds_for_coordinator(self) -> None:
         self.accept_integration_predecessors()
-        self.submit_verifier("review-all", "defect")
+        self.submit_verifier("verifier-integrated", "defect")
         status = self.fixture.ledger.next_actions()
-        self.assertIn("responsible", status["blockers"]["review-all"])
-        self.assertNotIn("review-all", status["repair_routes"])
-        self.assertNotIn("review-all", status["corrections"])
+        self.assertIn("responsible", status["blockers"]["verifier-integrated"])
+        self.assertNotIn("verifier-integrated", status["repair_routes"])
+        self.assertNotIn("verifier-integrated", status["corrections"])

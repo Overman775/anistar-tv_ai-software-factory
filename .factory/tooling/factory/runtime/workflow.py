@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import tempfile
 import uuid
 from contextlib import nullcontext
 from pathlib import Path
@@ -15,20 +16,37 @@ from factory.decisions.decision_contract import (
 )
 from factory.graphs.definition import load as load_definitions
 from factory.graphs.definition import parse
-from factory.isolated_runs.binding import mutation, request_worker
+from factory.isolated_runs.binding import (
+    Binding,
+    TaskDispatch,
+    control_directory,
+    managed_worker_admission,
+    mutation,
+    read_binding,
+    read_terminal_intent,
+    request_worker,
+    require_copy_grant,
+    runtime_fingerprint,
+)
+from factory.isolated_runs.contracts import owned_outputs
+from factory.maintenance import identity, reservation
 from factory.paths import FACTORY_ROOT as FACTORY_ROOT
 from factory.project.profile_io import check_frozen
 from factory.project.profile_rules import boundary_gates as boundary_gates
 from factory.project.profile_rules import project_checks as project_checks
-from factory.review import subject
-from factory.runtime import final_review, teacher, verifier, workflow_query
+from factory.review.local_snapshot import matches_git_start
+from factory.review.protocol.shapes import ImprovementStart
+from factory.runtime import final_review, teacher, verification, verifier, workflow_query
 from factory.runtime.commands import evidence as check_evidence
 from factory.runtime.commands.evidence import check_generated, check_receipts
 from factory.runtime.commands.process import execute_check as execute_check
 from factory.runtime.contracts import (
+    ApprovalRequest,
     CommandResult,
     CorrectionRecord,
+    EngineVerification,
     LockedGraph,
+    LockedSource,
     Nonblank,
     PendingCheck,
     Report,
@@ -48,7 +66,7 @@ from factory.runtime.history import report_history
 from factory.runtime.observability import acpx_usage as telemetry
 from factory.runtime.observability.usage import Measurement
 from factory.runtime.reports import acceptance as acceptance
-from factory.runtime.reports import finish_requirements, write_handoff
+from factory.runtime.reports import approval, finish_requirements, write_handoff
 from factory.runtime.reports import review_findings as review_findings
 from factory.runtime.reports import transition_gates as transition_gates
 from factory.runtime.run_journal import LEDGER_EVENT as LEDGER_EVENT
@@ -62,6 +80,7 @@ from factory.runtime.scheduling.orchestrator_graph import (
     Assign,
     Checkpoint,
     Hold,
+    Verify,
     assignment_ticket,
     orchestrator_graph,
 )
@@ -88,20 +107,31 @@ from factory.runtime.workflow_config import reconcile_source_documents, verify_i
 from factory.runtime.workflow_core import Invalid as Invalid
 from factory.runtime.workflow_core import acceptance_guard as acceptance_guard
 from factory.runtime.workflow_core import digest as digest
+from factory.runtime.workflow_core import graph_identity
 from factory.runtime.workflow_core import relative as relative
 from factory.runtime.workflow_core import require as require
 from factory.runtime.workflow_core import snapshot as snapshot
 from factory.runtime.workflow_graph import ancestors as ancestors
-from factory.runtime.workflow_graph import diagram as diagram
 from factory.runtime.workflow_graph import (
+    completed_nodes,
     expand_intake_checks,
     parse_graph,
     validate_assignment_lineage,
 )
+from factory.runtime.workflow_graph import diagram as diagram
 from factory.runtime.workflow_graph import overlaps as overlaps
 from factory.runtime.workflow_graph import validate_graph as validate_graph
 from factory.runtime.workflow_sources import lock_source as lock_source
-from factory.runtime.workspace import accepted_commit, check_workspace, checkout_ref
+from factory.runtime.workspace import (
+    ManagedWorktreeCommit,
+    accepted_commit,
+    check_workspace,
+    checkout_ref,
+    commit_managed_candidate,
+    managed_worktree_commit,
+    plan_managed_terminal,
+    verify_managed_terminal,
+)
 from factory.tasks.contracts import Task as Task
 from factory.validation import validation_message
 
@@ -117,6 +147,11 @@ class Ledger(RunJournal):
         config: Config,
         *,
         config_pin: str | None = None,
+        pilot_bundle_sha256: str | None = None,
+        accepted_sources: dict[str, LockedSource] | None = None,
+        managed_intake_sha256: str | None = None,
+        parallel_worktree: bool = False,
+        improvement_start: ImprovementStart | None = None,
     ) -> State:
         if config_pin is not None:
             verify_instruction_pin(config, config_pin)
@@ -133,7 +168,23 @@ class Ledger(RunJournal):
         intake.configure(graph, config, definitions)
         cycle = final_review.settings(self.root, config)
         if cycle is not None:
+            if improvement_start is not None and cycle["launch"] == "manual":
+                require(
+                    cycle["base_sha"] is not None
+                    and matches_git_start(self.root, cycle["base_sha"], improvement_start),
+                    "Manual Review requires approved files matching Git at self-improvement start",
+                )
             final_review.configure_verifier(graph, config)
+        require(
+            not finish_requirements.supplemental_nodes(graph),
+            "Named verification checks must be in the applicable task plan",
+        )
+        require(
+            not any(
+                "diagnosis_for" in node or "diagnostic_probe_for" in node for node in graph["nodes"]
+            ),
+            "Diagnosis and probe bindings need current Ledger evidence",
+        )
         validate_graph(graph, config, self.root)
         validate_assignment_lineage(graph, config)
         acceptance_guard(check_frozen, config["_files"])
@@ -144,14 +195,29 @@ class Ledger(RunJournal):
         for node in graph["nodes"]:
             for p in node.get("owns", []):
                 relative(self.root, p)
-        with mutation(self.root, config=config["_path"]) as run_id, self.locked():
+        if accepted_sources is not None:
+            require(
+                graph["sources"] == accepted_sources,
+                "Ledger graph differs from the accepted source",
+            )
+        # Refuse incompatible storage before creating a reservation or taking a lock.
+        self.runs.has_current(self.root)
+        with (
+            reservation(self.root),
+            mutation(self.root, config=config["_path"]) as run_id,
+            self.locked(),
+        ):
             require(
                 not self.runs.has_current(self.root),
                 "Existing run: resume or archive/clean it first",
             )
             locked_graph: LockedGraph = {
                 **graph,
-                "sources": {k: lock_source(self.root, src) for k, src in graph["sources"].items()},
+                "sources": (
+                    accepted_sources
+                    if accepted_sources is not None
+                    else {k: lock_source(self.root, src) for k, src in graph["sources"].items()}
+                ),
             }
             reconcile_source_documents(config, self.root, locked_graph["sources"])
             if any(
@@ -175,6 +241,7 @@ class Ledger(RunJournal):
                 ),
                 "lesson_run_checkout": checkout_ref(self.root),
                 "run_id": run_id or "run-" + uuid.uuid4().hex[:12],
+                "origin": "managed" if run_id is not None else "direct",
                 "revision": 1,
                 "status": "active",
                 "workspace": str(self.root),
@@ -188,8 +255,20 @@ class Ledger(RunJournal):
             }
             if cycle is not None:
                 state["final_review"] = cycle
-            if run_id is not None:
+            if improvement_start is not None:
+                state["improvement_start"] = improvement_start
+            if pilot_bundle_sha256 is not None:
+                state["pilot_bundle_sha256"] = pilot_bundle_sha256
+            if managed_intake_sha256 is not None:
+                state["managed_intake_sha256"] = managed_intake_sha256
+            if run_id is not None and managed_worker_admission(self.root, config["_path"]):
                 state["isolated_workers"] = True
+            if (
+                parallel_worktree
+                and len({node["task"] for node in graph["nodes"] if node.get("owns")}) > 1
+            ):
+                require(state.get("isolated_workers"), "Concurrent tasks require managed workers")
+                state["parallel_worktree"] = True
             check_config(state)
             self.save(state, "created")
             input_graph["sources"] = parse_graph(locked_graph)["sources"]
@@ -206,6 +285,23 @@ class Ledger(RunJournal):
     ) -> tuple[Node, Dispatch]:
         return packets.packet_dispatch(self, s, node_id, runner=runner)
 
+    def issue_file(self, node_id: str, bootstrap: object, *, recipient: str) -> dict[str, Any]:
+        return packets.issue_file(self, node_id, bootstrap, recipient=recipient)
+
+    def confirm_file(
+        self, node_id: str, bootstrap: object, received: str, *, recipient: str
+    ) -> None:
+        with self.locked(wait=True):
+            packets.confirm_packet_locked(
+                self,
+                self.read(),
+                node_id,
+                bootstrap,
+                received,
+                recipient=recipient,
+                native_file=True,
+            )
+
     def read_packet(
         self,
         node_id: str,
@@ -215,7 +311,10 @@ class Ledger(RunJournal):
         *,
         recipient: str | None = None,
     ) -> dict[str, Any]:
-        return packets.read_packet(self, node_id, bootstrap, chunk, received, recipient=recipient)
+        with self.locked(wait=True):
+            return packets.read_packet_locked(
+                self, self.read(), node_id, bootstrap, chunk, received, recipient=recipient
+            )
 
     @staticmethod
     def packet_recipient(dispatch: Dispatch, recipient: str | None) -> str:
@@ -230,10 +329,14 @@ class Ledger(RunJournal):
         *,
         recipient: str | None = None,
     ) -> None:
-        packets.confirm_packet(self, node_id, bootstrap, received, materials, recipient=recipient)
+        with self.locked(wait=True):
+            packets.confirm_packet_locked(
+                self, self.read(), node_id, bootstrap, received, materials, recipient=recipient
+            )
 
     def set_paused(self, reason: str | None) -> None:
-        lifecycle_graph.set_paused(self, reason)
+        with reservation(self.root):
+            lifecycle_graph.set_paused(self, reason)
 
     def acknowledge_result(self, node_id: str, dispatch_id: str) -> None:
         with self.locked():
@@ -252,10 +355,181 @@ class Ledger(RunJournal):
         with self.locked():
             return workflow_query.next_actions(self, self.read(), after, jobs=self.jobs)
 
+    def verify(self, node_id: str, ticket: str) -> EngineVerification | PendingCheck:
+        """Continue one scheduled verification with the original command identities."""
+        with reservation(self.root), mutation(self.root), self.locked(wait=True):
+            state = self.read()
+            check_config(state)
+            nodes = validate_graph(state["graph"], state["config"], self.root)
+            require(
+                node_id in nodes and nodes[node_id]["stage"] == "verify",
+                "Expected engine verification node",
+            )
+            node = nodes[node_id]
+            attempt = state["nodes"][node_id]
+            if attempt.get("dispatch_id") == ticket and (
+                result := attempt.get("engine_verification")
+            ):
+                if result["outcome"] == "PASS":
+                    self.check_sources(state, state["graph"]["tasks"][node["task"]])
+                    self.check_engine_verification(state, node)
+                elif result["outcome"] == "FAIL":
+                    self.check_sources(state, state["graph"]["tasks"][node["task"]])
+                    self.check_engine_failure(state, node)
+                return result
+            checkpoint = Checkpoint(state, nodes, self)
+            permit = checkpoint.evaluate([node_id])[node_id]
+            if isinstance(permit, Hold):
+                raise Invalid(permit.reason)
+            require(isinstance(permit, Verify), "Verification is not ready")
+            if attempt["status"] == "pending":
+                number = attempt["attempt"] + 1
+                require(
+                    ticket
+                    == assignment_ticket(state["run_id"], state["revision"], node_id, number),
+                    "Missing or stale verification ticket; read workflow status",
+                )
+                state["nodes"][node_id] = {
+                    "status": advance(attempt, "start_verification"),
+                    "attempt": number,
+                    "dispatch_id": ticket,
+                }
+                self.save(state, "verification_started", node=node_id, dispatch_id=ticket)
+            else:
+                require(attempt.get("dispatch_id") == ticket, "Verification attempt changed")
+            obligations = finish_requirements.for_node(state, node, engine=True)
+            profile = state["config"]["_project"]["data"]
+            order = finish_requirements.ordered_commands(
+                profile,
+                [
+                    check
+                    for check in obligations["allowed_checks"]
+                    if check["kind"] != "observation"
+                ],
+            )
+        blockers: dict[str, str] = {}
+        stopped_by: tuple[int, str] | None = None
+        for spec in order:
+            cid = spec["id"]
+            cost = finish_requirements.command_priority(profile, spec)
+            current = self.read()
+            known = any(
+                rec["node_id"] == node_id
+                and rec["dispatch_id"] == ticket
+                and rec["spec"]["id"] == cid
+                for rec in current.get("executions", {}).values()
+            )
+            if stopped_by is not None and cost > stopped_by[0] and not known:
+                blockers[cid] = f"Not run after unsuccessful check {stopped_by[1]}"
+                continue
+            try:
+                op = verification.prepare(self, node_id, cid)
+                require(op.dispatch_id == ticket, "Verification attempt changed")
+                command = verification.execute(self, op)
+            except checks.PendingPacketDelivery:
+                # The running attempt can continue under this ticket after acknowledgement.
+                raise
+            except (Invalid, OSError) as exc:
+                blockers[cid] = str(exc)
+                stopped_by = min(stopped_by, (cost, cid)) if stopped_by else (cost, cid)
+                continue
+            if command["result"] == "RUNNING":
+                return command
+            if command["result"] != "PASS" and cid not in obligations.get("approval_policies", {}):
+                stopped_by = min(stopped_by, (cost, cid)) if stopped_by else (cost, cid)
+        with mutation(self.root), self.locked(wait=True):
+            state = self.read()
+            attempt = state["nodes"][node_id]
+            require(attempt.get("dispatch_id") == ticket, "Verification attempt changed")
+            if result := attempt.get("engine_verification"):
+                return result
+            verification.require_attempt(state, node)
+            pending = self.active_commands(state)
+            require(not pending, "Reconcile the original command before advancing verification")
+            result = checks.engine_evidence(self, state, node, blockers)
+            attempt["engine_verification"] = result
+            passed = result["outcome"] == "PASS"
+            attempt["status"] = advance(attempt, "pass" if passed else "fail")
+            if not passed:
+                attempt["reason"] = "; ".join(
+                    f"{cid}: {reason}" for cid, reason in result["blockers"].items()
+                )
+            self.save(
+                state,
+                "verification_finished",
+                node=node_id,
+                dispatch_id=ticket,
+                outcome=result["outcome"],
+            )
+            return result
+
+    def check_engine_failure(self, state: State, node: Node) -> EngineVerification:
+        result = state["nodes"][node["id"]].get("engine_verification")
+        require(
+            result is not None and result["outcome"] == "FAIL", "Need a current failed verification"
+        )
+        assert result is not None
+        current = checks.engine_evidence(self, state, node, {})
+        require(current["outcome"] == "FAIL", "Verification failure evidence is stale")
+        require(current["receipts"] == result["receipts"], "Verification failure receipts changed")
+        return result
+
+    def check_engine_verification(self, state: State, node: Node) -> None:
+        current = checks.engine_evidence(self, state, node, {})
+        require(
+            current["outcome"] == "PASS"
+            and current == state["nodes"][node["id"]].get("engine_verification"),
+            f"Missing or stale engine verification: {node['id']}",
+        )
+
+    def check_diagnostic_evidence(self, state: State, diagnostic: Node) -> None:
+        attempt = state["nodes"][diagnostic["id"]]
+        report = attempt["report"]
+        reference = attempt["report_ref"]
+        materials = [
+            *report.get("role_material", []),
+            *(row["material"] for row in attempt.get("role_records", [])),
+        ]
+        probes = {
+            node["id"]: node
+            for node in state["graph"]["nodes"]
+            if node.get("diagnostic_probe_for") == reference["dispatch_id"]
+        }
+        for execution in sorted({ref for row in materials for ref in row.get("receipts", [])}):
+            try:
+                record = state["executions"][execution]
+                probe = probes[record["node_id"]]
+                require(
+                    record["spec"]
+                    in finish_requirements.for_node(state, probe, engine=True)["allowed_checks"],
+                    "Diagnostic probe command is no longer assigned",
+                )
+                check_receipts(
+                    self.root,
+                    state,
+                    probe["id"],
+                    [record["result"]],
+                    complete=False,
+                    require_pass=False,
+                    engine=True,
+                )
+            except (ValueError, OSError, KeyError) as exc:
+                raise escalation.StaleDiagnosticEvidence(
+                    f"Diagnosis {diagnostic['id']} uses stale probe {execution}: {exc}. "
+                    f"Refresh with workflow retry {diagnostic['id']} recovery "
+                    f"'Refresh stale probe' {reference['sha256']} --dispatch {reference['dispatch_id']}"
+                ) from exc
+
     def claim(
-        self, node_id: str, *, ticket: str | None = None, dry_run: bool = False
+        self,
+        node_id: str,
+        *,
+        ticket: str | None = None,
+        dry_run: bool = False,
+        task_copy: TaskDispatch | None = None,
     ) -> dict[str, object]:
         with (
+            nullcontext() if dry_run else reservation(self.root),
             nullcontext() if dry_run else mutation(self.root),
             nullcontext() if dry_run else self.locked(wait=True),
         ):
@@ -265,6 +539,7 @@ class Ledger(RunJournal):
             nodes = validate_graph(s["graph"], s["config"], self.root)
             validate_assignment_lineage(s["graph"], s["config"], s.get("corrections", []))
             n, current = nodes[node_id], s["nodes"][node_id]
+            require(n["stage"] != "verify", "Use workflow verify for an engine verification")
             if ticket and ticket == current.get("dispatch_id"):
                 return {
                     "run_id": s["run_id"],
@@ -304,8 +579,21 @@ class Ledger(RunJournal):
                     "planned_status": "reserved",
                     "ticket": expected,
                 }
+            repair = dispatch.repair_reservation(s, n)
+            private = bool(s.get("parallel_worktree") and n.get("owns"))
+            require(private == (task_copy is not None), "Writer requires its reserved task copy")
+            if task_copy is not None:
+                require(
+                    task_copy.task == n["task"]
+                    and task_copy.node == node_id
+                    and task_copy.generation == s.get("epochs", {}).get(agent_key(n), 0)
+                    and task_copy.operation_key
+                    == graph_identity([s["run_id"], expected, "prompt"]),
+                    "Task checkout belongs to another assignment",
+                )
+                task_copy.grant.verify()
             if s.get("isolated_workers"):
-                request_worker(s["run_id"], expected, p)
+                request_worker(s["run_id"], expected, p, task_copy=task_copy)
             current.update(
                 {
                     "status": advance(current, "claim"),
@@ -336,7 +624,10 @@ class Ledger(RunJournal):
                 dispatch_id=current["dispatch_id"],
                 role=current["role"],
                 harness=s["config"]["profiles"][profile_id].get("harness"),
+                **({"repair": repair} if repair is not None else {}),
             )
+            profile = s["config"]["profiles"][profile_id]
+            model = s["config"]["models"][profile["model"]]
             return {
                 "run_id": s["run_id"],
                 "node": n,
@@ -344,10 +635,12 @@ class Ledger(RunJournal):
                 "delivery": {
                     "action": permit.action,
                     "runner": permit.runner,
+                    "model_id": model["id"],
+                    "effort": model.get("effort"),
                     "handle": permit.handle,
                     "dispatch_id": expected,
                 },
-                "profile": s["config"]["profiles"][profile_id],
+                "profile": profile,
             }
 
     def bind(
@@ -405,6 +698,8 @@ class Ledger(RunJournal):
         expected_dispatch: str | None = None,
         dry_run: bool = False,
     ) -> CommandResult | PendingCheck | dict[str, object]:
+        if not dry_run:
+            require_copy_grant(self.root)
         return checks.run_check(
             self,
             node_id,
@@ -438,9 +733,26 @@ class Ledger(RunJournal):
         return reports.report_scope(node, task, report, deferred_writer)
 
     def prepare_report(
-        self, node_id: str, draft: object, receipt_ids: list[str], *, submit: bool = False
+        self,
+        node_id: str,
+        draft: object,
+        receipt_ids: list[str],
+        *,
+        submit: bool = False,
+        expected_generation: int | None = None,
+        expected_handle: str | None = None,
+        expected_operation_key: str | None = None,
     ) -> Report:
-        return reports.prepare_report(self, node_id, draft, receipt_ids, submit=submit)
+        return reports.prepare_report(
+            self,
+            node_id,
+            draft,
+            receipt_ids,
+            submit=submit,
+            expected_generation=expected_generation,
+            expected_handle=expected_handle,
+            expected_operation_key=expected_operation_key,
+        )
 
     def finish(self, node_id: str, raw: object, *, usage: list[Measurement] | None = None) -> None:
         # Runtime facts are derived from current evidence.
@@ -523,6 +835,16 @@ class Ledger(RunJournal):
                 ) from None
             require(set(handoffs) == tasks, "Replacement needs one handoff per assigned task")
             previous = RunSessions(s).replace(agent_id)
+            proofs: list[str] = []
+            for question in s.get("pilot_questions", {}).values():
+                if (
+                    question["agent_id"] == agent_id
+                    and "waiting_generation" not in question
+                    and question["delivery"] in {"open", "saved", "unknown"}
+                ):
+                    question["delivery"] = "closed"
+                    if question.get("receipt_path"):
+                        proofs.append(question["receipt_path"])
             self.save(
                 s,
                 "session_replaced",
@@ -532,6 +854,14 @@ class Ledger(RunJournal):
                 terminal_evidence=terminal_evidence,
                 task_handoffs=handoffs,
             )
+            for proof in proofs:
+                path = Path(proof)
+                require(
+                    path.parent == Path(tempfile.gettempdir())
+                    and path.name.startswith("factory-answer-proof-"),
+                    "Invalid answer proof path",
+                )
+                path.unlink(missing_ok=True)
 
     def expand_scope(self, task_id: str, paths: list[str], reason: str) -> None:
         revisions.expand_scope(self, task_id, paths, reason)
@@ -544,6 +874,15 @@ class Ledger(RunJournal):
         retry_tests: tuple[str, str, str, str] | None = None,
     ) -> None:
         revisions.revise(self, graph, reason, retry_tests=retry_tests)
+
+    def _revise_managed_correction(
+        self,
+        graph: Graph | LockedGraph,
+        reason: str,
+        *,
+        retry_tests: tuple[str, str, str, str] | None = None,
+    ) -> None:
+        revisions.revise(self, graph, reason, retry_tests=retry_tests, managed_correction=True)
 
     def reintake(
         self,
@@ -565,6 +904,7 @@ class Ledger(RunJournal):
         dry_run: bool = False,
         expected_dispatch: str | None = None,
         evidence_dispatch: str | None = None,
+        readiness_dispatch: str | None = None,
     ) -> dict[str, object] | None:
         with nullcontext() if dry_run else self.locked():
             return recovery_graph.execute(
@@ -578,6 +918,7 @@ class Ledger(RunJournal):
                     dry_run,
                     expected_dispatch,
                     evidence_dispatch,
+                    readiness_dispatch,
                 ),
             )
 
@@ -588,24 +929,106 @@ class Ledger(RunJournal):
             require(not state.get("pause_reason"), "Run is paused by user")
             require(not self.active_commands(state), "Unresolved project commands")
             check_config(state)
-            return acceptance_guard(escalation.correct, self, state, node_id, request)
+            try:
+                return escalation.correct(self, state, node_id, request)
+            except Invalid:
+                raise
+            except ValueError as exc:
+                raise Invalid(str(exc)) from exc
 
     def resume_task(self, task_id: str, evidence: str, *, stop_id: str | None = None) -> None:
-        with self.locked():
+        with reservation(self.root), self.locked():
             recovery_graph.execute(
                 self, self.read(), recovery_graph.ResumeTask(task_id, evidence, stop_id)
             )
 
+    def request_approval(self, node_id: str, dispatch_id: str, raw: object) -> ApprovalRequest:
+        with reservation(self.root), mutation(self.root), self.locked(wait=True):
+            state = self.read()
+            require(
+                state["status"] == "active" and not state.get("pause_reason"),
+                "Run is not available for approval",
+            )
+            require(not self.active_commands(state), "Unresolved project commands")
+            require(
+                all(
+                    attempt["status"] not in {"reserved", "running", "unknown"}
+                    for attempt in state["nodes"].values()
+                ),
+                "Quiesce the runtime before requesting approval",
+            )
+            check_config(state)
+            nodes = validate_graph(state["graph"], state["config"], self.root)
+            node = nodes[node_id]
+            require(
+                node["stage"] == "verify" and node["agent"] is None,
+                "Approval belongs to engine verification",
+            )
+            dispatch_ = state["nodes"][node_id]
+            require(dispatch_.get("dispatch_id") == dispatch_id, "Stale verification dispatch")
+            task = state["graph"]["tasks"][node["task"]]
+            self.check_sources(state, task)
+            request = approval.bind_engine_request(self.root, state, node, task, raw)
+            validate_graph(
+                approval.expanded_graph(state, node, request), state["config"], self.root
+            )
+            if existing := dispatch_.get("engine_approval"):
+                require(request == existing, "Conflicting approval request already recorded")
+                return existing
+            dispatch_["engine_approval"] = request
+            self.save(
+                state,
+                "approval_requested",
+                node=node_id,
+                dispatch_id=dispatch_id,
+                request_id=request["id"],
+            )
+            return request
+
     def resume_approved(self, node_id: str, request_id: str, evidence: str) -> None:
-        with self.locked():
+        with reservation(self.root), mutation(self.root), self.locked():
             recovery_graph.execute(
                 self, self.read(), recovery_graph.ResumeApproval(node_id, request_id, evidence)
             )
 
+    def _verified_review_checks(
+        self, state: State, nodes: dict[str, Node], node: Node
+    ) -> frozenset[str]:
+        if state["final_review"]["launch"] != "auto":
+            return frozenset()
+        required = final_review.engine_only_checks(state, node)
+        if not required:
+            return frozenset()
+        current: set[str] = set()
+        for key in ancestors(nodes, node["id"]):
+            prior = nodes[key]
+            attempt = state["nodes"][key]
+            evidence = attempt.get("engine_verification")
+            if (
+                prior["task"] != node["task"]
+                or prior["stage"] != "verify"
+                or attempt["status"] != "done"
+                or not evidence
+            ):
+                continue
+            covered = required & evidence["receipts"].keys()
+            if covered:
+                self.check_engine_verification(state, prior)
+                current.update(covered)
+        require(
+            current == required,
+            "Missing current Implement verification for Review: "
+            + ", ".join(sorted(required - current)),
+        )
+        return frozenset(current)
+
     def sync_review(
         self, node_id: str, manual_run: str | None = None, *, dry_run: bool = False
     ) -> dict[str, Any]:
-        with nullcontext() if dry_run else self.locked(wait=True):
+        with (
+            nullcontext() if dry_run else mutation(self.root),
+            nullcontext() if dry_run else self.locked(wait=True),
+        ):
             state = self.read()
             check_config(state)
             nodes = validate_graph(state["graph"], state["config"], self.root)
@@ -647,19 +1070,13 @@ class Ledger(RunJournal):
                 and permit.required == "review_sync",
                 "Final Verifier boundary is not ready for Review",
             )
-            scope = state["graph"]["tasks"][node["task"]]["scope"]
+            engine_verified = self._verified_review_checks(state, nodes, node)
             obligations = verifier.review_obligations(state, node)
             if existing is not None and existing["obligations"] != obligations:
                 existing = None
             if existing is not None:
                 verifier.ensure_review_binding_available(self.root, existing)
-            candidate, _ = subject.capture_local(
-                self.root,
-                Path(state["config"]["_path"]).parent,
-                base=cycle["base_sha"],
-                scope=scope,
-                profile=final_review.request(state, node)["project_profile"],
-            )
+            candidate = verifier.capture_candidate(self.root, state, node)
             require(
                 not (questions or completed)
                 or existing is not None
@@ -684,10 +1101,27 @@ class Ledger(RunJournal):
                     **final_review.public_binding(self.root, binding),
                 }
             if existing is None:
+                if cycle["launch"] == "auto":
+                    # A child may commit before review_linked. Retry its exact intake
+                    # even when Verify has issued new receipts for the same subject.
+                    binding["intake_receipts"] = final_review.verification_receipts(state, node)
                 state.setdefault("review_bindings", {})[node_id] = binding
-                self.save(state, "review_reserved", node=node_id, request_id=binding["key"])
-            status, updated = final_review.sync(
-                self.root, state, node, binding, candidate, manual_run
+                self.save(
+                    state,
+                    "review_reserved",
+                    node=node_id,
+                    request_id=binding["key"],
+                    review_snapshot_id=binding["snapshot_id"],
+                    review_obligations=binding["obligations"],
+                )
+            status, updated, review_origin = final_review.sync(
+                self.root,
+                state,
+                node,
+                binding,
+                candidate,
+                manual_run,
+                engine_verified=engine_verified,
             )
             after = updated.get("report")
             outcome = verifier.review_outcome(self.root, updated)
@@ -724,6 +1158,9 @@ class Ledger(RunJournal):
                     node=node_id,
                     request_id=binding["key"],
                     handoff=updated["review_id"],
+                    review_origin_id=review_origin,
+                    review_snapshot_id=binding["snapshot_id"],
+                    **({"review_report": updated["report"]} if "report" in updated else {}),
                     **({"previous_nodes": previous_nodes} if previous_nodes else {}),
                     **({"sha256": updated["report"]["sha256"]} if "report" in updated else {}),
                 )
@@ -800,20 +1237,60 @@ class Ledger(RunJournal):
             )
 
     def check_current_verification(
-        self, state: State, node: Node, report: Report, stale_message: str
-    ) -> None:
+        self,
+        state: State,
+        node: Node,
+        report: Report,
+        stale_message: str,
+        *,
+        managed_commit: ManagedWorktreeCommit | None = None,
+    ) -> set[str]:
         task = state["graph"]["tasks"][node["task"]]
         obligations = self.finish_requirements(state, node)
         acceptance_guard(finish_requirements.validate_pass, obligations, report)
         check_receipts(self.root, state, node["id"], report.get("checks", []), complete=False)
         require(report["files"] == snapshot(self.root, task["scope"]), stale_message)
-        verifier.validate_verifier_report(self.root, state, node, report)
+        reviewed = verifier.validate_verifier_report(
+            self.root, state, node, report, managed_commit=managed_commit
+        )
         acceptance_guard(
             transition_gates.evaluate, state["config"]["_project"]["data"], node, task, report
         )
+        return reviewed
+
+    def _bound_terminal_scope(self, state: State, binding: Binding) -> frozenset[str]:
+        require(
+            Path(binding.workspace) == self.root
+            and binding.run_id == state["run_id"]
+            and binding.worker_scope is not None
+            and binding.worker_scope.address.run_id == state["run_id"]
+            and binding.worker_scope.resource_id == (binding.resource_id or str(self.root))
+            and binding.runtime_sha256 == runtime_fingerprint(state)
+            and binding.base_sha is not None,
+            "Runtime journal does not match the bound candidate",
+        )
+        scope = owned_outputs(state["graph"])
+        if binding.intake is not None:
+            require(scope <= owned_outputs(binding.intake.graph), "Terminal output scope expanded")
+        return scope
+
+    def _managed_final_commit(self, state: State) -> ManagedWorktreeCommit | None:
+        control = control_directory()
+        if control is None or runtime_fingerprint(state) is None:
+            return None
+        binding = read_binding(control)
+        if binding.worker_scope is None:
+            return None
+        scope = self._bound_terminal_scope(state, binding)
+        return managed_worktree_commit(self.root, control, binding, scope)
 
     def check_completion(
-        self, s: State, *, config_error: str | None = None, config_checked: bool = False
+        self,
+        s: State,
+        *,
+        config_error: str | None = None,
+        config_checked: bool = False,
+        terminal_paths: frozenset[str] = frozenset(),
     ) -> None:
         require(not s.get("pause_reason"), "Run is paused by user")
         require(not self.active_commands(s), "Unresolved project commands")
@@ -822,9 +1299,11 @@ class Ledger(RunJournal):
         if not config_checked:
             check_config(s)
         require(
-            all(v["status"] == "done" for v in s["nodes"].values()),
+            completed_nodes(s) == s["nodes"].keys(),
             "Unfinished nodes",
         )
+        managed_commit = self._managed_final_commit(s)
+        reviewed: set[str] = set()
         for tid, task in s["graph"]["tasks"].items():
             acceptance_guard(
                 review_findings.gate,
@@ -840,10 +1319,25 @@ class Ledger(RunJournal):
             task = s["graph"]["tasks"][n["task"]]
             self.check_sources(s, task)
             current_final = len(s["graph"]["tasks"]) == 1 or task["kind"] == "integration"
-            if current_final and n["stage"] in {"verify", "review"}:
-                self.check_current_verification(
-                    s, n, s["nodes"][n["id"]]["report"], "Final evidence stale"
+            if current_final and n["stage"] == "verify" and "diagnostic_probe_for" not in n:
+                self.check_engine_verification(s, n)
+            if current_final and n["stage"] == "review":
+                reviewed.update(
+                    self.check_current_verification(
+                        s,
+                        n,
+                        s["nodes"][n["id"]]["report"],
+                        "Final evidence stale",
+                        managed_commit=managed_commit,
+                    )
                 )
+        if managed_commit is not None:
+            terminal_paths |= managed_commit.changed_paths
+        if terminal_paths and (review := s.get("final_review")) and review["launch"] != "disabled":
+            require(
+                terminal_paths <= reviewed,
+                "Managed commit contains changes absent from the pinned Code Review",
+            )
 
     def record_retro(self, run_id: str, incident: str, source: str, observation: str) -> None:
         with self.locked():
@@ -879,6 +1373,14 @@ class Ledger(RunJournal):
                 authority is None or outcome == "failed",
                 "Failure authority requires failed outcome",
             )
+            if outcome == "completed":
+                control = control_directory()
+                assert control is not None
+                binding = read_binding(control)
+                if binding.worker_scope is not None:
+                    return lifecycle_graph.archive(
+                        self, outcome, summary, probe, managed=(control, binding)
+                    )
             return lifecycle_graph.archive(
                 self,
                 "cancelled" if outcome == "failed" else outcome,
@@ -889,22 +1391,62 @@ class Ledger(RunJournal):
                 failure_authority=authority,
             )
 
+    def archive_managed_worktree(self, summary: str) -> str:
+        with mutation(self.root) as run_id:
+            control = control_directory()
+            require(run_id is not None and control is not None, "Need a managed Runtime binding")
+            assert control is not None
+            return lifecycle_graph.archive(
+                self, "completed", summary, None, managed=(control, read_binding(control))
+            )
+
+    def finalize_managed_terminal(
+        self, state: State, summary: str, directory: Path, binding: Binding
+    ) -> str:
+        scope = self._bound_terminal_scope(state, binding)
+        plan = plan_managed_terminal(self.root, directory, binding, scope, summary)
+        if state.get("parallel_worktree"):
+            from factory.database.sqlite.isolated_run_registry import Registry
+            from factory.isolated_runs.task_result import read_progress
+
+            progress = read_progress(directory, Registry(self.root).get(state["run_id"]))
+            require(
+                progress.pending is None and progress.tree == plan.tree,
+                "Terminal tree differs from the integrated Worktree candidate",
+            )
+        self.check_completion(state, terminal_paths=frozenset(plan.paths))
+        accepted = commit_managed_candidate(self.root, directory, binding, plan)
+        self.check_completion(state, terminal_paths=accepted.changed_paths)
+        return accepted.sha
+
+    def verify_archived_terminal(self, state: State, directory: Path, binding: Binding) -> None:
+        self._bound_terminal_scope(state, binding)
+        intent = read_terminal_intent(directory, binding)
+        require(
+            intent is not None
+            and state.get("isolated_accepted_sha") == intent.commit
+            and state.get("summary") == intent.summary,
+            "Terminal archive differs from the managed Git intent",
+        )
+        assert intent is not None
+        verify_managed_terminal(self.root, binding, intent)
+
     def clean(self) -> None:
         with self.locked():
             s = self.read()
+            require(s["origin"] == "direct", "Control owns cleanup for a managed run")
             require(s["status"] in {"completed", "cancelled"}, "Keep resumable state")
             require("archive_path" in s, "Archive required before cleanup")
             paths = self.runs.cleanup_paths(self.root, s)
-            for path in paths:
-                path.unlink(missing_ok=True)
-            folder = relative(self.root, f".factory/memory/history/{s['run_id']}")
-            parents = {
-                directory
-                for path in paths
-                for directory in path.parents
-                if directory.is_relative_to(folder)
-            }
-            for directory in sorted(parents, reverse=True):
-                if directory.is_dir() and not any(directory.iterdir()):
-                    directory.rmdir()
+            original = identity(paths)
+            require(
+                paths == self.runs.cleanup_paths(self.root, s) and original == identity(paths),
+                "Working artifacts changed after cleanup preview",
+            )
+            for path, expected in zip(paths, original, strict=True):
+                require(
+                    expected is not None and identity((path,)) == (expected,),
+                    f"Working artifact changed before disposal: {path.name}",
+                )
+                path.unlink()
             self.runs.release_current(self.root, s["run_id"])

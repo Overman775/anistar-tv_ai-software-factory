@@ -11,16 +11,20 @@ from factory.planning.plan_revision import PlanRevision
 from factory.planning.validate_plan import validate
 from factory.processes import publication
 from factory.processes.engine import Offer, active, offer, register
-from factory.processes.records import ProcessRun
-from factory.project.contracts import Selection
-from factory.project.profile_io import freeze_materials, load_profile
-from factory.project.project import configured_profile
-from factory.runtime.workflow_core import digest, graph_identity, relative, require
+from factory.processes.records import PlanningPredecessor, ProcessRun
+from factory.project.contracts import PolicyEvidence, Selection
+from factory.project.profile_io import (
+    bound_project_locations,
+    configured_policy,
+    freeze_materials,
+    project_path,
+)
+from factory.runtime.workflow_core import Invalid, digest, graph_identity, relative, require
 from factory.tasks.criteria import plan_criteria
 
 
-def policy_basis(config: Path, root: Path) -> str:
-    policy = load_profile(configured_profile(config))
+def policy_evidence(config: Path, root: Path) -> PolicyEvidence:
+    policy = configured_policy(config, root)
     selections: list[Selection] = [{"process": "planning", "audience": "coordinator"}]
     selections.extend(
         {"process": "planning", "audience": "worker", "role": role}
@@ -28,18 +32,152 @@ def policy_basis(config: Path, root: Path) -> str:
     )
     materials = freeze_materials(policy, root, selections)
     rules = root / "AGENTS.md"
-    if rules.is_file():
+    if rules.exists() or rules.is_symlink():
+        if bound_project_locations(root) is not None:
+            rules = project_path(root, "AGENTS.md")
         materials[str(rules)] = digest(file_reader.read_bytes(rules))
-    return graph_identity([policy["hash"], materials, digest(file_reader.read_bytes(config))])
+    settings = digest(file_reader.read_bytes(config))
+    return PolicyEvidence(
+        graph_identity([policy["hash"], materials, settings]),
+        policy["hash"],
+        {**materials, str(config): settings},
+    )
 
 
-def fresh(run: ProcessRun) -> None:
+def policy_basis(config: Path, root: Path) -> str:
+    return policy_evidence(config, root).identity
+
+
+def fresh(run: ProcessRun) -> PolicyEvidence:
     config = Path(run.subject["config"])
     root = Path(run.subject["workspace"])
+    evidence = policy_evidence(config, root)
     require(
-        policy_basis(config, root) == run.subject["policy_hash"],
+        evidence.identity == run.subject["policy_hash"],
         "Planning policy or selected project instructions changed; start a fresh intake",
     )
+    return evidence
+
+
+def transfer_conflict(
+    root: Path, source: ProcessRun, predecessor: PlanningPredecessor, destination: str
+) -> str | None:
+    if not (
+        source.process == "planning"
+        and source.subject.get("workspace") == str(root)
+        and source.subject.get("destination") == destination
+    ):
+        return (
+            "Transfer predecessor must be a Planning run in this workspace for the same destination"
+        )
+    if source.state.terminal:
+        return "Planning predecessor is already closed"
+    if any(
+        attempt.status in {"reserved", "running", "unknown"}
+        for attempts in source.state.attempts.values()
+        for attempt in attempts
+    ):
+        return "Reconcile outstanding predecessor workers before transfer"
+    if "publication" in source.state.facts:
+        return "Reconcile the predecessor publication before transfer"
+    saved = source.state.facts.get("candidate", {})
+    text = saved.get("text")
+    if not (
+        source.revision == predecessor.record_revision
+        and saved.get("revision") == predecessor.plan_revision
+        and saved.get("sha256") == predecessor.draft_sha256
+        and isinstance(text, str)
+        and digest(text.encode()) == predecessor.draft_sha256
+    ):
+        return "Planning predecessor revision or draft changed; start a fresh authorized intake"
+    return None
+
+
+def transfer_draft(
+    root: Path, source: ProcessRun, predecessor: PlanningPredecessor, destination: str
+) -> str:
+    if conflict := transfer_conflict(root, source, predecessor, destination):
+        raise Invalid(conflict)
+    text = source.state.facts["candidate"]["text"]
+    assert isinstance(text, str)
+    return text
+
+
+def publish(
+    root: Path,
+    run: ProcessRun,
+    selected: Offer,
+    reference: object,
+    *,
+    conflict: str | None = None,
+) -> dict[str, Any]:
+    state = run.state
+    require(
+        selected.action == "publish" and state.phase == "install_ready",
+        "Missing prepared plan publication",
+    )
+    if "predecessor" in run.subject:
+        require(
+            reference == run.subject["authorization"],
+            "Publish requires the cited owner acknowledgement for this transfer",
+        )
+    operation = state.facts["publication"]
+    approved = state.facts["approved"]
+    if conflict is None:
+        proof = publication.install(root, operation)
+    else:
+        target = publication.destination(root, operation["destination"])
+        staged = relative(root, operation["staged"])
+        owned = operation["owned"]
+        # With a stale predecessor, observe an already installed plan without moving files.
+        require(
+            owned["digest"] == approved["content_hash"]
+            and not staged.exists()
+            and publication.identity(target) == owned,
+            conflict,
+        )
+        proof = {"destination": operation["destination"], "identity": owned}
+    state.phase = "published"
+    state.terminal = "completed"
+    return {
+        **proof,
+        "plan_id": approved["plan_id"],
+        "revision": approved["revision"],
+        "continuation": run.subject["continuation"] if conflict is None else "none",
+        "authorization": run.subject.get("authorization") if conflict is None else None,
+    }
+
+
+def finish_transfer(
+    root: Path,
+    run: ProcessRun,
+    selected: Offer,
+    source: ProcessRun,
+    predecessor: PlanningPredecessor,
+    reference: object,
+) -> tuple[dict[str, Any], ProcessRun | None]:
+    fresh(run)
+    conflict = transfer_conflict(root, source, predecessor, run.subject["destination"])
+    result = publish(root, run, selected, reference, conflict=conflict)
+    transfer = {
+        "predecessor_id": source.run_id,
+        "successor_id": run.run_id,
+        "plan_revision": predecessor.plan_revision,
+        "draft_sha256": predecessor.draft_sha256,
+        "record_revision": predecessor.record_revision,
+        "outcome": "transferred" if conflict is None else "conflict",
+        "reference": run.subject["authorization"],
+    }
+    if conflict is None:
+        source.state.terminal = "transferred"
+        source.state.facts.update(
+            transfer=transfer, reason="Draft transferred after acknowledged publication"
+        )
+    else:
+        transfer["reason"] = conflict
+    run.state.facts["transfer"] = transfer
+    result["transfer"] = transfer
+    return result, source if conflict is None else None
 
 
 def operations() -> Operations:
@@ -236,18 +374,5 @@ def perform(
         state.phase = "install_ready"
         return dict(facts["publication"])
     if action == "publish":
-        require(
-            selected.action == action and state.phase == "install_ready",
-            "Missing prepared plan publication",
-        )
-        proof = publication.install(root, facts["publication"])
-        state.phase = "published"
-        state.terminal = "completed"
-        return {
-            **proof,
-            "plan_id": facts["approved"]["plan_id"],
-            "revision": facts["approved"]["revision"],
-            "continuation": run.subject["continuation"],
-            "authorization": run.subject.get("authorization"),
-        }
+        return publish(root, run, selected, data.get("reference"))
     raise ValueError("Unsupported planning action")

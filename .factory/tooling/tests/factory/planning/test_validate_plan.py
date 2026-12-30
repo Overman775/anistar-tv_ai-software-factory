@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import unittest
 
+import pytest
+
 from factory.markdown import split_row
 from factory.paths import FACTORY_ROOT
 from factory.planning.plan_revision import semantic_normal_form, validate_transition
@@ -11,6 +13,7 @@ from tests.factory.planning.fixture_plan import PLAN
 SCRIPT_DIR = FACTORY_ROOT / "gates/skills/planning"
 
 
+@pytest.mark.level("unit")
 class ValidatePlanTest(unittest.TestCase):
     def codes(
         self, text: str, phase: str = "draft", previous: str | None | None = None
@@ -149,6 +152,14 @@ class ValidatePlanTest(unittest.TestCase):
         codes = self.codes(broken)
         self.assertIn("FORBIDDEN_METADATA", codes)
         self.assertIn("HANDOFF_INVALID", codes)
+
+    def test_transition_rejects_invalid_revision_on_either_side(self) -> None:
+        self.assertNotIn("TRANSITION_METADATA_INVALID", self.codes(PLAN, previous=PLAN))
+        for current, previous in (("bad", "1"), ("1", "bad"), ("0", "1"), ("1", "0")):
+            with self.subTest(current=current, previous=previous):
+                candidate = PLAN.replace("revision: 1", "revision: " + current)
+                prior = PLAN.replace("revision: 1", "revision: " + previous)
+                self.assertIn("TRANSITION_METADATA_INVALID", self.codes(candidate, previous=prior))
 
     def test_transition_requires_a_valid_header_on_both_revisions(self) -> None:
         for field, issue in (

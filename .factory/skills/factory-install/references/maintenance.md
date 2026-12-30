@@ -1,13 +1,22 @@
 # Update, repair and diagnosis
 
-Use the selected project's launcher. With `--json`, read `ok` and each row in
+Use the personal installation launcher (`~/.factory/bin/factory`). With `--json`, read `ok` and each row in
 `components`, including its ID, status, reason and next action when present.
 Keep application settings, unrelated skills, user files and credentials in place.
+
+## Factory update
+
+Run `factory update --preview` before `factory update`. An explicit
+`--from /absolute/source` or `--from REPOSITORY@FULL_COMMIT` applies to one
+operation. The preview identity can be supplied with `--expect SHA256`.
+On interruption, invoke the installed launcher from a fresh shell and follow
+the diagnostic. For an incomplete initial install, use the original source
+launcher with `install --repair`. Preserve history and user-owned files.
 
 ## Diagnose
 
 ```sh
-.factory/tooling/bin/cli integrations diagnose ocr acpx graphify --json
+factory integrations diagnose ocr acpx graphify --json
 ```
 
 Pass the IDs to inspect, or omit IDs to inspect every card. Diagnose checks the
@@ -27,7 +36,7 @@ retain its error status and report the tool and concrete cause.
 ## Update
 
 ```sh
-.factory/tooling/bin/cli integrations update --json
+factory integrations update --json
 ```
 
 Show the installed version, card pin and offered target for each card before
@@ -43,7 +52,7 @@ this example, the variables hold the exact strings from the selected overview
 rows, including `@COMMIT` where returned:
 
 ```sh
-.factory/tooling/bin/cli integrations update --target "ocr=$OCR_TARGET" --target "acpx=$ACPX_TARGET" --target "graphify=$GRAPHIFY_TARGET" --json
+factory integrations update --target "ocr=$OCR_TARGET" --target "acpx=$ACPX_TARGET" --target "graphify=$GRAPHIFY_TARGET" --json
 ```
 
 Pass the selected target unchanged when retrying. A newer release can appear in
@@ -61,9 +70,9 @@ repair of the restored version as a separate decision.
 Select the component that needs repair. These example commands are independent:
 
 ```sh
-.factory/tooling/bin/cli integrations repair ocr --json
-.factory/tooling/bin/cli integrations repair acpx --json
-.factory/tooling/bin/cli integrations repair graphify --json
+factory integrations repair ocr --json
+factory integrations repair acpx --json
+factory integrations repair graphify --json
 ```
 
 Repair checks the component and restores the exact pin in its card. Run diagnose
@@ -78,7 +87,7 @@ with the component ID and returned `confirmation` digest. For example, set
 `CONFIRM_TOKEN` to the approved OCR repair digest:
 
 ```sh
-.factory/tooling/bin/cli integrations repair ocr --confirm "ocr=$CONFIRM_TOKEN" --json
+factory integrations repair ocr --confirm "ocr=$CONFIRM_TOKEN" --json
 ```
 
 Repeat approval if the listed changes or target change. Apply the same
@@ -115,7 +124,7 @@ restores its installed directory from the current pin. To change only visibility
 edit `skill.visible` in the card and use install on the same revision:
 
 ```sh
-.factory/tooling/bin/cli integrations install fixture-guide --json
+factory integrations install fixture-guide --json
 ```
 
 Changing to `false` removes only the two discovery links that still point to
@@ -136,26 +145,12 @@ settings, live state and lesson scopes. Finish or stop active runs before
 replacing files they use. Repeat relevant CLI, host, connection and corpus
 checks after the change, and report remaining blockers and restart requirements.
 
-## Cutover for Review and Implement
-
-Stop the factory before replacing the bundle. Start Review and Implement with
-fresh SQLite stores in the target installation. The first new run creates the
-current layout. Run `cli integrations diagnose ocr --json` and verify a new run on each
-entry. Keep the project configuration and owner files at their established
-paths.
-
 ## Project settings and lessons
 
-Before activating updated tooling, check existing worker groups against
-[`factory.example.yaml`](../../../factory.example.yaml). Models reference a
-shared adapter with `models.<alias>.adapter`. Worker roles and named profiles
-select the model. The loader rejects `adapter` in worker groups or profiles and
-the former `variants` and `default` keys. Update the existing settings within
-the authorized scope and preserve profile IDs, model aliases and permissions.
-Merge missing Teacher profile and model entries from the example. Verify
-`cli lessons teacher-launch` in the installed checkout.
-
-Seed `.factory/memory/USER.md` empty only when missing. Preserve existing owner
-text and both lesson scopes on reinstall. Install factory-lessons for each
-enabled host. The SQLite cache, Teacher queue and each run archive belong to
-the local checkout.
+Keep the personal `~/.factory/factories/current/factory.yaml` and each project's
+`.factory/project.yaml` and lesson cards. Common lessons are installed under
+`~/.factory/factories/current/lessons/`; project state, queues and archives stay
+under the installation's `projects/<local-id>/`. Updates preserve them. Never
+seed or overwrite USER.md, delete old state, or migrate a legacy checkout implicitly.
+Verify selected settings and report missing model or authorization without
+inventing values. A live run requires its own authorization.

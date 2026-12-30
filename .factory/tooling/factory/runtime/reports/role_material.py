@@ -6,13 +6,11 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from factory import file_reader
-from factory.project.profile_rules import registered_check
 from factory.runtime.commands.evidence import check_receipts
 from factory.runtime.contracts import Dispatch, Node, Report, RoleMaterial, RoleRecord, State
 from factory.runtime.run_journal import RunJournal
 from factory.runtime.workflow_config import check_config
 from factory.runtime.workflow_core import (
-    acceptance_guard,
     graph_identity,
     relative,
     require,
@@ -81,12 +79,13 @@ def capture(
     )
     known = {c["id"]: c for c in task["required_checks"]}
     for name in requested:
-        check = known.get(name) or acceptance_guard(
-            registered_check, state["config"]["_project"]["data"], name, task["scope"]
-        )
+        check = known.get(name)
         require(
-            check["kind"] not in {"observation", "codegen"},
-            "Investigation requests read-only commands",
+            check is not None
+            and check["kind"] != "observation"
+            and check["kind"] != "codegen"
+            and not check["execution"].get("outputs"),
+            "Investigation requests registered read-only commands in the applicable task plan",
         )
     for execution in material.get("receipts", []):
         receipt = state.get("executions", {}).get(execution)
@@ -101,7 +100,13 @@ def capture(
         require(result is not None, "Requested check still running")
         assert result is not None
         check_receipts(
-            root, state, receipt["node_id"], [result], complete=False, require_pass=False
+            root,
+            state,
+            receipt["node_id"],
+            [result],
+            complete=False,
+            require_pass=False,
+            engine=True,
         )
     if kind in {"documents", "document-review"}:
         require(paths and set(paths) <= set(node.get("owns", [])), "Need assigned documents")
@@ -201,7 +206,10 @@ def authorize_check(journal: RunJournal, node_id: str, ticket: str, request: str
         )
         assert record is not None
         if "verification_node" in record:
-            return {"tester_node": record["verification_node"], "investigation_dispatch": ticket}
+            return {
+                "verification_node": record["verification_node"],
+                "investigation_dispatch": ticket,
+            }
         require(
             state["status"] == "active"
             and not state.get("pause_reason")
@@ -220,31 +228,32 @@ def authorize_check(journal: RunJournal, node_id: str, ticket: str, request: str
             key not in state["nodes"] and key not in graph["agents"],
             "Conflicting verification assignment",
         )
-        profile = state["config"]["_defaults"]["tester"]
-        graph["agents"][key] = {"role": "tester", "profile": profile}
         for n in graph["nodes"]:
             if n["task"] == original["task"] and n["stage"] in {"review", "accept"}:
+                if n["stage"] == "review" and "diagnosis_for" in original:
+                    continue
                 require(state["nodes"][n["id"]]["status"] == "pending", "Review already started")
                 n["depends_on"].append(key)
-        graph["nodes"].append(
-            {
-                "id": key,
-                "stage": "verify",
-                "task": original["task"],
-                "agent": key,
-                "depends_on": list(original["depends_on"]),
-                "required_check_ids": record["material"]["checks"],
-                "owns": [],
-                "resources": ["project-checks"],
-            }
-        )
+        probe: Node = {
+            "id": key,
+            "stage": "verify",
+            "task": original["task"],
+            "agent": None,
+            "depends_on": list(original["depends_on"]),
+            "required_check_ids": record["material"]["checks"],
+            "owns": [],
+            "resources": ["project-checks"],
+        }
+        if "diagnosis_for" in original:
+            probe["diagnostic_probe_for"] = ticket
+        graph["nodes"].append(probe)
         validate_graph(graph, state["config"], journal.root)
         state["nodes"][key] = {"status": "pending", "attempt": 0}
         record["verification_node"] = key
         journal.save(
             state, "diagnostic_check_authorized", node=node_id, dispatch_id=ticket, evidence=key
         )
-        return {"tester_node": key, "investigation_dispatch": ticket}
+        return {"verification_node": key, "investigation_dispatch": ticket}
 
 
 def validate(root: Path, state: State, node: Node, dispatch: Dispatch, report: Report) -> None:
@@ -284,10 +293,13 @@ def validate(root: Path, state: State, node: Node, dispatch: Dispatch, report: R
             if r["material"]["kind"] == "request-check"
             and (
                 "verification_node" not in r
-                or state["nodes"][r["verification_node"]]["status"] != "done"
+                or state["nodes"][r["verification_node"]]
+                .get("engine_verification", {})
+                .get("outcome")
+                not in {"PASS", "FAIL"}
             )
         ]
-        require(not unresolved, "Investigation is waiting for requested Tester evidence")
+        require(not unresolved, "Investigation is waiting for requested command evidence")
         cited = {
             key
             for r in records
@@ -296,13 +308,12 @@ def validate(root: Path, state: State, node: Node, dispatch: Dispatch, report: R
         }
         for request in records:
             if target := request.get("verification_node"):
-                checked = state["nodes"][target].get("report")
+                checked = state["nodes"][target].get("engine_verification")
                 require(
                     checked
                     and all(
-                        row.get("execution_id") in cited
-                        for row in checked["checks"]
-                        if row["id"] in request["material"]["checks"]
+                        checked["receipts"].get(cid) in cited
+                        for cid in request["material"]["checks"]
                     ),
                     "Assess the returned receipt before confirming a cause",
                 )

@@ -6,23 +6,29 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import chdir
+from collections.abc import Callable
+from contextlib import chdir, closing
 from copy import deepcopy
+from functools import partial
 from io import StringIO
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
+import pytest
 import yaml
 
 from factory.project.profile_io import load_profile, snapshot
 from factory.review.protocol.contracts import validate_manifest
 from factory.review.protocol.plan import prepare, validate_plan
 from tests import CLI
+from tests.factory.cli_invocation import invoke_cli
+from tests.factory.review.cycle_fixture import ReviewCommandProbe
 from tests.factory.review.fixture_protocol import ProtocolFixture, identity, write_json
 from tests.factory.review.test_review_cycle import assess
 
@@ -30,6 +36,189 @@ MAIN = "reviewer-main"
 
 
 class ReviewRunTests(unittest.TestCase):
+    @pytest.mark.level("integration")
+    def test_managed_cancellation_checks_parent_and_preserves_pending_child_history(self) -> None:
+        from factory.database.sqlite import graph_documents, review_db
+        from factory.isolated_runs.receiver_reviews import owned_reviews
+        from factory.paths import FACTORY_ROOT
+        from factory.review import review_run, subject
+        from factory.review.report_versions import ReviewClosure, ReviewRequest, origin_identity
+        from factory.review.review_run import ManagedReviewOwner, cancel_managed_review
+        from factory.runtime.contracts import State
+        from factory.runtime.workflow_core import Invalid, graph_identity
+
+        fixture = self.fixture()
+        intake = fixture.root / "request.json"
+        write_json(intake, fixture.manifest)
+        with chdir(fixture.root):
+            snapshot = subject.capture(fixture.manifest, FACTORY_ROOT)["manifest"]["snapshot_id"]
+        owner = ManagedReviewOwner("run-111111111111", "review-change", snapshot, "a" * 64)
+        other = ManagedReviewOwner(
+            "run-222222222222", owner.node_id, owner.snapshot_id, owner.obligations
+        )
+        with chdir(fixture.root):
+            review_run.initialize_request(fixture.manifest, owner.key, owner=owner)
+            review_run.initialize_request(fixture.manifest, other.key, owner=other)
+        parent = cast(
+            State,
+            {
+                "run_id": owner.run_id,
+                "final_review": {"launch": "auto"},
+                "events": [
+                    {
+                        "event": "review_reserved",
+                        "node": owner.node_id,
+                        "request_id": owner.key,
+                        "review_snapshot_id": owner.snapshot_id,
+                        "review_obligations": owner.obligations,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(owned_reviews(parent), {owner.review_id: owner})
+        with self.assertRaisesRegex(Invalid, "Review does not belong to the parent"):
+            cancel_managed_review(fixture.root, owner, other.review_id, "Scoped stop")
+        with chdir(fixture.root):
+            for _ in range(2):
+                cancel_managed_review(fixture.root, owner, owner.review_id, "Scoped stop")
+        status = self.action(fixture, owner.review_id, "status")
+        self.assertEqual(status["terminal"], "cancelled")
+        self.assertEqual((status["reason"], status["cancelled_by"]), ("Scoped stop", owner.run_id))
+        self.assertIsNone(self.action(fixture, other.review_id, "status")["terminal"])
+        history = self.history(fixture, owner.review_id)
+        self.assertTrue(history["subject"])
+        self.action(
+            fixture,
+            other.review_id,
+            "cancel",
+            "--evidence",
+            "Operator stopped first",
+            "--actor",
+            "coordinator",
+        )
+        from factory.review.report_versions import evidence_requests
+        from factory.runtime.final_review import terminal_reviews
+
+        other_parent = cast(
+            State,
+            {
+                "run_id": other.run_id,
+                "workspace": str(fixture.root.resolve()),
+                "status": "cancelled",
+                "final_review": {"launch": "auto"},
+                "events": [
+                    {
+                        "event": "review_reserved",
+                        "node": other.node_id,
+                        "request_id": other.key,
+                        "review_snapshot_id": other.snapshot_id,
+                        "review_obligations": other.obligations,
+                    }
+                ],
+            },
+        )
+        other_parent["events"].extend(
+            terminal_reviews(
+                fixture.root, other_parent, {other.review_id: other}, cancelling="Parent reconciles"
+            )
+        )
+        other_requests, unstarted = evidence_requests(other_parent)
+        operator_cut = fixture.root / "operator-cancelled-review.sqlite3"
+        review_db.project_cuts(
+            review_db.database_path(fixture.root),
+            operator_cut,
+            other_requests,
+            unstarted,
+            lambda _, __: {},
+        )
+        with closing(sqlite3.connect(operator_cut)) as selected:
+            selected.execute("BEGIN")
+            archived = review_db.read_cut(
+                selected,
+                other.review_id,
+                review_db.cut_ids(selected)[other.review_id],
+                other_requests[other.review_id],
+            )
+            original = review_db.read_boundary(selected, archived).state.facts
+            self.assertEqual(
+                (original["cancelled_by"], original["reason"]),
+                ("coordinator", "Operator stopped first"),
+            )
+        projection = fixture.root / "archived-review.sqlite3"
+        with chdir(fixture.root):
+            terminal = review_run.record(owner.review_id)
+        requested = ReviewRequest(
+            parent=owner.run_id,
+            workspace=str(fixture.root.resolve()),
+            origin=origin_identity(terminal),
+            snapshot=owner.snapshot_id,
+            managed=True,
+            reports=(),
+            closure=ReviewClosure(
+                revision=terminal.revision,
+                state_id=graph_identity(["process-state", terminal.state.model_dump()]),
+                terminal="cancelled",
+            ),
+        )
+        with review_db.database(fixture.root, write=True) as source:
+            subject_id = source.execute(
+                "SELECT subject_id FROM process_runs WHERE run_id=?", (owner.review_id,)
+            ).fetchone()[0]
+            original_subject = graph_documents.read(source, "process-subject", subject_id)
+            representation = json.dumps(original_subject, indent=1)
+            source.execute(
+                "UPDATE graph_documents SET payload=? WHERE id=?", (representation, subject_id)
+            )
+        review_db.project_cuts(
+            review_db.database_path(fixture.root),
+            projection,
+            {owner.review_id: requested},
+            (),
+            lambda _, __: {},
+        )
+        with review_db.database(fixture.root) as source:
+            unrelated_document = source.execute(
+                "SELECT state_id FROM process_runs WHERE run_id=?", (other.review_id,)
+            ).fetchone()[0]
+        with closing(sqlite3.connect(projection)) as archive:
+            self.assertEqual(
+                archive.execute(
+                    "SELECT payload FROM graph_documents WHERE id=?", (subject_id,)
+                ).fetchone(),
+                (representation,),
+            )
+            self.assertEqual(archive.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(archive.execute("PRAGMA foreign_key_check").fetchall(), [])
+            self.assertEqual(
+                archive.execute("SELECT run_id,closed FROM process_runs").fetchall(),
+                [],
+            )
+            self.assertEqual(
+                archive.execute("SELECT DISTINCT run_id FROM process_transitions").fetchall(),
+                [],
+            )
+            self.assertIsNone(
+                archive.execute(
+                    "SELECT 1 FROM graph_documents WHERE id=?", (unrelated_document,)
+                ).fetchone()
+            )
+        with review_db.database(fixture.root, write=True) as source:
+            source.execute(
+                "UPDATE graph_documents SET payload=? WHERE id=?",
+                ('{"x":1,"x":2}', subject_id),
+            )
+        invalid_copy = fixture.root / "invalid-review.sqlite3"
+        with self.assertRaisesRegex(Invalid, "Duplicate graph input object key"):
+            review_db.project_cuts(
+                review_db.database_path(fixture.root),
+                invalid_copy,
+                {owner.review_id: requested},
+                (),
+                lambda _, __: {},
+            )
+        self.assertFalse(invalid_copy.exists())
+
+    @pytest.mark.level("unit")
     def test_deleted_test_text_reading_follows_the_accepted_role(self) -> None:
         from factory.review import group_reading, grouping, test_context
         from factory.review.grouping_records import Operation
@@ -83,6 +272,165 @@ class ReviewRunTests(unittest.TestCase):
             self.assertTrue(quote_matches(texts["test/test_refund.py"], 4, "assert amount == 27"))
             self.assertFalse(quote_matches(texts["test/test_refund.py"], 5, "assert amount == 27"))
 
+    @pytest.mark.level("integration")
+    def test_managed_test_context_can_be_corrected_on_the_same_ticket_and_read_in_qa(self) -> None:
+        from factory.database.provider import current_database
+        from factory.paths import FACTORY_ROOT
+        from factory.review import review_run, subject
+        from factory.review.protocol.contracts import wire_identity
+        from tests.factory.review.cycle_fixture import ReviewCycleFixture
+        from tests.factory.review.test_review_cycle import assessment_for, lens_results
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = folder / "project"
+        profile = root / ".factory/project/project.yaml"
+        profile.parent.mkdir(parents=True)
+        profile.write_text("id: managed-context-fixture\n", encoding="utf-8")
+        (root / "AGENTS.md").write_text("Fixture policy.\n", encoding="utf-8")
+        fixture = ReviewCycleFixture(
+            root, baseline_paths=[profile.relative_to(root).as_posix(), "AGENTS.md"]
+        )
+        test_path = "tests/test_history.py"
+        (root / "tests").mkdir()
+        (root / test_path).write_text("def test_history():\n    assert 1 == 1\n", encoding="utf-8")
+        checks = ReviewCommandProbe(root)
+        parent = "run-" + "a" * 12
+        with chdir(root):
+            raw: dict[str, Any] = {
+                "mode": "local",
+                "target": "Scope the test context with the managed Review",
+                "base_sha": fixture.base_sha,
+                "scope_files": [*fixture.scope, test_path],
+                "context": {
+                    "sources": [
+                        {
+                            "id": "request",
+                            "locator": "user:request",
+                            "content": "Record the return",
+                            "captured_at": "fixture",
+                        }
+                    ],
+                    "requirements": [
+                        {"id": "AC1", "source_id": "request", "text": "Record the return"}
+                    ],
+                    "limitations": [],
+                    "pr": None,
+                },
+                "command_selection_reason": "Registered fixture check",
+                "additional_checks": [
+                    {
+                        "id": "tests",
+                        "method": "Verify the fixture",
+                        "execution": {"argv": checks.argv("tests")},
+                    }
+                ],
+            }
+            candidate, _ = subject.capture_local(
+                root, FACTORY_ROOT, base=fixture.base_sha, scope=raw["scope_files"], profile=None
+            )
+            owner = review_run.ManagedReviewOwner(
+                parent, "review-change", candidate["id"], "1" * 64
+            )
+            opened = review_run.initialize_request(raw, owner.key, candidate=candidate, owner=owner)
+            review_id = opened["run_id"]
+            repository = current_database().processes
+            wrong_parent = "run-" + "f" * 12
+
+            def assert_wrong_parent_cannot_reserve() -> None:
+                previous = repository.get(root, review_id)
+                history = repository.history(root, review_id)
+                with self.assertRaisesRegex(ValueError, "belongs to another Implement run"):
+                    review_run.managed_review_job(root, wrong_parent, review_id)
+                self.assertEqual(previous, repository.get(root, review_id))
+                self.assertEqual(history, repository.history(root, review_id))
+
+            assert_wrong_parent_cannot_reserve()
+
+            def start_job(node: str) -> tuple[review_run.ManagedReviewJob, dict[str, Any]]:
+                job = review_run.managed_review_job(root, parent, review_id)
+                assert job is not None
+                self.assertEqual(job.node, node)
+                assert_wrong_parent_cannot_reserve()
+                self.assertEqual(job, review_run.managed_review_job(root, parent, review_id))
+                review_run.managed_review_checkpoint(root, job, "bound", {"handle": job.handle})
+                review_run.managed_review_checkpoint(
+                    root, job, "prompt", {"operation_key": job.operation("prompt")}
+                )
+                return job, review_run.managed_review_packet(root, job)
+
+            def submit(
+                job: review_run.ManagedReviewJob, action: str, value: dict[str, Any]
+            ) -> None:
+                review_run.managed_review_reply(
+                    root,
+                    job,
+                    {
+                        "action": "review-submit",
+                        "review_id": review_id,
+                        "node": job.node,
+                        "dispatch": job.dispatch,
+                        "handle": job.handle,
+                        "submission": action,
+                        "value": value,
+                    },
+                )
+
+            def seal(job: review_run.ManagedReviewJob) -> None:
+                review_run.managed_review_checkpoint(
+                    root,
+                    job,
+                    "sealed",
+                    {"proof_id": "c" * 64, "operation_key": job.operation("prompt")},
+                )
+
+            decision, packet = start_job("managed-review-decision")
+            submit(decision, "decision-submit", assessment_for(packet))
+            seal(decision)
+
+            reviewer, packet = start_job(MAIN)
+            [operation] = packet["test_context_submission"]["operations"]
+            self.assertEqual(packet["reading"]["context_tests"][0]["new"], test_path)
+            reports = lens_results(packet, fixture.deleted_path)
+            with self.assertRaisesRegex(ValueError, "Invalid managed Review test context"):
+                submit(reviewer, "submit", reports)
+            with self.assertRaisesRegex(ValueError, "Missing managed Review test reading receipts"):
+                submit(
+                    reviewer,
+                    "submit",
+                    {
+                        **reports,
+                        "test_context": {
+                            str(operation): {
+                                "relation": "unclear",
+                                "reason": "Needs changed fragments",
+                            }
+                        },
+                    },
+                )
+            attempt = review_run.managed_review_state(root, reviewer)
+            self.assertEqual((attempt.dispatch, attempt.status), (reviewer.dispatch, "running"))
+            self.assertFalse(any("managed_reply" in row for row in attempt.evidence))
+            explained = {"relation": "explained", "reason": "The test exercises return history"}
+            submit(
+                reviewer,
+                "submit",
+                {**reports, "test_context": {str(operation): explained, "99": explained}},
+            )
+            seal(reviewer)
+
+            qa, packet = start_job("managed-review-qa")
+            self.assertEqual(
+                packet["reviewer_test_context"],
+                [{"operation": operation, "path": test_path, **explained}],
+            )
+            decision_body = {**wire_identity(packet), "code_verdict": "APPROVE"}
+            with self.assertRaisesRegex(ValueError, "Invalid managed QA reply"):
+                submit(qa, "finish", {**decision_body, "test_context": {str(operation): explained}})
+            submit(qa, "finish", decision_body)
+            seal(qa)
+            self.assertEqual(review_run.record(review_id).state.terminal, "completed")
+
+    @pytest.mark.level("integration")
     def test_status_does_not_create_uninitialized_run(self) -> None:
         f = self.fixture()
         request, run = f.root / "request.json", f.root / "run"
@@ -93,6 +441,7 @@ class ReviewRunTests(unittest.TestCase):
         result = self.call(f, "init", "--input", request, "--run", run)
         self.assertEqual(0, result.returncode, result.stderr)
 
+    @pytest.mark.level("integration")
     def test_status_without_intake_does_not_initialize_the_review_database(self) -> None:
         f = self.fixture()
         run = f.root / "run"
@@ -101,9 +450,11 @@ class ReviewRunTests(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertFalse((f.root / ".factory/memory/code-review.sqlite3").exists())
 
+    @pytest.mark.level("e2e")
     def test_pr_review_completes_with_sha256_and_broken_candidate_project_yaml(self) -> None:
         self.git_review("pr")
 
+    @pytest.mark.level("e2e")
     def test_branch_review_completes_against_accepted_policy(self) -> None:
         self.git_review("branch")
 
@@ -401,6 +752,7 @@ rules:
             self.assertEqual("COMPLETE", result["pipeline_status"], result.get("errors"))
             self.assertEqual({MAIN}, self.history(f, run)["state"]["attempts"].keys())
 
+    @pytest.mark.level("integration")
     def test_unknown_returned_id_cannot_create_another_run(self) -> None:
         f = self.fixture()
         request = f.root / "request.json"
@@ -411,6 +763,7 @@ rules:
         self.assertIn("Unknown review ID", result.stderr)
         self.assertFalse((f.root / ".factory/memory/code-review.sqlite3").exists())
 
+    @pytest.mark.level("integration")
     def test_records_without_a_pinned_policy_are_not_adopted(self) -> None:
         from factory.database.provider import current_database
         from factory.processes.records import ProcessRun, ProcessState
@@ -431,7 +784,10 @@ rules:
         )
         request = f.root / "request.json"
         write_json(request, f.manifest)
-        for action, args in (("status", ()), ("report", ()), ("init", ("--input", request))):
+        saved = self.action(f, prior_id, "status")
+        self.assertFalse(saved["handlers_match"])
+        self.assertEqual(saved["command"], ["review", "run", "status", "--run", prior_id])
+        for action, args in (("report", ()), ("init", ("--input", request))):
             with self.subTest(action=action):
                 attempt = self.call(f, action, "--run", prior_id, *args)
                 self.assertNotEqual(attempt.returncode, 0)
@@ -441,6 +797,7 @@ rules:
         fresh = self.action(f, "fresh-policy-run", "init", "--input", str(request))
         self.assertNotEqual(prior_id, fresh["run_id"])
 
+    @pytest.mark.level("integration")
     def test_interrupted_check_retains_its_reservation_and_prevents_second_execution(self) -> None:
         f = self.fixture()
         request, run = f.root / "request.json", f.root / "run"
@@ -453,7 +810,9 @@ from unittest.mock import patch
 from factory.review.review_run import check
 from factory.review.command_execution import run_command
 def stop(*args, **kwargs):
-    run_command(*args, **kwargs)
+    from pathlib import Path
+    result = run_command(*args, **kwargs)
+    Path(result["stdout_path"]).write_bytes(b"x" * (24 * 1024 + 33))
     os._exit(32)
 with patch('factory.review.command_execution.run_command', side_effect=stop):
     check(sys.argv[1],sys.argv[2],'interruption')
@@ -498,6 +857,102 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
         self.assertEqual(0, recovered.returncode, recovered.stderr)
         self.assertEqual("BLOCKED", json.loads(recovered.stdout)["status"])
         self.assertEqual(recovered.stdout, self.call(f, *resume).stdout)
+
+        with chdir(f.root):
+            from factory.database.sqlite import graph_documents, review_db
+            from factory.review import review_run
+            from factory.review.command_execution import capture_command_evidence
+            from factory.review.report_versions import (
+                ReviewRequest,
+                origin_identity,
+                versioned_report,
+            )
+            from factory.review.retained_evidence import EXCERPT_BYTES
+            from factory.runtime.workflow_core import Invalid
+
+            saved = review_run.record(run)
+            reference, _ = versioned_report(saved)
+            target = f.root / "detached-review.sqlite3"
+            requested = ReviewRequest(
+                parent="run-fixture-parent",
+                workspace=str(f.root.resolve()),
+                origin=origin_identity(saved),
+                snapshot=reference["snapshot_id"],
+                managed=False,
+                reports=(reference,),
+                closure=None,
+            )
+            review_db.project_cuts(
+                review_db.database_path(f.root),
+                target,
+                {saved.run_id: requested},
+                (),
+                partial(capture_command_evidence, f.root),
+            )
+            with closing(sqlite3.connect(target)) as evidence:
+                evidence.execute("BEGIN")
+                cut = review_db.read_cut(
+                    evidence, saved.run_id, review_db.cut_ids(evidence)[saved.run_id], requested
+                )
+                self.assertEqual(len(cut.command_evidence), 1)
+                original = cast(
+                    dict[str, Any],
+                    graph_documents.read(
+                        evidence,
+                        "review-command-evidence",
+                        next(iter(cut.command_evidence.values())),
+                    ),
+                )
+                stream = original["streams"]["stdout_path"]
+                self.assertTrue(stream["truncated"])
+                self.assertEqual(stream["size"], EXCERPT_BYTES + 33)
+                import base64
+
+                self.assertEqual(base64.b64decode(stream["bytes"]), b"x" * EXCERPT_BYTES)
+
+                # A detached producer can recompute a cut ID after omitting an original.
+                # Consecutive state facts must still demand the settled command's receipt.
+                row = next(item for item in cut.transitions if item.event == "reconcile-check")
+                cut.transitions[row.revision - 1] = row.model_copy(update={"event": "note"})
+                cut.command_evidence.clear()
+                altered_id = graph_documents.write(evidence, "review-cut", cut.model_dump())
+                with self.assertRaisesRegex(Invalid, "reconcile-check differs"):
+                    review_db.read_cut(evidence, saved.run_id, altered_id, requested)
+
+            source = review_db.database_path(f.root)
+            rejected = f.root / "altered-review.sqlite3"
+            for column, replacement in (
+                ("event", "note"),
+                ("command", "e" * 64),
+                ("request_id", "unrelated"),
+            ):
+                with closing(sqlite3.connect(source)) as source_db:
+                    original_row = source_db.execute(
+                        f"SELECT {column} FROM process_transitions WHERE run_id=? AND revision=?",
+                        (saved.run_id, row.revision),
+                    ).fetchone()
+                    assert original_row is not None
+                    with source_db:
+                        source_db.execute(
+                            f"UPDATE process_transitions SET {column}=? WHERE run_id=? AND revision=?",
+                            (replacement, saved.run_id, row.revision),
+                        )
+                    try:
+                        with self.assertRaisesRegex(Invalid, "reconcile-check differs"):
+                            review_db.project_cuts(
+                                source,
+                                rejected,
+                                {saved.run_id: requested},
+                                (),
+                                partial(capture_command_evidence, f.root),
+                            )
+                        self.assertFalse(rejected.exists())
+                    finally:
+                        with source_db:
+                            source_db.execute(
+                                f"UPDATE process_transitions SET {column}=? WHERE run_id=? AND revision=?",
+                                (original_row[0], saved.run_id, row.revision),
+                            )
         collision = self.call(f, "check", "--run", run, "--id", check, "--request", "observed-stop")
         self.assertNotEqual(0, collision.returncode)
         self.assertFalse(
@@ -519,6 +974,7 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
         )
         self.assertEqual(0, self.call(f, "clean", "--run", run).returncode)
 
+    @pytest.mark.level("integration")
     def test_interrupted_blocked_attempt_can_retry_and_completed_receipt_replays(self) -> None:
         f = self.fixture()
         f.manifest["additional_checks"][0]["execution"]["argv"] = ["missing-review-command"]
@@ -533,6 +989,7 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
             self.assertEqual("BLOCKED", json.loads(result.stdout)["status"])
         self.assertEqual(2, len(self.history(f, run)["state"]["facts"]["checks"][check]))
 
+    @pytest.mark.level("integration")
     def test_source_drift_requires_new_intake_and_retains_original_history(self) -> None:
         f = self.fixture()
         request, run = f.root / "request.json", f.root / "run"
@@ -565,12 +1022,22 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
         return dict(json.loads(result.stdout))
 
     def ready(self, f: ProtocolFixture, run: str | Path) -> None:
+        self.prepare_reading(f, partial(self.action, f, run))
+
+    def prepare_reading(self, f: ProtocolFixture, action: Callable[..., dict[str, Any]]) -> None:
         for check in f.manifest["checks"]:
-            receipt = self.action(
-                f, run, "check", "--id", check["id"], "--request", "fixture:" + check["id"]
-            )
-            self.assertEqual(receipt["status"], "PASS")
-        assess(lambda *args: self.action(f, run, *args), f.root / "route.json")
+            check_id = check["id"]
+            receipt = action("check", "--id", check_id, "--request", "fixture:" + check_id)
+            self.assertEqual((check_id, "PASS"), (receipt["tool_id"], receipt["status"]), receipt)
+        assess(action, f.root / "route.json")
+
+    def in_process_action(
+        self, f: ProtocolFixture, run: str | Path, action: str, *args: str
+    ) -> dict[str, Any]:
+        result = invoke_cli(["review", "run", action, "--run", str(run), *args], cwd=f.root)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("", result.stderr)
+        return dict(json.loads(result.stdout))
 
     def submit_main(
         self,
@@ -592,6 +1059,7 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
         write_json(path, {"reports": [{**item, **identity(packet)} for item in reports]})
         return self.action(f, run, "submit", *worker, "--input", str(path)), worker
 
+    @pytest.mark.level("integration")
     def test_changed_check_input_requires_new_subject_and_fresh_main_ticket(self) -> None:
         f = self.fixture()
         request = f.root / "request.json"
@@ -602,25 +1070,30 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
         write_json(request, f.manifest)
 
         def ticket(run: str) -> str:
-            self.action(f, run, "init", "--input", str(request))
-            self.ready(f, run)
+            self.in_process_action(f, run, "init", "--input", str(request))
+            self.prepare_reading(f, partial(self.in_process_action, f, run))
             return str(self.action(f, run, "assignment", "--id", MAIN)["dispatch"])
 
         first = ticket("first")
         inp.write_text("after", encoding="utf-8")
-        self.assertIn("source drift", self.call(f, "status", "--run", "first").stderr)
+        drift = self.call(f, "status", "--run", "first")
+        self.assertNotEqual(0, drift.returncode)
+        self.assertIn("source drift", drift.stderr)
         second = ticket("second")
         self.assertNotEqual(first, second)
         worker = ("--id", MAIN, "--handle", "main-worker", "--dispatch", second)
         self.action(f, "second", "bind", *worker)
         self.action(f, "second", "lost", *worker, "--evidence", "adapter timeout")
         self.assertEqual(second, self.action(f, "second", "assignment", "--id", MAIN)["dispatch"])
-        self.assertNotEqual(0, self.call(f, "history", "--run", "second", *worker).returncode)
+        denied = self.call(f, "history", "--run", "second", *worker)
+        self.assertNotEqual(0, denied.returncode)
+        self.assertIn("The worker ticket permits only its own packet", denied.stderr)
         self.action(f, "second", "stopped", *worker, "--evidence", "adapter confirmed stopped")
         retry = self.action(f, "second", "assignment", "--id", MAIN)
         self.assertNotEqual(second, retry["dispatch"])
         self.assertEqual({MAIN}, self.history(f, "second")["state"]["attempts"].keys())
 
+    @pytest.mark.level("integration")
     def test_status_validates_policy_once_and_detects_subsequent_source_drift(self) -> None:
         from factory.project.profile_io import validate_snapshot
         from factory.review import review_run, subject
@@ -647,6 +1120,7 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
             with self.assertRaisesRegex(ValueError, "source drift"):
                 subject.fresh(saved.subject)
 
+    @pytest.mark.level("integration")
     def test_standalone_resume_requires_current_grouping_pin_shape(self) -> None:
         from factory.review import review_run, subject
         from factory.runtime.workflow_config import factory_without_grouping
@@ -683,6 +1157,7 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
                     ):
                         subject.fresh(retired)
 
+    @pytest.mark.level("integration")
     def test_three_directions_cover_intent_under_acceptance(self) -> None:
         f = self.fixture()
         names = {a["name"]: a["criteria"] for a in f.manifest["assignments"]}
@@ -693,6 +1168,7 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
         with self.assertRaisesRegex(ValueError, "assignments"):
             validate_plan(f.manifest)
 
+    @pytest.mark.level("integration")
     def test_main_assignment_preserves_accepted_context(self) -> None:
         from factory.project.profile_io import sha
         from factory.project.profile_rules import document_paths, select_rules
@@ -719,7 +1195,7 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
         write_json(request, f.manifest)
         created = self.call(f, "init", "--input", request, "--run", run)
         self.assertEqual(0, created.returncode, created.stderr)
-        self.ready(f, run)
+        self.prepare_reading(f, partial(self.in_process_action, f, run))
         packet = self.action(f, run, "assignment", "--id", MAIN)
         self.assertEqual(f.manifest["target"], packet["target"])
         self.assertEqual(f.manifest["context"], packet["context"])
@@ -729,8 +1205,12 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
         )
         self.assertNotIn("documents", packet["project_policy"])
         self.assertNotIn("contents", packet["project_policy"])
-        self.assertEqual(set(f.registry), set(packet["directions"]))
+        self.assertEqual(
+            {"system-design": 2, "runtime-safety": 3, "verification-quality": 4},
+            {lens: len(criteria) for lens, criteria in packet["directions"].items()},
+        )
 
+    @pytest.mark.level("integration")
     def test_main_packet_keeps_each_project_question_in_its_direction(self) -> None:
         from factory.project.profile_io import sha
         from factory.project.profile_rules import document_paths, select_rules
@@ -783,7 +1263,7 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
         write_json(request, f.manifest)
         created = self.call(f, "init", "--input", request, "--run", run)
         self.assertEqual(0, created.returncode, created.stderr)
-        self.ready(f, run)
+        self.prepare_reading(f, partial(self.in_process_action, f, run))
         packet = self.action(f, run, "assignment", "--id", MAIN)
         for i, (lens, count) in enumerate(
             (("system-design", 3), ("runtime-safety", 4), ("verification-quality", 5))
@@ -793,12 +1273,18 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
             self.assertEqual("Check " + lens, packet["directions"][lens][project_id])
             self.assertEqual(1, sum(project_id in group for group in packet["directions"].values()))
 
+    @pytest.mark.level("integration")
     def test_configured_reviewer_profile_packages_all_directions(self) -> None:
         from factory.project.profile_io import sha
         from factory.project.profile_rules import document_paths, select_rules
+        from factory.project.review_definition import CORE_CRITERIA
         from factory.review.review_run import initialize
         from tests.fixture_bundle import ROOT as fixture
 
+        directions = {
+            lens: {key: question for key, owner, question in CORE_CRITERIA if owner == lens}
+            for lens in ("system-design", "runtime-safety", "verification-quality")
+        }
         for names, default in [
             (["local-review"], None),
             (["reviewer"], None),
@@ -838,12 +1324,25 @@ with patch('factory.review.command_execution.run_command', side_effect=stop):
                     initialize(request, run)
                 expected = default or names[0]
                 manifest = self.history(f, run)["subject"]["manifest"]
-                self.assertEqual([expected] * 3, [a["profile"] for a in manifest["assignments"]])
-                self.ready(f, run)
+                self.assertEqual(
+                    [(lens, expected, sorted(questions)) for lens, questions in directions.items()],
+                    [(a["id"], a["profile"], a["criteria"]) for a in manifest["assignments"]],
+                )
+                self.prepare_reading(f, partial(self.in_process_action, f, run))
                 packet = self.action(f, run, "assignment", "--id", MAIN)
                 self.assertEqual(expected, packet["profile"])
-                self.assertEqual(set(f.registry), set(packet["directions"]))
+                self.assertEqual(directions, packet["directions"])
 
+                wrong_hash = deepcopy(manifest)
+                wrong_hash["project_policy"]["sha256"] = "0" * 64
+                with self.assertRaisesRegex(ValueError, "project_policy hash mismatch"):
+                    validate_plan(wrong_hash)
+                substituted = deepcopy(manifest)
+                substituted["assignments"][1]["profile"] = "substituted-reviewer"
+                with self.assertRaisesRegex(ValueError, "missing/changed mandatory assignments"):
+                    validate_plan(substituted)
+
+    @pytest.mark.level("integration")
     def test_project_commands_and_criteria_extend_without_orchestrator_changes(self) -> None:
         f = self.fixture()
         profile = f.root / "project.yaml"
@@ -872,6 +1371,7 @@ gates:
         with self.assertRaisesRegex(ValueError, "mandatory commands"):
             validate_plan(m)
 
+    @pytest.mark.level("integration")
     def test_command_substitution_and_waiver_block(self) -> None:
         f = self.fixture()
         f.tools[0]["commands"][0]["argv"] = ["fake"]
@@ -889,6 +1389,7 @@ gates:
         self.assertEqual("INCOMPLETE", result["pipeline_status"])
         self.assertIn("planned command cannot be waived", " ".join(result["errors"]))
 
+    @pytest.mark.level("integration")
     def test_no_commands_valid_with_explanation(self) -> None:
         f = self.fixture()
         f.manifest["additional_checks"] = []
@@ -898,6 +1399,7 @@ gates:
         self.assertEqual("COMPLETE", result["pipeline_status"], result["errors"])
         self.assertEqual({}, result["tool_statuses"])
 
+    @pytest.mark.level("integration")
     def test_unknown_requirements_do_not_erase_valid_findings(self) -> None:
         f = self.fixture()
         f.manifest["context"]["requirements"] = []
@@ -910,6 +1412,7 @@ gates:
         self.assertEqual(1, len(result["findings"]))
         self.assertIn("SYS-INTENT", " ".join(result["errors"]))
 
+    @pytest.mark.level("integration")
     def test_pr_body_is_required_but_may_be_empty(self) -> None:
         f = self.fixture(mode="pr")
         self.assertEqual("", prepare(f.manifest)["context"]["pr"]["body"])
@@ -920,11 +1423,13 @@ gates:
         with self.assertRaisesRegex(ValueError, "PR title/body"):
             prepare(f.manifest)
 
+    @pytest.mark.level("integration")
     def test_context_changes_invalidate_identity(self) -> None:
         f = self.fixture()
         f.manifest["context"]["sources"][0]["content"] = "Different task"
         self.assertIn("manifest: scope_hash mismatch", validate_manifest(f.manifest))
 
+    @pytest.mark.level("integration")
     def test_missing_requirement_has_no_fake_diff_location(self) -> None:
         f = self.fixture()
         content = (f.root / f.path).read_text()
@@ -951,6 +1456,7 @@ gates:
         _, result, _ = f.execute()
         self.assertEqual("INCOMPLETE", result["pipeline_status"])
 
+    @pytest.mark.level("integration")
     def test_missing_requirement_accepts_omitted_location_with_source_evidence(self) -> None:
         f = self.fixture()
         finding = f.add_finding(lens="verification-quality", gate_id="SYS-INTENT", severity="high")
@@ -971,6 +1477,7 @@ gates:
         self.assertNotIn("path", result["findings"][0])
         self.assertNotIn("line", result["findings"][0])
 
+    @pytest.mark.level("integration")
     def test_free_discovery_needs_no_registry_and_no_auto_merge(self) -> None:
         f = self.fixture()
         a = f.add_finding()
@@ -985,10 +1492,11 @@ gates:
         self.assertEqual("COMPLETE", result["pipeline_status"], result["errors"])
         self.assertEqual(2, len(result["findings"]))
 
+    @pytest.mark.level("integration")
     def test_lifecycle_runs_commands_preserves_results_and_rejects_drift(self) -> None:
         from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
-        execution = WorkflowFixture(self.addCleanup)
+        execution = WorkflowFixture(self.addCleanup, programmatic=True)
         previous = execution.init()
         f = ProtocolFixture(execution.root)
         request = f.root / "request.json"
@@ -1016,6 +1524,7 @@ gates:
         result = self.call(f, "status", "--run", str(run))
         self.assertIn("drift", result.stderr)
 
+    @pytest.mark.level("integration")
     def test_recovery_limit_and_independent_run_directories(self) -> None:
         f = self.fixture()
         request = f.root / "request.json"
@@ -1033,9 +1542,11 @@ gates:
         exhausted = self.call(f, "assignment", "--id", MAIN, "--run", first)
         self.assertNotEqual(0, exhausted.returncode)
         self.assertIn("budget exhausted", exhausted.stderr)
-        self.assertNotIn("reports", self.history(f, second)["state"]["facts"])
-        self.assertEqual({}, self.history(f, second)["state"]["attempts"])
+        untouched = self.history(f, second)["state"]
+        self.assertNotIn("reports", untouched["facts"])
+        self.assertEqual({}, untouched["attempts"])
 
+    @pytest.mark.level("integration")
     def test_prefix_related_check_ids_have_independent_lifecycle_and_budget(self) -> None:
         f = self.fixture()
 
@@ -1076,6 +1587,7 @@ gates:
         checks = self.history(f, run)["state"]["facts"]["checks"]
         self.assertEqual((1, 1), (len(checks["lint"]), len(checks["lint-1"])))
 
+    @pytest.mark.level("integration")
     def test_command_dependency_and_mutating_command_cannot_complete(self) -> None:
         f = self.fixture()
         f.manifest["additional_checks"] = [
@@ -1113,10 +1625,26 @@ gates:
         result = self.call(f, "check", "--id", "second", "--run", str(run))
         self.assertIn("dependency", result.stderr)
         self.assertEqual(0, self.call(f, "check", "--id", "first", "--run", str(run)).returncode)
+        candidate = f.root / f.path
+        before = candidate.read_bytes()
         result = self.call(f, "check", "--id", "second", "--run", str(run))
-        self.assertIn("drift", result.stderr)
-        self.assertEqual(1, len(self.history(f, run)["state"]["facts"]["checks"]["second"]))
+        if sys.platform == "darwin":
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertEqual("FAIL", json.loads(result.stdout)["status"])
+            self.assertEqual(before, candidate.read_bytes())
+            [receipt] = self.history(f, run)["state"]["facts"]["checks"]["second"]
+            self.assertEqual("FAIL", receipt["status"])
+            self.assertGreater(receipt["commands"][0]["exit_code"], 0)
+            stderr_logs = ReviewCommandProbe(f.root).logs.rglob("stderr.log")
+            self.assertTrue(any("PermissionError" in log.read_text() for log in stderr_logs))
+        else:
+            self.assertIn("drift", result.stderr)
+            [receipt] = self.history(f, run)["state"]["facts"]["checks"]["second"]
+            self.assertEqual("BLOCKED", receipt["status"])
+        refused = self.call(f, "assignment", "--id", MAIN, "--run", str(run))
+        self.assertNotEqual(0, refused.returncode)
 
+    @pytest.mark.level("integration")
     def test_changed_core_definition_and_unknown_dependency_block(self) -> None:
         f = self.fixture()
         f.manifest["core_criteria"][0][2] = "Weakened question"
@@ -1126,6 +1654,7 @@ gates:
         with self.assertRaisesRegex(ValueError, "dependency"):
             prepare(f.manifest)
 
+    @pytest.mark.level("integration")
     def test_required_red_check_publishes_partial_receipt_before_reviewer(self) -> None:
         f = self.fixture()
         failed = f.manifest["additional_checks"][0]
@@ -1149,6 +1678,7 @@ gates:
         self.assertEqual(receipt, published["check_receipts"][failed["id"]])
         self.assertEqual({}, self.history(f, run)["state"]["attempts"])
 
+    @pytest.mark.level("integration")
     def test_malformed_command_result_preserves_other_findings(self) -> None:
         f = self.fixture()
         f.add_finding(severity="high")
@@ -1158,6 +1688,7 @@ gates:
         self.assertEqual("INCOMPLETE", result["pipeline_status"])
         self.assertEqual(1, len(result["findings"]))
 
+    @pytest.mark.level("integration")
     def test_feature_evidence_uses_the_pinned_link_object(self) -> None:
         from factory.review.protocol.diff import load_diff_context
         from factory.review.protocol.evidence import validate_evidence
@@ -1194,6 +1725,7 @@ gates:
                 )[0]
             )
 
+    @pytest.mark.level("integration")
     def test_quote_retry_keeps_the_original_id_and_cited_coverage(self) -> None:
         f = self.fixture()
         citation = {
@@ -1207,53 +1739,58 @@ gates:
         f.lenses[1]["findings"][0]["evidence"].append({**citation, "kind": "inspection"})
         request, run = f.root / "request.json", "quote-retry"
         write_json(request, f.manifest)
-        self.action(f, run, "init", "--input", str(request))
-        self.ready(f, run)
+        created = self.action(f, run, "init", "--input", str(request))
+        self.prepare_reading(f, partial(self.in_process_action, f, run))
         first, _ = self.submit_main(f, run, f.lenses)
         self.assertEqual("INCOMPLETE", first["status"])
-        self.assertIn("RUN-1", str(first["errors"]))
-        omitted = deepcopy(f.lenses)
-        omitted[1]["findings"] = []
-        for gate in omitted[1]["gates"]:
-            gate["status"] = "PASS"
-        retried, _ = self.submit_main(f, run, omitted)
-        self.assertEqual("INCOMPLETE", retried["status"])
-        self.assertIn("RUN-1", str(retried["errors"]))
-        run = "quote-stripped"
-        self.action(f, run, "init", "--input", str(request))
-        self.ready(f, run)
-        first, _ = self.submit_main(f, run, f.lenses)
-        self.assertEqual("INCOMPLETE", first["status"])
-        stripped = deepcopy(f.lenses)
-        finding = stripped[1]["findings"][0]
-        finding["line"] = 1
-        for item in finding["evidence"]:
-            item["line"] = 1
-        del finding["evidence"][0]["quote"]
-        retried, _ = self.submit_main(f, run, stripped)
-        self.assertEqual("INCOMPLETE", retried["status"])
-        self.assertIn("Clarify the citation for finding RUN-1", str(retried["errors"]))
-        run = "quote-corrected"
-        self.action(f, run, "init", "--input", str(request))
-        self.ready(f, run)
-        first, _ = self.submit_main(f, run, f.lenses)
-        self.assertEqual("INCOMPLETE", first["status"])
+        clarify = "Clarify the citation for finding RUN-1 in runtime-safety"
+        self.assertIn(clarify, first["errors"])
+        memory = f.root / ".factory/memory"
+        backup = tempfile.TemporaryDirectory()
+        self.addCleanup(backup.cleanup)
+        checkpoint = Path(backup.name) / "memory"
+        shutil.copytree(memory, checkpoint)
         corrected = deepcopy(f.lenses)
         finding = corrected[1]["findings"][0]
         finding["line"] = 1
         for item in finding["evidence"]:
             item["line"] = 1
+        stripped = deepcopy(corrected)
+        del stripped[1]["findings"][0]["evidence"][0]["quote"]
+        other = next(report for report in stripped if report["lens"] == "verification-quality")
+        other_gate = next(gate for gate in other["gates"] if gate["gate_id"] == "VER-COVERAGE")
+        other_gate["status"] = "FINDING"
+        other["findings"].append({**deepcopy(finding), "gate_id": "VER-COVERAGE"})
+        retried, _ = self.submit_main(f, run, stripped)
+        self.assertEqual("INCOMPLETE", retried["status"])
+        self.assertEqual([clarify], retried["errors"])
+        rejected = self.history(f, run)
+        self.assertEqual(created["run_id"], rejected["run_id"])
+        rejected_facts = rejected["state"]["facts"]
+        self.assertEqual(
+            {"runtime-safety": {"RUN-1": {"source": 1, "inspection": 1}}},
+            rejected_facts["citation_corrections"],
+        )
+        shutil.rmtree(memory)
+        shutil.copytree(checkpoint, memory)
         published, _ = self.submit_main(f, run, corrected)
+        self.assertEqual("COMPLETE", published["status"])
         self.assertEqual([], published["errors"])
         status = self.action(f, run, "status")
         self.assertEqual("COMPLETE", status["reviewers"]["runtime-safety"]["status"])
         qa = f.root / "qa-quote.json"
-        manifest = self.history(f, run)["subject"]["manifest"]
+        history = self.history(f, run)
+        self.assertEqual(rejected["run_id"], history["run_id"])
+        self.assertEqual(rejected_facts["checks"], history["state"]["facts"]["checks"])
+        self.assertEqual({}, history["state"]["facts"]["citation_corrections"])
+        manifest = history["subject"]["manifest"]
         write_json(qa, {**identity(manifest), "code_verdict": "NEEDS_WORK"})
         result = self.action(f, run, "finish", "--input", str(qa))
+        self.assertEqual("COMPLETE", result["pipeline_status"], result["errors"])
         self.assertEqual(["RUN-1"], [item["finding_id"] for item in result["findings"]])
         self.assertEqual("cited", result["file_coverage"][f.path][0]["status"])
 
+    @pytest.mark.level("integration")
     def test_public_receipts_preserve_source_and_check_mapping_keys(self) -> None:
         f = self.fixture(path="raw_log")
         f.manifest["additional_checks"][0]["id"] = "log_path"
@@ -1282,6 +1819,7 @@ gates:
         self.assertEqual("COMPLETE", result["pipeline_status"])
         self.assertIn("raw_log", result["file_coverage"])
 
+    @pytest.mark.level("integration")
     def test_retry_cannot_erase_valid_findings_from_incomplete_attempt(self) -> None:
         f = self.fixture()
         f.add_finding(severity="high")
@@ -1300,7 +1838,8 @@ gates:
         second[1]["findings"] = []
         for gate in second[1]["gates"]:
             gate["status"] = "PASS"
-        self.submit_main(f, run, second)
+        retried, _ = self.submit_main(f, run, second)
+        self.assertEqual("COMPLETE", retried["status"], retried["errors"])
         history = self.history(f, run)
         original = history["state"]["facts"]["reports"]["runtime-safety"][0]
         self.assertEqual("RUN-1", original["findings"][0]["finding_id"])
@@ -1313,4 +1852,215 @@ gates:
             },
         )
         published = self.action(f, run, "finish", "--input", str(qa))
+        self.assertEqual("COMPLETE", published["pipeline_status"], published["errors"])
         self.assertEqual(["RUN-1"], [finding["finding_id"] for finding in published["findings"]])
+
+
+@pytest.mark.level("integration")
+def test_required_baseline_primary_uses_the_original_bound_report(tmp_path: Path) -> None:
+    from factory.review.command_execution import _directory, capture_command_evidence
+    from factory.review.retained_evidence import BaselinePrimary, verify_baseline_primary
+    from factory.runtime.workflow_core import Invalid, atomic_json, digest, graph_identity
+
+    receipt: dict[str, Any] = {
+        "review_id": "code-review-" + "a" * 28,
+        "snapshot_id": "b" * 64,
+        "candidate_attempt_id": "c" * 64,
+        "baseline_attempt_id": "d" * 64,
+        "baseline_stage_id": "e" * 64,
+    }
+    directory = _directory(tmp_path, receipt, receipt["candidate_attempt_id"])
+    directory.mkdir(parents=True)
+    journal = directory / "baseline-comparison.json"
+    report = journal.with_suffix(".factory-check") / "result.json"
+    report.parent.mkdir()
+    raw = b'{"source":"required original checker result"}'
+    report.write_bytes(raw)
+    receipt["baseline_provenance"] = {"report_path": str(report), "report_sha256": digest(raw)}
+    atomic_json(journal, {"result": receipt, "sha256": graph_identity(receipt)})
+    original = BaselinePrimary(report, digest(raw), {**receipt, "report_ref": {"version": 2}})
+    key = receipt["baseline_stage_id"]
+    protected = capture_command_evidence(tmp_path, [], {key: original})
+    verify_baseline_primary(original, protected[key])
+    report.write_bytes(b"changed checker report")
+    with pytest.raises(Invalid, match="Original Review command bytes differ"):
+        capture_command_evidence(tmp_path, [], {key: original})
+    report.unlink()
+    with pytest.raises(FileNotFoundError):
+        capture_command_evidence(tmp_path, [], {key: original})
+    verify_baseline_primary(original, protected[key])
+
+
+@pytest.mark.level("integration")
+def test_retained_retry_shares_the_original_physical_stage() -> None:
+    from factory.review import command_execution
+    from factory.review.retained_evidence import original_stages
+    from factory.review.run_tool_checks import run_command
+    from tests.factory.review.test_cycle_checks import fixture
+
+    with fixture() as f:
+
+        def interrupt(*args: Any, **kwargs: Any) -> Any:
+            result = run_command(*args, **kwargs)
+            if f.commands.runs() == ["format", "unit"]:
+                raise RuntimeError("lost after second command returned")
+            return result
+
+        with patch.object(command_execution, "run_command", side_effect=interrupt):
+            with pytest.raises(RuntimeError, match="lost after second command returned"):
+                f.run("check", "first")
+        first = command_execution.reconcile(
+            f.root, f.manifest, "check", "first", stopped="Observed the original process stop"
+        )
+        assert first is not None
+        second = f.run("check", "retry", prior=first)
+        shared = second["stages"][0]
+        assert shared["reused_from"] == first["stages"][0]["execution_id"]
+        expected = original_stages([first, second])
+        captured = command_execution.capture_command_evidence(f.root, [first, second], {})
+        assert expected.keys() == captured.keys()
+        assert len(captured) == 3
+        assert shared["execution_id"] not in captured
+        assert f.commands.runs() == ["format", "unit", "unit"]
+
+
+@pytest.mark.level("unit")
+def test_baseline_diagnosis_must_match_the_state_append_and_command() -> None:
+    from factory.processes.records import ProcessRun, ProcessState, command_identity
+    from factory.review.report_versions import versioned_report
+    from factory.review.retained_evidence import command_facts, transition_evidence
+    from factory.runtime.workflow_core import Invalid
+
+    review = "code-review-" + "a" * 28
+    snapshot = "b" * 64
+    attempt = "c" * 64
+    receipt = {
+        "schema_version": "5",
+        "review_id": review,
+        "mode": "feature",
+        "base_sha": None,
+        "head_sha": "e" * 40,
+        "scope_hash": "d" * 64,
+        "snapshot_id": snapshot,
+        "tool_id": "verify",
+        "attempt_id": attempt,
+        "status": "FAIL",
+        "commands": [
+            {
+                "argv": ["fixture"],
+                "cwd": ".",
+                "timeout_seconds": 5,
+                "exit_code": 1,
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+            }
+        ],
+    }
+    run = ProcessRun(
+        run_id=review,
+        process="code-review",
+        subject={"manifest": {"mode": "feature"}},
+        definitions={},
+        handlers={},
+        state=ProcessState(
+            phase="checks",
+            facts={"checks": {"verify": [receipt]}},
+        ),
+        revision=5,
+    )
+    before = command_facts(run.state)
+    run.state.facts["final"] = [
+        {"result": {"snapshot_id": snapshot, "pipeline_status": "INCOMPLETE"}}
+    ]
+    reference, _ = versioned_report(run)
+    diagnostic = {
+        "check_id": "verify",
+        "candidate_attempt_id": attempt,
+        "baseline_status": "UNAVAILABLE",
+        "next_action": "diagnose_failure",
+        "reason": "Feature Review has no local baseline",
+        "settled": True,
+        "report_ref": reference,
+    }
+    run.state.facts["check_failure_origins"] = {attempt: diagnostic}
+    after = command_facts(run.state)
+    request = "internal:review-check-origin:" + attempt
+    command = command_identity("diagnose-check", {"attempt_id": attempt, "check": "verify"})
+    assert transition_evidence(
+        run, before, after, "diagnose-check", request, command, diagnostic
+    ) == (
+        None,
+        None,
+    )
+    with pytest.raises(Invalid, match="diagnosis differs from its original transition"):
+        transition_evidence(run, before, after, "note", request, command, diagnostic)
+    with pytest.raises(Invalid, match="diagnosis differs from its original transition"):
+        transition_evidence(
+            run, before, after, "diagnose-check", request, command, {**diagnostic, "settled": False}
+        )
+    with pytest.raises(Invalid, match="missing its saved facts"):
+        transition_evidence(run, before, before, "diagnose-check", request, command, diagnostic)
+
+
+@pytest.mark.level("integration")
+def test_local_baseline_cut_verifies_original_diagnosis_transition(tmp_path: Path) -> None:
+    from factory.database.sqlite import review_db
+    from factory.review import review_run
+    from factory.review.command_execution import capture_command_evidence
+    from factory.review.report_versions import ReviewRequest, origin_identity, versioned_report
+    from factory.runtime.workflow_core import Invalid
+    from tests.factory.review.test_check_failure_origin import FailureFixture
+
+    fixture = FailureFixture(tmp_path, "normal")
+    raw = {
+        key: fixture.manifest[key]
+        for key in (
+            "mode",
+            "target",
+            "scope_files",
+            "base_sha",
+            "context",
+            "command_selection_reason",
+        )
+    }
+    with chdir(fixture.root):
+        review = review_run.initialize_request(raw, "baseline-cut")["run_id"]
+        result = review_run.check(review, "check", "candidate-check")
+        assert result["status"] == "FAIL"
+        diagnosed = review_run.diagnose_check(review_run.record(review), "check", None)
+        assert diagnosed["baseline_status"] == "PASS"
+        saved = review_run.record(review)
+
+    reference, _ = versioned_report(saved)
+    requested = ReviewRequest(
+        parent="run-fixture-parent",
+        workspace=str(fixture.root),
+        origin=origin_identity(saved),
+        snapshot=reference["snapshot_id"],
+        managed=False,
+        reports=(reference,),
+        closure=None,
+    )
+    source = review_db.database_path(fixture.root)
+    output = tmp_path / "baseline-cut.sqlite3"
+    capture = partial(capture_command_evidence, fixture.root)
+    review_db.project_cuts(source, output, {review: requested}, (), capture)
+    with closing(sqlite3.connect(output)) as db:
+        db.execute("BEGIN")
+        cut, originals = review_db.read_cut_evidence(
+            db, review, review_db.cut_ids(db)[review], requested
+        )
+        assert len(originals) == 2
+        historical, report = review_db.read_publication(db, cut, reference)
+        assert historical.revision == saved.revision
+        assert report["check_failure_origin"]["baseline_status"] == "PASS"
+
+    with review_db.database(fixture.root, write=True) as db:
+        db.execute(
+            "UPDATE process_transitions SET event='note' WHERE run_id=? AND event='diagnose-check'",
+            (review,),
+        )
+    rejected = tmp_path / "renamed-diagnosis.sqlite3"
+    with pytest.raises(Invalid, match="diagnosis differs from its original transition"):
+        review_db.project_cuts(source, rejected, {review: requested}, (), capture)
+    assert not rejected.exists()

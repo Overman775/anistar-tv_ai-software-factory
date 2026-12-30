@@ -1,8 +1,9 @@
-"""Bind the reviewed Graphify agents skill to its project-local runtime."""
+"""Bind the reviewed Graphify agents skill to its pinned runtime."""
 
 import hashlib
 import os
 import re
+import shlex
 from pathlib import Path
 
 from factory.integrations.contracts import IntegrationError
@@ -10,7 +11,9 @@ from factory.integrations.graphify import (
     AGENTS_COMMIT,
     AGENTS_VERSION,
     launcher_path,
+    protect_launchers,
     python_path,
+    shared_python_path,
     skill_directory,
 )
 
@@ -64,13 +67,18 @@ if [ ! -f "$GRAPHIFY_SKILL_FILE" ]; then
     printf 'Graphify project skill is missing at %s. Run integrations install graphify.\n' "$GRAPHIFY_SKILL_FILE" >&2
     return 1
 fi
-GRAPHIFY_SKILL_DIR=$(CDPATH='' cd -P -- "$(dirname -- "$GRAPHIFY_SKILL_FILE")" && pwd -P) || return 1
-case "$GRAPHIFY_SKILL_DIR" in
-    */.factory/integrations/graphify/installed/skill) ;;
-    *) printf 'Graphify skill is outside the project installation: %s\n' "$GRAPHIFY_SKILL_DIR" >&2; return 1 ;;
+case "$GRAPHIFY_SKILL_FILE" in
+    */.agents/skills/graphify/SKILL.md|*/.claude/skills/graphify/SKILL.md)
+        GRAPHIFY_PROJECT=$(CDPATH='' cd -P -- "${GRAPHIFY_SKILL_FILE%/*/*/*/*}/" && pwd -P) || return 1 ;;
+    *) printf '%s\n' 'Use this project’s Graphify discovery link.' >&2; return 1 ;;
 esac
-GRAPHIFY_INSTALL=${GRAPHIFY_SKILL_DIR%/skill}
-GRAPHIFY_PROJECT=${GRAPHIFY_INSTALL%/.factory/integrations/graphify/installed}
+GRAPHIFY_SKILL_DIR=$(CDPATH='' cd -P -- "$(dirname -- "$GRAPHIFY_SKILL_FILE")" && pwd -P) || return 1
+GRAPHIFY_INSTALL=@INSTALL_SH@
+@VERIFY_SH@
+if [ "$GRAPHIFY_SKILL_DIR" != "$GRAPHIFY_INSTALL/skill" ]; then
+    printf 'Graphify discovery link differs from the pinned installation: %s\n' "$GRAPHIFY_SKILL_DIR" >&2
+    return 1
+fi
 GRAPHIFY_CLI=$GRAPHIFY_INSTALL/@CLI_PATH@
 GRAPHIFY_PYTHON=$GRAPHIFY_INSTALL/@PYTHON_PATH@
 for graphify_program in "$GRAPHIFY_CLI" "$GRAPHIFY_PYTHON"; do
@@ -83,27 +91,29 @@ export GRAPHIFY_NO_AUTO_REFRESH=1
 cd -- "${GRAPHIFY_PROJECT:-/}"
 """
 
-PROJECT_ENV_POWERSHELL = """# Dot-source from PowerShell 7 with the discovered absolute SKILL.md path.
+PROJECT_ENV_POWERSHELL = r"""# Dot-source from PowerShell 7 with the discovered absolute SKILL.md path.
 if (-not $GRAPHIFY_SKILL_FILE -or -not [IO.Path]::IsPathFullyQualified($GRAPHIFY_SKILL_FILE)) {
     throw 'Graphify requires the discovered absolute project SKILL.md path.'
 }
 if (-not (Test-Path -LiteralPath $GRAPHIFY_SKILL_FILE -PathType Leaf)) {
     throw "Graphify project skill is missing at $GRAPHIFY_SKILL_FILE. Run integrations install graphify."
 }
-$skillFile = Get-Item -LiteralPath $GRAPHIFY_SKILL_FILE -ErrorAction Stop
-$skillDir = $skillFile.Directory
+$discovery = [IO.Path]::GetFullPath($GRAPHIFY_SKILL_FILE)
+if ($discovery -notmatch '[/\\]\.(agents|claude)[/\\]skills[/\\]graphify[/\\]SKILL\.md$') {
+    throw 'Use this project’s Graphify discovery link.'
+}
+$GRAPHIFY_PROJECT = $discovery.Substring(0, $discovery.Length - $Matches[0].Length)
+if ($GRAPHIFY_PROJECT -match '^[A-Za-z]:$') { $GRAPHIFY_PROJECT += '\' }
+@VERIFY_PS@
+$skillDir = Get-Item -LiteralPath (Split-Path -Parent $discovery) -ErrorAction Stop
 if ($skillDir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
     $skillDir = $skillDir.ResolveLinkTarget($true)
 }
 $GRAPHIFY_SKILL_DIR = $skillDir.FullName
-$install = $skillDir.Parent
-$factory = $install.Parent.Parent.Parent
-if ($skillFile.Name -ne 'SKILL.md' -or $skillDir.Name -ne 'skill' -or $install.Name -ne 'installed' -or
-    $install.Parent.Name -ne 'graphify' -or $install.Parent.Parent.Name -ne 'integrations' -or
-    $factory.Name -ne '.factory') {
-    throw "Graphify skill is outside the project installation: $GRAPHIFY_SKILL_DIR"
+$install = Get-Item -LiteralPath (@INSTALL_PS@) -ErrorAction Stop
+if ($GRAPHIFY_SKILL_DIR -ne (Join-Path $install.FullName 'skill')) {
+    throw "Graphify discovery link differs from the pinned installation: $GRAPHIFY_SKILL_DIR"
 }
-$GRAPHIFY_PROJECT = $factory.Parent.FullName
 $GRAPHIFY_CLI = Join-Path $install.FullName '@CLI_PATH@'
 $GRAPHIFY_PYTHON = Join-Path $install.FullName '@PYTHON_PATH@'
 foreach ($program in @($GRAPHIFY_CLI, $GRAPHIFY_PYTHON)) {
@@ -132,9 +142,9 @@ if not scan.is_dir():
     raise SystemExit(f'Graphify scan path is not a directory: {scan}')
 out = Path('graphify-out')
 out.mkdir(exist_ok=True)
-(out / '.graphify_python').write_text(sys.executable, encoding='utf-8')
+(out / '.graphify_python').write_text(sys.argv[1], encoding='utf-8')
 (out / '.graphify_root').write_text(str(scan), encoding='utf-8')
-" <<'GRAPHIFY_ROOT_EOF'
+" "$GRAPHIFY_PYTHON" <<'GRAPHIFY_ROOT_EOF'
 INPUT_PATH
 GRAPHIFY_ROOT_EOF
 ```
@@ -182,10 +192,15 @@ def bind_main(document: str) -> str:
         "**Fast path — existing graph:**", SETUP + "**Fast path — existing graph:**"
     )
     document = section(
-        document, "### Step 1 - Ensure graphify is installed", "### Step 2 - Detect files", STEP_ONE
+        document,
+        "### Step 1 - Ensure graphify is installed",
+        "### Step 2 - Detect files",
+        STEP_ONE,
     )
     document = section(
-        document, "## Interpreter guard for subcommands", "## For --update and --cluster-only"
+        document,
+        "## Interpreter guard for subcommands",
+        "## For --update and --cluster-only",
     )
     return (
         document.replace(
@@ -194,7 +209,8 @@ def bind_main(document: str) -> str:
         )
         .replace("the NetworkX fallback, ", "")
         .replace(
-            "(`pip install 'graphifyy[gemini]'`)", "(requires the project Graphify Gemini extra)"
+            "(`pip install 'graphifyy[gemini]'`)",
+            "(requires the project Graphify Gemini extra)",
         )
     )
 
@@ -229,7 +245,8 @@ def bind_exports(document: str) -> str:
         "absolute `GRAPHIFY_PYTHON` value from project command setup.\n",
     )
     return document.replace(
-        "<absolute path from: cat graphify-out/.graphify_python>", "<absolute GRAPHIFY_PYTHON>"
+        "<absolute path from: cat graphify-out/.graphify_python>",
+        "<absolute GRAPHIFY_PYTHON>",
     ).replace('["-m", "graphify.serve",', '["-I", "-B", "-m", "graphify.serve",')
 
 
@@ -250,7 +267,7 @@ def bind_commands(document: str) -> str:
     return CLI.sub(r'\1"$GRAPHIFY_CLI" ', document)
 
 
-def bind(stage: Path, version: str, commit: str) -> None:
+def bind(stage: Path, version: str, commit: str, shared: Path | None = None) -> None:
     skill = skill_directory(stage)
     verify(skill, version, commit)
     transforms = {
@@ -271,18 +288,49 @@ def bind(stage: Path, version: str, commit: str) -> None:
         )
         if bound != original:
             path.write_bytes(bound.encode("utf-8"))
-    write_project_env(stage)
+    if shared is not None:
+        protect_launchers(stage, shared)
+    write_project_env(stage, shared)
 
 
-def write_project_env(stage: Path) -> None:
+def write_project_env(stage: Path, shared: Path | None = None) -> None:
     scripts = skill_directory(stage) / "scripts"
     scripts.mkdir()
     cli = launcher_path(stage).relative_to(stage).as_posix()
-    python = python_path(stage).relative_to(stage).as_posix()
-    for filename, template in (
-        ("project-env.sh", PROJECT_ENV),
-        ("project-env.ps1", PROJECT_ENV_POWERSHELL),
-    ):
+    interpreter = python_path(stage) if shared is None else shared_python_path(stage)
+    python = interpreter.relative_to(stage).as_posix()
+    verify_sh = verify_ps = ""
+    if shared is None:
+        bash_install = '"${GRAPHIFY_PROJECT%/}/.factory/integrations/graphify/installed"'
+        powershell_install = (
+            "Join-Path $GRAPHIFY_PROJECT '.factory/integrations/graphify/installed'"
+        )
+    else:
+        bash_install = shlex.quote(shared.as_posix())
+        powershell_install = "'" + str(shared).replace("'", "''") + "'"
+        factory = shared.parents[2] / "bin/factory"
+        verify_sh = (
+            shlex.quote(str(factory))
+            + ' project --workspace "$GRAPHIFY_PROJECT" skill "$GRAPHIFY_SKILL_FILE" || return 1'
+        )
+        factory_ps = str(factory).replace("'", "''")
+        verify_ps = (
+            f"& '{factory_ps}' project --workspace $GRAPHIFY_PROJECT skill $discovery\n"
+            "if ($LASTEXITCODE -ne 0) { throw 'Unowned Graphify discovery link.' }"
+        )
+    templates = (
+        (
+            "project-env.sh",
+            PROJECT_ENV.replace("@INSTALL_SH@", bash_install).replace("@VERIFY_SH@", verify_sh),
+        ),
+        (
+            "project-env.ps1",
+            PROJECT_ENV_POWERSHELL.replace("@INSTALL_PS@", powershell_install).replace(
+                "@VERIFY_PS@", verify_ps
+            ),
+        ),
+    )
+    for filename, template in templates:
         (scripts / filename).write_bytes(
             template.replace("@CLI_PATH@", cli).replace("@PYTHON_PATH@", python).encode("utf-8")
         )
@@ -293,6 +341,9 @@ def main() -> None:
         Path(os.environ["FACTORY_STAGE_DIR"]),
         os.environ["FACTORY_SOURCE_VERSION"].removeprefix("v"),
         os.environ["FACTORY_SOURCE_COMMIT"],
+        Path(os.environ["FACTORY_INSTALL_DIR"])
+        if os.environ.get("FACTORY_SHARED_COMPONENT")
+        else None,
     )
 
 

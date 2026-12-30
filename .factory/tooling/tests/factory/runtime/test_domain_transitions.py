@@ -3,16 +3,19 @@
 import unittest
 from copy import deepcopy
 
+import pytest
+
 from factory.runtime import teacher
 from factory.runtime.commands.execution import CheckExecution
 from factory.runtime.contracts import Dispatch
 from factory.runtime.knowledge.teacher_models import TeacherJob, decode_event
 from factory.runtime.packets.delivery import PacketDelivery
 from factory.runtime.scheduling import dispatch
-from factory.runtime.scheduling.escalation_policy import RetryBudget
+from factory.runtime.scheduling.escalation_policy import RecoveryBudget
 from factory.runtime.workflow_core import Invalid
 
 
+@pytest.mark.level("unit")
 class DomainTransitionTests(unittest.TestCase):
     def test_waiting_preserves_typed_teacher_identity(self) -> None:
         raw = {
@@ -53,12 +56,12 @@ class DomainTransitionTests(unittest.TestCase):
         self.assertEqual(sent, original)
 
     def test_retry_spends_only_the_selected_counter(self) -> None:
-        counters = {"task:docs": 2}
-        budget = RetryBudget("task:tests", 1, counters)
+        counters = {"other:recovery": 2}
+        budget = RecoveryBudget("task:recovery", 1, counters)
         budget.spend()
         with self.assertRaisesRegex(Invalid, "RETRY_BUDGET_EXHAUSTED"):
             budget.spend()
-        self.assertEqual(counters, {"task:docs": 2, "task:tests": 1})
+        self.assertEqual(counters, {"other:recovery": 2, "task:recovery": 1})
         self.assertEqual(budget.remaining, 0)
 
     def test_delivery_replay_preserves_acknowledgements(self) -> None:

@@ -53,7 +53,7 @@ Factory Decompose owns tickets. Factory Implement owns execution.
 4. Self-check behavior, every capability, decisions, architecture/ownership,
    typed contract coverage, explicit `EXT-*` handling, developer readiness,
    separate QA, handoff continuation/authorization, deduplication, and the assigned artifact language.
-   Use the task/project language for prose; preserve exact technical identities and required headings.
+   Keep the plan's required headings and technical identities intact.
 5. Return material gaps with evidence; target and revision stay unchanged.
    Otherwise write a private candidate file and validate it,
    using the unchanged live target as `--previous` after first presentation.

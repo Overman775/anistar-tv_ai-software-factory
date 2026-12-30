@@ -5,31 +5,33 @@ from __future__ import annotations
 import time
 from copy import deepcopy
 from pathlib import Path
-from typing import NamedTuple
+from typing import cast
 
 from factory import file_reader
 from factory.context.context import accepted_bytes, accepted_path
+from factory.database.provider import current_database
 from factory.decisions.decision_contract import preserve_obligations
 from factory.project.profile_io import load_profile
+from factory.review.report_versions import read_report, required_repair_paths
 from factory.runtime import verifier
 from factory.runtime.commands.evidence import active_commands, check_receipts
 from factory.runtime.contracts import (
     Config,
+    Dispatch,
     Graph,
     GraphTopology,
     LockedGraph,
     Node,
     State,
-    TestRetry,
     agent_key,
 )
-from factory.runtime.history import report_history
-from factory.runtime.reports import approval
+from factory.runtime.reports import approval, review_findings
+from factory.runtime.reports.finish_requirements import supplemental_nodes
 from factory.runtime.run_journal import RunJournal
 from factory.runtime.scheduling import escalation
 from factory.runtime.scheduling.assignment import worker_node
-from factory.runtime.scheduling.attempt_graph import invalidate as invalidate_attempt
-from factory.runtime.scheduling.escalation_policy import RetryBudget
+from factory.runtime.scheduling.dispatch import invalidate_for_revision
+from factory.runtime.scheduling.escalation_policy import RecoveryBudget
 from factory.runtime.workflow_config import (
     check_config,
     document_paths,
@@ -42,18 +44,12 @@ from factory.runtime.workflow_graph import (
     execution_graph,
     overlaps,
     parse_graph,
+    settled_investigations,
     validate_assignment_lineage,
     validate_graph,
 )
 from factory.runtime.workflow_sources import SOURCE, lock_source
 from factory.tasks.contracts import Task
-
-
-class TestRetryRequest(NamedTuple):
-    test_node: str
-    failed_dispatch: str
-    diagnosis_node: str
-    repair_node: str
 
 
 def has_prior_dispatch_evidence(state: State, node_id: str) -> bool:
@@ -67,15 +63,32 @@ def has_prior_dispatch_evidence(state: State, node_id: str) -> bool:
     )
 
 
-def validate_assignment_change(state: State, graph: GraphTopology) -> None:
+def validate_assignment_change(
+    state: State, graph: GraphTopology, *, managed_correction: bool = False
+) -> None:
     validate_assignment_lineage(graph, state["config"], state.get("corrections", []))
     old = state["graph"]
     new_nodes = {n["id"]: n for n in graph["nodes"]}
     old_ids = {n["id"] for n in old["nodes"]}
+    old_nodes = {n["id"]: n for n in old["nodes"]}
+    for node in (n for n in new_nodes.values() if n["id"] not in old_ids):
+        require("diagnostic_probe_for" not in node, "Use the active investigation check request")
+        if reference := node.get("diagnosis_for"):
+            origin = old_nodes.get(reference["node_id"])
+            require(
+                managed_correction
+                and origin is not None
+                and origin["task"] == node["task"]
+                and escalation.unresolved_symptom(state, origin) == reference
+                and not any(n.get("diagnosis_for") == reference for n in old_nodes.values()),
+                "Diagnosis requires the current unresolved symptom",
+            )
     for previous in old["nodes"]:
         node_id = previous["id"]
         require(node_id in new_nodes, "Retain stable node IDs/history")
         node = new_nodes[node_id]
+        if {"diagnosis_for", "diagnostic_probe_for"} & (previous.keys() | node.keys()):
+            require(node == previous, "Keep the original symptom investigation and probe")
         require(
             node["task"] == previous["task"] and node["stage"] == previous["stage"],
             "Keep task/stage identity for existing nodes",
@@ -146,10 +159,99 @@ def revise(
     reason: str,
     *,
     retry_tests: tuple[str, str, str, str] | None = None,
+    managed_correction: bool = False,
 ) -> None:
     with journal.locked():
-        request = TestRetryRequest(*retry_tests) if retry_tests is not None else None
-        _revise(journal, journal.read(), graph, reason, retry_tests=request)
+        require(retry_tests is None, "Tester retries are retired; use registered verification")
+        _revise(
+            journal,
+            journal.read(),
+            graph,
+            reason,
+            managed_correction=managed_correction,
+        )
+
+
+def _failed_gate_writers(state: State, graph: dict[str, Node], node: Node) -> set[str]:
+    current = state["nodes"][node["id"]]
+    if node["stage"] not in {"verify", "review"} or current["status"] != "blocked":
+        return set()
+    owners: set[str] = set()
+    if escalation.engine_defect(state, node) is None:
+        report = current.get("report")
+        reference = current.get("report_ref")
+        if (
+            report is None
+            or reference is None
+            or not escalation.confirmed_report_failure(report, "static")
+        ):
+            return set()
+        owners = escalation.repair_owners(state, node, reference)
+    # Preserve the candidate's writers without assigning an ambiguous failure.
+    tasks = set(review_findings.review_tasks(state, node["task"]))
+    predecessors = {
+        parent
+        for parent in ancestors(graph, node["id"])
+        if graph[parent]["task"] in tasks and graph[parent].get("owns")
+    }
+    return owners & predecessors or predecessors
+
+
+def _rejected_writers(journal: RunJournal, state: State) -> set[str]:
+    """Keep rejected work attached to its author until correction or a new passing gate."""
+    graph = {node["id"]: node for node in state["graph"]["nodes"]}
+    writers = {
+        stop["node_id"]
+        for stop in state.get("escalation_stops", {}).values()
+        if stop["kind"] == "quality"
+    }
+    for node in graph.values():
+        key = node["id"]
+        writers.update(_failed_gate_writers(state, graph, node))
+        binding = state.get("review_bindings", {}).get(key)
+        if (
+            binding is not None
+            and (reference := binding.get("report")) is not None
+            and state["nodes"][key]["status"] == "pending"
+        ):
+            report = read_report(current_database().processes, journal.root, reference)
+            if report.get("next_action") == "repair_candidate" and (
+                paths := required_repair_paths(report)
+            ):
+                writers.update(
+                    parent
+                    for parent in ancestors(graph, key)
+                    if paths.intersection(graph[parent].get("owns", []))
+                )
+    # A gate-only edit may request fresh evidence. Its pending gate still carries
+    # the last rejection, but only for writers whose dispatch predated that edit.
+    newer_writers: set[str] = set()
+    awaiting_gates = {
+        key
+        for key, node in graph.items()
+        if node["stage"] in {"verify", "review"} and state["nodes"][key]["status"] == "pending"
+    }
+    for event in reversed(state["events"]):
+        if not awaiting_gates:
+            break
+        event_node = event.get("node")
+        if event_node is None:
+            continue
+        if event["event"] == "reserved":
+            newer_writers.add(event_node)
+        elif event["event"] == "invalidated" and event_node in awaiting_gates:
+            previous = event.get("previous")
+            if isinstance(previous, dict) and previous.get("status") in {"blocked", "done"}:
+                awaiting_gates.remove(event_node)
+                if previous.get("status") == "blocked":
+                    prior: State = {
+                        **state,
+                        "nodes": {**state["nodes"], event_node: cast(Dispatch, previous)},
+                    }
+                    writers.update(
+                        _failed_gate_writers(prior, graph, graph[event_node]) - newer_writers
+                    )
+    return writers
 
 
 def _revise(
@@ -158,7 +260,7 @@ def _revise(
     graph: Graph | LockedGraph,
     reason: str,
     *,
-    retry_tests: TestRetryRequest | None = None,
+    managed_correction: bool = False,
 ) -> None:
     require(not s.get("pause_reason"), "Run is paused by user")
     require(
@@ -177,7 +279,7 @@ def _revise(
             graph["sources"][name] = SOURCE.validate_python(lock_source(journal.root, proposal))
     new_nodes = validate_graph(graph, s["config"], journal.root)
     old = s["graph"]
-    if graph == old and retry_tests is None:
+    if graph == old:
         return
     for task_id, task in old["tasks"].items():
         if task_id in graph["tasks"]:
@@ -185,7 +287,7 @@ def _revise(
                 s, task_id, set(graph["tasks"][task_id]["scope"]) - set(task["scope"])
             )
     _preserve_test_retry_dependencies(s, new_nodes)
-    validate_assignment_change(s, graph)
+    validate_assignment_change(s, graph, managed_correction=managed_correction)
     require(
         graph["sources"] == old["sources"] and set(graph["tasks"]) == set(old["tasks"]),
         "Revision cannot alter locked tasks/sources; re-intake required",
@@ -231,12 +333,9 @@ def _revise(
             n["task"] in strengthened and n["stage"] in {"verify", "review", "accept"}
         ):
             invalidate.add(n["id"])
+    rejected_writers = _rejected_writers(journal, s)
     dependencies = execution_graph(new_nodes)
-    invalidate = dependencies.affected_by(invalidate)
-    test_retry = None
-    if retry_tests is not None:
-        test_retry = _prepare_test_retry(journal, s, graph, new_nodes, retry_tests, invalidate)
-        invalidate.update(dependencies.affected_by({test_retry["node"]}))
+    invalidate = dependencies.affected_by(invalidate) - settled_investigations(s)
     for a, old_assignment in old["agents"].items():
         if a in s["sessions"]:
             require(
@@ -246,18 +345,25 @@ def _revise(
     s["config"] = freeze_project(s["config"], graph, journal.root)
     s["graph"] = {**graph, "sources": old["sources"]}
     s["revision"] += 1
+    old_focus = supplemental_nodes(old)
+    changed_focus = {
+        key for key, node in supplemental_nodes(graph).items() if old_focus.get(key) != node
+    }
+    check_requests = {
+        n["id"]: checks
+        for n in graph["nodes"]
+        if n["id"] in invalidate
+        and n["id"] in s["nodes"]
+        and (checks := _targeted_check_request(journal, s, old, new_nodes, n))
+    }
+    require(
+        changed_focus <= {key for authorized in check_requests.values() for key in authorized},
+        "Supplemental verification needs a current Judge check request",
+    )
     for n in graph["nodes"]:
         s["nodes"].setdefault(n["id"], {"status": "pending", "attempt": 0})
         if n["id"] in invalidate:
             prev = s["nodes"][n["id"]]
-            s["events"].append(
-                {
-                    "at": time.time(),
-                    "event": "invalidated",
-                    "node": n["id"],
-                    "previous": prev,
-                }
-            )
             # A technical graph edit is not a free retry of failed work.
             prior_task = old["tasks"][n["task"]]
             current_task = graph["tasks"][n["task"]]
@@ -265,30 +371,37 @@ def _revise(
                 prior_task.get(field) != current_task.get(field)
                 for field in ("scope", "required_checks")
             )
-            check_request = _targeted_check_request(journal, s, old, new_nodes, n)
             if (
                 prev["status"] != "blocked"
-                or check_request
+                or n["id"] in check_requests
                 or (
                     verify_changed
-                    and prev.get("report", {}).get("outcome") == "FAIL"
+                    and (
+                        prev.get("engine_verification", {}).get("outcome") == "FAIL"
+                        or prev.get("report", {}).get("outcome") == "FAIL"
+                    )
                     and n["task"] not in s.get("escalation_stops", {})
                 )
             ):
-                s["nodes"][n["id"]] = invalidate_attempt(prev)
-    details: dict[str, object] = {}
-    if test_retry is not None:
-        tests = test_retry["node"]
-        RetryBudget.for_task(s, new_nodes[tests]["task"], "tests").spend()
-        s["nodes"][tests] = invalidate_attempt(s["nodes"][tests])
-        s["nodes"][tests]["attempt"] = test_retry["attempt"]
-        details["test_retry"] = test_retry
-    journal.save(s, "revised", reason=reason, previous_graph=old, **details)
+                updated = invalidate_for_revision(prev, rejected=n["id"] in rejected_writers)
+                if updated != prev:
+                    s["events"].append(
+                        {
+                            "at": time.time(),
+                            "event": "invalidated",
+                            "node": n["id"],
+                            "previous": prev,
+                        }
+                    )
+                    s["nodes"][n["id"]] = updated
+    if managed_correction:
+        s["events"].append(dict(at=time.time(), event="correction_graph", previous_graph=old))
+    journal.save(s, "revised", reason=reason, previous_graph=old)
 
 
 def _targeted_check_request(
     journal: RunJournal, state: State, old: Graph | LockedGraph, nodes: dict[str, Node], node: Node
-) -> bool:
+) -> set[str]:
     previous = state["nodes"][node["id"]]
     report = previous.get("report", {})
     if not (
@@ -297,7 +410,7 @@ def _targeted_check_request(
         and report.get("outcome") == "BLOCKED"
         and report.get("stage_result") == "CHECKS_REQUESTED"
     ):
-        return False
+        return set()
     old_ids = {entry["id"] for entry in old["nodes"]}
     extra = [
         nodes[key]
@@ -305,7 +418,7 @@ def _targeted_check_request(
         if nodes[key]["stage"] == "verify" and nodes[key].get("required_check_ids")
     ]
     if not extra:
-        return False
+        return set()
     requested = {
         key
         for assessment in report.get("criterion_assessments", {}).values()
@@ -338,111 +451,34 @@ def _targeted_check_request(
     require(report.get("files") == current, "Check request candidate changed")
     journal.check_sources(state, task)
     for previous_node in old["nodes"]:
-        if previous_node["task"] != node["task"] or previous_node["stage"] != "verify":
+        if (
+            previous_node["task"] != node["task"]
+            or previous_node["stage"] != "verify"
+            or "diagnostic_probe_for" in previous_node
+        ):
             continue
         verified = state["nodes"][previous_node["id"]]
-        verification = verified.get("report")
+        verification = verified.get("engine_verification")
         require(
             verified["status"] == "done"
             and verification is not None
-            and verification.get("outcome") == "PASS"
-            and verification.get("files") == current,
+            and verification["outcome"] == "PASS",
             "Check request needs current completed verification",
         )
-        if verification is not None:
-            check_receipts(
-                journal.root,
-                state,
-                previous_node["id"],
-                verification.get("checks", []),
-                complete=False,
-            )
+        assert verification is not None
+        check_receipts(
+            journal.root,
+            state,
+            previous_node["id"],
+            [state["executions"][key]["result"] for key in verification["receipts"].values()],
+            complete=False,
+            engine=True,
+        )
     require(
         all(entry["task"] == node["task"] for entry in extra),
         "Requested checks must belong to the reviewed task",
     )
-    return True
-
-
-def _prepare_test_retry(
-    journal: RunJournal,
-    state: State,
-    graph: Graph | LockedGraph,
-    nodes: dict[str, Node],
-    request: TestRetryRequest,
-    invalidate: set[str],
-) -> TestRetry:
-    tests, failed_dispatch = request.test_node, request.failed_dispatch
-    diagnose, repair = request.diagnosis_node, request.repair_node
-    current = state["nodes"]
-    require(
-        {tests, diagnose, repair} <= nodes.keys() and {tests, diagnose, repair} <= current.keys(),
-        "Test retry needs existing test, diagnosis and repair nodes",
-    )
-    task_id = nodes[tests]["task"]
-    task = graph["tasks"][task_id]
-    require(
-        nodes[diagnose]["task"] == nodes[repair]["task"] == task_id
-        and graph["agents"][agent_key(nodes[tests])]["role"] == "tester"
-        and graph["agents"][agent_key(nodes[diagnose])]["role"] == "bug-hunter"
-        and graph["agents"][agent_key(nodes[repair])]["role"] == "implementer"
-        and diagnose in ancestors(nodes, repair)
-        and repair in ancestors(nodes, tests),
-        "Test retry needs a BugHunter diagnosis before Implementer repair before Tester",
-    )
-    require(
-        current[tests]["status"] == "blocked"
-        and current[tests].get("dispatch_id") == failed_dispatch,
-        "Test retry needs the current blocked test dispatch",
-    )
-    diagnosis_dispatch = current[diagnose].get("dispatch_id")
-    require(
-        current[diagnose]["status"] == "done"
-        and diagnosis_dispatch is not None
-        and diagnose not in invalidate,
-        "Test retry needs an accepted diagnosis retained by the revision",
-    )
-    assert diagnosis_dispatch is not None
-    require(
-        current[repair]["status"] == "pending"
-        or (current[repair]["status"] == "done" and repair in invalidate),
-        "Test retry needs pending Implementer repair",
-    )
-    journal.check_sources(state, state["graph"]["tasks"][task_id])
-    files = snapshot(journal.root, task["scope"])
-    source_hash = state["graph"]["sources"][task["source"]]["hash"]
-    for node, dispatch_id, outcome, results in (
-        (tests, failed_dispatch, "FAIL", {"FAIL_TEST", "FAIL_CODE"}),
-        (diagnose, diagnosis_dispatch, "PASS", {"ROOT_CAUSE_FOUND"}),
-    ):
-        saved = report_history.historical(
-            journal.root, state, node, dispatch_id, history=journal.history
-        )
-        report, assignment = saved["report"], saved["assignment"]
-        require(
-            report["terminal"]
-            and report["outcome"] == outcome
-            and report["stage_result"] in results
-            and report["task_id"] == task_id
-            and assignment["agent"]["role"] == graph["agents"][agent_key(nodes[node])]["role"],
-            "Test retry needs terminal Tester failure and BugHunter root-cause reports",
-        )
-        require(
-            not report.get("observed_source_drift")
-            and report["source_hash"] == source_hash
-            and report["files"] == files
-            and task["required_checks"] == assignment["task"]["required_checks"],
-            "Test retry evidence is stale for current source, files or checks",
-        )
-    acceptance_guard(escalation.guard, state, task_id)
-    RetryBudget.for_task(state, task_id, "tests").require_available()
-    return {
-        "node": tests,
-        "attempt": current[tests]["attempt"],
-        "failed_dispatch": failed_dispatch,
-        "diagnosis_dispatch": diagnosis_dispatch,
-        "repair_node": repair,
-    }
+    return extra_ids
 
 
 def _preserve_test_retry_dependencies(state: State, nodes: dict[str, Node]) -> None:
@@ -532,6 +568,7 @@ def reintake(
             "New tasks/sources need a separate run",
         )
         require(not active_commands(s), "Unresolved project commands")
+        rejected_writers = _rejected_writers(journal, s)
         old_config = s["config"]
         s["config"] = _refresh_config(journal.root, old_config, graph, documents)
         check_config(s)
@@ -554,6 +591,10 @@ def reintake(
         }
         reconcile_source_documents(s["config"], journal.root, refreshed_sources, refresh=True)
         locked_graph: LockedGraph = {**graph, "sources": refreshed_sources}
+        require(
+            not supplemental_nodes(locked_graph),
+            "Named verification checks must be in the applicable task plan for re-intake",
+        )
         new_nodes = validate_graph(locked_graph, s["config"], journal.root)
         _preserve_test_retry_dependencies(s, new_nodes)
         validate_assignment_change(s, graph)
@@ -563,6 +604,7 @@ def reintake(
                 "Replace session before role/profile change",
             )
         previous, previous_nodes = s["graph"], s["nodes"]
+        settled = settled_investigations(s)
         s["graph"], s["revision"] = locked_graph, s["revision"] + 1
         prior_state: State = {**s, "graph": previous, "config": old_config}
         obsolete_questions = {
@@ -578,9 +620,16 @@ def reintake(
             n["id"]: (
                 previous_nodes[n["id"]]
                 if n["id"] in previous_nodes
-                and previous_nodes[n["id"]]["status"] == "blocked"
-                and n["id"] not in obsolete_questions
-                else invalidate_attempt(previous_nodes[n["id"]])
+                and (
+                    n["id"] in settled
+                    or (
+                        previous_nodes[n["id"]]["status"] == "blocked"
+                        and n["id"] not in obsolete_questions
+                    )
+                )
+                else invalidate_for_revision(
+                    previous_nodes[n["id"]], rejected=n["id"] in rejected_writers
+                )
                 if n["id"] in previous_nodes
                 else {"status": "pending", "attempt": 0}
             )
@@ -601,7 +650,7 @@ def reintake(
                 )
             ]
             if drift_nodes and tid not in s.get("escalation_stops", {}):
-                budget = RetryBudget.for_task(s, tid, "recovery")
+                budget = RecoveryBudget.for_task(s, tid)
                 s.setdefault("escalation_stops", {})[tid] = dict(
                     reason=reason,
                     decision="blocked",

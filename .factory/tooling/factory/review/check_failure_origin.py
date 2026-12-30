@@ -11,17 +11,16 @@ import tarfile
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal, NotRequired
+from typing import Any
 
-from pydantic import ConfigDict, TypeAdapter, with_config
-from typing_extensions import TypedDict
+from pydantic import TypeAdapter
 
+from factory.checks import factory_check
 from factory.git_environment import checkout_environment
 from factory.review import command_execution, local_snapshot, subject
 from factory.review.check_receipt_contract import (
     CheckSelection,
     CheckStageResult,
-    CommandProvenance,
     PreparedProvenance,
 )
 from factory.review.command_plan import (
@@ -33,7 +32,13 @@ from factory.review.command_plan import (
 )
 from factory.review.protocol.contracts import identity_errors, validate_manifest
 from factory.review.protocol.evidence import TOOL_RESULT
-from factory.review.protocol.shapes import GitHash, LocalSnapshot
+from factory.review.protocol.shapes import LocalSnapshot
+from factory.review.retained_evidence import (
+    BASELINE_RESULT,
+    BaselineStatus,
+    FailureComparison,
+    baseline_attempt_identity,
+)
 from factory.runtime.command_worker import group_live, project_check_resource
 from factory.runtime.workflow_core import (
     Invalid,
@@ -44,43 +49,6 @@ from factory.runtime.workflow_core import (
     snapshot,
 )
 
-BaselineStatus = Literal["PASS", "FAIL", "BLOCKED", "UNAVAILABLE"]
-
-
-@with_config(ConfigDict(strict=True, extra="forbid"))
-class ComparisonCommand(TypedDict):
-    argv: list[str]
-    cwd: str
-    timeout_seconds: int
-    mode: Literal["full", "filtered"]
-    plan_hash: str
-    candidate_input_hash: str
-
-
-@with_config(ConfigDict(strict=True, extra="forbid"))
-class FailureComparison(TypedDict):
-    review_id: str
-    snapshot_id: str
-    baseline_sha: GitHash
-    check_id: str
-    stage: str
-    command: ComparisonCommand
-    candidate_attempt_id: str
-    candidate_stage_id: str
-    candidate_exit_code: int
-    candidate_selection: CheckSelection | None
-    baseline_attempt_id: str
-    baseline_stage_id: str | None
-    baseline_status: BaselineStatus
-    baseline_exit_code: int | None
-    baseline_selection: CheckSelection | None
-    baseline_provenance: NotRequired[CommandProvenance]
-    next_action: Literal["repair_candidate", "diagnose_failure"]
-    reason: str
-    settled: bool
-
-
-_RESULT = TypeAdapter[FailureComparison](FailureComparison)
 _LOCAL = TypeAdapter[LocalSnapshot](LocalSnapshot)
 _PREFIX = "factory-review-failure-baseline-"
 _ENV_PWD = {"_", "SHLVL", "PWD", "OLDPWD"}
@@ -139,8 +107,8 @@ def _candidate(
     assert release is not None
     spec = stages_for(manifest, key)[index]
     baseline = manifest["base_sha"]
-    owner = graph_identity(
-        ["review-baseline", manifest["snapshot_id"], baseline, attempt_id, stage["execution_id"]]
+    owner = baseline_attempt_identity(
+        manifest["snapshot_id"], baseline, attempt_id, stage["execution_id"]
     )
     evidence: FailureComparison = {
         "review_id": manifest["review_id"],
@@ -169,6 +137,8 @@ def _candidate(
         "reason": "Baseline comparison is unavailable",
         "settled": True,
     }
+    if provenance := stage.get("provenance"):
+        evidence["candidate_provenance"] = provenance
     return evidence, spec
 
 
@@ -186,8 +156,13 @@ def _unavailable_reason(
     if evidence["candidate_exit_code"] >= 126:
         return "The candidate exit cannot establish a normal command failure"
     path = str(root.resolve())
+    environment = (
+        factory_check.make_environment()
+        if spec["execution"].get("runner") == "factory-check"
+        else os.environ
+    )
     if any(path in part for part in evidence["command"]["argv"]) or any(
-        path in value for key, value in os.environ.items() if key not in _ENV_PWD
+        path in value for key, value in environment.items() if key not in _ENV_PWD
     ):
         return "Execution references candidate checkout paths outside its working directory"
     return None
@@ -299,16 +274,6 @@ def _relocate_working_environment(
             revision=revision,
             selection_mode=mode_for(spec),
         )
-        if targeted is None:
-            targeted = subject.subject_checker(
-                execution["argv"],
-                execution["cwd"],
-                checkout,
-                checkout,
-                root,
-                metadata=metadata,
-                revision=revision,
-            )
     except (OSError, ValueError) as exc:
         raise command_execution.PreparationFailed(str(exc)) from exc
     if targeted is not None:
@@ -345,6 +310,25 @@ def _observed(
     }
     if provenance := stage.get("provenance"):
         found["baseline_provenance"] = provenance
+    if spec["execution"].get("runner") == "factory-check" and status in {"PASS", "FAIL"}:
+        candidate = evidence.get("candidate_provenance")
+        if (
+            candidate is None
+            or provenance is None
+            or any(
+                candidate.get(key) != provenance.get(key)
+                for key in (
+                    "runner_revision",
+                    "runner_sha256",
+                    "runtime_sha256",
+                    "environment_sha256",
+                    "requirements_sha256",
+                    "dev_requirements_sha256",
+                    "stages",
+                )
+            )
+        ):
+            return _record(found, "UNAVAILABLE", "Factory checker runner or environment changed")
     if status == "FAIL":
         return _record(
             found, status, "The same registered stage also fails on the accepted baseline"
@@ -363,7 +347,7 @@ def _observed(
 
 
 def _publish(journal: Path, marker: Path, result: FailureComparison) -> FailureComparison:
-    confirmed = _RESULT.validate_python(result)
+    confirmed = BASELINE_RESULT.validate_python(result)
     atomic_json(journal, {"result": confirmed, "sha256": graph_identity(confirmed)})
     if marker.is_file() and read_json(marker).get("owner") == result["baseline_attempt_id"]:
         marker.unlink()
@@ -375,7 +359,7 @@ def _resume(
 ) -> FailureComparison:
     state = read_json(journal)
     if raw := state.get("result"):
-        result = _RESULT.validate_python(raw)
+        result = BASELINE_RESULT.validate_python(raw)
         require(
             state.get("sha256") == graph_identity(result),
             "Baseline comparison receipt hash mismatch",
@@ -392,6 +376,14 @@ def _resume(
             ),
             "Baseline comparison receipt belongs to a different check",
         )
+        if (provenance := result.get("baseline_provenance")) and "report_path" in provenance:
+            report = Path(provenance["report_path"])
+            require(
+                report.is_file()
+                and not report.is_symlink()
+                and factory_check.file_sha256(report) == provenance.get("report_sha256"),
+                "Baseline factory check report is unavailable or changed",
+            )
         if marker.is_file():
             marker.unlink()
         return result
@@ -458,8 +450,13 @@ def _run(
     atomic_json(journal, {"scratch": str(scratch), "launching": True})
     try:
         provenance: PreparedProvenance = {}
-        invocation = _relocate_working_environment(
-            root, checkout, spec, metadata=provenance, revision=evidence["baseline_sha"]
+        trusted_checker = spec["execution"].get("runner") == "factory-check"
+        invocation = (
+            spec
+            if trusted_checker
+            else _relocate_working_environment(
+                root, checkout, spec, metadata=provenance, revision=evidence["baseline_sha"]
+            )
         )
         stage, command = command_execution._physical_stage(
             checkout,
@@ -469,6 +466,9 @@ def _run(
             scratch / "physical.json",
             invocation,
             prepared_provenance=provenance,
+            baseline_runtime=root if trusted_checker else None,
+            baseline_revision=evidence["baseline_sha"] if trusted_checker else None,
+            report_output=journal.with_suffix(".factory-check") if trusted_checker else None,
         )
     except command_execution.PreparationFailed as exc:
         result = _publish(
@@ -529,6 +529,14 @@ def compare(
         )
     if reason := _unavailable_reason(root, evidence, spec):
         return _record(evidence, "UNAVAILABLE", reason)
+    if (start := local.get("improvement_start")) and not local_snapshot.matches_git_start(
+        root, accepted, start
+    ):
+        return _record(
+            evidence,
+            "UNAVAILABLE",
+            "The accepted Git baseline differs from the saved self-improvement inputs",
+        )
     try:
         with project_check_resource(root, evidence["baseline_attempt_id"]) as marker:
             # Reconfirm the candidate after acquiring the shared resource.

@@ -4,15 +4,15 @@ Explicit definitions loaded by `gate_files` in [project.yaml](../project.yaml).
 
 | File | Boundary / usual executor |
 | --- | --- |
-| [roles/authors.yaml](roles/authors.yaml) | implement.verify — standalone static checks by Tester |
-| [roles/judge.yaml](roles/judge.yaml) | implement.verify — final verification by Tester |
+| [roles/authors.yaml](roles/authors.yaml) | implement.verify — standalone static checks by the engine |
+| [roles/judge.yaml](roles/judge.yaml) | implement.verify — final verification by the engine |
 | [skills/decompose/gate.yaml](skills/decompose/gate.yaml) | decompose.complete — общий валидатор вызывает проектную проверку |
 | [skills/code-review.yaml](skills/code-review.yaml) | implement.review + code-review.complete — Judge or standalone Review |
 
-Each check has one registered definition. Names organize
-files; `at` and the workflow graph determine execution. All Implement checks remain mandatory
-at final verify; Decompose checks stay within decomposition. Reviewer cannot run commands; standalone Review coordinator owns
-tool evidence. [Factory gates](../../gates/README.md) remain mandatory independently.
+Each check has one registered definition. The `at` field and the workflow graph
+determine execution. Final Verify requires all applicable Implement checks.
+Decompose checks stay within decomposition. The standalone Review coordinator
+owns tool evidence. [Factory gates](../../gates/README.md) remain mandatory independently.
 
 Each file contains only `gates: [...]`. Paths in `gate_files` are relative to the
 profile. Command cwd, inputs and scope selectors remain relative to the application.

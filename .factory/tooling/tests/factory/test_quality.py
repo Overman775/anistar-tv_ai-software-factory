@@ -1,9 +1,9 @@
-"""Failure diagnostics survive subsequent successful coverage commands."""
+"""Development checks bind the checked sources and preserve test discovery."""
 
-import contextlib
-import io
-import json
+from __future__ import annotations
+
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,243 +11,349 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from factory import quality
-from factory.cli import main as cli_main
-from factory.paths import FACTORY_ROOT, TOOLS
+import pytest
+
+from devtools import checks, pytest_plugin
+from devtools.subject import CHECKOUT, LOCKS, Subject, prepared_subject
 
 
-class QualityFailureTests(unittest.TestCase):
+class QualityTests(unittest.TestCase):
+    @pytest.mark.level("integration")
     def test_explicit_subject_equal_to_runner_is_still_staged(self) -> None:
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch.object(quality, "_SUBJECT_EXPLICIT", False),
-        ):
-            quality.set_subject(FACTORY_ROOT.parent)
-            original_digest = quality.source_digest()
-            with quality.test_subject(Path(directory)):
-                staged = quality.__dict__["FACTORY_ROOT"]
-                self.assertNotEqual(staged, FACTORY_ROOT)
-                self.assertEqual(quality.source_digest(), original_digest)
-                command = quality.commands("tests", Path(directory), [])[0]
+        original = Subject(CHECKOUT, explicit=True)
+        with tempfile.TemporaryDirectory() as directory:
+            with prepared_subject(original, Path(directory)) as (staged, python):
+                self.assertNotEqual(staged.factory, original.factory)
+                self.assertEqual(staged.identity(), original.identity())
+                self.assertTrue(Path(python).is_relative_to(staged.factory / ".venv"))
+
+    @pytest.mark.level("integration")
+    @unittest.skipUnless(os.name == "posix", "requires POSIX symlinks")
+    def test_staging_preserves_delivery_links_without_following_their_targets(self) -> None:
+        accepted = Subject(CHECKOUT)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            candidate = Subject(root / "candidate", explicit=True)
+            for name in (*LOCKS, "factory/ocr-release.json"):
+                target = candidate.tools / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(accepted.tools / name, target)
+            external = root / "external"
+            external.mkdir()
+            (external / "probe.txt").write_text("outside the delivery", encoding="utf-8")
+            (candidate.factory.parent / ".external").symlink_to(external, target_is_directory=True)
+            (candidate.factory.parent / ".broken").symlink_to("missing-target")
+
+            with prepared_subject(candidate, root) as (staged, _):
+                self.assertEqual((staged.factory.parent / ".external").readlink(), external)
                 self.assertEqual(
-                    Path(command[0]),
-                    staged / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python"),
+                    (staged.factory.parent / ".broken").readlink(), Path("missing-target")
                 )
-            quality.set_subject(FACTORY_ROOT.parent)
+                self.assertEqual(staged.identity(), candidate.identity())
 
-    def test_disposable_suite_does_not_inherit_managed_binding(self) -> None:
+    @pytest.mark.level("integration")
+    def test_delivery_identity_and_explicit_staging_include_common_lessons(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            reports = Path(directory)
-            command = [
-                sys.executable,
-                "-c",
-                "import os; print(os.environ.get('FACTORY_ISOLATED_CONTROL', 'cleared'))",
-            ]
-            with (
-                patch.dict(os.environ, {"FACTORY_ISOLATED_CONTROL": "unrelated-owner"}),
-                patch.object(quality, "_SUBJECT_EXPLICIT", True),
-                patch.object(quality, "prepare_coverage", return_value=reports / ".coverage"),
-                patch.object(quality, "commands", return_value=[command]),
-                patch.object(quality, "verify_subprocess_coverage"),
-            ):
-                result = quality.run_stage("tests", reports, [])
-                self.assertEqual(os.environ["FACTORY_ISOLATED_CONTROL"], "unrelated-owner")
-            self.assertEqual(result.status, "PASS")
-            self.assertIn("cleared", (reports / "tests.log").read_text())
-
-    def test_checker_json_reports_failed_stage_and_keeps_progress_on_stderr(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            reports = Path(directory).resolve()
-            stage = quality.StageResult(
-                "lint", "FAIL", 7, [["ruff", "check"]], str(reports / "lint.log"), ["bad import"]
+            root = Path(directory).resolve()
+            subject = Subject(root / "candidate", explicit=True)
+            for name in (*LOCKS, "factory/ocr-release.json"):
+                target = subject.tools / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(CHECKOUT / "src/.factory/tooling" / name, target)
+            original = subject.identity()
+            with prepared_subject(subject, root) as (staged, _python):
+                self.assertEqual(staged.identity(), original)
+                self.assertFalse((staged.checkout / "lessons").exists())
+            lessons = subject.checkout / "lessons"
+            lessons.mkdir()
+            lesson = lessons / "control.md"
+            lesson.write_text("one", encoding="utf-8")
+            with_catalog = subject.identity()
+            self.assertNotEqual(
+                original["delivery_entries_sha256"], with_catalog["delivery_entries_sha256"]
             )
-            for options in (["--report-dir", directory], []):
-                with (
-                    self.subTest(retain=bool(options)),
-                    patch.object(quality, "source_files", return_value=[]),
-                    patch.object(quality, "source_digest", return_value="unchanged"),
-                    patch.object(quality, "run_stage", return_value=stage),
-                    contextlib.redirect_stdout(io.StringIO()) as output,
-                    contextlib.redirect_stderr(io.StringIO()) as progress,
-                ):
-                    self.assertEqual(
-                        1, cli_main(["tooling", "check", "--stage", "lint", "--json", *options])
-                    )
-                    result = json.loads(output.getvalue())
-                    report = result.pop("report")
-                    attempt = result["stages"][0]
-                    self.assertEqual(["bad import"], attempt.pop("diagnostics"))
-                    self.assertEqual(7, attempt["exit_code"])
-                    self.assertIn("lint: FAIL", progress.getvalue())
-                    self.assertIn("bad import", progress.getvalue())
-                    if options:
-                        self.assertEqual(str(reports / "result.json"), report)
-                        self.assertEqual(stage.log, attempt["log"])
-                        self.assertEqual(
-                            json.loads(Path(report).read_text(encoding="utf-8")), result
-                        )
-                    else:
-                        self.assertIsNone(report)
-                        self.assertIsNone(attempt["log"])
-
-    def test_checker_discovers_sources_once_only_when_needed(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            result = quality.StageResult("stage", "PASS", 0, [], "log", [])
-            with (
-                patch.object(
-                    quality, "source_files", return_value=[root / "source.py"]
-                ) as discover,
-                patch.object(quality, "source_digest", return_value="unchanged"),
-                patch.object(quality, "run_stage", return_value=result) as run,
-                contextlib.redirect_stdout(io.StringIO()),
-            ):
-                self.assertEqual(0, quality.check(["lint", "format", "types", "imports"], root))
-                self.assertEqual(1, discover.call_count)
-                self.assertTrue(
-                    all(call.args[2] == [str(root / "source.py")] for call in run.call_args_list)
-                )
-                discover.reset_mock()
-                self.assertEqual(0, quality.check(["imports"], root))
-                discover.assert_not_called()
-
-    def test_source_discovery_matches_original_and_refreshes(self) -> None:
-        roots = [
-            TOOLS,
-            FACTORY_ROOT / "tooling/factory",
-            FACTORY_ROOT / "tooling/tests",
-            FACTORY_ROOT / "gates",
-            FACTORY_ROOT / "project/gates",
-            FACTORY_ROOT / "project/examples/gates",
-        ]
-        roots += sorted((FACTORY_ROOT / "skills").glob("factory-*/scripts"))
-        roots += sorted((FACTORY_ROOT / "skills").glob("factory-*/tests"))
-        excluded = {
-            ".venv",
-            ".python",
-            "__pycache__",
-            ".mypy_cache",
-            ".ruff_cache",
-            ".pytest_cache",
-            "htmlcov",
-        }
-        original = {
-            p for root in roots for p in root.rglob("*.py") if not excluded.intersection(p.parts)
-        }
-        integration_root = FACTORY_ROOT / "integrations"
-        checked = set(quality.source_files())
-        self.assertEqual(
-            original, {file for file in checked if not file.is_relative_to(integration_root)}
-        )
-        self.assertIn(integration_root / "graphify/hooks/install.py", checked)
-        self.assertIn(integration_root / "graphify/hooks/bind_skill.py", checked)
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            tools = root / "tooling"
-            tools.mkdir()
-            with patch.object(quality, "TOOLS", tools), patch.object(quality, "FACTORY_ROOT", root):
-                self.assertEqual([], quality.source_files())
-                added = tools / "new.py"
-                added.touch()
-                self.assertEqual([added], quality.source_files())
-                hook = root / "integrations/sample/.scripts/postinstall.py"
-                hook.parent.mkdir(parents=True)
-                hook.touch()
-                for local in (
-                    "installed",
-                    ".backup-test",
-                    ".transaction-test",
-                    ".maintenance.lock",
-                ):
-                    installed = root / "integrations/sample" / local / "vendor.py"
-                    installed.parent.mkdir()
-                    installed.touch()
-                self.assertEqual({added, hook}, set(quality.source_files()))
-
-    def test_single_discovery_validates_and_runs_all_tests_once(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            tests = root / "tooling/tests"
-            group = tests / "factory/group"
-            group.mkdir(parents=True)
-            for package in (tests, tests / "factory", group):
-                (package / "__init__.py").touch()
-            marker = root / "runs"
-            body = (
-                "import unittest\nfrom pathlib import Path\nclass Example(unittest.TestCase):\n    def test_one(self):\n"
-                f"        with Path({str(marker)!r}).open('a') as f: f.write('x')\n"
+            self.assertEqual(Subject(subject.checkout).identity(), with_catalog)
+            with self.assertRaisesRegex(ValueError, "changed during execution"):
+                with prepared_subject(subject, root) as (staged, _python):
+                    copied = staged.checkout / "lessons/control.md"
+                    self.assertEqual(copied.read_text(encoding="utf-8"), "one")
+                    self.assertEqual(staged.identity(), with_catalog)
+                    copied.write_text("two", encoding="utf-8")
+            lesson.write_text("two", encoding="utf-8")
+            changed = subject.identity()
+            self.assertNotEqual(
+                with_catalog["delivery_entries_sha256"], changed["delivery_entries_sha256"]
             )
-            (group / "test_group.py").write_text(body, encoding="utf-8")
-            (tests / "test_extra.py").write_text(body, encoding="utf-8")
-            script = "import sys; from pathlib import Path; from factory import test_suite; sys.path.insert(0, sys.argv[1] + '/tooling'); test_suite.FACTORY_ROOT = Path(sys.argv[1]); test_suite.SUITES = ('group',); sys.exit(test_suite.main())"
+            self.assertEqual(with_catalog["source_sha256"], changed["source_sha256"])
 
-            def run() -> subprocess.CompletedProcess[str]:
-                return subprocess.run(
-                    [sys.executable, "-c", script, str(root)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
+    @pytest.mark.level("unit")
+    def test_checks_clear_inherited_factory_binding_and_test_overrides(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "FACTORY_ISOLATED_CONTROL": "unrelated-owner",
+                "PYTEST_ADDOPTS": "--collect-only",
+                "COVERAGE_FILE": "unrelated",
+            },
+        ):
+            clean = checks.environment()
+        self.assertNotIn("FACTORY_ISOLATED_CONTROL", clean)
+        self.assertNotIn("PYTEST_ADDOPTS", clean)
+        self.assertNotIn("COVERAGE_FILE", clean)
 
-            self.assertEqual(0, run().returncode)
-            self.assertEqual("xx", marker.read_text(encoding="utf-8"))
-            (tests / "test_added.py").write_text(body, encoding="utf-8")
-            marker.unlink()
-            self.assertEqual(0, run().returncode)
-            self.assertEqual("xxx", marker.read_text(encoding="utf-8"))
-            (group / "test_group.py").unlink()
-            self.assertIn("no tests discovered in group", run().stderr)
-            (group / "test_group.py").write_text(body, encoding="utf-8")
-            (group / "__init__.py").unlink()
-            self.assertIn("test package missing __init__.py", run().stderr)
-
-    def test_source_digest_ignores_local_diagnostics_but_tracks_module(self) -> None:
+    @pytest.mark.level("integration")
+    def test_source_discovery_discovers_new_files_and_ignores_local_integrations(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            module = root / "tooling/factory/diagnostics/records.py"
+            subject = Subject(Path(directory))
+            subject.tools.mkdir(parents=True)
+            self.assertEqual([], subject.python_files())
+            added = subject.tools / "new.py"
+            added.touch()
+            hook = subject.factory / "integrations/sample/.scripts/postinstall.py"
+            hook.parent.mkdir(parents=True)
+            hook.touch()
+            for local in ("installed", ".backup-test", ".transaction-test", ".maintenance.lock"):
+                vendor = subject.factory / "integrations/sample" / local / "vendor.py"
+                vendor.parent.mkdir(parents=True)
+                vendor.touch()
+            self.assertEqual({added, hook}, set(subject.python_files()))
+
+    @pytest.mark.level("integration")
+    def test_source_identity_ignores_local_diagnostics_but_tracks_module(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            subject = Subject(Path(directory))
+            module = subject.tools / "factory/diagnostics/records.py"
             module.parent.mkdir(parents=True)
             module.write_text("original", encoding="utf-8")
-            with patch.object(quality, "FACTORY_ROOT", root):
-                before = quality.source_digest()
-                journal = root / "diagnostics/journal.sqlite3"
-                journal.parent.mkdir()
-                journal.write_text("record", encoding="utf-8")
-                self.assertEqual(before, quality.source_digest())
-                module.write_text("changed", encoding="utf-8")
-                self.assertNotEqual(before, quality.source_digest())
+            before = subject.identity()
+            journal = subject.factory / "diagnostics/journal.sqlite3"
+            journal.parent.mkdir(parents=True)
+            journal.write_text("record", encoding="utf-8")
+            self.assertEqual(before, subject.identity())
+            module.write_text("changed", encoding="utf-8")
+            self.assertNotEqual(before, subject.identity())
 
-    def test_failed_test_is_reported_after_verbose_coverage(self) -> None:
+    @pytest.mark.level("integration")
+    def test_package_preflight_rejects_files_missing_init(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            failing_test = root / "test_failure.py"
-            failing_test.write_text(
-                "import unittest\n"
-                "class Example(unittest.TestCase):\n"
-                "    def test_failure(self):\n"
-                "        self.fail('distinct test failure')\n"
-                "unittest.main()\n",
+            tests = Path(directory) / "tests"
+            group = tests / "group"
+            group.mkdir(parents=True)
+            module = group / "test_probe.py"
+            module.touch()
+            with self.assertRaisesRegex(ValueError, "test package missing __init__"):
+                pytest_plugin.validate_packages(tests)
+            for package in (tests, group):
+                (package / "__init__.py").touch()
+            pytest_plugin.validate_packages(tests)
+
+    @pytest.mark.level("unit")
+    def test_required_groups_count_only_collected_tests(self) -> None:
+        with patch.object(pytest_plugin, "GROUPS", ("group",)):
+            self.assertEqual(["group"], pytest_plugin.missing_groups({Path("extra/test_probe.py")}))
+            self.assertEqual([], pytest_plugin.missing_groups({Path("group/test_probe.py")}))
+
+    @pytest.mark.level("integration")
+    def test_installed_tests_and_makefile_are_tracked_separately(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            subject = Subject(Path(directory))
+            subject.installed_tests.mkdir()
+            before = subject.identity()
+            (subject.checkout / "Makefile").write_text("all: lint\n", encoding="utf-8")
+            (subject.installed_tests / "test_probe.py").write_text(
+                "# installed\n", encoding="utf-8"
+            )
+            after = subject.identity()
+            self.assertEqual(before["source_sha256"], after["source_sha256"])
+            self.assertNotEqual(before["makefile_sha256"], after["makefile_sha256"])
+            self.assertNotEqual(before["installed_tests_sha256"], after["installed_tests_sha256"])
+
+    @pytest.mark.level("integration")
+    def test_subject_tracks_root_entries_in_delivery(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            subject = Subject(Path(directory))
+            subject.factory.mkdir(parents=True)
+            before = subject.identity()
+            (subject.factory.parent / "Makefile").write_text("all: lint\n", encoding="utf-8")
+            after = subject.identity()
+            self.assertEqual(before["source_sha256"], after["source_sha256"])
+            self.assertNotEqual(before["delivery_entries_sha256"], after["delivery_entries_sha256"])
+
+    @pytest.mark.level("integration")
+    def test_level_selection_preserves_parameters_and_distinguishes_skips(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            tooling = root / "tooling"
+            installed = root / "installed"
+            tooling.mkdir()
+            installed.mkdir()
+            (tooling / "test_rules.py").write_text(
+                """import pytest
+@pytest.mark.level("unit")
+@pytest.mark.parametrize("value", [0, 1], ids=["zero", "one"])
+def test_rule(value):
+    assert value in (0, 1)
+""",
                 encoding="utf-8",
             )
-            commands = [
-                [sys.executable, str(failing_test)],
-                [sys.executable, "-c", "print('coverage row\\n' * 200)"],
-            ]
-            output = io.StringIO()
-            with (
-                patch.object(quality, "commands", return_value=commands),
-                patch.object(quality, "source_digest", return_value="unchanged"),
-                contextlib.redirect_stdout(output),
-            ):
-                result = quality.check(["tests"], root / "reports")
-            self.assertEqual(result, 1)
-            self.assertIn("distinct test failure", output.getvalue())
-            self.assertIn(str(failing_test), output.getvalue())
-            self.assertIn("coverage row", (root / "reports/tests.log").read_text())
-            summary = json.loads((root / "reports/result.json").read_text())
-            self.assertEqual(
-                set(summary["stages"][0]), {"stage", "status", "exit_code", "commands", "log"}
+            (installed / "test_boundaries.py").write_text(
+                """import sqlite3
+import subprocess
+import sys
+import unittest
+from contextlib import closing
+import pytest
+
+class TestBoundaries(unittest.TestCase):
+    @pytest.mark.level("integration")
+    def test_sqlite(self):
+        with closing(sqlite3.connect(":memory:")) as database:
+            self.assertEqual((42,), database.execute("SELECT 42").fetchone())
+
+    @pytest.mark.level("integration")
+    def test_adapter(self):
+        result = subprocess.run(
+            [sys.executable, "-c", "import sys; print(sys.argv[1].upper())", "receipt"],
+            check=True, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual("RECEIPT", result.stdout.strip())
+
+    @pytest.mark.level("integration")
+    @unittest.skip("fixture unavailable")
+    def test_skip(self):
+        raise AssertionError("skipped test executed")
+""",
+                encoding="utf-8",
             )
+            required = {"FACTORY_CHECK_INSTALLED_TESTS": str(installed)}
+            collected = _probe_levels(
+                root,
+                "--collect-only",
+                "--factory-level",
+                "unit",
+                "tooling",
+                "installed",
+                **required,
+            )
+            self.assertEqual(0, collected.returncode, collected.stdout)
+            self.assertIn("tooling/test_rules.py::test_rule[zero]", collected.stdout)
+            self.assertIn("tooling/test_rules.py::test_rule[one]", collected.stdout)
+            self.assertIn("3 deselected", collected.stdout)
+
+            ran = _probe_levels(root, "--factory-level", "integration", "tooling", "installed")
+            self.assertEqual(0, ran.returncode, ran.stdout)
+            self.assertIn("2 passed, 1 skipped, 2 deselected", ran.stdout)
+            self.assertIn("fixture unavailable", ran.stdout)
+
+            missing = _probe_levels(root, "--factory-level", "unit", "tooling", **required)
+            self.assertEqual(4, missing.returncode, missing.stdout)
+            self.assertIn(f"no tests discovered in {installed}", missing.stdout)
+
+            empty = _probe_levels(root, "--factory-level", "e2e", "tooling", "installed")
+            self.assertEqual(4, empty.returncode, empty.stdout)
+            self.assertIn("no tests discovered with level 'e2e'", empty.stdout)
+
+    @pytest.mark.level("integration")
+    def test_level_selection_rejects_invalid_items_before_deselection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "test_markers.py").write_text(
+                """import pytest
+@pytest.mark.level("unit")
+def test_unit():
+    pass
+
+def test_absent():
+    pass
+
+@pytest.mark.level(name="integration")
+def test_malformed():
+    pass
+
+@pytest.mark.level("unrecognized")
+def test_unrecognized():
+    pass
+
+@pytest.mark.level("integration")
+class TestInvalid:
+    @pytest.mark.level("integration")
+    def test_duplicate(self):
+        pass
+
+    @pytest.mark.level("e2e")
+    def test_conflict(self):
+        pass
+""",
+                encoding="utf-8",
+            )
+            result = _probe_levels(root, "--factory-level", "unit", "test_markers.py")
+            self.assertEqual(4, result.returncode, result.stdout)
+            for node in (
+                "test_absent",
+                "test_malformed",
+                "test_unrecognized",
+                "TestInvalid::test_duplicate",
+                "TestInvalid::test_conflict",
+            ):
+                self.assertIn(f"test_markers.py::{node}:", result.stdout)
+
+    @pytest.mark.level("integration")
+    def test_level_selectors_reject_target_and_subject(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for settings, expected in (
+                ({"TARGET": "test_missing.py", "SUBJECT": ""}, "TARGET applies only to make test"),
+                ({"TARGET": "", "SUBJECT": directory}, "without SUBJECT"),
+            ):
+                with self.subTest(settings=settings):
+                    # If argument validation regresses, the report overlap blocks real checks.
+                    result = _run_subject_runner(
+                        root,
+                        "devtools.checks",
+                        "test-unit",
+                        REPORT_DIR=str(Path(__file__).parents[3]),
+                        **settings,
+                    )
+                    self.assertEqual(1, result.returncode, result.stdout)
+                    self.assertIn(expected, result.stdout)
 
 
-if __name__ == "__main__":
-    unittest.main()
+def _probe_levels(root: Path, *args: str, **settings: str) -> subprocess.CompletedProcess[str]:
+    return _run_subject_runner(
+        root,
+        "pytest",
+        "-q",
+        "-rs",
+        "--noconftest",
+        "-p",
+        "no:cacheprovider",
+        "-p",
+        "devtools.pytest_plugin",
+        "-o",
+        "markers=level(name): test level",
+        *args,
+        **settings,
+    )
+
+
+def _run_subject_runner(
+    root: Path, module: str, *args: str, **settings: str
+) -> subprocess.CompletedProcess[str]:
+    # The enclosing checker may come from a previous version of the subject.
+    checkout = Path(__file__).parents[5]
+    return subprocess.run(
+        [sys.executable, "-s", "-B", "-P", "-m", module, *args],
+        cwd=root,
+        env={
+            **checks.environment(),
+            "PYTHONPATH": str(checkout),
+            "PYTHONIOENCODING": "utf-8",
+            **settings,
+        },
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        timeout=20,
+        check=False,
+    )

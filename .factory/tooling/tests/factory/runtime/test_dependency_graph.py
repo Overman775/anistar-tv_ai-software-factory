@@ -4,6 +4,7 @@ import asyncio
 import unittest
 from graphlib import CycleError
 
+import pytest
 from pydantic_graph.join import Join
 
 from factory.dependency_graph import DependencyGraph, compile_dependencies
@@ -11,6 +12,7 @@ from factory.runtime.scheduling.attempt_graph import advance
 from factory.runtime.workflow_core import Invalid
 
 
+@pytest.mark.level("unit")
 class DependencyGraphTests(unittest.TestCase):
     def test_single_ancestor_query_only_reads_its_predecessors(self) -> None:
         dependencies = {"root": [], "near": ["root"], "unrelated": ["root"]}
@@ -104,6 +106,7 @@ class DependencyGraphTests(unittest.TestCase):
         self.assertEqual(advance({"status": "unknown", "attempt": 1}, "recover_running"), "running")
 
 
+@pytest.mark.level("unit")
 class AsyncCallerTests(unittest.IsolatedAsyncioTestCase):
     async def test_sync_ledger_graph_from_existing_loop(self) -> None:
         loop = asyncio.get_running_loop()

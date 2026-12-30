@@ -13,16 +13,36 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+import yaml
+
 from factory.adapters import acpx_adapter
 from factory.adapters.acpx_adapter import DoctorConfig, doctor, executable
 from factory.cli import main as cli_main
 from factory.integrations.acpx import CLIENT_COMMAND, CLIENT_DIRECTORY, client_path
+from factory.runtime.workflow_config import validate_settings
 from factory.runtime.workflow_core import Invalid
+from tests.fixture_bundle import ROOT
 
 _TOOLS = Path(__file__).resolve().parents[3] / "bin"
 
 
+@pytest.mark.level("integration")
 class DoctorTests(unittest.TestCase):
+    def test_named_continuation_is_a_strict_connection_opt_in(self) -> None:
+        raw = yaml.safe_load((ROOT / "factory.yaml").read_text())
+        connection = raw["acpx"]["connections"]["zcode"]
+        self.assertNotIn(
+            "continuing_session", validate_settings(raw)["acpx"]["connections"]["zcode"]
+        )
+        connection["continuing_session"] = True
+        self.assertIs(
+            validate_settings(raw)["acpx"]["connections"]["zcode"]["continuing_session"], True
+        )
+        connection["continuing_session"] = "true"
+        with self.assertRaisesRegex(Invalid, "continuing_session"):
+            validate_settings(raw)
+
     def test_cli_reports_failure_and_selected_route_isolated(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             config: DoctorConfig = {

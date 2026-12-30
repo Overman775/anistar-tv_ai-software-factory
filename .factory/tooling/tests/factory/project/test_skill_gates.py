@@ -5,12 +5,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 from factory.project.contracts import Policy
 from factory.project.profile_io import load_profile, snapshot, validate_snapshot
 from factory.project.profile_rules import required_checks
 from factory.project.skill_gates import run_decomposition_gates
 
 
+@pytest.mark.level("integration")
 class SkillGatesTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

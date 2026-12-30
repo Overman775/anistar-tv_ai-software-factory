@@ -12,11 +12,14 @@ from pathlib import Path
 from threading import Barrier
 from unittest.mock import Mock, patch
 
+import pytest
+
 from factory.adapters.acpx_adapter import prepare_prompt
 from factory.database.port import DatabaseBackend
 from factory.database.provider import current_database, use_database
-from factory.database.sqlite import artifacts, workflow_db
+from factory.database.sqlite import artifacts, layout, workflow_db
 from factory.paths import FACTORY_ROOT
+from factory.project.profile_io import parse_yaml
 from factory.runtime import graph_inputs, lessons, teacher
 from factory.runtime.history import report_history
 from factory.runtime.history.document import render
@@ -26,9 +29,48 @@ from factory.runtime.lessons import BASE, Lesson, catalog, lookup, search_lesson
 from factory.runtime.observability import lesson_telemetry
 from factory.runtime.scheduling.assignment import validate_packet
 from factory.runtime.workflow_config import load_config
-from factory.runtime.workflow_core import Invalid
+from factory.runtime.workflow_core import Invalid, digest
 from tests import CLI
+from tests.factory.cli_invocation import invoke_cli
 from tests.factory.runtime.workflow_fixture import WorkflowFixture, bound_teacher
+
+
+def _lessons_in_process(root: Path, *args: str) -> object:
+    result = invoke_cli(["lessons", "--workspace", str(root), *args], cwd=Path.cwd())
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert result.stderr == ""
+    return json.loads(result.stdout)
+
+
+@pytest.mark.level("unit")
+@pytest.mark.parametrize(
+    ("old", "new", "error"),
+    [
+        ("title: Current\n", "", "title"),
+        ("roles: [reviewer]", "roles: reviewer", "roles"),
+        ("scope: factory", "scope: project", "Lesson identity mismatch"),
+        ("id: current", "id: wrong", "Lesson identity mismatch"),
+        ("terms: [current]", "terms: [current]\ntags: [wrong]", "terms"),
+        ("sources: {}", "sources: {incident: event}", "sources"),
+        ("sources: {}", "sources: {incident: [event, 1]}", "sources"),
+        ("terms: [current]", "terms: [current]\naction: override", "Invalid lesson"),
+        (
+            "sources: {}",
+            "sources: {}\nprovenance: {label: one, label: two}",
+            "duplicate/invalid YAML key: label",
+        ),
+    ],
+)
+def test_lesson_header_keeps_authoritative_fields_strict(old: str, new: str, error: str) -> None:
+    raw = (
+        "---\nid: current\nscope: factory\ntitle: Current\nroles: [reviewer]\n"
+        "terms: [current]\nsources: {}\napplies_when: Tests\nobserved: Example\n"
+        "---\nCheck the result.\n"
+    )
+    path = f"{BASE}/lessons/factory/current.md"
+    assert lessons._entry(path, raw.encode()).lesson.tags == ["current"]
+    with pytest.raises(ValueError, match=error):
+        lessons._entry(path, raw.replace(old, new).encode())
 
 
 class LessonTests(unittest.TestCase):
@@ -51,6 +93,147 @@ class LessonTests(unittest.TestCase):
         )
         self.key = teacher.enqueue(self.root, self.event)
 
+    def git(self, *args: str) -> None:
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.root),
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                *args,
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+    @pytest.mark.level("integration")
+    def test_git_transfer_preserves_inert_metadata_through_publish(self) -> None:
+        self.git("init", "-q", "-b", "main")
+        first = teacher.apply(self.root, self.key, self.card, None)
+        rival = self.card.model_copy(update={"id": "rival", "title": "Receipt receipt"})
+        other = teacher.apply(self.root, self.key, rival, None)
+        name = str(first["path"])
+        source = self.root / name
+        original = source.read_bytes()
+        metadata = (
+            b"provenance:\n  origin: upstreamsentinel\n"
+            b"  trail: [receipt, receipt, {verified: true, count: 3, optional: null}]\n"
+            b"upstream_schema: 2\n"
+        )
+        order = [match.id for match in search_lessons(self.root, "receipt")]
+        self.assertEqual(set(order), {self.card.id, rival.id})
+        extended = original.replace(b"\n---\n", b"\n" + metadata + b"---\n", 1)
+        source.write_bytes(extended)
+        self.git("add", "--", name, str(other["path"]))
+        self.git("commit", "-qm", "fixture cards")
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        clone = Path(tmp.name).resolve()
+        self.git("clone", "-q", "--local", str(self.root), str(clone))
+        target = clone / name
+        self.assertEqual(extended, target.read_bytes())
+        (prior,) = lookup(clone, self.card.id)
+        self.assertNotEqual(prior.revision, first["revision"])
+        self.assertEqual(order, [match.id for match in search_lessons(clone, "receipt")])
+        self.assertEqual([], search_lessons(clone, "upstreamsentinel"))
+        key = teacher.enqueue(clone, self.event.model_copy(update={"source": "transferred-edit"}))
+        self.assertNotIn("upstreamsentinel", json.dumps(teacher.packet(clone, key)))
+
+        def publish_args(card: Lesson, revision: str) -> list[str]:
+            proposal = graph_inputs.propose_lesson(clone, card)
+            return ["publish", key, proposal, "--revision", revision]
+
+        card = self.card.model_copy(update={"action": self.card.action + " Verify the ID."})
+        args = publish_args(card, prior.revision)
+        with self.assertRaisesRegex(Invalid, "reread catalog"):
+            teacher.apply(clone, key, card, str(first["revision"]))
+        self.assertEqual(extended, target.read_bytes())
+
+        invalid = current_database().runs.publish_input(
+            clone, "lesson", card.model_dump() | {"provenance": {"origin": "upstreamsentinel"}}
+        )
+        refused = invoke_cli(
+            [
+                "lessons",
+                "--workspace",
+                str(clone),
+                "publish",
+                key,
+                invalid,
+                "--revision",
+                prior.revision,
+            ],
+            cwd=Path.cwd(),
+        )
+        self.assertEqual(1, refused.returncode)
+        self.assertIn("extra_forbidden", refused.stderr)
+        self.assertEqual(extended, target.read_bytes())
+
+        updated = _lessons_in_process(clone, *args)
+        raw = target.read_bytes()
+        header = parse_yaml(raw.split(b"---\n", 2)[1])
+        self.assertEqual(parse_yaml(metadata), {key: header[key] for key in parse_yaml(metadata)})
+        (entry,) = lookup(clone, self.card.id)
+        self.assertEqual(card.action, entry.lesson.action)
+        self.assertNotEqual(prior.revision, entry.revision)
+        self.assertEqual(entry.model_dump(), updated)
+        self.assertNotIn(
+            "upstreamsentinel", json.dumps(search_lessons(clone, "receipt")[0].model_dump())
+        )
+        self.assertEqual([], search_lessons(clone, "upstreamsentinel"))
+
+        inode = target.stat().st_ino
+        self.assertEqual(updated, _lessons_in_process(clone, *args))
+        with self.assertRaisesRegex(Invalid, "already published different content"):
+            teacher.apply(clone, key, self.card, prior.revision)
+        self.assertEqual(raw, target.read_bytes())
+        self.assertEqual(inode, target.stat().st_ino)
+
+        second_key = teacher.enqueue(clone, self.event.model_copy(update={"source": "second-edit"}))
+        second_card = card.model_copy(update={"action": card.action + " Recheck."})
+        second = teacher.apply(clone, second_key, second_card, entry.revision)
+        new_raw = target.read_bytes()
+        new_header = parse_yaml(new_raw.split(b"---\n", 2)[1])
+        self.assertEqual(
+            parse_yaml(metadata), {key: new_header[key] for key in parse_yaml(metadata)}
+        )
+        self.assertEqual(1, new_raw.count(b"\nprovenance:"))
+        self.assertEqual(1, new_raw.count(b"\nupstream_schema:"))
+        (fresh,) = lookup(clone, self.card.id)
+        self.assertEqual(second_card.action, fresh.lesson.action)
+        self.assertEqual(second, fresh.model_dump())
+        self.assertEqual(extended, source.read_bytes())
+
+    @pytest.mark.level("integration")
+    def test_unsafe_metadata_blocks_publication_before_any_write(self) -> None:
+        first = teacher.apply(self.root, self.key, self.card, None)
+        path = self.root / str(first["path"])
+        original = path.read_bytes()
+        key = teacher.enqueue(self.root, self.event.model_copy(update={"source": "invalid-edit"}))
+        card = self.card.model_copy(update={"action": "Verify the new result."})
+        for metadata, error in (
+            (b"provenance: !!omap\n  - first: source\n  - second: sink", "Unsupported"),
+            (b"provenance: !!set {upstream: null, upstream: null}", "Unsupported"),
+            (b"provenance: &cycle [*cycle]", "Cyclic"),
+            (b"provenance: .nan", "Unsupported"),
+        ):
+            with self.subTest(metadata=metadata):
+                raw = original.replace(b"\n---\n", b"\n" + metadata + b"\n---\n", 1)
+                path.write_bytes(raw)
+                with self.assertRaisesRegex(Invalid, error + " lesson metadata"):
+                    teacher.apply(self.root, key, card, digest(raw))
+                self.assertEqual(raw, path.read_bytes())
+                self.assertEqual([], teacher.read_event(self.root, key).changes)
+
+    @pytest.mark.level("integration")
     def test_old_cache_is_rejected_and_fresh_incremental_edits_are_atomic(self) -> None:
         cache = self.root / BASE / "cache/lessons.sqlite3"
         cache.parent.mkdir(parents=True)
@@ -92,10 +275,11 @@ class LessonTests(unittest.TestCase):
             db.execute("VACUUM")
         self.assertEqual({m.id for m in search_lessons(self.root, "receipt")}, {"middle", "third"})
 
+    @pytest.mark.level("integration")
     def test_typed_telemetry_preserves_unlimited_totals_and_wire_shape(self) -> None:
         with workflow_db.database(self.root) as db:
             db.execute(
-                """INSERT INTO runs(run_id,status,workspace,revision,current) VALUES ('run','active','.',1,1)"""
+                """INSERT INTO runs(run_id,status,workspace,revision,current,origin) VALUES ('run','active','.',1,1,'direct')"""
             )
             for i in range(4):
                 document = {
@@ -118,6 +302,7 @@ class LessonTests(unittest.TestCase):
         self.assertEqual([a.result for a in trace.applications], ["3"])
         self.assertEqual(lesson_telemetry.report(self.root, "run", 1), trace.model_dump())
 
+    @pytest.mark.level("integration")
     def test_lesson_trace_survives_clean_and_restore(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         seed = teacher.enqueue(f.root, self.event)
@@ -146,8 +331,7 @@ class LessonTests(unittest.TestCase):
         self.assertEqual(original["revision"], hit["revision"])
         use = {"id": hit["id"], "revision": hit["revision"], "result": "Receipt verified by test"}
         f.ledger.finish("write-label", f.report("write-label", applied_lessons=[use]))
-        f.start("verify-label")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        assert f.verify()["outcome"] == "PASS"
         f.ledger.accept("accept-label")
         f.ledger.archive("completed", "trace review")
         f.ledger.clean()
@@ -185,6 +369,24 @@ class LessonTests(unittest.TestCase):
         self.assertEqual(report, json.loads(cli("telemetry", "--run", run)))
         self.assertEqual(lesson_telemetry.report(restored, None, 1)["search_counts"]["miss"], 2)
 
+    @pytest.mark.level("integration")
+    def test_cold_header_read_preserves_search_trace_and_short_lock_wait(self) -> None:
+        read = layout._isolated_file_read
+
+        def cold_read(path: Path, timeout: float, *args: str) -> bytes:
+            # Charge 250 ms for starting the isolated reader, without sleeping.
+            return read(path, timeout - 0.25, *args)
+
+        with (
+            patch.object(layout, "_isolated_file_read", side_effect=cold_read) as header,
+            patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect,
+        ):
+            self.assertEqual(search_lessons(self.root, "nothing"), [])
+        header.assert_called_once()
+        self.assertEqual(lesson_telemetry.report(self.root, None, 1)["search_counts"]["miss"], 1)
+        self.assertEqual(connect.call_args.kwargs["timeout"], 0.2)
+
+    @pytest.mark.level("integration")
     def test_search_error_and_best_effort_telemetry(self) -> None:
         with patch("factory.runtime.lessons._search", side_effect=ValueError("private details")):
             with self.assertRaisesRegex(ValueError, "private details"):
@@ -199,6 +401,7 @@ class LessonTests(unittest.TestCase):
         ):
             self.assertEqual(search_lessons(self.root, "nothing"), [])
 
+    @pytest.mark.level("integration")
     def test_teacher_recovers_trace_after_card_write(self) -> None:
         update = teacher.update_event
 
@@ -229,6 +432,7 @@ class LessonTests(unittest.TestCase):
         changes = teacher.read_event(self.root, deletion).changes
         self.assertEqual([c.action for c in changes], ["deleted"])
 
+    @pytest.mark.level("integration")
     def test_publish_retry_update_conflict_and_skip(self) -> None:
         card = self.card.model_copy(update={"action": self.card.action + "\n"})
         first = teacher.apply(self.root, self.key, card, None)
@@ -248,6 +452,7 @@ class LessonTests(unittest.TestCase):
         teacher.complete(self.root, skip)
         self.assertEqual([current], catalog(self.root))
 
+    @pytest.mark.level("integration")
     def test_repeated_question_requires_its_current_opening_key(self) -> None:
         from factory.runtime import teacher
 
@@ -268,6 +473,7 @@ class LessonTests(unittest.TestCase):
         teacher.reply(self.root, self.key, second, "chat-B-2", "Use source B")
         self.assertIsNone(teacher.route(self.root, self.key)["question_key"])
 
+    @pytest.mark.level("integration")
     def test_ready_queue_preserves_operation_and_waiting_owner(self) -> None:
         def cli(*args: str) -> object:
             out = subprocess.check_output([*CLI, "lessons", "--workspace", str(self.root), *args])
@@ -281,19 +487,28 @@ class LessonTests(unittest.TestCase):
         self.assertEqual("capture", teacher.route(self.root, retro)["operation"])
         self.assertEqual("user", teacher.route(self.root, audit)["kind"])
         updated = teacher.apply(self.root, audit, self.card, str(old["revision"]))
-        self.assertEqual([self.incident], list(catalog(self.root)[0].lesson.sources))
-        self.assertEqual(1, len(catalog(self.root)[0].lesson.edits))
+        audited = catalog(self.root)[0].lesson
+        self.assertEqual({self.incident: [f"retro:retro-1#{self.key}"]}, audited.sources)
+        self.assertEqual([f"user:msg1#{audit}"], audited.edits)
         teacher.complete(self.root, audit)
         teacher.apply(self.root, retro, self.card, str(updated["revision"]))
-        self.assertIn("incident-02", catalog(self.root)[0].lesson.sources)
+        self.assertEqual(
+            [f"retro:retro2#{retro}"], catalog(self.root)[0].lesson.sources["incident-02"]
+        )
         teacher.complete(self.root, retro)
 
         deletion = str(cli("user", "request", "msg2", "Delete packet", "--delete", "packet"))
         cli("wait-owner", deletion, "Confirm the current version?")
+        ready_events = set()
         for index in range(2):
-            ready = str(cli("retro", "--confirmed", f"case-{index}", f"retro-{index}", "Review"))
-            self.assertEqual([ready], cli("pending"))
+            ready = _lessons_in_process(
+                self.root, "retro", "--confirmed", f"case-{index}", f"retro-{index}", "Review"
+            )
+            assert isinstance(ready, str)
+            ready_events.add(ready)
+            self.assertEqual([ready], _lessons_in_process(self.root, "pending"))
             teacher.complete(self.root, ready)
+        self.assertEqual(2, len(ready_events))
         self.assertEqual([deletion], cli("waiting"))
         self.assertEqual("delete", teacher.route(self.root, deletion)["operation"])
         with self.assertRaisesRegex(Invalid, "Awaiting owner reply"):
@@ -302,7 +517,12 @@ class LessonTests(unittest.TestCase):
             teacher.complete(self.root, deletion)
         cli("complete", deletion, "--cancelled-by", "msg3")
         self.assertEqual([], cli("waiting"))
+        cancelled = teacher.read_event(self.root, deletion)
+        self.assertTrue(cancelled.done)
+        self.assertEqual("msg3", cancelled.cancelled_by)
+        self.assertEqual(["packet"], [entry.lesson.id for entry in catalog(self.root)])
 
+    @pytest.mark.level("integration")
     def test_named_edit_packet_stays_bounded_as_catalog_grows(self) -> None:
         teacher.apply(self.root, self.key, self.card, None)
         event = teacher.Event(
@@ -323,6 +543,7 @@ class LessonTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, "existing target"):
             teacher.apply(self.root, key, self.card.model_copy(update={"id": "extra-1"}), None)
 
+    @pytest.mark.level("e2e")
     def test_user_creation_edit_delete_through_cli(self) -> None:
         teacher.complete(self.root, self.key)
 
@@ -333,6 +554,12 @@ class LessonTests(unittest.TestCase):
                 text=True,
                 check=True,
             )
+            return result.stdout
+
+        def query(*args: str) -> str:
+            result = invoke_cli(["lessons", "--workspace", str(self.root), *args], cwd=Path.cwd())
+            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+            self.assertEqual(result.stderr, "")
             return result.stdout
 
         created = json.loads(cli("user", "case", "chat/msg1", "Observed a stale packet"))
@@ -380,8 +607,8 @@ class LessonTests(unittest.TestCase):
             tagged["lesson"]["edits"],
         )
         cli("complete", tag_event)
-        self.assertEqual([], json.loads(cli("pending")))
-        self.assertEqual(["packet"], [r["id"] for r in json.loads(cli("search", "передача"))])
+        self.assertEqual([], json.loads(query("pending")))
+        self.assertEqual(["packet"], [r["id"] for r in json.loads(query("search", "передача"))])
         deletion = json.loads(
             cli("user", "case", "chat/msg3", "Delete packet", "--delete", "packet")
         )
@@ -390,9 +617,10 @@ class LessonTests(unittest.TestCase):
         cli("delete", deletion, "--revision", tagged["revision"])
         cli("delete", deletion, "--revision", tagged["revision"])
         cli("complete", deletion)
-        self.assertEqual([], json.loads(cli("search", "передача")))
+        self.assertEqual([], json.loads(query("search", "передача")))
         self.assertFalse((self.root / updated["path"]).exists())
 
+    @pytest.mark.level("integration")
     def test_deletion_requires_target_request_and_no_inbound_links(self) -> None:
         item = teacher.apply(self.root, self.key, self.card, None)
         revision = str(item["revision"])
@@ -414,6 +642,7 @@ class LessonTests(unittest.TestCase):
             teacher.delete(self.root, deletion, revision)
         self.assertEqual(2, len(catalog(self.root)))
 
+    @pytest.mark.level("integration")
     def test_delayed_delete_cannot_repin_or_disappear_on_retry(self) -> None:
         first = teacher.apply(self.root, self.key, self.card, None)
         request = teacher.Event(kind="user", incident="q", source="msg", delete_target="packet")
@@ -442,6 +671,7 @@ class LessonTests(unittest.TestCase):
         teacher.complete(self.root, confirmed)
         self.assertEqual([], catalog(self.root))
 
+    @pytest.mark.level("integration")
     def test_owner_reports_new_independent_observation(self) -> None:
         initial = teacher.apply(self.root, self.key, self.card, None)
         event = teacher.Event(
@@ -453,6 +683,7 @@ class LessonTests(unittest.TestCase):
         self.assertEqual({self.incident, "another"}, set(saved.sources))
         self.assertEqual([], saved.edits)
 
+    @pytest.mark.level("integration")
     def test_old_terms_are_searchable_and_edit_writes_obsidian_tags(self) -> None:
         teacher.apply(self.root, self.key, self.card, None)
         old = catalog(self.root)[0]
@@ -472,6 +703,7 @@ class LessonTests(unittest.TestCase):
         self.assertIn(b"tags:", path.read_bytes())
         self.assertNotIn(b"terms:", path.read_bytes())
 
+    @pytest.mark.level("integration")
     def test_rebuild_limit_retirement_and_manual_transfer(self) -> None:
         for n in range(4):
             c = self.card.model_copy(
@@ -508,44 +740,26 @@ class LessonTests(unittest.TestCase):
         target.unlink()
         self.assertEqual([], search_lessons(installed, "квитанция"))
 
+    @pytest.mark.level("integration")
     def test_git_merge_and_switch_rebuild_current_catalog(self) -> None:
-        def git(*args: str) -> None:
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(self.root),
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=fixture@example.invalid",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    *args,
-                ],
-                check=True,
-                capture_output=True,
-            )
-
-        git("init", "-q", "-b", "base")
+        self.git("init", "-q", "-b", "base")
         store = self.root / ".factory"
         shutil.copyfile(FACTORY_ROOT / ".gitignore", store / ".gitignore")
         (self.root / BASE / "USER.md").touch()
-        git("add", ".")
-        git("commit", "-qm", "base")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
         for branch in ("left", "right"):
-            git("switch", "-qc", branch, "base")
+            self.git("switch", "-qc", branch, "base")
             teacher.apply(self.root, self.key, self.card.model_copy(update={"id": branch}), None)
-            git("add", ".")
-            git("commit", "-qm", branch)
+            self.git("add", ".")
+            self.git("commit", "-qm", branch)
             self.assertEqual([branch], [m.id for m in search_lessons(self.root, "packet")])
-        git("merge", "--no-edit", "left")
+        self.git("merge", "--no-edit", "left")
         self.assertEqual({"left", "right"}, {m.id for m in search_lessons(self.root, "packet")})
-        git("switch", "-q", "base")
+        self.git("switch", "-q", "base")
         self.assertEqual([], search_lessons(self.root, "packet"))
 
+    @pytest.mark.level("integration")
     def test_bad_markdown_and_paths_report_error(self) -> None:
         path = self.root / BASE / "lessons/project/wrong.md"
         path.parent.mkdir(parents=True)
@@ -568,6 +782,7 @@ class LessonTests(unittest.TestCase):
         with self.assertRaises(Invalid):
             teacher.read_event(self.root, "../USER.md")
 
+    @pytest.mark.level("integration")
     def test_invalid_catalog_directory_does_not_look_empty(self) -> None:
         path = self.root / BASE / "lessons/project"
         path.parent.mkdir(parents=True)
@@ -575,6 +790,7 @@ class LessonTests(unittest.TestCase):
         with self.assertRaises((ValueError, OSError)):
             search_lessons(self.root, "packet")
 
+    @pytest.mark.level("integration")
     def test_event_checks_pinned_owner_text_and_rejects_old_queue_format(self) -> None:
         with workflow_db.database(self.root) as db:
             db.execute(
@@ -590,6 +806,7 @@ class LessonTests(unittest.TestCase):
         with workflow_db.database(self.root) as db, self.assertRaises(sqlite3.IntegrityError):
             db.execute("UPDATE teacher_jobs SET operation=NULL WHERE id=?", (self.key,))
 
+    @pytest.mark.level("integration")
     def test_teacher_poll_validates_only_the_requested_checkout_and_queue(self) -> None:
         subprocess.run(["git", "init", "-q", "-b", "current", str(self.root)], check=True)
         current = teacher.enqueue(
@@ -620,6 +837,7 @@ class LessonTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, "instructions digest"):
             teacher.pending(self.root)
 
+    @pytest.mark.level("integration")
     def test_simultaneous_searches_find_the_observed_symptom(self) -> None:
         card = self.card.model_copy(update={"observed": "Navigation flickered"})
         teacher.apply(self.root, self.key, card, None)
@@ -632,6 +850,7 @@ class LessonTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=4) as workers:
             self.assertEqual([["packet"]] * 4, list(workers.map(lookup, range(4))))
 
+    @pytest.mark.level("integration")
     def test_retro_event_stays_on_its_git_branch(self) -> None:
         def cli(*args: str) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
@@ -672,6 +891,7 @@ class LessonTests(unittest.TestCase):
         self.assertEqual(0, cli("complete", key).returncode)
         self.assertNotIn(key, teacher.pending(self.root))
 
+    @pytest.mark.level("integration")
     def test_git_distributes_only_durable_memory(self) -> None:
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         store = self.root / ".factory"
@@ -687,12 +907,11 @@ class LessonTests(unittest.TestCase):
         listing = subprocess.check_output(
             ["git", "-C", str(self.root), "ls-files", "--others", "--exclude-standard"], text=True
         ).splitlines()
-        self.assertEqual(
-            [".factory/.gitignore", f"{BASE}/USER.md", f"{BASE}/lessons/factory/packet.md"], listing
-        )
+        self.assertEqual([".factory/.gitignore", f"{BASE}/lessons/factory/packet.md"], listing)
 
 
 class TeacherWorkflowTests(unittest.TestCase):
+    @pytest.mark.level("integration")
     def test_final_feedback_scopes_queries_to_reported_attempts_and_tracks_catalog(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         run = f.init()["run_id"]
@@ -748,6 +967,7 @@ class TeacherWorkflowTests(unittest.TestCase):
         ):
             teacher.search_feedback(f.root, key, incident)
 
+    @pytest.mark.level("integration")
     def test_current_schema_records_unbound_search_without_wording(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -761,6 +981,7 @@ class TeacherWorkflowTests(unittest.TestCase):
                     db.execute("SELECT count(*) FROM lesson_search_evidence").fetchone(), (0,)
                 )
 
+    @pytest.mark.level("integration")
     def test_acceptance_recovery_archive_and_retro(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         self.assertEqual("teacher", f.init()["graph"]["after_archive"])
@@ -775,7 +996,11 @@ class TeacherWorkflowTests(unittest.TestCase):
         event = teacher.read_event(f.root, key)
         assert event.incidents is not None
         [(incident, evidence)] = event.incidents.items()
-        self.assertEqual({"write-label", "verify-label"}, {r["node_id"] for r in evidence.reports})
+        self.assertEqual({"write-label"}, {r["node_id"] for r in evidence.reports})
+        archive = f.ledger.history.archived_state(f.root, f.ledger.read()["run_id"])
+        verification = archive["nodes"]["verify-label"]["engine_verification"]
+        self.assertEqual("PASS", verification["outcome"])
+        self.assertIn(verification["receipts"]["behavior"], archive["executions"])
         self.assertEqual([key], f.ledger.next_actions()["pending_teacher_events"])
         f.ledger.archive("completed", "verified")
         f.ledger.clean()
@@ -809,6 +1034,7 @@ class TeacherWorkflowTests(unittest.TestCase):
         self.assertEqual(1, len(catalog(f.root)[0].lesson.sources))
         self.assertEqual("label", search_lessons(f.root, "label")[0].id)
 
+    @pytest.mark.level("integration")
     def test_reaccepted_task_keeps_incident_and_failed_evidence(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         f.init()
@@ -832,9 +1058,26 @@ class TeacherWorkflowTests(unittest.TestCase):
         ]
         self.assertIn("FAIL", outcomes)
 
+    @pytest.mark.level("integration")
     def test_one_review_for_batch_includes_linked_retro_and_requires_named_provenance(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         f.batch()
+        f.g["tasks"]["second"]["independent_review"] = True
+        f.g["agents"]["slice-judge"] = {"role": "judge", "profile": "judge"}
+        f.g["nodes"].append(
+            {
+                "id": "review-second",
+                "task": "second",
+                "stage": "review",
+                "agent": "slice-judge",
+                "depends_on": ["verify-second"],
+                "owns": [],
+                "resources": [],
+            }
+        )
+        next(n for n in f.g["nodes"] if n["id"] == "accept-second")["depends_on"] = [
+            "review-second"
+        ]
         run_id = f.init()["run_id"]
         f.complete()
         incident = f"{run_id}/accept-label"
@@ -854,15 +1097,18 @@ class TeacherWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(Invalid, "Unfinished nodes"):
             f.ledger.archive("completed", "Premature finalization")
         self.assertEqual([], teacher.pending(f.root))
-        for node in ("write-second", "verify-second"):
-            f.start(node)
-            dispatch = f.ledger.read()["nodes"][node]["dispatch_id"]
-            search_lessons(f.root, node, run_id=run_id, dispatch_id=dispatch)
-            f.ledger.finish(node, f.report(node))
+        f.start("write-second")
+        dispatch = f.ledger.read()["nodes"]["write-second"]["dispatch_id"]
+        search_lessons(f.root, "write-second", run_id=run_id, dispatch_id=dispatch)
+        f.ledger.finish("write-second", f.report("write-second"))
+        assert f.verify("verify-second")["outcome"] == "PASS"
+        f.start("review-second", "second-judge")
+        dispatch = f.ledger.read()["nodes"]["review-second"]["dispatch_id"]
+        search_lessons(f.root, "review-second", run_id=run_id, dispatch_id=dispatch)
+        f.ledger.finish("review-second", f.report("review-second", verdict="APPROVE", findings=[]))
         f.ledger.accept("accept-second")
         self.assertEqual([], f.ledger.next_actions()["pending_teacher_events"])
-        f.start("verify-all")
-        f.ledger.finish("verify-all", f.report("verify-all"))
+        assert f.verify("verify-all")["outcome"] == "PASS"
         f.start("review-all", "integration-judge")
         f.ledger.finish("review-all", f.report("review-all", verdict="APPROVE", findings=[]))
         f.ledger.accept("accept-all")
@@ -879,7 +1125,7 @@ class TeacherWorkflowTests(unittest.TestCase):
         self.assertEqual([], teacher.search_feedback(f.root, key, incident))
         self.assertEqual(
             [row.query for row in teacher.search_feedback(f.root, key, f"{run_id}/accept-second")],
-            ["write-second", "verify-second"],
+            ["write-second", "review-second"],
         )
         self.assertEqual(1, len(event.incidents[incident].retro))
         self.assertEqual("retro/label", event.incidents[incident].retro[0]["source"])
@@ -899,6 +1145,7 @@ class TeacherWorkflowTests(unittest.TestCase):
         teacher.complete(f.root, key, dispatch_id=bound_teacher(f.root, key))
         self.assertEqual([], teacher.pending(f.root))
 
+    @pytest.mark.level("integration")
     def test_archive_failure_and_retry_publish_one_job(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         f.init()
@@ -923,6 +1170,7 @@ class TeacherWorkflowTests(unittest.TestCase):
         f.ledger.clean()
         self.assertEqual([], teacher.pending(f.root))
 
+    @pytest.mark.level("integration")
     def test_cited_reply_after_clean_stays_with_archived_run(self) -> None:
         f = WorkflowFixture(self.addCleanup)
 
@@ -942,10 +1190,16 @@ class TeacherWorkflowTests(unittest.TestCase):
         assert isinstance(second, dict)
         self.assertEqual(("reconcile", ticket), (second["action"], second["dispatch_id"]))
         cli("teacher-launch", event_a, "--bind", ticket, "teacher-session-A")
-        cli("wait-owner", event_a, "Which observation?", "--dispatch", ticket)
-        parked = cli("teacher-launch", event_a)
-        assert isinstance(parked, dict)
-        self.assertEqual("wait", parked["action"])
+        self.assertEqual(
+            {"waiting": True},
+            _lessons_in_process(
+                f.root, "wait-owner", event_a, "Which observation?", "--dispatch", ticket
+            ),
+        )
+        self.assertEqual(
+            {"event_id": event_a, "action": "wait", "question": "Which observation?"},
+            _lessons_in_process(f.root, "teacher-launch", event_a),
+        )
         held = teacher.read_event(f.root, event_a)
         with patch.object(teacher, "handler_hashes", return_value={}):
             with self.assertRaisesRegex(ValueError, "Restore the registered Teacher handlers"):
@@ -957,15 +1211,27 @@ class TeacherWorkflowTests(unittest.TestCase):
         next_ticket = f.ledger.next_actions()["assignment_tickets"]
         original = held.question_key(event_a)
         assert original is not None
+        answer = {
+            "question_key": original,
+            "reference": "owner-message-27",
+            "question": "Which observation?",
+            "answer": "Use the verified symptom",
+        }
         for _ in range(2):
-            cli("reply", event_a, original, "owner-message-27", "Use the verified symptom")
-            cli(
-                "complete",
-                event_a,
-                "--dispatch",
-                ticket,
-                "--reason",
-                "Captured in the existing lesson",
+            self.assertEqual(
+                answer,
+                cli("reply", event_a, original, "owner-message-27", "Use the verified symptom"),
+            )
+            self.assertEqual(
+                {"complete": True},
+                cli(
+                    "complete",
+                    event_a,
+                    "--dispatch",
+                    ticket,
+                    "--reason",
+                    "Captured in the existing lesson",
+                ),
             )
         ended = cli("teacher-launch", event_a)
         assert isinstance(ended, dict)
@@ -977,17 +1243,7 @@ class TeacherWorkflowTests(unittest.TestCase):
             (saved.incident, saved.attempts[0].dispatch_id, saved.attempts[0].handle),
         )
         self.assertEqual(1, len(saved.attempts))
-        self.assertEqual(
-            [
-                {
-                    "question_key": original,
-                    "reference": "owner-message-27",
-                    "question": "Which observation?",
-                    "answer": "Use the verified symptom",
-                }
-            ],
-            saved.owner_replies,
-        )
+        self.assertEqual([answer], saved.owner_replies)
         self.assertEqual(before, f.ledger.read())
         self.assertEqual(next_ticket, f.ledger.next_actions()["assignment_tickets"])
         f.complete()
@@ -996,6 +1252,7 @@ class TeacherWorkflowTests(unittest.TestCase):
         self.assertNotEqual(event_b, event_a)
         self.assertEqual(run_b, teacher.read_event(f.root, event_b).incident)
 
+    @pytest.mark.level("integration")
     def test_cancelled_run_keeps_evidence_without_automatic_teacher(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         f.init()
@@ -1007,14 +1264,25 @@ class TeacherWorkflowTests(unittest.TestCase):
         f.ledger.clean()
         self.assertEqual([], teacher.pending(f.root))
 
+    @pytest.mark.level("integration")
     def test_user_document_reaches_native_and_acpx_from_snapshot(self) -> None:
         for runner in ["native", "acpx"]:
             with self.subTest(runner=runner):
                 f = WorkflowFixture(self.addCleanup)
                 config_path = f.config_file(lambda _: None)
-                user = config_path.parent / "memory/USER.md"
+                profile = config_path.parent / "project/fixture.yaml"
+                profile.write_text(
+                    profile.read_text()
+                    + "rules:\n  worker:\n  - id: private-instructions\n"
+                    + "    file: local-instructions.md\n"
+                    + "    for: {processes: [implement], roles: [implementer, teacher]}\n"
+                )
+                user = profile.parent / "local-instructions.md"
                 user.parent.mkdir(exist_ok=True)
                 user.write_bytes("Сохрани  пробелы.\r\n".encode())
+                legacy = config_path.parent / "memory/USER.md"
+                legacy.parent.mkdir(exist_ok=True)
+                legacy.write_text("Old private instruction stays out of new assignments")
                 f.config = load_config(config_path)
                 if runner == "acpx":
                     f.fake_acp()
@@ -1036,20 +1304,21 @@ class TeacherWorkflowTests(unittest.TestCase):
                     doc for doc in packet["instructions"] if doc["path"] == str(user.resolve())
                 ]
                 self.assertEqual("Сохрани  пробелы.\r\n", item["content"])
+                self.assertNotIn(str(legacy), {doc["path"] for doc in packet["instructions"]})
                 self.assertFalse(
                     any("/memory/lessons/" in doc["path"] for doc in packet["instructions"])
                 )
 
 
 class ArchivedCaseSearchTests(unittest.TestCase):
+    @pytest.mark.level("integration")
     def test_explicit_history_uses_current_accepted_attempt_and_exact_report(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         node = "write-label"
         f.init()
         f.start(node)
         f.ledger.finish(node, f.report(node, evidence="obsolete telescopic setting"))
-        f.start("verify-label")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        assert f.verify()["outcome"] == "PASS"
         f.ledger.accept("accept-label")
         f.ledger.retry(node, "tests", "The setting failed", "The author stopped")
         f.start(node)
@@ -1059,8 +1328,7 @@ class ArchivedCaseSearchTests(unittest.TestCase):
         f.start(node)
         evidence = "Use the invar shuttle after preloading the stop"
         f.ledger.finish(node, f.report(node, evidence=evidence))
-        f.start("verify-label")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        assert f.verify()["outcome"] == "PASS"
         f.ledger.accept("accept-label")
         f.ledger.archive("completed", "Fixture verified")
         f.ledger.clean()
@@ -1137,14 +1405,17 @@ class ArchivedCaseSearchTests(unittest.TestCase):
         self.assertNotEqual(0, blocked.returncode)
         self.assertIn("not current accepted evidence", blocked.stderr)
 
+    @pytest.mark.level("integration")
     def test_verified_reuse_reaches_teacher_only_with_the_accepted_task(self) -> None:
         f = WorkflowFixture(self.addCleanup)
-        author, verifier, gate = "write-label", "verify-label", "accept-label"
+        author, judge, gate = "write-label", "review-label", "accept-label"
+        f.require_fixture_review()
         f.init()
         f.start(author)
         f.ledger.finish(author, f.report(author, evidence="Calibrate the invar shuttle"))
-        f.start(verifier)
-        f.ledger.finish(verifier, f.report(verifier))
+        assert f.verify()["outcome"] == "PASS"
+        f.start(judge, "original-judge")
+        f.ledger.finish(judge, f.report(judge, verdict="APPROVE", findings=[]))
         f.ledger.accept(gate)
         f.ledger.archive("completed", "Original accepted case")
         f.ledger.clean()
@@ -1164,9 +1435,12 @@ class ArchivedCaseSearchTests(unittest.TestCase):
         f.ledger.retry(author, "tests", "Tolerance exceeded", "The author stopped")
         f.start(author)
         f.ledger.finish(author, f.report(author))
-        f.start(verifier)
+        assert f.verify()["outcome"] == "PASS"
+        f.start(judge, "reuse-judge")
         actual = {**use, "result": "Verified both shuttles within 0.05 mm after calibration"}
-        f.ledger.finish(verifier, f.report(verifier, applied_cases=[actual]))
+        f.ledger.finish(
+            judge, f.report(judge, verdict="APPROVE", findings=[], applied_cases=[actual])
+        )
         self.assertEqual([], teacher.pending(f.root))
         f.ledger.accept(gate)
         self.assertEqual([], teacher.pending(f.root))
@@ -1177,7 +1451,7 @@ class ArchivedCaseSearchTests(unittest.TestCase):
         [(incident, evidence)] = event.incidents.items()
         self.assertEqual([actual], evidence.applied_cases)
         self.assertEqual(f"{state['run_id']}/{gate}", incident)
-        self.assertIn(f.ledger.read()["nodes"][verifier]["report_ref"], evidence.reports)
+        self.assertIn(f.ledger.read()["nodes"][judge]["report_ref"], evidence.reports)
         self.assertEqual([event_id], teacher.pending(f.root))
         card = Lesson(
             id="calibrate-shuttle",
@@ -1192,6 +1466,7 @@ class ArchivedCaseSearchTests(unittest.TestCase):
         self.assertEqual([incident], list(catalog(f.root)[0].lesson.sources))
         self.assertEqual([], teacher.pending(f.root))
 
+    @pytest.mark.level("integration")
     def test_ignores_unaccepted_reports_and_archives_of_another_branch(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         command = ["git", "-C", str(f.root)]
@@ -1206,8 +1481,7 @@ class ArchivedCaseSearchTests(unittest.TestCase):
         f.init()
         f.start("write-label")
         f.ledger.finish("write-label", f.report("write-label", evidence="accepted hematite"))
-        f.start("verify-label")
-        f.ledger.finish("verify-label", f.report("verify-label"))
+        assert f.verify()["outcome"] == "PASS"
         f.ledger.accept("accept-label")
         run = f.ledger.read()["run_id"]
         f.ledger.archive("completed", "Fixture verified")
@@ -1229,6 +1503,7 @@ class ArchivedCaseSearchTests(unittest.TestCase):
 
 
 class TeacherDispatchTests(unittest.TestCase):
+    @pytest.mark.level("integration")
     def test_launch_cli_tracks_default_profile_and_model_settings(self) -> None:
         import yaml
 

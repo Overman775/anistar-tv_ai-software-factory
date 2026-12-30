@@ -69,6 +69,17 @@ def available(source: Source) -> Source | None:
     return latest(source, candidates)
 
 
+def stage_shared(engine: Path, card: Card, destination: Path) -> tuple[Edit, ...]:
+    validated_source(card)
+    release = ocr.engine_release(engine)
+    if not source_matches(card, release):
+        raise IntegrationError(
+            "ocr_manifest", "The OCR card differs from the selected engine release."
+        )
+    ocr.stage_release(release, destination)
+    return ()
+
+
 def stage(root: Path, pinned: Card, card: Card, destination: Path) -> tuple[Edit, ...]:
     validated_source(card)
     manifest = ocr.pinned_release_path(root)

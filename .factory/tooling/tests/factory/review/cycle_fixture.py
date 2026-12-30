@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import patch
 
+from factory.processes import improvement_child, improvement_patch
+from factory.review.protocol.shapes import ImprovementStart
 from tests.ocr_fixture import provision
 
 
@@ -82,6 +84,16 @@ class ReviewCycleFixture:
     def head_sha(self) -> str:
         return self._git("rev-parse", "HEAD").decode("ascii").strip()
 
+    def improvement_start(self, paths: list[str]) -> ImprovementStart:
+        store = self.root / ".factory/memory/self-improvement/parent-fixture/blobs"
+        return improvement_child._comparison(
+            {
+                "parent": "parent-fixture",
+                "source_sha256": hashlib.sha256(b"child task").hexdigest(),
+                "before": improvement_patch.capture(self.root, paths, store),
+            }
+        )
+
     def write_candidate(self) -> None:
         for path, expected in self.expected_files.items():
             source = self.root / path
@@ -120,11 +132,20 @@ import os
 import sys
 
 git, *args = sys.argv[1:]
+read_only_config = {
+    "core.quotePath=true",
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.filemode=true",
+    "core.splitIndex=false",
+}
 command = args
 while command:
-    if command[0] in {"--no-optional-locks", "--literal-pathspecs", "--no-pager"}:
+    if command[0] in {"--no-replace-objects", "--no-optional-locks", "--literal-pathspecs", "--no-pager"}:
         command = command[1:]
-    elif command[0] == "-C" or command[:2] == ["-c", "core.quotePath=true"]:
+    elif command[0] == "-C" or (
+        command[0] == "-c" and len(command) > 1 and command[1] in read_only_config
+    ):
         command = command[2:]
     else:
         break
@@ -144,6 +165,26 @@ if (
     os.execv(git, [git, *args])
 sys.exit("fixture forbids Git command: " + repr(command))
 """
+
+
+class ReviewCommandProbe:
+    """Read the observed stdout of actually launched sandboxed Review commands."""
+
+    _prefix = "FIXTURE_REVIEW_COMMAND "
+
+    def __init__(self, root: Path) -> None:
+        self.logs = root / ".factory/memory/review-logs"
+
+    def argv(self, stage: str, *, code: str = "") -> list[str]:
+        return [sys.executable, "-B", "-c", f"print({(self._prefix + stage)!r})\n{code}"]
+
+    def runs(self) -> list[str]:
+        return [
+            line.removeprefix(self._prefix)
+            for log in sorted(self.logs.rglob("stdout.log"))
+            for line in log.read_text(encoding="utf-8").splitlines()
+            if line.startswith(self._prefix)
+        ]
 
 
 class RecordedCheck:

@@ -4,35 +4,45 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal, NotRequired, TypedDict
+from urllib.parse import urlsplit
 
 import yaml
-from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, with_config
+from pydantic import ConfigDict, Field, TypeAdapter, ValidateAs, ValidationError, with_config
 
 from factory import file_reader
 
 # Direct CLI execution and import-by-path use the same tool modules.
 from factory.context import context
 from factory.graphs.definition import load as load_definitions
+from factory.locations import Installation
 from factory.project.contracts import Policy, Selection
 from factory.project.profile_io import (
+    configured_policy,
     fingerprint,
     load_profile,
     parse_yaml,
     safe_path,
+    selected_config_project,
     selected_materials,
 )
 from factory.project.profile_rules import rule_groups
 from factory.runtime.contracts import (
     Adapter,
+    AdapterRoute,
     Alias,
     Capabilities,
     Config,
     EscalationPolicy,
+    ExecutionPolicy,
     GraphTopology,
+    InstalledSource,
     LockedSource,
     MCPTool,
     Model,
@@ -43,12 +53,13 @@ from factory.runtime.contracts import (
     ProfileEnforcement,
     ReviewGrouping,
     ReviewGroupingSource,
+    ReviewSettings,
     Settings,
     State,
     agent_key,
 )
-from factory.runtime.observability.configuration import TelemetrySettings
-from factory.runtime.scheduling import escalation
+from factory.runtime.observability.configuration import SECRET_REFERENCE, TelemetrySettings
+from factory.runtime.scheduling import escalation_policy
 from factory.runtime.workflow_core import (
     Invalid,
     acceptance_guard,
@@ -81,16 +92,56 @@ class FactoryModel(Model):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
+class AdapterSettings(AdapterRoute, total=False):
+    instructions: Nonblank
+    worker_instructions: Nonblank
+
+
+def _resolve_adapter(settings: AdapterSettings) -> Adapter:
+    """Resolve YAML once. Stored assignments must already contain both paths."""
+    runner = settings["runner"]
+    name = settings["harness"] if runner == "native" else runner
+    return {
+        **settings,
+        "instructions": settings.get("instructions", f"adapters/{name}.md"),
+        "worker_instructions": settings.get("worker_instructions", f"adapters/worker/{name}.md"),
+    }
+
+
+ConfiguredAdapter = Annotated[Adapter, ValidateAs(AdapterSettings, _resolve_adapter)]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
 class FactoryConfig(Settings):
+    adapters: Annotated[dict[Alias, ConfiguredAdapter], Field(min_length=1)]
+    execution: ExecutionPolicy
     telemetry: NotRequired[TelemetrySettings]
     logs: NotRequired[TelemetrySettings]
     agent_workers: ProfileGroups
     models: Annotated[dict[Alias, FactoryModel], Field(min_length=1)]
 
 
-FACTORY_CONFIG = TypeAdapter[FactoryConfig](FactoryConfig)
-RUNTIME_CONFIG = TypeAdapter[Config](Config)
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class SourceConfig(FactoryConfig):
+    project: Nonblank
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class InstalledConfig(FactoryConfig):
+    source: InstalledSource
+
+
+FACTORY_CONFIG = TypeAdapter[SourceConfig](SourceConfig)
+INSTALLED_CONFIG = TypeAdapter[InstalledConfig](InstalledConfig)
+RUNTIME_CONFIG = escalation_policy.CONFIG
 REVIEW_GROUPING_SOURCE = TypeAdapter(ReviewGroupingSource)
+
+
+class SettingsEvidence(TypedDict):
+    sha256: str
+    material_sha256: str | None
+    grouping_source: ReviewGroupingSource | None
+    models: dict[Alias, Model]
 
 
 def instruction_pin(config: Config) -> str:
@@ -118,6 +169,8 @@ def execution_model(model: FactoryModel) -> Model:
     result: Model = {"id": model["id"]}
     if "effort" in model:
         result["effort"] = model["effort"]
+    if "limits" in model:
+        result["limits"] = model["limits"].copy()
     return result
 
 
@@ -155,9 +208,16 @@ def expand_profiles(settings: FactoryConfig) -> tuple[dict[str, Profile], dict[s
             model["adapter"] in settings["adapters"],
             f"models.{alias}.adapter must name a known adapter",
         )
+        if settings["adapters"][model["adapter"]]["runner"] == "pydantic":
+            from factory.isolated_runs.pydantic_worker.policy import Route
+
+            acceptance_guard(Route.model_validate, execution_model(model))
+        else:
+            require("limits" not in model, f"models.{alias}.limits requires a Pydantic adapter")
     profiles: dict[str, Profile] = {}
     defaults: dict[str, str] = {}
     for role, group in settings["agent_workers"].items():
+        require(role != "tester", "Tester is historical; register verification checks instead")
         role_path = group.get("role", f"roles/{role}.md")
         contract_path = group.get("contract", f"contracts/{role}.md")
         require(
@@ -191,37 +251,114 @@ def expand_profiles(settings: FactoryConfig) -> tuple[dict[str, Profile], dict[s
 
 
 def _validate_adapters(
-    adapters: dict[str, Adapter], limits: dict[str, int], path: Path, files: dict[str, str]
+    adapters: dict[str, Adapter], limits: dict[str, int], method: Path, files: dict[str, str]
 ) -> None:
     for adapter in adapters.values():
         if adapter["runner"] == "acpx":
             require(f"acpx:{adapter.get('connection')}" in limits, "Unknown connection")
+        elif adapter["runner"] == "pydantic":
+            require("connection" not in adapter, "Pydantic cannot have an ACP connection")
+            require(adapter["harness"] in {"coder", "freehand"}, "Unsupported Pydantic harness")
         else:
             require(adapter["harness"] in {"codex", "claude"}, "Unsupported runner/harness mapping")
             require("connection" not in adapter, "Native adapter cannot have ACP connection")
         for name in (adapter["instructions"], adapter["worker_instructions"]):
-            f = relative(path.parent, name)
+            f = relative(method, name)
             require(f.is_file(), f"Missing adapter instruction: {name}")
             files[str(f)] = digest(file_reader.read_bytes(f))
 
 
-def validate_settings(data: object) -> FactoryConfig:
+def _repair_settings_hint(error: ValidationError) -> str:
+    paths = {("execution", "max_repairs"), ("execution", "retry_budgets")}
+    if any(item["loc"][:2] in paths for item in error.errors()):
+        return " " + escalation_policy.REPAIR_SETTINGS
+    return ""
+
+
+def validate_settings(data: object) -> SourceConfig:
     try:
         return FACTORY_CONFIG.validate_python(data)
     except ValidationError as exc:
         raise Invalid(
             validation_message("Invalid factory configuration", exc, FACTORY_CONFIG)
+            + _repair_settings_hint(exc)
         ) from None
 
 
-def _read_settings(path: Path) -> tuple[FactoryConfig, bytes]:
+def validate_installed_settings(data: object) -> InstalledConfig:
+    try:
+        settings = INSTALLED_CONFIG.validate_python(data)
+    except ValidationError as exc:
+        raise Invalid(
+            validation_message("Invalid installed configuration", exc, INSTALLED_CONFIG)
+            + _repair_settings_hint(exc)
+        ) from None
+    source = settings["source"]
+    if source["kind"] == "local":
+        require(Path(source["path"]).is_absolute(), "Local source must be an absolute path")
+    elif not Path(source["repository"]).is_absolute():
+        url = urlsplit(source["repository"])
+        require(
+            url.scheme in {"https", "ssh"}
+            and bool(url.hostname)
+            and url.password is None
+            and (url.username is None or url.scheme == "ssh")
+            and not url.query
+            and not url.fragment,
+            "Git source must have an absolute path or a credential-free HTTPS/SSH URL",
+        )
+    for options in (settings.get("telemetry", {}), settings.get("logs", {})):
+        for value in options.get("headers", {}).values():
+            reference = value.removeprefix("Bearer ").removeprefix("Basic ")
+            require(
+                SECRET_REFERENCE.fullmatch(reference) is not None,
+                "Installed telemetry headers must reference environment variables",
+            )
+    require("workspace" in settings["execution"], "Installed workspace mode must be explicit")
+    return settings
+
+
+def _settings_without_model_values(settings: FactoryConfig) -> str:
+    # Preserve alias membership and adapter choice. Only model ID and effort are mutable.
+    return fingerprint(
+        {
+            **settings,
+            "models": {
+                alias: {"adapter": model["adapter"], "limits": model["limits"]}
+                if "limits" in model
+                else model["adapter"]
+                for alias, model in settings["models"].items()
+            },
+        }
+    )
+
+
+def pinned_answer_config(raw: bytes, answer_timeout: int) -> bytes:
+    data = parse_yaml(raw)
+    require(
+        isinstance(data, dict) and isinstance(data.get("execution"), dict),
+        "Invalid factory execution settings",
+    )
+    data["execution"]["answer_timeout"] = answer_timeout
+    return yaml.safe_dump(data, sort_keys=True).encode()
+
+
+def _settings_data(path: Path, config_bytes: bytes | None) -> tuple[object, bytes]:
     if yaml is None:
         raise Invalid("Install .factory/tooling/requirements.txt in a virtualenv")
-    raw = file_reader.read_bytes(path)
+    raw = file_reader.read_bytes(path) if config_bytes is None else config_bytes
     try:
         data = parse_yaml(raw)
     except ValueError as exc:
         raise Invalid(f"Invalid factory configuration: {exc}") from exc
+    return data, raw
+
+
+def _read_settings(path: Path, *, config_bytes: bytes | None = None) -> tuple[FactoryConfig, bytes]:
+    """Read settings only; the declared source does not select a project."""
+    data, raw = _settings_data(path, config_bytes)
+    if isinstance(data, dict) and "source" in data:
+        return validate_installed_settings(data), raw
     return validate_settings(data), raw
 
 
@@ -229,7 +366,7 @@ def default_profile(path: str | Path, role: str) -> str:
     """Resolve a route from factory settings without loading project policy."""
     settings, _ = _read_settings(Path(path).resolve())
     profiles, defaults = expand_profiles(settings)
-    _, runtime_defaults = acceptance_guard(escalation.routing, profiles, defaults)
+    _, runtime_defaults = acceptance_guard(escalation_policy.routing, profiles, defaults)
     return runtime_defaults[role]
 
 
@@ -432,6 +569,42 @@ def matches_factory_grouping_source(
     )
 
 
+def _settings_evidence(settings: FactoryConfig, raw: bytes) -> SettingsEvidence:
+    return {
+        "sha256": digest(raw),
+        "material_sha256": _settings_without_model_values(settings),
+        "grouping_source": review_config_fingerprint(settings, raw),
+        "models": {name: execution_model(model) for name, model in settings["models"].items()},
+    }
+
+
+def settings_match(accepted: SettingsEvidence, current: SettingsEvidence) -> bool:
+    """Accept original bytes, a Review grouping edit, or an actual model ID/effort edit."""
+    if accepted["sha256"] == current["sha256"]:
+        return True
+    before, after = accepted["grouping_source"], current["grouping_source"]
+    return (
+        before is not None and after is not None and matches_factory_grouping_source(before, after)
+    ) or (
+        accepted["material_sha256"] == current["material_sha256"]
+        and accepted["models"] != current["models"]
+    )
+
+
+def installed_review_settings(path: Path) -> tuple[str, SettingsEvidence]:
+    """Identify fixed method settings and retain exact evidence for active Review freshness."""
+    data, raw = _settings_data(path, None)
+    settings = validate_installed_settings(data)
+    immutable = settings.copy()
+    review: ReviewSettings = settings.get("review", {}).copy()
+    review.pop("grouping", None)
+    if review:
+        immutable["review"] = review
+    else:
+        immutable.pop("review", None)
+    return _settings_without_model_values(immutable), _settings_evidence(settings, raw)
+
+
 def improvement_profile(config: Config, purpose: Literal["retro", "selection_judge"]) -> str:
     """Select the parent-process worker; the child Implement owns its own defaults."""
     role = "judge" if purpose == "selection_judge" else "retro"
@@ -457,54 +630,149 @@ def worker_limits(settings: Settings) -> dict[str, int]:
     return limits
 
 
-def load_worker_limits(path: Path) -> dict[str, int]:
-    settings, _ = _read_settings(path)
+def _parse_worker_limits(path: Path, raw: bytes) -> dict[str, int]:
+    settings, _ = _read_settings(path, config_bytes=raw)
     return worker_limits(settings)
 
 
-def load_config(path: str | Path, *, policy: Policy | None = None) -> Config:
-    path = Path(path).resolve()
-    settings, raw = _read_settings(path)
+_limit_parser: ContextVar[Callable[[Path, bytes], dict[str, int]]] = ContextVar(
+    "limit_parser", default=_parse_worker_limits
+)
+
+
+@contextmanager
+def reuse_worker_limits() -> Iterator[None]:
+    """Reuse only the parse of identical settings during one scheduling preview."""
+    with _limit_parser.set(lru_cache(maxsize=1)(_parse_worker_limits)):
+        yield
+
+
+def load_worker_limits(path: Path, *, config_bytes: bytes | None = None) -> dict[str, int]:
+    raw = file_reader.read_bytes(path) if config_bytes is None else config_bytes
+    return _limit_parser.get()(path, raw).copy()
+
+
+METHOD_CONFIG = "method:factory.yaml"
+
+
+def control_config_path(root: Path, name: str) -> Path:
+    """Resolve a persisted Control identifier in the verified composition."""
+    selected = selected_config_project(root)
+    if selected is not None:
+        require(name == METHOD_CONFIG, "Use the selected method configuration")
+        return relative(selected[0].method, "factory.yaml")
+    require(Path(name).is_relative_to(".factory"), "Invalid controlling configuration")
+    return relative(root, name)
+
+
+def scoped_checksums(root: Path, files: dict[str, str]) -> dict[str, str]:
+    """Keep installed file identities stable across a managed checkout relocation."""
+    selected = selected_config_project(root)
+    if selected is None:
+        return {Path(name).relative_to(root).as_posix(): check for name, check in files.items()}
+    installation, _ = selected
+    domains = (
+        ("engine:", installation.engine),
+        ("method:", installation.method),
+        ("project:", root),
+    )
+    checksums = {}
+    for name, checksum in files.items():
+        path = Path(name)
+        matches = [(prefix, base) for prefix, base in domains if path.is_relative_to(base)]
+        require(len(matches) == 1, f"File has no unique policy domain: {path}")
+        prefix, base = matches[0]
+        identifier = path.relative_to(base).as_posix()
+        relative(base, identifier)
+        checksums[prefix + identifier] = checksum
+    return checksums
+
+
+def _selected_config_locations(
+    installation: Installation | None, workspace: str | Path | None
+) -> tuple[Installation | None, str | Path | None]:
+    selected = selected_config_project(workspace)
+    if selected is None:
+        return installation, workspace
+    require(installation in (None, selected[0]), "Conflicting project installation")
+    return selected
+
+
+def load_config(
+    path: str | Path,
+    *,
+    policy: Policy | None = None,
+    config_bytes: bytes | None = None,
+    installation: Installation | None = None,
+    workspace_root: str | Path | None = None,
+) -> Config:
+    """Resolve one explicit composition and pin its settings, policy and dependencies."""
+    path = Path(path).absolute()
+    installation, workspace_root = _selected_config_locations(installation, workspace_root)
+    installed_provenance = {}
+    if installation is not None and not installation.is_source:
+        method, engine = installation.method, installation.engine
+        require(path == relative(method, "factory.yaml"), "Use the selected method settings")
+        if workspace_root is None or policy is not None:
+            raise Invalid("Select an explicit project root")
+        workspace = Path(workspace_root).resolve()
+        data, raw = _settings_data(path, config_bytes)
+        settings: FactoryConfig = validate_installed_settings(data)
+        policy = acceptance_guard(configured_policy, path, workspace, installation=installation)
+        installed_provenance = {
+            "_engine": str(engine),
+            "_settings_without_model_values": _settings_without_model_values(settings),
+        }
+    else:
+        require(workspace_root is None, "Installed project root needs a selected installation")
+        path = path.resolve()
+        method, engine = path.parent, path.parent / "tooling"
+        data, raw = _settings_data(path, config_bytes)
+        source = validate_settings(data)
+        settings = source
+        if policy is None:
+            profile = acceptance_guard(safe_path, method, source["project"])
+            policy = acceptance_guard(load_profile, profile)
+
     profiles, defaults = expand_profiles(settings)
     models = {name: execution_model(model) for name, model in settings["models"].items()}
     if "orchestrator" in settings:
         require(settings["orchestrator"]["model"] in models, "Unknown orchestrator model alias")
     files = {str(path): digest(raw)}
-    if policy is None:
-        policy = acceptance_guard(
-            load_profile, acceptance_guard(safe_path, path.parent, settings["project"])
-        )
-        user = relative(path.parent, "memory/USER.md")
-        if user.is_file():
-            files[str(user)] = digest(file_reader.read_bytes(user))
-    require(relative(path.parent, settings["router"]).is_file(), "Missing router policy")
-    require(
-        relative(path.parent, settings["orchestration"]).is_file(), "Missing orchestration policy"
-    )
+    require(relative(method, settings["router"]).is_file(), "Missing router policy")
+    require(relative(method, settings["orchestration"]).is_file(), "Missing orchestration policy")
     limits = worker_limits(settings)
 
     files.update(policy["files"])
     adapters = settings["adapters"]
-    _validate_adapters(adapters, limits, path, files)
+    _validate_adapters(adapters, limits, method, files)
     for p in profiles.values():
         require(p["capabilities"]["read"], "Profiles must read assigned instructions")
         for name in (p["role"], p["contract"]):
-            f = relative(path.parent, name)
+            f = relative(method, name)
             require(f.is_file(), f"Missing role/contract: {name}")
             files[str(f)] = digest(file_reader.read_bytes(f))
         adapter = adapters[p["adapter"]]
         p["worker_instructions"] = adapter["worker_instructions"]
         p["harness"] = adapter["harness"]
         p["runner"] = adapter["runner"]
+        if p["runner"] == "pydantic":
+            from factory.isolated_runs.pydantic_worker.policy import validate_profile
+
+            acceptance_guard(validate_profile, p, models[p["model"]])
         if "connection" in adapter:
             p["connection"] = adapter["connection"]
     for name in (settings["orchestration"], settings["router"]):
-        file = relative(path.parent, name)
+        file = relative(method, name)
         files[str(file)] = digest(file_reader.read_bytes(file))
 
-    roles, runtime_defaults = acceptance_guard(escalation.routing, profiles, defaults)
+    roles, runtime_defaults = acceptance_guard(escalation_policy.routing, profiles, defaults)
     result = {
-        **{key: value for key, value in settings.items() if key not in {"agent_workers", "models"}},
+        **{
+            key: value
+            for key, value in settings.items()
+            if key not in {"agent_workers", "models", "telemetry", "logs"}
+        },
         "models": models,
         "profiles": profiles,
         "routing": {"defaults": defaults},
@@ -512,6 +780,7 @@ def load_config(path: str | Path, *, policy: Policy | None = None) -> Config:
         "_defaults": runtime_defaults,
         "_project": policy,
         "_path": str(path),
+        **installed_provenance,
         "_review_config_without_grouping": review_config_fingerprint(settings, raw),
         "_documents": {},
         "_files": files,
@@ -524,9 +793,15 @@ def load_config(path: str | Path, *, policy: Policy | None = None) -> Config:
             validation_message("Invalid runtime configuration", exc, RUNTIME_CONFIG)
         ) from None
     files = c["_files"]
-    definitions = acceptance_guard(load_definitions, path.parent / "graphs", "implement")
+    definitions = acceptance_guard(load_definitions, method / "graphs", "implement")
     for name, definition in definitions.items():
-        files[str(path.parent / "graphs" / f"{name}.yaml")] = digest(definition.encode())
+        files[str(method / "graphs" / f"{name}.yaml")] = digest(definition.encode())
+
+    def dependency_path(rel: str) -> Path:
+        if rel.startswith("tooling/"):
+            return relative(engine, rel.removeprefix("tooling/"))
+        return relative(method, rel)
+
     dependencies: set[Path] = set()
     for relative_path in (
         "skills/factory-implement/SKILL.md",
@@ -549,6 +824,7 @@ def load_config(path: str | Path, *, policy: Policy | None = None) -> Config:
         "tooling/factory/planning/validate_plan.py",
         "tooling/factory/runtime/reports/acceptance.py",
         "tooling/factory/runtime/workflow.py",
+        "tooling/factory/runtime/implement_runtime.py",
         "tooling/factory/runtime/workflow_core.py",
         "tooling/factory/runtime/workflow_sources.py",
         "tooling/factory/runtime/workflow_config.py",
@@ -573,15 +849,15 @@ def load_config(path: str | Path, *, policy: Policy | None = None) -> Config:
         "tooling/factory/planning/plan_rules.py",
         "tooling/factory/planning/plan_revision.py",
     ):
-        contract = relative(path.parent, relative_path)
+        contract = dependency_path(relative_path)
         require(contract.is_file(), f"Missing factory dependency: {relative_path}")
         dependencies.add(contract)
-    for reference in (path.parent / "skills/factory-implement/references").glob("*.md"):
-        dependencies.add(relative(path.parent, reference.relative_to(path.parent).as_posix()))
-    for module in (path.parent / "tooling/factory").rglob("*.py"):
-        dependencies.add(relative(path.parent, module.relative_to(path.parent).as_posix()))
+    for reference in (method / "skills/factory-implement/references").glob("*.md"):
+        dependencies.add(relative(method, reference.relative_to(method).as_posix()))
+    for module in (engine / "factory").rglob("*.py"):
+        dependencies.add(relative(engine, module.relative_to(engine).as_posix()))
     for rel in context.factory_files(c):
-        file = relative(path.parent, rel)
+        file = dependency_path(rel)
         require(file.is_file(), f"Missing context dependency: {rel}")
         dependencies.add(file)
     for dependency in dependencies:
@@ -597,6 +873,13 @@ def check_capabilities(profile: Profile, node: Node | None = None) -> None:
         "BLOCKED_CAPABILITIES: generic adapter cannot enforce required tool isolation",
     )
     if node:
+        if profile["runner"] == "pydantic":
+            require(
+                node["stage"] == "work"
+                and node.get("owns")
+                and "project-checks" not in node.get("resources", []),
+                "Pydantic requires a write-only work node with separate engine verification",
+            )
         require(
             not node.get("owns") or profile["capabilities"]["edit"],
             "Profile forbids edits",
@@ -637,12 +920,12 @@ def _factory_instruction_paths(config: Config) -> set[str]:
 
 def document_paths(config: Config) -> set[str]:
     """Identify prose by configured purpose and project policy by its composed inventory."""
-    root = Path(config["_path"]).parent
+    engine = Path(config.get("_engine", Path(config["_path"]).parent / "tooling"))
     gate_scripts, _ = _decompose_command_files(config)
     executable = (
         gate_scripts
         | {p for p in config["_files"] if Path(p).suffix.lower() in {".py", ".sh", ".cmd"}}
-        | {config["_path"], str(root / "tooling/requirements.txt")}
+        | {config["_path"], str(engine / "requirements.txt")}
     )
     return (
         (
@@ -690,33 +973,91 @@ def _is_utf8(raw: bytes) -> bool:
 
 def verify_runtime_file(config: Config, path: str, expected: str) -> None:
     file = Path(path)
-    require(file.is_file(), "Executable configuration/tooling drift; reconcile explicitly")
-    if digest(file_reader.read_bytes(file)) != expected:
-        original = config.get("_review_config_without_grouping")
-        require(
-            path == config["_path"]
-            and original is not None
-            and matches_factory_grouping_source(original, factory_without_grouping(file)),
-            "Executable configuration/tooling drift; reconcile explicitly",
-        )
+    message = "Executable configuration/tooling drift; reconcile explicitly"
+    require(file.is_file(), message)
+    raw = file_reader.read_bytes(file)
+    if digest(raw) == expected:
+        return
+    require(path == config["_path"], message)
+    settings, _ = _read_settings(file, config_bytes=raw)
+    original: SettingsEvidence = {
+        "sha256": expected,
+        "material_sha256": config.get("_settings_without_model_values"),
+        "grouping_source": config.get("_review_config_without_grouping"),
+        "models": config["models"],
+    }
+    require(
+        settings_match(original, _settings_evidence(settings, raw)),
+        message,
+    )
+
+
+def _connected_project_root(config: Config) -> Path:
+    policy = config["_project"]
+    workspace = Path(policy["workspace"])
+    manifest = workspace / ".factory/project.yaml"
+    require(
+        workspace.is_absolute()
+        and ".." not in workspace.parts
+        and Path(policy["path"]) == manifest
+        and str(manifest) in policy["files"],
+        "Invalid pinned project manifest",
+    )
+    for paths, root in (
+        (policy["files"], manifest.parent),
+        (config.get("_project_documents", {}), workspace),
+        (config.get("_absent_project_documents", []), workspace),
+    ):
+        for name in paths:
+            path = Path(name)
+            require(
+                path.is_relative_to(root) and ".." not in path.parts,
+                f"Project file outside the pinned project: {path}",
+            )
+    return workspace
+
+
+def pinned_definitions(state: State) -> None:
+    config = state["config"]
+    graph_dir = Path(config["_path"]).parent / "graphs"
+    configured = {
+        path: sha
+        for path, sha in config["_files"].items()
+        if Path(path).parent == graph_dir and Path(path).suffix == ".yaml"
+    }
+    actual = {
+        str(graph_dir / f"{name}.yaml"): digest(raw.encode())
+        for name, raw in state["definitions"].items()
+    }
+    require(actual == configured, "Pinned workflow definition set differs")
 
 
 def check_config(state: State) -> None:
+    require(
+        all(agent["role"] != "tester" for agent in state["graph"]["agents"].values()),
+        "Tester run is historical; archive it and re-intake with registered verification",
+    )
     config = state["config"]
+    require("max_repairs" in config["execution"], escalation_policy.REPAIR_SETTINGS)
+    if "source" in config:
+        _connected_project_root(config)
     documents = document_paths(config)
+    pinned_definitions(state)
     graph_dir = Path(config["_path"]).parent / "graphs"
-    pinned = {str(graph_dir / f"{name}.yaml"): raw for name, raw in state["definitions"].items()}
+    pinned = {str(graph_dir / f"{name}.yaml") for name in state["definitions"]}
     for path, expected in config["_files"].items():
         if path in pinned:
-            require(
-                digest(pinned[path].encode()) == expected,
-                "Workflow definition changed during intake",
-            )
-        elif path in documents:
+            continue
+        if path in documents:
             require(path in config["_documents"], "Missing accepted document in graph state")
             acceptance_guard(context.accepted_bytes, config, Path(path))
         else:
             verify_runtime_file(config, path, expected)
+    for path in config.get("_absent_project_documents", []):
+        require(
+            not Path(path).exists() and not Path(path).is_symlink(),
+            f"Project file appeared: {path}",
+        )
     for path in config.get("_project_documents", {}):
         require(path in config["_documents"], "Missing accepted project document in graph state")
         acceptance_guard(context.accepted_bytes, config, Path(path))
@@ -725,19 +1066,28 @@ def check_config(state: State) -> None:
 def graph_selections(graph: GraphTopology) -> Iterator[Selection]:
     scope = sorted({p for t in graph["tasks"].values() for p in t["scope"]})
     yield dict(process="implement", audience="coordinator", scope=scope)
+    yield dict(process="implement", audience="worker", role="teacher", scope=scope)
     for node in graph["nodes"]:
-        if node["stage"] != "accept":
+        if node["agent"] is not None:
+            agent = graph["agents"][agent_key(node)]
             yield dict(
                 process="implement",
                 audience="worker",
                 stage=node["stage"],
-                role=graph["agents"][agent_key(node)]["role"],
+                role=agent.get("specialization", agent["role"]),
                 scope=graph["tasks"][node["task"]]["scope"],
             )
 
 
 def freeze_project(config: Config, graph: GraphTopology, workspace: str | Path) -> Config:
     """Retain accepted documents and capture newly assigned reading."""
+    if "source" in config:
+        pinned_root = _connected_project_root(config)
+        require(
+            Path(workspace).resolve() == pinned_root,
+            "Workspace differs from the pinned project",
+        )
+        workspace = pinned_root
     result = deepcopy(config)
     _capture_config_documents(result)
     contents = result["_documents"]
@@ -760,7 +1110,15 @@ def freeze_project(config: Config, graph: GraphTopology, workspace: str | Path) 
         for document in policy["data"].get("documents", {}).values()
         if document.get("category") == "definition-of-done"
     )
-    paths.add(str(acceptance_guard(context.accepted_path, result, workspace, "AGENTS.md")))
+    agents = acceptance_guard(context.accepted_path, result, workspace, "AGENTS.md", exists=False)
+    absent = result.get("_absent_project_documents", [])
+    if str(agents) in absent:
+        require(not agents.exists(), f"Project file appeared: {agents}")
+    elif str(agents) in contents or agents.is_file() or "source" not in result:
+        paths.add(str(acceptance_guard(context.accepted_path, result, workspace, "AGENTS.md")))
+    else:
+        require(not agents.exists(), f"Expected project file: {agents}")
+        result.setdefault("_absent_project_documents", []).append(str(agents))
     for name in {p for node in graph["nodes"] for p in node.get("read", [])}:
         file = acceptance_guard(context.accepted_path, result, workspace, name, exists=False)
         if str(file) in contents or file.is_file():
@@ -801,4 +1159,5 @@ def reconcile_source_documents(
 
 def pool(config: Config, profile: str) -> str:
     p = config["profiles"][profile]
-    return "native" if p["runner"] == "native" else "acpx:" + p["connection"]
+    # Native and SDK agents consume the same Local worker slots.
+    return "acpx:" + p["connection"] if p["runner"] == "acpx" else "native"

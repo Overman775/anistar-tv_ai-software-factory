@@ -7,17 +7,20 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from factory.database.provider import current_database
-from factory.paths import FACTORY_ROOT
 from factory.processes import improvement_run, improvement_selection
 from factory.runtime.workflow_config import load_config
 from factory.runtime.workflow_core import Invalid
+from tests.fixture_bundle import ROOT as FIXTURE_ROOT
 
 
+@pytest.mark.level("integration")
 class SelectionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.config = FACTORY_ROOT / "factory.yaml"
+        self.config = FIXTURE_ROOT / "factory.yaml"
         policy = load_config(self.config)["_project"]["data"]
         self.variant = policy["id"]
         (self.root / "AGENTS.md").write_text("Controlled selection fixture.")

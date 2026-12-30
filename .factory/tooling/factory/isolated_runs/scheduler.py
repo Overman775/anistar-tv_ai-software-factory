@@ -1,6 +1,10 @@
 """Admission rules for the controller's ordered queue."""
 
-from collections.abc import Iterable
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 
 from factory.isolated_runs.contracts import WaitReason, WaitSpan
@@ -57,3 +61,36 @@ def _union(spans: list[WaitSpan]) -> dict[str, float | int | None]:
         "measured_seconds": seconds if intervals else None,
         "incomplete": len(spans) - len(intervals),
     }
+
+
+class WorkSlots[K, V]:
+    """Keep submissions within executor capacity, including completed callbacks."""
+
+    def __init__(self, name: str, capacity: int) -> None:
+        self._executor = ThreadPoolExecutor(max_workers=capacity, thread_name_prefix=name)
+        self._capacity = capacity
+        self._jobs: dict[K, Future[V]] = {}
+
+    def __enter__(self) -> WorkSlots[K, V]:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._executor.shutdown(cancel_futures=True)
+
+    def occupied(self, key: K) -> bool:
+        return key in self._jobs
+
+    def available(self, key: K) -> bool:
+        return key not in self._jobs and len(self._jobs) < self._capacity
+
+    def start(self, key: K, operation: Callable[[], V]) -> bool:
+        if not self.available(key):
+            return False
+        self._jobs[key] = self._executor.submit(copy_context().run, operation)
+        return True
+
+    def take(self, key: K) -> Future[V] | None:
+        operation = self._jobs.get(key)
+        if operation is not None and operation.done():
+            return self._jobs.pop(key)
+        return None

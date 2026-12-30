@@ -1,6 +1,7 @@
 """Capture authorized working files and compute a diff without touching the checkout index."""
 
 import os
+import stat
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -82,7 +83,7 @@ def capture(repo: Path, files: list[str], storage: Path) -> dict[str, dict[str, 
         require(digest(blob.read_bytes()) == stamp, "Stored comparison input changed")
         result[name] = {
             "sha256": stamp,
-            "mode": "100755" if path.stat().st_mode & 0o111 else "100644",
+            "mode": "100755" if path.stat().st_mode & stat.S_IXUSR else "100644",
         }
     return result
 

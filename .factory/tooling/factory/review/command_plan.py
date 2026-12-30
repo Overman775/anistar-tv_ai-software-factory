@@ -4,17 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from graphlib import CycleError, TopologicalSorter
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
-from factory.checks.command import validate_execution
+from factory.checks.command import literal_make_target, validate_execution
+from factory.checks.contracts import ExecutableCheck
 from factory.decisions.decision_contract import validate_answers
 from factory.project.contracts import ProjectData
 from factory.project.profile_io import validate_snapshot
 from factory.project.profile_rules import matches, relative, require, review_followup_commands
-from factory.review.check_receipt_contract import CheckSelection, CheckStageResult
+from factory.review.check_receipt_contract import CheckSelection, CheckStageResult, ReportedStage
 from factory.review.protocol.shapes import AdditionalCheck
+from factory.runtime.commands import verification
 from factory.runtime.workflow_core import graph_identity
 from factory.validation import validation_message
 
@@ -46,6 +48,7 @@ def selected_commands(
 
         scope = paths(rows)
     applicability: dict[str, Applicability] = {}
+    verified = set(manifest.get("implement_verified_checks", []))
     for gate in profile.get("gates", []):
         own_gate = "code-review.complete" in gate["at"]
         final_gate = "implement.verify" in gate["at"]
@@ -67,7 +70,17 @@ def selected_commands(
                 )
                 if applicability[decision] == "excluded":
                     continue
+            if (
+                not own_gate
+                and item["id"] in verified
+                and item["execution"].get("runner") == "factory-check"
+            ):
+                continue
             checks.append(dict(item))
+    if verified:
+        for check in checks:
+            if "after" in check:
+                check["after"] = [dep for dep in check["after"] if dep not in verified]
     return checks, applicability
 
 
@@ -177,7 +190,8 @@ def registered_check(manifest: Mapping[str, Any], tool_id: str) -> dict[str, Any
 def stages_for(manifest: Mapping[str, Any], tool_id: str) -> list[dict[str, Any]]:
     tool = registered_check(manifest, tool_id)
     if not (children := tool["execution"].get("stages")):
-        return [tool]
+        expected = manifest.get("followup_test", {}).get(tool_id)
+        return [{**tool, "followup_test": expected}] if expected else [tool]
     profile = validate_snapshot(manifest["project_policy"])
     by_id = {item["id"]: item for item in active_commands(manifest, profile)}
     return [by_id[child] for child in children]
@@ -209,23 +223,61 @@ def mode_for(spec: Mapping[str, Any]) -> Literal["full", "filtered"]:
     return "filtered" if spec["execution"].get("mode") == "filtered" else "full"
 
 
-def selection_error(spec: Mapping[str, Any], selection: CheckSelection | None) -> str | None:
-    if selection is None:
-        return "Missing actual test selection and completion evidence"
-    if selection["selected"] == 0 or selection["completed"] == 0:
-        return "Zero executed tests"
-    skipped = selection.get("skipped", 0)
-    if (
-        selection["mode"] != mode_for(spec)
-        or selection["selected"] != selection["completed"] + skipped
-        or (mode_for(spec) == "full" and skipped)
-        or (spec["execution"].get("selection_files") and not selection.get("files"))
-        or len(set(selection.get("files", []))) != len(selection.get("files", []))
-        or len(set(selection.get("tests", []))) != len(selection.get("tests", []))
-        or len(selection.get("tests", [])) > selection["completed"]
-    ):
-        return "Test selection differs from the required mode or completion"
+def test_id_matches(case: str, expected: str) -> bool:
+    return case == expected or (
+        "[" not in expected and case.startswith(expected + "[") and case.endswith("]")
+    )
+
+
+def selection_error(
+    spec: dict[str, Any],
+    selection: CheckSelection | None,
+    scope: dict[str, str] | None = None,
+    observations: list[ReportedStage] | None = None,
+) -> str | None:
+    if scope is None:
+        scope = {
+            path: "observed"
+            for path in (selection.get("files", []) if selection is not None else [])
+        }
+    reported = [row["observation"] for row in observations or [] if row["observation"] is not None]
+    error = verification.selection_error(cast(ExecutableCheck, spec), selection, scope, reported)
+    if error:
+        return error
+    assert selection is not None
+    if selection["mode"] == "full" and selection.get("skipped"):
+        return (
+            "Missing valid full test selection/completion evidence: inconsistent selected, "
+            "completed or skipped counts"
+        )
+    if expected := spec.get("followup_test"):
+        completed = selection.get("tests", [])
+        skipped = selection.get("skipped_tests", [])
+        if (
+            len(completed) != selection["completed"]
+            or len(skipped) != selection.get("skipped", 0)
+            or len(set(completed + skipped)) != selection["selected"]
+            or not all(test_id_matches(case, expected) for case in completed + skipped)
+        ):
+            return f"Test selection does not establish completion of {expected}"
     return None
+
+
+def test_failure_error(spec: dict[str, Any], observations: list[ReportedStage]) -> str | None:
+    if not spec.get("followup_test") and not literal_make_target(spec["execution"]):
+        return None
+    if any(
+        (record := stage["observation"]) is not None
+        and record["result"] == "FAIL"
+        and (
+            record.get("complete") is True
+            if verification.is_filtered_make(spec["execution"])
+            else record["counts"].get("failures", 0) > 0 and record.get("complete") is not False
+        )
+        for stage in observations
+    ):
+        return None
+    return "No completed assertion failure for the requested test"
 
 
 def reported_ids(spec: Mapping[str, Any]) -> list[str]:
@@ -246,8 +298,25 @@ def stage_execution_id(attempt_id: str, stage_id: str) -> str:
     return graph_identity([attempt_id, stage_id])
 
 
+def _audited_selection_error(
+    stage: CheckStageResult, spec: dict[str, Any], scope_files: list[str]
+) -> str | None:
+    if stage["status"] not in {"PASS", "FAIL"} or not requires_selection(spec):
+        return None
+    # Live inputs are sealed in the receipt input hash. Audit checks their names
+    # and the frozen selector without reopening them.
+    scope = {path: "sealed" for path in [*scope_files, *spec["execution"].get("inputs", [])]}
+    if error := selection_error(spec, stage["selection"], scope, stage["observations"]):
+        return error
+    return test_failure_error(spec, stage["observations"]) if stage["status"] == "FAIL" else None
+
+
 def _audit_stage(
-    stage: CheckStageResult, spec: dict[str, Any], attempt_id: str, commands: list[dict[str, Any]]
+    stage: CheckStageResult,
+    spec: dict[str, Any],
+    attempt_id: str,
+    commands: list[dict[str, Any]],
+    scope_files: list[str],
 ) -> str | None:
     index = stage["command_index"]
     status = stage["status"]
@@ -255,6 +324,10 @@ def _audit_stage(
     stage_id = stage_execution_id(attempt_id, spec["id"])
     if (stage["id"], stage["execution_id"]) != (spec["id"], stage_id):
         return "stage differs from the pinned attempt"
+    if (timing := stage.get("timing")) and (
+        stage["launched"] is not True or timing["end"] < timing["start"]
+    ):
+        return "invalid physical stage timing"
     if status == "NOT_RUN":
         return (
             None
@@ -271,17 +344,38 @@ def _audit_stage(
             return "successful stage contradicts its command"
         if stage["launched"] is not True and not stage.get("reused_from"):
             return "successful stage requires an observed execution"
-        if requires_selection(spec) and (error := selection_error(spec, stage["selection"])):
-            return error
     elif status == "FAIL":
         if command["exit_code"] in (0, None) or command.get("error") or not stage["reason"]:
             return "failed stage contradicts its command"
     elif not stage["reason"]:
         return "blocked stage lacks its reason"
+    if error := _audited_selection_error(stage, spec, scope_files):
+        return error
     if status in {"PASS", "FAIL"} and set(stage["log_hashes"]) != {"stdout_path", "stderr_path"}:
         return "observed command lacks retained log identity"
+    if status in {"PASS", "FAIL"} and expected.get("runner") == "factory-check":
+        provenance = stage.get("provenance")
+        if (
+            not provenance
+            or provenance["kind"] != "factory-check"
+            or not {
+                "dev_requirements_sha256",
+                "makefile_sha256",
+                "devtools_sha256",
+                "installed_tests_sha256",
+                "report_path",
+                "report_sha256",
+                "stages",
+            }
+            <= provenance.keys()
+        ):
+            return "factory check lacks trusted runner and report identity"
     observed = stage["observations"]
-    if expected_ids := reported_ids(spec):
+    if expected_ids := (
+        stage.get("provenance", {}).get("stages", [])
+        if expected.get("runner") == "factory-check" and status in {"PASS", "FAIL"}
+        else reported_ids(spec)
+    ):
         if [item["id"] for item in observed] != expected_ids:
             return "missing expected reported stage"
         if status == "PASS" and any(
@@ -319,7 +413,7 @@ def receipt_errors(manifest: Mapping[str, Any], result: Mapping[str, Any]) -> li
     errors = [
         f"{stage['id']}: {error}"
         for stage, spec in zip(stages, specs, strict=True)
-        if (error := _audit_stage(stage, spec, attempt_id, commands))
+        if (error := _audit_stage(stage, spec, attempt_id, commands, manifest["scope_files"]))
     ]
     indexes = [stage["command_index"] for stage in stages if stage["command_index"] is not None]
     if indexes != list(range(len(commands))):
@@ -339,5 +433,8 @@ def scenario_is_covered(result: Mapping[str, Any], stage_id: str, scenario: str)
     for stage in result.get("stages", []):
         if stage["id"] == stage_id and stage["status"] == "PASS":
             selection = stage.get("selection")
-            return bool(selection and scenario in selection.get("tests", []))
+            return bool(
+                selection
+                and any(test_id_matches(case, scenario) for case in selection.get("tests", []))
+            )
     return False

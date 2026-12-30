@@ -21,7 +21,7 @@ fvm dart run melos run run:dev
 
 Melos использует `.fvm/flutter_sdk`, поддерживает `--sdk-path` и `MELOS_SDK_PATH`. Wrapper’ы проекта принимают `ANISTAR_FLUTTER_SDK` для другого пути к тому же закреплённому SDK. `scripts/with_python.sh` подбирает Python 3.10+ или использует `ANISTAR_PYTHON`. Для прямого запуска скриптов настройте `PATH`.
 
-Перед первым `test:tooling` или `check` подготовьте dev-окружение фабрики на Python 3.14 командой `.factory/tooling/bin/cli setup --dev`. Проверка использует готовое окружение. См. [настройку Python фабрики](../.factory/skills/factory-install/references/integration.md#interpreter).
+Перед первым `test:tooling` или `check` подготовьте [встроенную фабрику](07_ai_tooling.md) командой `.factory/tooling/bin/cli setup` с Python 3.14. В проекте проверяем загрузку профиля AniStar и выбор Implementer. Полный набор тестов движка запускается в OverFactory Lab при приёмке Current.
 
 Bootstrap запускает [необязательную подготовку Graphify](../tool/graphify/README.md). Отсутствие Graphify допустимо. Ошибка версии, патча или sidecar найденной установки останавливает bootstrap. Для Git hooks см. [настройку Lefthook](git_hooks_and_security.md#установка).
 
@@ -39,7 +39,7 @@ Bootstrap запускает [необязательную подготовку 
 | `analyze`, `dcm` | Повторить соответствующий статический этап |
 | `test:unit`, `test:coverage` | Один корневой набор `test/` без тега `golden`, coverage в `coverage/lcov.info` |
 | `test:goldens`, `test:goldens:update` | Сравнить или явно обновить golden-эталоны |
-| `test:tooling` | Python-регрессии проекта и фабрики |
+| `test:tooling` | Python-регрессии проекта, загрузка профиля фабрики и проверка Graphify при наличии |
 | `test:e2e` | Полные Android TV и mobile fixture suites |
 | `test:e2e:tv`, `test:e2e:mobile` | Приватные команды для диагностики одной платформы |
 | `test:e2e:ios` | Опциональный iOS fixture E2E. Аргументы `<simulator-UDID> <dev\|prod> [mobile\|tv]` |

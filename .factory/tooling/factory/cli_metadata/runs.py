@@ -2,59 +2,138 @@
 
 from factory.cli_metadata.model import details
 
-ROOT = "The controlling checkout and its selected .factory YAML."
-RECORD = (".factory/memory/workflow.sqlite3",)
+ROOT = "The controlling checkout and its selected factory settings."
+RECORD = ("project workflow store",)
 RUNS_HELP = (
     details(
         "runs",
-        "Coordinate isolated Implement runs.",
+        "Submit and follow Implement Runtime runs.",
         ROOT,
         "The selected operation reads or advances the project run registry.",
         "list",
         default_output="json",
     ),
     details(
+        "runs propose",
+        "Qualify a typed Implement proposal and return its proposal ID.",
+        ROOT,
+        "Supply a ProposedGraph JSON file. For an approved plan, also pass --plan and "
+        "--source-id, plus optional repeated --scope and --ac or a published --decomposition.",
+        "--file /path/to/request.json --json",
+        "--file /path/to/request.json --plan docs/plans/fix.md --source-id approved --scope CAP-01 --ac AC-01 --json",
+        writes=RECORD,
+        default_output="json",
+    ),
+    details(
+        "runs preview",
+        "Inspect the sealed inputs for a private Worktree.",
+        ROOT,
+        "Reports paths and the snapshot digest without writing Git objects or project data.",
+        "--task PROPOSAL_ID --mode worktree --include PATH --json",
+        default_output="json",
+    ),
+    details(
         "runs submit",
-        "Register bounded owner work and schedule its environment.",
+        "Register a qualified Implement proposal.",
         ROOT,
         "A repeated client key reconciles the same inputs and config path. "
-        "Container mode uses local Docker unless --host selects an OpenSandbox host.",
-        "--key owner-42 --mode worktree --task 'Update the example' --json",
+        "Local native runs use shared or worktree. --mode container selects Docker. "
+        "Add --host NAME for OpenSandbox. Installed containers require a qualified Linux "
+        "profile with a pinned image and image-acp, without host credentials, a predecessor, "
+        "private inputs or requested delivery. Unsupported installed container profiles return "
+        "EXECUTION_ROUTE_UNAVAILABLE before provider access or request registration.",
+        "--key owner-42 --mode worktree --task PROPOSAL_ID --accept-local-commit --json",
         writes=RECORD,
-        external=("Starts or wakes the detached host.",),
+        external=("Starts or wakes Control. Installed containers check the local image.",),
         default_output="json",
     ),
     details(
         "runs list",
         "List registered runs in order.",
         ROOT,
-        "Reads the project run registry.",
-        "--json",
+        "Reads the project run registry. --limit N selects the first N runs; N must be positive.",
+        "--limit 2 --json",
         default_output="json",
     ),
     details(
         "runs status",
         "Read the recorded stage, blocker and open question.",
         ROOT,
-        "Reads the named run's checkpoint. --live makes one read-only check of its environment.",
-        "RUN --live --json",
+        "Reads recorded outcome and intake status. --live is available only in source Control "
+        "with the bound host; the installed public launcher returns invalid_operation: "
+        "Installed operation requires the bound Control host.",
+        "RUN --json",
+        default_output="json",
+    ),
+    details(
+        "runs usage",
+        "Read measured usage and coverage for a run in this project.",
+        ROOT,
+        "Reads local journal and wait evidence from the accepted run record. "
+        "No exporter or live worker is used.",
+        "RUN",
+        "RUN --json",
+        default_output="text",
+    ),
+    details(
+        "runs watch",
+        "Follow saved events until the selected run finishes.",
+        ROOT,
+        "Reads from the beginning or strictly after --after. Closing the reader leaves the run unchanged.",
+        "RUN --after CURSOR --json",
         default_output="json",
     ),
     details(
         "runs logs",
         "Read a sanitized command diagnostic for a registered run.",
         ROOT,
-        "Reads the saved output and verifies its archive entry once the run has closed.",
+        "Reads the bounded host diagnostic and identifies its checkpoint or accepted receipt.",
         "RUN --json",
         default_output="json",
     ),
     details(
         "runs verify",
-        "Check the identity, Git bundle and evidence of a completed archive.",
-        "A registered run ID or a run ID and --archive pointing to a copied archive directory.",
-        "Reads verified archive bytes without importing its journal or writing Git references. "
-        "With --archive, skips the registry and any live environment.",
-        "RUN --archive ./copied-archive --json",
+        "Verify the accepted owner result or an explicit portable copy.",
+        "Use the controlling checkout for project verification, or supply --archive and the run ID.",
+        "Reports integrity, coverage, outcome and the project registry match. "
+        "A detached copy is checked independently and is never imported.",
+        "RUN --json",
+        "RUN --archive ./portable-result --json",
+        default_output="json",
+    ),
+    details(
+        "runs artifacts",
+        "List the logical inventory of an accepted run.",
+        ROOT,
+        "Reads paths, sizes, hashes and their exact node and dispatch where applicable.",
+        "RUN --json",
+        default_output="json",
+    ),
+    details(
+        "runs report",
+        "Read the verified original report for an exact attempt.",
+        ROOT,
+        "Reads the bound report and its assignment, including earlier FAIL attempts.",
+        "RUN NODE DISPATCH --json",
+        default_output="json",
+    ),
+    details(
+        "runs export-artifact",
+        "Write the verified original of a logical path to a new file.",
+        ROOT,
+        "Use the path from runs artifacts. Refuses an existing destination.",
+        "RUN LOGICAL_PATH ./evidence-copy --json",
+        writes=("New output file",),
+        default_output="json",
+    ),
+    details(
+        "runs export",
+        "Publish a verified portable package for one accepted result.",
+        ROOT,
+        "Requires a new output directory. The Git member includes reachable ancestry, "
+        "including tracked project profile inputs. Keep private packages local.",
+        "RUN --output ./portable-result --json",
+        writes=("New output directory",),
         default_output="json",
     ),
     details(
@@ -73,6 +152,35 @@ RUNS_HELP = (
         "Stores the answer for delivery to the existing coordinator.",
         "RUN QUESTION 'Continue with the proposed option'",
         writes=RECORD,
+        default_output="json",
+    ),
+    details(
+        "runs ack-answer",
+        "Confirm a pilot answer in the original worker session.",
+        "A bound pilot worker after its runs ask response.",
+        "Pass the returned question, command and private proof path with the original node and dispatch. "
+        "The proof is removed after acknowledgement.",
+        "QUESTION COMMAND --node NODE --dispatch DISPATCH --proof-file PATH --json",
+        writes=RECORD,
+        default_output="json",
+    ),
+    details(
+        "runs result",
+        "Preview the accepted Worktree contribution and owner choices.",
+        ROOT,
+        "Shows a bounded diff and a current preview digest. Explicit --check runs one approved registered check separately after apply.",
+        "RUN",
+        "RUN --check project-regression",
+        writes=("Check receipt and logs with explicit --check",),
+        default_output="json",
+    ),
+    details(
+        "runs apply",
+        "Apply the previewed Worktree contribution to the original Local checkout.",
+        ROOT,
+        "Keep touched files quiescent during the write. Reuse the same key and preview on retry.",
+        "RUN --key return-1 --preview DIGEST",
+        writes=("Touched working files", *RECORD),
         default_output="json",
     ),
     details(
@@ -107,7 +215,9 @@ RUNS_HELP = (
         "runs ask",
         "Record an owner question and pause Implement.",
         "A managed Implement workspace.",
-        "The receiver resumes the same session when the owner responds.",
+        "The coordinator question pauses until resumed. A bound pilot worker supplies "
+        "--node and --dispatch, waits for the owner's answer, then confirms its private "
+        "proof path with runs ack-answer before continuing.",
         "'Which option should this task use?'",
         writes=RECORD,
         default_output="json",

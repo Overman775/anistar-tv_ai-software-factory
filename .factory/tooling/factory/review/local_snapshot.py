@@ -1,4 +1,4 @@
-"""Read-only Git capture of the base and actual working-tree bytes of a local change."""
+"""Capture a local change against Git or an approved self-improvement start."""
 
 import base64
 import hashlib
@@ -14,11 +14,13 @@ from pathlib import Path
 from typing import cast
 
 from factory import file_reader
+from factory.database.sqlite.adapter import storage_file
 from factory.git_environment import checkout_environment
 from factory.review import selection
 from factory.review.path_policy import PathPolicy
 from factory.review.protocol.contracts import valid_scope_path
 from factory.review.protocol.shapes import (
+    ImprovementStart,
     LocalFile,
     LocalFileMode,
     LocalFileSides,
@@ -27,7 +29,8 @@ from factory.review.protocol.shapes import (
     SelectedOperation,
 )
 from factory.review.review_policy import git as _git
-from factory.runtime.workflow_core import graph_identity, require
+from factory.runtime.workflow_core import graph_identity, relative, require
+from factory.runtime.workspace import ManagedWorktreeCommit
 
 _HEADER = re.compile(
     rb'diff --git (?P<quote>"?)a/(?:old|new)/(?P<path>.*)(?P=quote) '
@@ -56,10 +59,27 @@ def _paths(raw: bytes) -> set[str]:
     return set(raw.decode("utf-8").rstrip("\0").split("\0")) - {""}
 
 
-def _scope(root: Path, base: str) -> set[str]:
-    return _paths(
-        _git(root, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", base, "--", ".")
-    ) | _paths(_git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", "."))
+def _scope(root: Path, base: str, *, changes: str = "") -> set[str]:
+    options = [f"--diff-filter={changes}"] if changes else []
+    paths = _paths(
+        _git(
+            root,
+            "diff",
+            "--no-ext-diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            *options,
+            base,
+            "--",
+            ".",
+        )
+    )
+    if not changes or "A" in changes:
+        paths.update(
+            _paths(_git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", "."))
+        )
+    return paths
 
 
 def _base_tree(root: Path, base: str, scope: list[str]) -> dict[str, tuple[LocalFileMode, str]]:
@@ -80,6 +100,30 @@ def git_blob(root: Path, revision: str, path: str) -> Blob:
     require(entry is not None, f"Missing pinned Git side: {path}")
     assert entry is not None
     return Blob(entry[0], _git(root, "cat-file", "blob", entry[1]))
+
+
+def saved_blob(root: Path, start: ImprovementStart, path: str) -> Blob:
+    """An absent approved file must stay absent even when Git has a version."""
+    expected = start["files"][path]
+    require(expected is not None, f"File absent at self-improvement start: {path}")
+    assert expected is not None
+    require(expected["mode"] != "120000", "Self-improvement requires regular files")
+    source = storage_file(
+        root, f".factory/memory/self-improvement/{start['parent']}/blobs/{expected['sha256']}"
+    )
+    require(source.is_file(), f"Missing self-improvement input: {path}")
+    blob = Blob(expected["mode"], file_reader.read_bytes(source))
+    require(blob.identity() == expected, f"Self-improvement input changed: {path}")
+    return blob
+
+
+def matches_git_start(root: Path, base: str, start: ImprovementStart) -> bool:
+    files = start["files"]
+    entries = _base_tree(root, base, list(files))
+    return all(
+        (_base_identity(root, entries[name]) if name in entries else None) == identity
+        for name, identity in files.items()
+    )
 
 
 def git_link_identities(root: Path, revision: str, paths: list[str]) -> dict[str, LocalFile]:
@@ -252,6 +296,11 @@ def working_identity(root: Path, name: str) -> LocalFile | None:
         }
 
 
+def improvement_identity(root: Path, name: str) -> LocalFile | None:
+    require(not relative(root, name).is_dir(), f"Expected an approved file: {name}")
+    return working_identity(root, name)
+
+
 def _base_identity(root: Path, entry: tuple[LocalFileMode, str]) -> LocalFile:
     mode, oid = entry
     env = checkout_environment()
@@ -301,8 +350,7 @@ def _classify_changes(
     policy: PathPolicy,
     files: dict[str, LocalFileSides],
     renames: dict[str, str],
-    requested: set[str] | None,
-) -> tuple[list[SelectedOperation], str | None]:
+) -> list[SelectedOperation]:
     pairs = {
         before: after
         for before, after in renames.items()
@@ -338,32 +386,82 @@ def _classify_changes(
         else:
             row = selection.operation(policy, "modify", path, path)
         rows.append(row)
-    uncertain = selection.uncertain_operations(rows)
-    if requested is not None:
-        rows = [row for row in rows if {row["old"], row["new"]} & requested]
-    return rows, selection.hold_uncertain(rows, uncertain)
+    return rows
+
+
+def _uncertain(
+    root: Path,
+    base: str,
+    policy: PathPolicy,
+    rows: list[SelectedOperation],
+    start: ImprovementStart | None,
+) -> set[str]:
+    if not start:
+        return selection.uncertain_operations(rows)
+    # Only approved paths share an origin. Outside names can signal a secret
+    # move, but an unrelated copy (including the journal) is not a rename.
+    kinds = {row["kind"] for row in rows}
+
+    def outside(change: str) -> frozenset[bool]:
+        paths = _scope(root, base, changes=change) - start["files"].keys()
+        return frozenset(policy.classify(p).secret for p in paths)
+
+    return selection.uncertain_operations(
+        rows,
+        outside_deletions=outside("D") if "add" in kinds else frozenset(),
+        outside_additions=outside("A") if "delete" in kinds else frozenset(),
+    )
+
+
+def check_visibility(root: Path, snapshot: LocalSnapshot, policy: PathPolicy) -> None:
+    rows = snapshot["selection"]
+    uncertain = _uncertain(root, snapshot["base_sha"], policy, rows, snapshot["improvement_start"])
+    require(
+        uncertain == {row["id"] for row in rows if row["reason"] == selection.AMBIGUOUS_MOVE},
+        "Self-improvement Review visibility changed; capture a new snapshot",
+    )
 
 
 def capture_filtered(
-    root: Path, *, head: str, base: str, scope: list[str] | None, policy: PathPolicy
+    root: Path,
+    *,
+    head: str,
+    base: str,
+    scope: list[str] | None,
+    policy: PathPolicy,
+    improvement_start: ImprovementStart | None = None,
 ) -> LocalSnapshot:
     from factory.review.protocol.diff import parse_diff
 
-    changed = _scope(root, base)
     asked = set(scope) if scope is not None else None
-    paths = sorted(changed | (asked or set()))
+    saved = improvement_start["files"] if improvement_start else {}
+    if improvement_start:
+        require(
+            head == base and asked == saved.keys(),
+            "Self-improvement requires its pinned Git revision and exact approved scope",
+        )
+    paths = sorted(saved if improvement_start else _scope(root, base) | (asked or set()))
     require(paths, "Local review needs a changed file")
     require(all(valid_scope_path(path) and path != "." for path in paths), "Invalid local scope")
-    entries = _base_tree(root, base, paths)
+    entries = {} if improvement_start else _base_tree(root, base, paths)
     files: dict[str, LocalFileSides] = {}
     observed = {}
     for path in paths:
-        old = _base_identity(root, entries[path]) if path in entries else None
-        new = working_identity(root, path)
+        if improvement_start:
+            old = saved[path]
+            new = improvement_identity(root, path)
+        else:
+            old = _base_identity(root, entries[path]) if path in entries else None
+            new = working_identity(root, path)
         observed[path] = new
         if old != new:
             files[path] = {"old": old, "new": new}
-    rows, error = _classify_changes(policy, files, git_renames(root, base), asked)
+    renames = {} if improvement_start else git_renames(root, base)
+    rows = _classify_changes(policy, files, renames)
+    uncertain = _uncertain(root, base, policy, rows, improvement_start)
+    if asked is not None:
+        rows = [row for row in rows if {row["old"], row["new"]} & asked]
+    error = selection.hold_uncertain(rows, uncertain)
     names = set(selection.paths(rows))
     visible = selection.visible_paths(rows)
     require(rows, "Local review found no change in the requested scope")
@@ -372,7 +470,9 @@ def capture_filtered(
         (folder / "old").mkdir()
         (folder / "new").mkdir()
         for path in visible:
-            if entry := entries.get(path):
+            if improvement_start and files[path]["old"] is not None:
+                saved_blob(root, improvement_start, path).write(folder / "old" / path)
+            elif entry := entries.get(path):
                 old_blob = Blob(entry[0], _git(root, "cat-file", "blob", entry[1]))
                 require(
                     old_blob.identity() == files[path]["old"], "Base file changed during capture"
@@ -397,7 +497,13 @@ def capture_filtered(
         "files": {path: files[path] for path in sorted(names)},
         "diff_sha256": sha256(diff).hexdigest(),
     }
-    identity = {key: value for key, value in payload.items() if key != "diff_sha256"}
+    if improvement_start is not None:
+        payload["improvement_start"] = improvement_start
+    identity: dict[str, object] = {
+        key: value for key, value in payload.items() if key != "diff_sha256"
+    }
+    if improvement_start:
+        identity["selection"] = rows
     result = cast(LocalSnapshot, dict(payload))
     result.update(
         {
@@ -418,17 +524,37 @@ def capture_filtered(
     return result
 
 
-def matches_checkout(snapshot: LocalSnapshot, root: Path) -> bool:
+def matches_checkout(
+    snapshot: LocalSnapshot, root: Path, *, managed_commit: ManagedWorktreeCommit | None = None
+) -> bool:
     root = root.resolve()
-    if (
-        str(root) != snapshot["workspace"]
-        or _git(root, "rev-parse", "--verify", "HEAD").decode().strip() != snapshot["head_sha"]
-    ):
+    if str(root) != snapshot["workspace"]:
         return False
+    head = _git(root, "rev-parse", "--verify", "HEAD").decode().strip()
     observed = snapshot["observed"]
+    if managed_commit is None:
+        if head != snapshot["head_sha"]:
+            return False
+    else:
+        if (
+            head != managed_commit.sha
+            or snapshot["base_sha"] != managed_commit.base_sha
+            or snapshot["head_sha"] != managed_commit.base_sha
+        ):
+            return False
+        entries = _base_tree(root, head, list(observed))
+        for name, expected in observed.items():
+            if name in managed_commit.supplemental:
+                if name in entries:
+                    return False
+                continue
+            entry = entries.get(name)
+            if (_base_identity(root, entry) if entry is not None else None) != expected:
+                return False
     if snapshot["entire_checkout"] and _scope(root, snapshot["base_sha"]) - observed.keys():
         return False
+    identity = improvement_identity if "improvement_start" in snapshot else working_identity
     for name, expected in observed.items():
-        if working_identity(root, name) != expected:
+        if identity(root, name) != expected:
             return False
     return True
