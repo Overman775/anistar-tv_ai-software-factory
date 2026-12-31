@@ -28,14 +28,12 @@ from factory.contracts.runs import (
     RunWaitUsage,
     WorkerAnswerResult,
 )
-from factory.control.observations import ObservationRepository, Observations
+from factory.control.observations import ObservationRepository, Observations, require_access
 from factory.control.questions import AnswerRepository
 from factory.isolated_runs import history
 from factory.isolated_runs.archive_files import ResultReceipt
 from factory.isolated_runs.contracts import TIMEOUT_REASON, Answer, AnswerExpired, Request, Run
-from factory.isolated_runs.hosts import HostTarget
 from factory.isolated_runs.result_export import export_result
-from factory.isolated_runs.scheduler import ServerState
 from factory.runtime.observability.epic_usage import calculate
 from factory.runtime.observability.export_feed import ObservationReader
 from factory.runtime.observability.projection import usage_view
@@ -66,8 +64,10 @@ def read_run_usage(
 
 
 class ControlRepository(ObservationRepository, AnswerRepository, Protocol):
-    def list(self) -> list[Run]: ...
-    def server_state(self, target: HostTarget) -> ServerState: ...
+    def project_id(self, *, create: bool = False) -> str | None: ...
+    def control_list(
+        self, factory_id: str, limit: int | None
+    ) -> list[tuple[Run, RunMaintenance | None]]: ...
     def stop(self, run_id: str, reason: str) -> Run: ...
 
 
@@ -137,10 +137,6 @@ class Control:
         self.apply_result = apply_result
         self.verify_result = verify_result
 
-    def _authorize_factory(self, context: CallContext, factory_id: str, action: str) -> None:
-        require(action in context.actions and context.factory_id == factory_id, "Access denied")
-        require(self.repository.project_id() == factory_id, "Access denied")
-
     def submit(
         self,
         context: CallContext | CheckoutSubmitContext,
@@ -158,7 +154,8 @@ class Control:
         else:
             require(factory_id is not None, "Factory identity is unavailable")
             assert factory_id is not None
-            self._authorize_factory(context, factory_id, "submit")
+            require_access(context, factory_id, "submit")
+            require(self.repository.project_id() == factory_id, "Access denied")
         run = self.submit_request(config, request)
         if factory_id is None:
             # The first accepted submission persists the identity in its own transaction.
@@ -173,24 +170,13 @@ class Control:
     def list(
         self, context: CallContext, factory_id: str, limit: int | None = None
     ) -> list[RunSummary]:
-        self._authorize_factory(context, factory_id, "read")
+        require_access(context, factory_id, "read")
         require(limit is None or (type(limit) is int and limit > 0), "Limit must be positive")
-        runs = self.repository.list()
         rows = []
-        for run in runs[:limit]:
+        for run, maintenance in self.repository.control_list(factory_id, limit):
             address = RunAddress(factory_id=factory_id, run_id=run.id)
             public = _summary(address, run.public())
-            if run.target is not None:
-                server = run.target.server
-                maintenance = RunMaintenance(
-                    draining=self.repository.server_state(run.target).draining,
-                    reserved_runs=sum(
-                        other.reserved
-                        and other.target is not None
-                        and other.target.server == server
-                        for other in runs
-                    ),
-                )
+            if maintenance is not None:
                 public = public.model_copy(update={"maintenance": maintenance})
             rows.append(public)
         return rows
@@ -199,10 +185,9 @@ class Control:
         return _summary(address, self.observations.get(context, address))
 
     def _read_binding(self, context: CallContext, address: RunAddress) -> tuple[Path, Run, str]:
-        self._authorize_factory(context, address.factory_id, "read")
+        run = self.observations.authorize(context, address, "read")
         require(self.checkout is not None, "Project evidence requires the local Control host")
         assert self.checkout is not None
-        run = self.repository.get(address.run_id)
         project = run.profile_id
         require(
             project is not None and (self.read_profile is None or self.read_profile == project),
@@ -282,10 +267,9 @@ class Control:
         text: str,
         authorize_failure: bool = False,
     ) -> AnswerResult:
-        self.observations.authorize(context, address, "answer")
+        current = self.observations.authorize(context, address, "answer")
         require(text.strip(), "Owner answer must not be blank")
         reply = Answer(question=question_id, text=text, authorize_failure=authorize_failure)
-        current = self.repository.get(address.run_id)
         owner_question = current.question is not None and current.question.id == question_id
         owner_replay = self.find_owner_answer(current, question_id) is not None
         expiry = current.question_expiry(question_id)

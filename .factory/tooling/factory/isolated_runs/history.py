@@ -129,6 +129,7 @@ from factory.paths import MEMORY as BASE
 from factory.review.report_versions import evidence_requests
 from factory.runtime import verification
 from factory.runtime.commands.execution import CheckExecution
+from factory.runtime.commands.verification import result_error
 from factory.runtime.contracts import (
     Config,
     Dispatch,
@@ -150,7 +151,6 @@ from factory.runtime.history.artifact_ref import (
     Descriptor,
 )
 from factory.runtime.reports import finish_requirements
-from factory.runtime.transitions.checks import command_description
 from factory.runtime.workflow_config import control_config_path, load_config
 from factory.runtime.workflow_core import Invalid, atomic_json, digest, graph_identity, require
 from factory.tasks.contracts import Task
@@ -324,26 +324,8 @@ def _validate_command_result(
         and receipt["status"] in {"PASS", "FAIL", "BLOCKED"},
         "Archived command identity or assigned check differs",
     )
-    result = receipt.get("result")
-    require(
-        result is not None
-        and "ended_at" in receipt
-        and result["execution_id"] == execution_id
-        and result["id"] == spec["id"]
-        and result["execution"] == spec["execution"]
-        and result["command"] == command_description(spec["execution"])
-        and result["cwd"] == spec["execution"]["cwd"]
-        and result["category"] == spec["category"]
-        and result["criteria"] == spec["criteria"]
-        and result["method"] == spec["method"]
-        and result["kind"] == spec["kind"]
-        and result["result"] == receipt["status"]
-        and (result["result"] != "PASS" or result["exit_code"] == 0)
-        and (result["result"] != "FAIL" or result["exit_code"] not in {None, 0})
-        and result["evidence"] == receipt["output"]
-        and (receipt["status"] == "BLOCKED" or receipt.get("output_hash") is not None),
-        "Check result provenance differs",
-    )
+    issue = result_error(receipt, execution_id)
+    require(issue is None, issue or "")
 
 
 def _recorded_launch_drift(receipt: ExecutionReceipt, first_child: ExecutionReceipt | None) -> bool:
@@ -442,6 +424,7 @@ def _command_receipts(state: State) -> dict[str, tuple[CheckAuthority, bool]]:
             "Archived composite stage order or test proof differs",
         )
         skipped = False
+        composite = CheckExecution(execution_id, receipt)
         first_child: ExecutionReceipt | None = None
         for index, stage in enumerate(stages):
             child_spec = authority.commands.get(stage["spec"]["id"])
@@ -462,16 +445,8 @@ def _command_receipts(state: State) -> dict[str, tuple[CheckAuthority, bool]]:
                 continue
             require(
                 not skipped
-                and child.get("composite_parent") == execution_id
-                and child["node_id"] == node
-                and child["dispatch_id"] == dispatch
-                and child["source_hash"] == source
-                and child["request_id"] == receipt["request_id"]
-                and child.get("engine_grant") == receipt.get("engine_grant")
-                and child["output"] == stage["output"]
-                and (receipt["status"] != "PASS" or child["status"] == "PASS")
-                and (authoritative or child["status"] == "BLOCKED")
-                and not child.get("composite_stages"),
+                and composite.matches_stage(stage, child)
+                and (authoritative or child["status"] == "BLOCKED"),
                 "Archived composite child provenance differs",
             )
             _validate_command_result(run_id, child_id, child, child_spec)

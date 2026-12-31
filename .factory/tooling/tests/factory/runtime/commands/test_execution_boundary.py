@@ -17,7 +17,7 @@ from factory.checks.factory_check import retain_report
 from factory.database.sqlite.adapter import storage_file, use_project_store
 from factory.database.sqlite.isolated_run_registry import Registry
 from factory.environment import use_environment
-from factory.isolated_runs import receiver_lifecycle
+from factory.isolated_runs import receiver_driver, receiver_lifecycle
 from factory.isolated_runs.binding import CONTROL, Lease, read_binding
 from factory.isolated_runs.environment import Environment
 from factory.isolated_runs.host import Host
@@ -321,7 +321,8 @@ subprocess.Popen([sys.executable, "-c", {late!r}],
 
 
 @pytest.mark.parametrize(
-    "scenario", ["publish", "durable-stop", "missing-interpreter", "changed-generation"]
+    "scenario",
+    ["publish", "durable-stop", "missing-interpreter", "changed-generation", "protected-driver"],
 )
 @macos_only
 def test_installed_generator_rebinds_the_reserved_receiver(
@@ -412,6 +413,13 @@ while not Path({str(signal_file)!r}).is_file():
         graph = load_run_intake(workspace, run.config_path, run.intake)
         config = load_config(control_config_path(workspace, run.config_path))
         ledger = Ledger(workspace)
+        if scenario == "protected-driver":
+            with pytest.raises(ValueError, match="CHECK_CAPABILITY_UNAVAILABLE: generate"):
+                receiver_driver._initialize_pilot_ledger(ledger, binding, None, None)
+            assert not ledger.runs.has_current(workspace)
+            assert generated.read_text() == "before"
+            return
+
         state = ledger.init(graph, config, managed_intake_sha256=run.intake.graph_sha256)
         author = next(node for node in state["graph"]["nodes"] if node["stage"] == "work")
         node = author["id"]

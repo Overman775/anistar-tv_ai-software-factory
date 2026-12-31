@@ -1,13 +1,13 @@
-"""Regressions for checkpoint-driven execution with overlapping Pydantic forks."""
+"""Checkpoint dependency queries, scheduling and native diagram projection."""
 
 import asyncio
 import unittest
 from graphlib import CycleError
 
 import pytest
-from pydantic_graph.join import Join
 
 from factory.dependency_graph import DependencyGraph, compile_dependencies
+from factory.graphs.dependency_diagram import render_dependencies
 from factory.runtime.scheduling.attempt_graph import advance
 from factory.runtime.workflow_core import Invalid
 
@@ -24,11 +24,11 @@ class DependencyGraphTests(unittest.TestCase):
                 reads.append(key)
                 return super().__getitem__(key)
 
-        graph = DependencyGraph(compiled.program, TrackedParents(compiled.parents))
+        graph = DependencyGraph(TrackedParents(compiled.parents), compiled.layers)
         self.assertEqual(graph.ancestors("near"), {"root"})
         self.assertEqual(reads, ["near", "root"])
 
-    def test_nested_branches_pin_the_first_fork_after_the_common_prefix(self) -> None:
+    def test_nested_branches_have_one_fork_per_split_and_one_final_join(self) -> None:
         spec: dict[str, list[str]] = {"root": [], "prefix": ["root"], "spine0": ["prefix"]}
         for i in range(200):
             spec[f"spine{i + 1}"] = [f"spine{i}"]
@@ -37,8 +37,10 @@ class DependencyGraphTests(unittest.TestCase):
         for roots in (spec, {**spec, "other": []}):
             visits.clear()
             graph = compile_dependencies(dict(reversed(roots.items())))
-            join = next(node for node in graph.program.nodes.values() if isinstance(node, Join))
-            self.assertEqual(join.parent_fork_id, "outer_fork")
+            rendered = render_dependencies(graph)
+            self.assertEqual(rendered.count("<<fork>>"), 200 + int("other" in roots))
+            self.assertEqual(rendered.count("state complete <<join>>"), 1)
+            self.assertEqual(rendered.count(" --> complete"), 201 + int("other" in roots))
             graph.run(lambda key, _: visits.append(key))
             self.assertCountEqual(visits, roots)
 
@@ -46,10 +48,22 @@ class DependencyGraphTests(unittest.TestCase):
         key = 'orders/list "core"-01'
         graph = compile_dependencies({key: [], "second": [], "joined": ["second", key]})
         self.assertEqual(graph.ready(frozenset({key, "second"})), {"joined"})
-        rendered = graph.program.render()
+        rendered = render_dependencies(graph)
         self.assertIn("node_0", rendered)
         self.assertNotIn(key, rendered)
-        self.assertIn("also waits for orders#47;list #34;core#34;-01", rendered)
+        self.assertIn("node_0: orders#47;list #34;core#34;-01", rendered)
+        self.assertIn("node_0 --> join_2", rendered)
+        self.assertIn("node_1 --> join_2", rendered)
+        self.assertIn("join_2 --> node_2", rendered)
+        self.assertNotIn(" --> complete", rendered)
+
+    def test_mermaid_state_ids_do_not_depend_on_the_task_id_alphabet(self) -> None:
+        graph = compile_dependencies({"a-b": [], "a_b": ["a-b"], "node_0": ["a_b"]})
+        rendered = render_dependencies(graph)
+        for index, label in enumerate(graph.parents):
+            self.assertIn(f"node_{index}: {label}", rendered)
+        self.assertIn("node_0 --> node_1", rendered)
+        self.assertIn("node_1 --> node_2", rendered)
 
     def test_crossing_forks_wait_for_all_parents_and_visit_once(self) -> None:
         dependencies = {"a": [], "b": [], "c": ["b"], "d": ["a", "b"], "e": ["a", "d"]}
@@ -68,7 +82,23 @@ class DependencyGraphTests(unittest.TestCase):
         self.assertEqual(graph.affected_by({"b"}), {"b", "c", "d", "e"})
         self.assertEqual(graph.affected_by({"a", "c"}), {"a", "c", "d", "e"})
         self.assertEqual(graph.layers, (("a", "b"), ("c", "d"), ("e",)))
-        self.assertIn("also waits for d", graph.program.render())
+        rendered = render_dependencies(graph)
+        self.assertIn("fork_0 --> join_3", rendered)
+        self.assertIn("fork_1 --> join_3", rendered)
+        self.assertIn("fork_0 --> join_4", rendered)
+        self.assertIn("node_3 --> join_4", rendered)
+        self.assertNotIn("fork_1 --> join_4", rendered)
+
+    def test_forward_references_keep_registration_order_within_a_layer(self) -> None:
+        graph = compile_dependencies({"end": ["b", "a", "b"], "a": [], "b": []})
+        self.assertEqual(graph.parents["end"], ("b", "a"))
+        self.assertEqual(graph.layers, (("a", "b"), ("end",)))
+        visits: list[str] = []
+        graph.run(lambda key, _: visits.append(key))
+        self.assertEqual(visits, ["a", "b", "end"])
+        self.assertEqual(compile_dependencies({}).layers, ())
+        with self.assertRaisesRegex(ValueError, "Unknown node dependency"):
+            compile_dependencies({"end": ["missing"]})
 
     def test_revised_topology_and_retry_recompute_eligibility(self) -> None:
         spec = {"write": [], "verify": ["write"]}
@@ -113,4 +143,5 @@ class AsyncCallerTests(unittest.IsolatedAsyncioTestCase):
         graph = compile_dependencies({"first": [], "second": ["first"]})
         self.assertEqual(graph.ready(frozenset({"first"})), {"second"})
         self.assertEqual(advance({"status": "reserved", "attempt": 1}, "bind"), "running")
+        graph.run(lambda key, _: self.assertIs(asyncio.get_running_loop(), loop))
         self.assertIs(asyncio.get_running_loop(), loop)

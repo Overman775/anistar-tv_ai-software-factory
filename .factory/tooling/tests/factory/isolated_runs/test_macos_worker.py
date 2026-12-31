@@ -586,6 +586,23 @@ raise SystemExit(7)
         with self.assertRaisesRegex(SnapshotRejected, "mode differs.*allowed.txt"):
             macos_worker._load_base_into_draft(target, head, draft, tree=tree)
 
+    def test_native_draft_distinguishes_edits_from_engine_verification(self) -> None:
+        base = Path("/private/draft-fixture")
+        for owns in ((), ("subject.py",)):
+            profile = _profile_for_result(base, base / "invocation", _address("run-source"), owns)
+            prompt = macos_worker._prompt_bytes(b"read packet", profile).decode()
+            self.assertTrue(prompt.startswith("read packet"))
+            self.assertIn(str(profile.target), prompt)
+            self.assertIn(str(profile.draft), prompt)
+            self.assertIn("submit_report", prompt)
+            self.assertIn("receipt_ids", prompt)
+            if owns:
+                self.assertIn("engine", prompt)
+                self.assertIn("tests", prompt)
+                self.assertIn("caches", prompt)
+            else:
+                self.assertIn("read-only", prompt)
+
     def test_codex_argv_scopes_tool_approval_without_relaxing_policy(self) -> None:
         base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         profile = MacProfile(

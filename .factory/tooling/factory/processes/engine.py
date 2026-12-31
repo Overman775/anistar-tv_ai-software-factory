@@ -7,14 +7,11 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
-from pydantic_graph import Graph
-
 from factory.database.port import process_work
 from factory.database.provider import current_database
 from factory.database.sqlite.adapter import storage_lock
-from factory.dependency_graph import run_program
 from factory.graphs.definition import load
-from factory.graphs.program import compile_program
+from factory.graphs.program import Program, compile_program
 from factory.maintenance import reservation
 from factory.paths import PACKAGE
 from factory.processes.records import (
@@ -33,11 +30,11 @@ from factory.processes.routing import active as active
 from factory.processes.routing import offer as offer
 from factory.processes.routing import register as register
 from factory.project.profile_io import bound_project_locations
-from factory.runtime.workflow_core import Invalid, digest, graph_identity, require
+from factory.runtime.workflow_core import Invalid, graph_identity, handler_version, require
 
 
 @lru_cache(maxsize=32)
-def program(entry: Process, definitions: tuple[tuple[str, str], ...]) -> Graph:
+def program(entry: Process, definitions: tuple[tuple[str, str], ...]) -> Program:
     from factory.processes import decompose, improvement_run, planning, retro_run
     from factory.review import graph as review_graph
 
@@ -48,14 +45,14 @@ def program(entry: Process, definitions: tuple[tuple[str, str], ...]) -> Graph:
         "self-improvement": improvement_run.operations,
         "decompose": decompose.operations,
     }
-    return compile_program(entry, dict(definitions), registries[entry](), batch=False)
+    return compile_program(entry, dict(definitions), registries[entry]())
 
 
 def resolve(run: ProcessRun) -> Offer:
     try:
         selected = cast(
             Offer,
-            run_program(program(run.process, tuple(sorted(run.definitions.items()))), inputs=run),
+            program(run.process, tuple(sorted(run.definitions.items()))).run(run),
         )
     except Invalid as exc:
         return Offer("hold", reason=str(exc))
@@ -70,24 +67,7 @@ def resolve(run: ProcessRun) -> Offer:
 
 
 def handlers() -> dict[str, str]:
-    tooling = PACKAGE
-    return {
-        path.relative_to(tooling).as_posix(): digest(path.read_bytes())
-        for folder in ("graphs", "processes", "planning", "decompose", "review", "gates", "project")
-        for path in (tooling / folder).rglob("*.py")
-    } | {
-        name: digest((tooling / name).read_bytes())
-        for name in (
-            "dependency_graph.py",
-            "file_reader.py",
-            "runtime/workflow_core.py",
-            "runtime/knowledge/retune.py",
-            "runtime/teacher.py",
-            "runtime/scheduling/teacher_dispatch.py",
-            "runtime/commands/process.py",
-            "database/sqlite/sqlite_process_repository.py",
-        )
-    }
+    return handler_version(PACKAGE.parent)
 
 
 def start(
@@ -315,6 +295,19 @@ def confirm_not_sent(
 type Effect = Callable[[ProcessRun, Offer], dict[str, Any]]
 
 
+def _replay(run: ProcessRun, event: str, previous: dict[str, Any]) -> dict[str, Any]:
+    """A saved dispatch proves issuance. Only a fresh transition may authorize a launch."""
+    if event not in {"claim", "not-sent"}:
+        return previous
+    for attempt in run.state.attempts.get(previous["node"], []):
+        if attempt.dispatch == previous["dispatch"]:
+            reply = {**previous, **attempt.model_dump(), "action": "reconcile"}
+            if previous["action"] == "spawn":
+                reply["receipt"] = previous
+            return reply
+    raise Invalid("Process dispatch receipt has no matching attempt")
+
+
 def process_lock(root: Path, run_id: str) -> AbstractContextManager[None]:
     return storage_lock(
         root,
@@ -332,8 +325,6 @@ def change(
     event: str,
     inputs: object,
     apply: Effect,
-    *,
-    reconcile_dispatch: bool = False,
 ) -> dict[str, Any]:
     require(key.strip(), "Need a stable request ID")
     repo = current_database().processes
@@ -342,18 +333,7 @@ def change(
         run = repo.get(root, run_id)
         require(run.process == process, "Run belongs to another process")
         if (previous := repo.receipt(root, run_id, key, fingerprint)) is not None:
-            planning_claim = process == "planning" and event == "claim"
-            if (planning_claim or reconcile_dispatch) and previous.get("action") == "spawn":
-                attempt = next(
-                    a
-                    for a in run.state.attempts[previous["node"]]
-                    if a.dispatch == previous["dispatch"]
-                )
-                reply = {**previous, **attempt.model_dump(), "action": "reconcile"}
-                if planning_claim:
-                    reply["receipt"] = previous
-                return reply
-            return previous
+            return _replay(run, event, previous)
         reopened = (
             run.state.terminal == "completed"
             and process == "code-review"

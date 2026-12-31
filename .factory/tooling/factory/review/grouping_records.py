@@ -14,6 +14,15 @@ type Outcome = Literal["established", "refuted", "open"]
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
+class TestRead(TypedDict):
+    operation: Positive
+    side: Side
+    start: NotRequired[Positive]
+    end: NotRequired[Positive]
+    limit: NotRequired[Positive]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
 class Operation(TypedDict):
     id: Nonblank
     role: Literal["main", "test", "excluded"]
@@ -166,6 +175,7 @@ class SavedGrouping(TypedDict):
 
 
 OPERATIONS = TypeAdapter(list[Operation])
+TEST_READ = TypeAdapter(TestRead)
 SETTINGS = TypeAdapter(ReviewGrouping)
 PROPOSAL = TypeAdapter(Proposal)
 RESULT = TypeAdapter(GroupResult)

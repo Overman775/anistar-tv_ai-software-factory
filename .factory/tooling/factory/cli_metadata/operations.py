@@ -335,10 +335,13 @@ OPERATIONS_HELP = (
     details(
         "decompose run",
         "List, inspect, start or resume an independent decomposition.",
-        "Approved plan and owner request.",
-        "Keeps received materials, coverage, independent reviews and the publication receipt in SQLite.",
+        "Approved plan and owner request. Read a worker packet with its bound dispatch and handle.",
+        "Keeps materials, coverage, reviews and the publication receipt in SQLite. "
+        "Packets include the SEMANTIC_GAP command. Review and recheck add review_request and "
+        "its request_hash for the report.",
         "list",
         "init --request R1 --plan plans/approved.md --authorization owner-1 --destination docs/tasks/example",
+        "packet --run RUN --dispatch TICKET --handle REVIEWER --json",
         writes=("workflow-state", "output-files"),
     ),
     details(

@@ -1,13 +1,16 @@
 """Compute and apply the same evidence obligations at dispatch and handoff."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
+from heapq import heappop, heappush
 
-from factory.checks.contracts import CheckSpec, ExecutableCheck
+from factory.checks.contracts import CheckSpec
+from factory.checks.ordering import command_dependencies
 from factory.project.contracts import ProjectData
 from factory.project.profile_rules import (
     boundary_gates,
     check_definition,
-    project_check_graph,
     project_checks,
     registered_check,
 )
@@ -23,7 +26,7 @@ from factory.runtime.contracts import (
 )
 from factory.runtime.contracts import FinishRequirements as FinishRequirements
 from factory.runtime.reports import acceptance
-from factory.runtime.workflow_core import acceptance_guard
+from factory.runtime.workflow_core import Invalid, acceptance_guard
 from factory.tasks.contracts import Task
 
 
@@ -39,6 +42,32 @@ def supplemental_nodes(graph: GraphTopology) -> dict[str, Node]:
     }
 
 
+@dataclass(frozen=True)
+class PlannedCommand:
+    priority: int
+    after: tuple[str, ...]
+    stages: tuple[str, ...]
+
+
+def require_managed_checks(checks: Sequence[CheckSpec]) -> None:
+    """Protected workers submit evidence but cannot launch a writer's generator."""
+    for check in checks:
+        if check["kind"] == "codegen" and check["execution"].get("outputs"):
+            raise Invalid(
+                f"CHECK_CAPABILITY_UNAVAILABLE: {check['id']} requires writer-owned codegen. "
+                "Protected assignments cannot execute writer commands."
+            )
+
+
+def verification_check_ids(checks: Sequence[CheckSpec]) -> list[str]:
+    """Read-only commands the engine can verify after the author's handoff."""
+    return [
+        check["id"]
+        for check in checks
+        if check["kind"] != "observation" and not check["execution"].get("outputs")
+    ]
+
+
 def requirements(
     profile: ProjectData,
     node: Node,
@@ -47,6 +76,17 @@ def requirements(
     *,
     registered_only: bool = False,
 ) -> FinishRequirements:
+    return _resolve(profile, node, task, role, registered_only=registered_only)[0]
+
+
+def _resolve(
+    profile: ProjectData,
+    node: Node,
+    task: Task,
+    role: str | None,
+    *,
+    registered_only: bool,
+) -> tuple[FinishRequirements, dict[str, PlannedCommand]]:
     stage = node["stage"]
     gates = boundary_gates(profile, "implement." + stage, task)
     all_checks = list(task["required_checks"])
@@ -68,12 +108,7 @@ def requirements(
         if role != "engine" or by_id[cid]["kind"] != "observation"
     }
     full = stage == "verify" and selected is None
-    verification_ids = {
-        check["id"]
-        for check in all_checks
-        if (check["kind"] != "observation" and not check["execution"].get("outputs"))
-    }
-    required = gated | (verification_ids if full else set(selected or []))
+    required = gated | (set(verification_check_ids(all_checks)) if full else set(selected or []))
     if selected is not None:
         acceptance.ensure(set(selected) <= set(by_id), "Unknown node required check")
     if role in {"judge", "verifier"}:
@@ -144,27 +179,12 @@ def requirements(
                 set(entry.get("after", [])) <= available,
                 "Missing registered prerequisites for check " + entry["id"],
             )
-    for check in allowed:
-        if check["kind"] == "observation":
-            continue
-        stages = check["execution"].get("stages", [])
-        if stages:
-            registered = {entry["id"] for entry in project_checks(profile)}
-            acceptance.ensure(
-                {check["id"], *stages} <= registered
-                and set(stages) <= available
-                and check["id"] not in stages
-                and all(
-                    stage_check["kind"] != "observation"
-                    and not stage_check["execution"].get("stages")
-                    and stage_check["execution"].get("mode") == "full"
-                    and not stage_check["execution"].get("outputs")
-                    for stage_check in (by_id[cid] for cid in stages)
-                ),
-                "Composite requires registered, assigned direct read-only stages declared full",
-            )
-    if registered_only:
-        ordered_commands(profile, [check for check in allowed if check["kind"] != "observation"])
+    plan = command_plan(profile, allowed, registered_only=registered_only)
+    for cid in approval_policies:
+        acceptance.ensure(
+            cid not in plan or approval_policies.keys().isdisjoint(plan[cid].stages),
+            f"Choose one approval policy for a composite or its stages: {cid}",
+        )
     test_receipt = role == "engine" and full and task["risk"] == "high"
     if test_receipt:
         acceptance.ensure(
@@ -186,7 +206,17 @@ def requirements(
     }
     if approval_policies:
         result["approval_policies"] = approval_policies
-    return result
+    return result, plan
+
+
+def deferred_checks(plan: Mapping[str, PlannedCommand], failed: str) -> set[str]:
+    """The failed command, all its stages and downstream commands wait as a unit."""
+    deferred = {failed}
+    for key, command in plan.items():  # Prerequisites precede consumers.
+        if key == failed or failed in command.stages or not deferred.isdisjoint(command.after):
+            deferred.add(key)
+            deferred.update(command.stages)
+    return deferred
 
 
 def independent_approval_checks(
@@ -195,8 +225,8 @@ def independent_approval_checks(
     """Derive the approval evidence from the full task gate."""
     full = node.copy()
     full.pop("required_check_ids", None)
-    obligations = requirements(profile, full, task, "engine", registered_only=True)
-    deferred = project_check_graph(profile, all_processes=False).affected_by({check_id})
+    obligations, plan = _resolve(profile, full, task, "engine", registered_only=True)
+    deferred = deferred_checks(plan, check_id)
     return {check["id"] for check in obligations["required_checks"]} - deferred
 
 
@@ -204,7 +234,7 @@ def controlled_failures(state: State, node: Node) -> dict[str, ExecutionReceipt]
     """Project-configured failures must wait for the owner approval path."""
     dispatch = state["nodes"][node["id"]]
     result = dispatch.get("engine_verification")
-    if result is None or dispatch["status"] != "blocked":
+    if result is None or result["outcome"] != "FAIL" or dispatch["status"] != "blocked":
         return {}
     policies = {
         entry["id"]
@@ -218,60 +248,68 @@ def controlled_failures(state: State, node: Node) -> dict[str, ExecutionReceipt]
     }
 
 
-def command_priority(profile: ProjectData, command: ExecutableCheck) -> int:
-    if any(
-        entry["id"] == command["id"] and entry["level"] == "final"
-        for entry in project_checks(profile, all_processes=False)
-    ):
-        return 3
-    if command["kind"] == "static":
-        return 0
-    return 1 if command["execution"].get("mode") == "filtered" else 2
-
-
-def ordered_commands(
-    profile: ProjectData, commands: list[ExecutableCheck]
-) -> list[ExecutableCheck]:
-    """Order command roots by dependency and cost, retaining registered composite stages."""
-    parents = project_check_graph(profile, all_processes=False).parents
-    by_id = {command["id"]: command for command in commands}
-    owners: dict[str, str] = {}
-    for cid, command in by_id.items():
-        for child in command["execution"].get("stages", []):
+def command_plan(
+    profile: ProjectData,
+    checks: Sequence[CheckSpec],
+    *,
+    registered_only: bool = True,
+) -> dict[str, PlannedCommand]:
+    """Schedule roots by prerequisite, cost and declaration order. No retries or file reads."""
+    commands = [c for c in checks if c["kind"] != "observation"]
+    if not commands:
+        return {}
+    selected = {c["id"]: c for c in commands}
+    acceptance.ensure(len(selected) == len(commands), "Duplicate Implement check")
+    registered = {
+        entry["id"]: entry for entry in project_checks(profile, all_processes=not registered_only)
+    }
+    stages = {key: c["execution"].get("stages", []) for key, c in selected.items()}
+    dependencies = command_dependencies(
+        stages,
+        {key: entry.get("after", []) for key, entry in registered.items()},
+        test_modes={
+            key: check["execution"].get("mode", "full")
+            for key, check in selected.items()
+            if check["kind"] == "tests"
+        },
+    )
+    for key, parts in stages.items():
+        if registered_only:
+            acceptance.ensure(key in registered, "Unregistered Implement command: " + key)
+        if parts:
             acceptance.ensure(
-                child in by_id and child not in owners and child != cid,
-                "Composite child needs one registered command owner: " + child,
+                {key, *parts} <= registered.keys()
+                and all(
+                    selected[child]["execution"].get("mode") == "full"
+                    and not selected[child]["execution"].get("outputs")
+                    for child in parts
+                ),
+                "Composite requires registered, assigned direct read-only stages declared full",
             )
-            owners[child] = cid
-    remaining: dict[str, set[str]] = {}
-    priority: dict[str, int] = {}
-    for cid, command in by_id.items():
-        if cid in owners:
-            continue
-        after: set[str] = set()
-        earlier: set[str] = set()
-        for stage in (cid, *command["execution"].get("stages", [])):
-            acceptance.ensure(stage in parents, "Unregistered Implement command: " + stage)
-            for dep in parents[stage]:
-                acceptance.ensure(dep in by_id, "Missing registered prerequisite: " + dep)
-                owner = owners.get(dep, dep)
-                if owner == cid:
-                    acceptance.ensure(dep in earlier, "Composite stage out of order: " + stage)
-                else:
-                    after.add(owner)
-            earlier.add(stage)
-        remaining[cid] = after
-        priority[cid] = command_priority(profile, command)
-    ordered: list[ExecutableCheck] = []
-    while remaining:
-        ready = [cid for cid, after in remaining.items() if not after]
-        acceptance.ensure(ready, "Registered command dependency cycle")
-        cid = min(ready, key=priority.__getitem__)
-        ordered.append(by_id[cid])
-        del remaining[cid]
-        for after in remaining.values():
-            after.discard(cid)
-    return ordered
+
+    def priority(key: str) -> int:
+        if key in registered and registered[key]["level"] == "final":
+            return 3
+        command = selected[key]
+        if command["kind"] == "static":
+            return 0
+        return 1 if command["execution"].get("mode") == "filtered" else 2
+
+    order = {key: index for index, key in enumerate(dependencies)}
+    sorter = TopologicalSorter(dependencies)
+    try:
+        sorter.prepare()
+    except CycleError as exc:
+        raise ValueError("Registered command dependency cycle") from exc
+    ready: list[tuple[int, int, str]] = []
+    plan: dict[str, PlannedCommand] = {}
+    while sorter.is_active():
+        for key in sorter.get_ready():
+            heappush(ready, (priority(key), order[key], key))
+        cost, _, key = heappop(ready)
+        plan[key] = PlannedCommand(cost, tuple(dependencies[key]), tuple(stages[key]))
+        sorter.done(key)
+    return plan
 
 
 def first_unassigned_check(
@@ -373,9 +411,15 @@ def validate_pass(obligations: FinishRequirements, report: Report) -> None:
 
 
 def for_node(state: State, node: Node, *, engine: bool = False) -> FinishRequirements:
+    return plan_for_node(state, node, engine=engine)[0]
+
+
+def plan_for_node(
+    state: State, node: Node, *, engine: bool = False
+) -> tuple[FinishRequirements, dict[str, PlannedCommand]]:
     engine = engine or (node["stage"] == "verify" and node["agent"] is None)
     return acceptance_guard(
-        requirements,
+        _resolve,
         state["config"]["_project"]["data"],
         node,
         state["graph"]["tasks"][node["task"]],

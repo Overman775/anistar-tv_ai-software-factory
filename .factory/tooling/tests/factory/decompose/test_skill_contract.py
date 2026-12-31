@@ -78,9 +78,11 @@ class FactoryDecomposeContractTest(unittest.TestCase):
             "task boundaries",
             "one bounded targeted lookup",
             "contract-level wording",
-            "alone never returns `NEEDS_PLANNING`",
         ):
             self.assertIn(token, content)
+        for path in (DECOMPOSER, REVIEWER):
+            self.assertIn("SEMANTIC_GAP", read(path))
+        self.assertNotIn("NEEDS_PLANNING", content + read(DECOMPOSER) + read(REVIEWER))
         template = read(TEMPLATE)
         self.assertIn("Exact existing symbols are optional", " ".join(template.split()))
         self.assertIn("Do not repeat the full signature here", template)
@@ -177,8 +179,7 @@ class FactoryDecomposeContractTest(unittest.TestCase):
         self.assertNotIn("### In scope (`implemented`)", template)
 
     def test_language_rule_preserves_project_language_and_technical_identity(self) -> None:
-        for path in (SKILL, DECOMPOSER, REVIEWER):
-            self.assertIn("technical identit", read(path))
+        self.assertIn("technical identit", read(SKILL))
         template = read(TEMPLATE)
         self.assertIn("If translation does not change technical identity", template)
         self.assertIn("Exact template headings and machine values remain unchanged", template)

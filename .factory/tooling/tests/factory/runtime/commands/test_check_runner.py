@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import platform
+import signal
 import subprocess
 import sys
 import time
@@ -21,14 +23,15 @@ from factory.project.contracts import ProjectCommand
 from factory.project.profile_io import load_profile
 from factory.project.profile_rules import required_checks
 from factory.runtime import command_worker, verification
-from factory.runtime.commands.evidence import check_receipts
+from factory.runtime.commands.evidence import check_output, check_receipts
 from factory.runtime.contracts import CommandResult, ExecutionPolicy, RoleMaterialKind
 from factory.runtime.history.task_records import read_evidence
 from factory.runtime.reports import role_material
 from factory.runtime.state_io import parse_report_draft
+from factory.runtime.transitions.checks import engine_evidence
 from factory.runtime.workflow import Ledger
 from factory.runtime.workflow_core import Invalid, digest, graph_identity
-from tests import CLI
+from tests import CLI, CLI_TIMEOUT
 from tests.factory.runtime import workflow_fixture
 from tests.factory.runtime.store_fixture import overwrite
 
@@ -990,6 +993,53 @@ class CheckRunnerTests(unittest.TestCase):
         self.assertFalse(f.ledger.next_actions()["acceptance"])
 
     @pytest.mark.level("integration")
+    def test_stored_green_must_match_its_own_result_and_error(self) -> None:
+        f = self.ready()
+        result = self.engine_result()
+        self.assertEqual(result["result"], "PASS")
+        for change in ("verdict", "error"):
+            with self.subTest(change=change):
+                state = f.ledger.read()
+                record = state["executions"][result["execution_id"]]
+                if change == "verdict":
+                    record["result"]["result"] = "FAIL"
+                else:
+                    record["error"] = "Files changed during check"
+                with self.assertRaisesRegex(Invalid, "verdict"):
+                    check_receipts(
+                        f.root,
+                        state,
+                        "verify-label",
+                        [record["result"]],
+                        complete=False,
+                        engine=True,
+                    )
+
+    @pytest.mark.level("integration")
+    def test_terminal_evidence_must_match_the_registered_command(self) -> None:
+        f = self.ready()
+        original = self.engine_result()
+        for field, value in (
+            ("id", "unassigned"),
+            ("command", ["different-command"]),
+            ("evidence", "different.log"),
+            ("method", "unregistered method"),
+        ):
+            with self.subTest(field=field):
+                state = f.ledger.read()
+                node = next(n for n in state["graph"]["nodes"] if n["id"] == "verify-label")
+                record = state["executions"][original["execution_id"]]
+                record["result"] = cast(CommandResult, {**original, field: value})
+                evidence = engine_evidence(f.ledger, state, node, {})
+                self.assertEqual("BLOCKED", evidence["outcome"])
+                self.assertIn("behavior", evidence["blockers"])
+                self.assertNotIn("behavior", evidence["receipts"])
+                with self.assertRaises(Invalid):
+                    check_receipts(
+                        f.root, state, node["id"], [record["result"]], complete=False, engine=True
+                    )
+
+    @pytest.mark.level("integration")
     def test_real_nonzero_cannot_be_relabelled_green(self) -> None:
         f = self.ready("print('failure'); raise SystemExit(7)")
         result = self.engine_result()
@@ -1000,6 +1050,24 @@ class CheckRunnerTests(unittest.TestCase):
             check_receipts(f.root, before, "verify-label", [forged], complete=False, engine=True)
         self.assertEqual(before, f.ledger.read())
         self.assertEqual("blocked", before["nodes"]["verify-label"]["status"])
+        record = before["executions"][result["execution_id"]]
+        for missing in (None, -9):
+            record["result"]["exit_code"] = missing
+            with self.assertRaisesRegex(Invalid, "normal exit"):
+                check_output(f.root, before, record)
+
+    @pytest.mark.level("integration")
+    @unittest.skipUnless(os.name == "posix", "POSIX signal exit code")
+    def test_signalled_check_does_not_authorize_product_repair(self) -> None:
+        f = self.ready("import signal; signal.raise_signal(signal.SIGKILL)")
+        result = self.engine_result()
+        self.assertEqual(-signal.SIGKILL, result["exit_code"])
+        self.assertEqual("BLOCKED", result["result"])
+        self.assertIn("normal exit", result.get("reason", ""))
+        self.assertIn("process_facts", f.ledger.read()["executions"][result["execution_id"]])
+        state = f.ledger.read()
+        self.assertEqual(state["nodes"]["verify-label"]["status"], "blocked")
+        self.assertNotIn("verify-label", f.ledger.next_actions()["verification_repairs"])
 
     @pytest.mark.level("integration")
     def test_timeout_is_blocked_and_log_survives(self) -> None:
@@ -1010,6 +1078,7 @@ class CheckRunnerTests(unittest.TestCase):
         self.assertEqual("BLOCKED", result["result"])
         record = f.ledger.read()["executions"][result["execution_id"]]
         self.assertRegex(record["error"] or "", r"TimeoutExpired|timed out")
+        self.assertEqual(record["error"], result.get("reason"))
         self.assertIsNone(result["exit_code"])
         self.assertIn("started", (f.root / result["evidence"]).read_text())
         self.assertEqual("blocked", f.ledger.read()["nodes"]["verify-label"]["status"])
@@ -1030,11 +1099,34 @@ class CheckRunnerTests(unittest.TestCase):
         result = self.engine_result()
         self.assertEqual("BLOCKED", result["result"])
         self.assertIsNone(result["exit_code"])
+        rid = result["execution_id"]
+        recorded = f.ledger.read()["executions"][rid]["error"]
+        self.assertIn("missing-ofl-test-executable", recorded or "")
+        self.assertEqual(recorded, result.get("reason"))
+        for action, expected in [("results", [result]), ("reconcile", result)]:
+            reply = subprocess.run(
+                [*CLI, "checks", "--workspace", str(f.root), action, rid, "--json"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=CLI_TIMEOUT,
+            )
+            self.assertEqual(0, reply.returncode, reply.stderr)
+            self.assertEqual(expected, json.loads(reply.stdout)["result"])
+        state = f.ledger.read()
+        self.assertEqual([rid], list(state["executions"]))
+        record = state["executions"][rid]
+        record["result"].pop("reason")
+        check_output(f.root, state, record)
+        record["result"]["reason"] = "Different cause"
+        with self.assertRaisesRegex(Invalid, "block reason"):
+            check_output(f.root, state, record)
 
     @pytest.mark.level("integration")
     def test_modified_result_or_log_rejected(self) -> None:
         f = self.ready()
         result = self.engine_result()
+        self.assertNotIn("reason", result)
         for key, value in [("command", ["true"]), ("cwd", "lib"), ("evidence", "other.log")]:
             with self.subTest(key=key), self.assertRaises(Invalid):
                 check_receipts(

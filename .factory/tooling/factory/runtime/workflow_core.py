@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from factory import file_reader
+from factory.paths import ENGINE_RUNTIME_FILES, engine_files
 
 
 class Invalid(ValueError):
@@ -80,6 +81,23 @@ def graph_identity(value: object) -> str:
 
     visit(value)
     return checksum.hexdigest()
+
+
+def handler_version(engine: Path, *, captured: dict[str, str] | None = None) -> dict[str, str]:
+    """Bind the same relative program to a live process or an archived Implement handoff."""
+    if captured is None:
+        files = {
+            path.relative_to(engine).as_posix(): digest(path.read_bytes())
+            for path in engine_files(engine)
+        }
+    else:
+        files = {
+            path.relative_to(engine).as_posix(): checksum
+            for name, checksum in captured.items()
+            if (path := Path(name)).is_relative_to(engine / "factory") and path.suffix == ".py"
+        }
+        files.update({name: captured[str(engine / name)] for name in ENGINE_RUNTIME_FILES})
+    return {"tooling": graph_identity(files)}
 
 
 def read_json(path: str | Path) -> Any:

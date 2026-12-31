@@ -102,7 +102,7 @@ def review_request(run: ProcessRun, worker: Attempt) -> assemble.ReviewRequest:
             "reviewer_id": worker.handle,
             "author_id": author,
             "artifact_hash": gate["basis"],
-            "policy_hash": run.subject["policy_binding"],
+            "policy_hash": graph_identity([run.subject["policy_binding"], run.handlers]),
             "task_ids": sorted(gate["tasks"]),
             "criteria": assemble.REVIEW_CRITERIA,
             "source_lock_sha256": graph_identity(run.subject["source_lock"]),
@@ -239,15 +239,6 @@ def perform(
             state.phase = "authorized" if repaired else "coverage_gap"
             facts.pop("manifest", None)
         else:
-            if repaired:
-                require(
-                    checked["tasks"].keys() == facts["gate"]["tasks"].keys(),
-                    "Repair changed task identity",
-                )
-                require(
-                    checked["basis"] != facts["gate"]["basis"],
-                    "Repair did not change the candidate",
-                )
             worker.status, worker.outcome = "done", "DONE"
             state.phase = "rechecked" if repaired else "checked"
             facts.setdefault("original_manifest", checked["files"])

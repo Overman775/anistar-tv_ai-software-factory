@@ -1,1 +1,1 @@
-"""Declarative workflow definitions and their Pydantic Graph compiler."""
+"""Declarative workflow definitions and their shared runtime and diagrams."""

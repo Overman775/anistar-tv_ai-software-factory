@@ -3,16 +3,11 @@
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import lru_cache
-from typing import Never, cast
-
-from pydantic_graph import Graph as Program
-from pydantic_graph import StepContext
-from pydantic_graph.step import StepFunction
+from typing import Never
 
 from factory.checks.contracts import independent_observation_assessor
-from factory.dependency_graph import run_program
 from factory.graphs.definition import parse
-from factory.graphs.program import Operations, compile_program
+from factory.graphs.program import Handler, Operations, Program, compile_program
 from factory.runtime.contracts import Config, Graph, Node, Stage
 from factory.runtime.workflow_core import Invalid, require
 from factory.tasks.contracts import Task
@@ -48,9 +43,8 @@ class TaskRoute:
         return needs_judge(self.task, self.config, owned)
 
 
-def assign(stage: Stage, role: str | None) -> StepFunction:
-    async def step(ctx: StepContext) -> TaskRoute:
-        route = cast(TaskRoute, ctx.inputs)
+def assign(stage: Stage, role: str | None) -> Handler:
+    def step(route: TaskRoute, _: object) -> TaskRoute:
         key = f"{stage}-{route.task_id}"
         agent = None
         owns: list[str] = []
@@ -124,7 +118,6 @@ def route_program(documents: tuple[tuple[str, str], ...]) -> Program:
         Operations(
             actions, decisions, reject, inputs=dict.fromkeys([*actions, *decisions], TaskRoute)
         ),
-        batch=False,
     )
 
 
@@ -133,8 +126,8 @@ def source_program(documents: tuple[tuple[str, str], ...]) -> Program:
     definitions = dict(documents)
     entry = parse("implement", definitions["implement"]).assignments["source"]
 
-    def reply(value: str) -> StepFunction:
-        async def step(ctx: StepContext) -> str:
+    def reply(value: str) -> Handler:
+        def step(_: object, _state: object) -> str:
             return value
 
         return step
@@ -156,7 +149,6 @@ def source_program(documents: tuple[tuple[str, str], ...]) -> Program:
         entry,
         definitions,
         Operations(actions, decisions, reject, inputs=dict.fromkeys([*actions, *decisions], dict)),
-        batch=False,
     )
 
 
@@ -206,7 +198,7 @@ def configure(graph: Graph, config: Config, documents: dict[str, str]) -> None:
     program = route_program(sealed)
     admission = source_program(sealed)
     for source in graph["sources"].values():
-        verdict = run_program(admission, inputs=source)
+        verdict = admission.run(source)
         require(verdict == "READY", f"{verdict}: {source.get('semantic_gap', '')}")
     if graph["nodes"]:
         return
@@ -223,7 +215,7 @@ def configure(graph: Graph, config: Config, documents: dict[str, str]) -> None:
                 )
         parents = [f"accept-{dep}" for dep in task.get("depends_on", [])]
         route = TaskRoute(graph, key, task, config, parents)
-        run_program(program, inputs=route)
+        program.run(route)
         require(
             not route.needs_judge or any(n["stage"] == "review" for n in route.steps),
             "Missing mandatory Judge assignment",

@@ -10,10 +10,12 @@ import pytest
 from pydantic import TypeAdapter
 
 from devtools.subject import CHECKOUT, Subject, prepared_subject
+from factory import file_reader
 from factory.checks.contracts import ExecutableCheck
+from factory.checks.contracts import TestSelection as SelectionEvidence
 from factory.project.profile_io import load_profile
 from factory.project.profile_rules import registered_check
-from factory.review.command_execution import _sample_selection
+from factory.review.check_receipts import capture_evidence
 from factory.runtime.commands.boundary import make_for_project
 from factory.runtime.commands.process import ProcessResult
 from factory.runtime.commands.verification import (
@@ -22,7 +24,6 @@ from factory.runtime.commands.verification import (
     selected_tests,
     selection_error,
 )
-from factory.runtime.contracts import TestSelection
 
 FILE = "src/.factory/tooling/tests/test_selected_probe.py"
 RIGHT = f"{FILE}::test_right"
@@ -99,7 +100,7 @@ def registered(
 
 def run(
     checkout: Path, log: Path, spec: ExecutableCheck, *, fault: str = ""
-) -> tuple[ProcessResult, TestSelection | None]:
+) -> tuple[ProcessResult, SelectionEvidence | None]:
     def launch(argv: list[str], env: dict[str, str], reports: Path) -> ProcessResult:
         if fault in ("wrong-target", "broader-target"):
             actual = WRONG if fault == "wrong-target" else FILE
@@ -147,13 +148,38 @@ def run(
             verified_selection=verified,
         )
         if verified:
-            restored = TypeAdapter[TestSelection](TestSelection).validate_json(json.dumps(verified))
+            restored = TypeAdapter[SelectionEvidence](SelectionEvidence).validate_json(
+                json.dumps(verified)
+            )
             assert selection_error(spec, restored, before, observations) == problem
         result["error"] = result["error"] or problem
         if selection and not result["error"]:
             assert filtered_report_current(log)
         return result, selection
     return result, None
+
+
+@pytest.mark.level("integration")
+@pytest.mark.parametrize("jobs", ["1", "2"])
+def test_registered_make_counts_a_failing_unittest_parent_once(
+    checker: Path, tmp_path: Path, jobs: str
+) -> None:
+    (checker / FILE).write_text(
+        'import unittest, pytest\npytestmark = pytest.mark.level("unit")\n'
+        "class Probe(unittest.TestCase):\n"
+        "    def test_parent(self):\n"
+        "        for value in (1, 2, 3):\n"
+        "            with self.subTest(value=value):\n"
+        "                self.assertEqual(value, 3)\n"
+    )
+    target = f"{FILE}::Probe::test_parent"
+    result, selection = run(
+        checker, tmp_path / "parent.log", registered(tmp_path, target, jobs=jobs)
+    )
+    assert result["exit_code"] != 0 and result["error"] is None
+    assert selection and selection["tests"] == [target]
+    assert selection["selected"] == selection["completed"] == 1
+    assert selection["skipped"] == 0
 
 
 @pytest.mark.level("integration")
@@ -201,6 +227,33 @@ def test_registered_make_red_then_green(checker: Path, tmp_path: Path) -> None:
 
 
 @pytest.mark.level("integration")
+def test_filtered_make_binds_selection_to_the_report_bytes_it_verified(
+    checker: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (checker / FILE).write_text("EXPECTED = 1\n" + TEST_SOURCE)
+    log = tmp_path / "replacement.log"
+    report = log.with_suffix(".filtered-make") / "result.json"
+    read = file_reader.read_bytes
+    reads = 0
+
+    def replace_after_read(path: Path) -> bytes:
+        nonlocal reads
+        data = read(path)
+        if path == report:
+            reads += 1
+            if reads == 1:
+                report.write_bytes(data + b"\n")
+        return data
+
+    monkeypatch.setattr(file_reader, "read_bytes", replace_after_read)
+    result, selection = run(checker, log, registered(tmp_path))
+    assert result["exit_code"] == 0
+    assert selection is None
+    assert "filtered Make report digest" in (result["error"] or "")
+    assert reads == 1
+
+
+@pytest.mark.level("integration")
 def test_registered_make_checks_skipped_parameter_and_rejects_skipped_sibling(
     checker: Path, tmp_path: Path
 ) -> None:
@@ -216,10 +269,12 @@ def test_registered_make_checks_skipped_parameter_and_rejects_skipped_sibling(
     assert green == {"exit_code": 0, "error": None}
     assert selection and selection["tests"] == [RIGHT + "[1]"]
     assert selection["skipped_tests"] == [RIGHT + "[2]"]
-    assert _sample_selection([exact_log], [], spec) == selection
+    stderr = tmp_path / "empty.stderr"
+    stderr.touch()
+    assert capture_evidence([exact_log, stderr], checker, 0, 0, spec)[0] == selection
     unexpected = tmp_path / "unexpected.log"
     unexpected.write_text("FACTORY_TEST_SELECTION " + json.dumps({**selection, "unknown_field": 1}))
-    assert _sample_selection([unexpected], [], spec) is None
+    assert capture_evidence([unexpected, stderr], checker, 0, 0, spec)[0] is None
     for skipped_tests in ([], [RIGHT + "[1]"]):
         assert "inconsistent completed and skipped IDs" in (
             selection_error(
@@ -320,6 +375,7 @@ def test_registered_make_requires_its_parent_result(
         "worker-death",
         "different-collection",
     }:
+        assert "no verified test selection" in result["error"]
         assert expected in (tmp_path / "rejected.filtered-make" / "test.log").read_text()
         if fault == "forged":
             assert any(

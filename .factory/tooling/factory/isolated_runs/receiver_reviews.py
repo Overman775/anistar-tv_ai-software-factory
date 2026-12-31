@@ -516,7 +516,7 @@ def drive_linux_review(
         effort = step_result("set-effort", "prompt")
         if effort is None or effort["exit_code"] != 0:
             return seal("create")
-    packet = review_run.managed_review_packet(root, job)
+    packet = review_run.managed_review_packet(root, job, tool_enabled=bool(tool_fields))
     action = review_run.managed_review_submission(job)
     contract = {
         "decision-submit": ".factory/skills/factory-code-review/references/review-decisions.md",

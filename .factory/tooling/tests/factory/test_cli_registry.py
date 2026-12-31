@@ -37,13 +37,21 @@ class CLIRegistryTests(unittest.TestCase):
             self.assertTrue(parser.prog.endswith("demo aware"))
             run(args)
 
+        def bind_echo(parser: argparse.ArgumentParser) -> cli.Handler:
+            configure(parser)
+            return run
+
+        def bind_aware(parser: argparse.ArgumentParser) -> cli.Handler:
+            configure(parser)
+            return lambda args: run_with_parser(args, parser)
+
         routes = (
             *cli.routes(),
             cli.Group(
                 "demo",
                 (
-                    cli.command("echo", configure, run),
-                    cli.parser_command("aware", configure, run_with_parser),
+                    cli.Command("echo", bind_echo),
+                    cli.Command("aware", bind_aware),
                 ),
             ),
         )
@@ -72,6 +80,15 @@ class CLIRegistryTests(unittest.TestCase):
                 )
             )
             self.assertEqual(received, [])
+            self.assertEqual(len(configured), 2)
+            configured.clear()
+            with redirect_stdout(StringIO()):
+                self.assertEqual(cli.main(["help", "agents", "--json"]), 0)
+            self.assertEqual(configured, [])
+            with redirect_stdout(StringIO()):
+                self.assertEqual(cli.main(["help", "demo", "echo"]), 0)
+            self.assertEqual([p.prog.split()[-1] for p in configured], ["echo"])
+            configured.clear()
             for subcommand in ("echo", "aware"):
                 with self.subTest(subcommand=subcommand):
                     result = StringIO()
@@ -81,3 +98,4 @@ class CLIRegistryTests(unittest.TestCase):
                         )
                     self.assertEqual(json.loads(result.getvalue()), {"value": "hello"})
         self.assertEqual(received, ["hello", "hello"])
+        self.assertEqual([p.prog.split()[-1] for p in configured], ["echo", "aware"])

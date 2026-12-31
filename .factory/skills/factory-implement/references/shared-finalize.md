@@ -1,65 +1,58 @@
 # Finalize
 
-1. Accept every task/slice after its required evidence; dependent slices use the
-   accepted base. For multiple tasks require a final integration task covering
-   combined changed scope and cross-slice behavior. No required deferred item
-   may remain. Revalidate latest source and final integration hashes.
-   If the current source changed the locked outcome or checks, keep completion
-   blocked until the owner's applicable authorization is recorded and the
-   revision is bound by `workflow reintake`.
-   Read the applicable checks for the accepted revision and final file hashes.
-   Reuse matching full Code Review receipts when Review is enabled. If the
-   candidate changed, refresh affected evidence through the appropriate stage.
-   Keep the run resumable while accepted source or required evidence is missing.
-2. Confirm every dispatched writer is actually terminal. Cancel/close using real
-   runtime operations where available; bookkeeping retirement alone is not proof
-   of termination. While any writer's outcome is unknown, stop new dispatch and
-   changes to the affected work. Reconcile the process, session and dispatch;
-   unknown outcomes block completion and cleanup.
-3. Update docs/specs before final checks/review. If indexed inputs changed and
-   Graphify is configured, parent refreshes once after writers. Report an absent
-   optional graph refresh honestly. If refresh changes in-scope product bytes,
-   refresh required evidence. Delegates do not refresh the graph independently.
-4. Record a self-contained conclusion naming completed work, check results and
-   limitations. Include actual profiles/models, original/final graph, changes
-   of assignments and reasons, checks with file scope/hash, findings/retries,
-   user decisions, outstanding work and measured usage (`null` if unknown).
-   For a check's Python version use the retained command result's
-   `reported_runtime` or a version printed by that check itself. The receipt's
-   `environment.factory_python` (legacy `environment.python`) is the Factory
-   interpreter. If the check's version is unavailable, state that explicitly.
-   Open the owner's report with the concrete user-visible
-   outcome or the failed scenario and its next action. Make each delivery
-   self-contained. Give each relevant criterion's ID, original wording and
-   outcome. When Review was used, include its exact run ID and publication
-   number or read command in this delivery. Include scoped owner decisions and
-   informational baseline defects.
-5. Save additional required evidence under the run's history directory. Then
-   `cli workflow archive completed "<summary>"` publishes verified terminal history and returns its path.
-   Record the run ID together with the returned workflow database path.
-   For either terminal outcome, before cleanup check `cli workflow status --json`
-   for the current run ID and terminal status, and confirm the archive with
-   `cli workflow verify-history RUN_ID --json`. If the archive response was
-   lost, retry the same outcome and summary to recover the path. A mismatch
-   blocks cleanup. SQLite retains the run graph, workflow event records, report
-   links, inventory and hashes, and original registered artifact and transport bytes.
-   On failure retain state. For either outcome, keep secrets out of summaries
-   and additional evidence. Include only relevant excerpts from role sessions
-   by default. Full transcripts require an explicit request. Registered raw
-   transport is retained separately and may already contain sensitive data.
-6. After successful archival, dispatch the [final Teacher review](../../../workflow/orchestration.md#teacher-at-run-completion)
-   once for the run. A retro already held for this run contributes its recorded notes.
-   Before cleanup, record the actual post-archive Teacher profile, model and outcome
-   when observed. In the final user-facing report include all profiles and models
-   actually used, including the post-archive Teacher. State when its result is
-   unconfirmed. Keep the archived conclusion immutable.
-   Use [cleanup](shared-cleanup.md). Report history path and remaining temporary
-   files if any. History stays until explicit deletion.
-7. Do not automatically stage, commit, push, publish, merge or release. These
-   retain separate user authorization. An ordinary authorized docs update needs
-   no extra docs checkpoint.
+Installed Runtime drives transitions. For authorized direct runs keep
+blocked work resumable even on budget exhaustion.
 
-For cancellation stop new dispatch, resolve all live/unknown writers, preserve
-unfinished work and write `archive cancelled`. Verify status and history as
-described above before cleanup. Blocked runs stay
-resumable, never masquerade as completed because retry allowance is exhausted.
+## Before acceptance
+
+1. Release dependents on accepted slices. Integrate all predecessors,
+   scopes and cross-slice behavior. Confirm actual termination through
+   the host. Reconcile unknown writers by process, session and dispatch.
+   Unknown writers block final capture, archive and cleanup even after
+   ledger retirement.
+2. After writers, refresh configured Graphify once for changed indexed
+   inputs. Report skipped refresh. Treat changed product bytes as new.
+3. Apply [final gates](../../../gates/skills/implement.md#acceptance-minimum-and-additional-checks).
+   For changed requirements obtain authority and re-intake. Recheck the
+   final contents against that source. Earlier receipts stay in history.
+
+## Conclusion
+
+Lead with observed outcome or failure and next action.
+Include each criterion's ID, wording and result, scoped owner decisions,
+baseline defects and exact Review publication when used.
+
+Record source versions, graph changes and reasons, assignments, actual
+profiles and models, edits, scoped checks and hashes, findings, retries,
+limits, remaining work and measured usage (`null` if unknown). For a check's
+Python use its `reported_runtime` or version output. The receipt's Factory
+interpreter cannot establish that version.
+
+## Archive and cleanup
+
+Keep essential excerpts and extra evidence in run history. Exclude secrets.
+Full transcripts need explicit request. SQLite retains original registered
+transport and artifact bytes in `artifact_blobs`, ordered events, graphs,
+attempts, reports, links and a sealed inventory with hashes.
+
+- Before `cli workflow archive completed "<summary>"` require all nodes done
+  and actual writer termination. Check the accepted source is current,
+  task or final integration hashes match the tree, and each report belongs
+  to this run, task, dispatch and source. Bind final command logs to the
+  accepted source and final files. Keep earlier slice hashes as history.
+  Save a self-contained conclusion per task and run with the changes,
+  checks, outcomes and limits above.
+- For cancellation stop dispatch, resolve reserved, running and unknown
+  work, preserve unfinished changes and archive with `cancelled`. Skip Teacher.
+- Retry lost replies with identical outcome and summary. Record run ID and
+  database path. Check terminal status via `cli workflow status --json` and
+  require `cli workflow verify-history RUN_ID --json`. On failure preserve state.
+- After successful completion handle the
+  [Teacher event](../../../workflow/orchestration.md#teacher-at-run-completion)
+  once with prior retro notes. Report observed profile, model and outcome
+  or mark unconfirmed.
+
+Only [clean](shared-cleanup.md) verified copies in this run's sealed inventory.
+Report history path and temporary files left. Keep history immutable until
+explicit deletion. Respect separate authority for staging, commits, push,
+publication, merge and release.

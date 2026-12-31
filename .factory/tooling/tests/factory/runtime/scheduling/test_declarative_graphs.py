@@ -9,9 +9,62 @@ from typing import Any
 import pytest
 import yaml
 
+from factory.graphs.program import Operations, compile_program
 from factory.runtime.workflow_config import load_config
 from tests import CLI
 from tests.factory.runtime.workflow_fixture import WorkflowFixture
+
+
+@pytest.mark.level("unit")
+def test_two_calls_pin_their_own_return_and_budget_per_evaluation() -> None:
+    parent = """id: main
+entry: first
+nodes:
+  first: {call: child, after: second}
+  second: {call: child, after: check}
+  check:
+    decision: enough
+    limit: 2
+    routes:
+      - {outcome: again, target: first}
+      - {outcome: ready, requires: [again], priority: 1, target: finish}
+  finish: {operation: double}
+"""
+    child = """id: child
+entry: add
+nodes:
+  add: {operation: add, limit: 1}
+"""
+    paths: list[list[str]] = []
+    program = compile_program(
+        "main",
+        {"main": parent, "child": child},
+        Operations(
+            {"add": lambda n, _: n + 1, "double": lambda n, _: n * 2},
+            {"enough": {"again": lambda _: True, "ready": lambda n: n >= 2}},
+            lambda original, reason: (original, reason),
+            record=lambda state, _, path: state.append(path),
+            inputs={"add": int},
+        ),
+    )
+    assert program.run(0, state=paths) == 4
+    completed = [
+        "main/first",
+        "main/first/add",
+        "main/second",
+        "main/second/add",
+        "main/check -> finish",
+        "main/finish",
+    ]
+    assert paths == [completed]
+    assert program.run(-1, state=paths) == (-1, "main/first/add: visit limit 1 exhausted")
+    assert paths[-1][-3:] == ["main/check -> first", "main/first", "main/first/add"]
+    assert program.run("wrong", state=paths) == ("wrong", "main/first/add: add cannot consume str")
+    assert paths[-1] == ["main/first", "main/first/add"]
+    assert program.run(1, state=paths) == 6 and paths[-1] == completed
+    diagram = program.render(direction="LR")
+    assert "ready + again (1)" in diagram
+    assert "main/first/add" in diagram and "main/second/add" in diagram
 
 
 class DeclarativeGraphTests(unittest.TestCase):

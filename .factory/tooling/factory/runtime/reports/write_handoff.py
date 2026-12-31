@@ -6,12 +6,8 @@ from functools import lru_cache, partial
 from pathlib import Path
 from typing import cast
 
-from pydantic_graph import Graph, StepContext
-from pydantic_graph.step import StepFunction
-
-from factory.dependency_graph import run_program
 from factory.graphs.definition import parse
-from factory.graphs.program import Operations, compile_program
+from factory.graphs.program import Handler, Operations, Program, compile_program
 from factory.project.contracts import ProjectData
 from factory.runtime.contracts import (
     Dispatch,
@@ -22,6 +18,7 @@ from factory.runtime.contracts import (
     WriteOffer,
     WriteProof,
 )
+from factory.runtime.reports.finish_requirements import verification_check_ids
 from factory.runtime.run_journal import RunJournal
 from factory.runtime.workflow_core import require, snapshot
 
@@ -58,7 +55,7 @@ def capture(
         set(offer.get("tests", [])),
         set(offer.get("docs", [])),
     )
-    checks = {check["id"] for check in task["required_checks"]}
+    checks = set(verification_check_ids(task["required_checks"]))
     validate_scope(offer, owned, scope | checks)
     test_files = tests - checks
     files = read_snapshot(root, sorted(code | test_files | docs))
@@ -145,13 +142,12 @@ class Assessment:
     steps: dict[str, str] = field(default_factory=dict)
 
 
-async def assess_assignment(ctx: StepContext) -> Assessment:
-    return cast(Assessment, ctx.inputs)
+def assess_assignment(assessment: Assessment, _: object) -> Assessment:
+    return assessment
 
 
-def check_material(kind: str) -> StepFunction:
-    async def evaluate(ctx: StepContext) -> Assessment:
-        assessment = cast(Assessment, ctx.inputs)
+def check_material(kind: str) -> Handler:
+    def evaluate(assessment: Assessment, _: object) -> Assessment:
         assessment.steps[kind] = assessment.gaps.get(kind, "current")
         return assessment
 
@@ -164,7 +160,7 @@ def unavailable(value: Assessment, reason: str) -> Assessment:
 
 
 @lru_cache(maxsize=16)
-def assignment_program(documents: tuple[tuple[str, str], ...]) -> Graph:
+def assignment_program(documents: tuple[tuple[str, str], ...]) -> Program:
     definitions = dict(documents)
     name = parse("implement", definitions["implement"]).assignments.get("implementer")
     require(name in definitions, "Implement needs an Implementer assignment binding")
@@ -177,7 +173,6 @@ def assignment_program(documents: tuple[tuple[str, str], ...]) -> Graph:
         name,
         definitions,
         Operations(actions, {}, unavailable, inputs=dict.fromkeys(actions, Assessment)),
-        batch=False,
     )
 
 
@@ -195,7 +190,7 @@ def assess(
     )
     return cast(
         Assessment,
-        run_program(assignment_program(tuple(sorted(state["definitions"].items()))), inputs=facts),
+        assignment_program(tuple(sorted(state["definitions"].items()))).run(facts),
     )
 
 

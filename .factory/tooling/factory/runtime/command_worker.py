@@ -23,7 +23,7 @@ from pydantic import TypeAdapter, ValidationError
 from factory import file_reader
 from factory.checks import factory_check
 from factory.checks.command import Execution
-from factory.checks.contracts import ExecutableCheck
+from factory.checks.contracts import ExecutableCheck, TestSelection
 from factory.database.sqlite import header_reader
 from factory.database.sqlite.adapter import (
     project_store,
@@ -59,14 +59,13 @@ from factory.runtime.commands.boundary import (
 )
 from factory.runtime.commands.conditions import environment_current
 from factory.runtime.commands.execution import CheckExecution
-from factory.runtime.commands.process import ProcessResult
+from factory.runtime.commands.process import ProcessResult, exit_error
 from factory.runtime.contracts import (
     ExecutionReceipt,
     ProcessFacts,
     ProcessOwner,
     ReportedCheckRuntime,
     StageFacts,
-    TestSelection,
 )
 from factory.runtime.transport.evidence import file_hash
 from factory.runtime.workflow_config import check_config
@@ -460,7 +459,9 @@ def _run_factory_check(
         return result, None
     try:
         report_path = report_dir / "result.json"
-        report = factory_check.read_report(report_path, cwd, identity, stage_names, code)
+        report, report_sha = factory_check.read_report(
+            report_path, cwd, identity, stage_names, code
+        )
         REPORTED_RUNTIME.validate_python(
             {"python": report["python"].partition(" ")[0], "executable": report["executable"]}
         )
@@ -470,7 +471,7 @@ def _run_factory_check(
             raise ValueError("Factory development runner changed during the check")
         receipt = {
             "report": str(report_path.relative_to(log.parent)),
-            "report_sha256": factory_check.file_sha256(report_path),
+            "report_sha256": report_sha,
             "runner_sha256": runner_sha,
             "environment_sha256": environment_sha,
             **identity,
@@ -812,6 +813,7 @@ def _execute(
                     formatting_paths=_registered_formatting_paths(ledger, spec, before, after),
                 )
             )
+            result["error"] = result["error"] or exit_error(result["exit_code"])
             selection = None
             if result["exit_code"] is not None and verification.requires_selection(
                 spec, passed=result["exit_code"] == 0
@@ -836,9 +838,9 @@ def _execute(
                 result["error"] = (
                     result["error"] or "Missing nonempty structured test execution evidence"
                 )
-            if execution.get("result_format") or spec["kind"] == "tests":
+            if factory_runner or execution.get("result_format") or spec["kind"] == "tests":
                 result["error"] = result["error"] or verification.observation_error(
-                    verification_result, passed=result["exit_code"] == 0
+                    execution, verification_result, passed=result["exit_code"] == 0
                 )
             results[stage_id] = {
                 "input_scope": scope,

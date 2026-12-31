@@ -14,6 +14,7 @@ from factory.review.protocol.evidence import validate_evidence
 from factory.review.protocol.lenses import validate_finding
 from factory.review.protocol.shapes import (
     QA,
+    BehaviorEffect,
     Dismissal,
     DismissedFinding,
     ManualMerge,
@@ -63,6 +64,27 @@ def _validate_added_findings(
         retained_ids.add(normalized["finding_id"])
 
 
+def _effect_errors(
+    effects: list[BehaviorEffect],
+    manifest: dict[str, Any],
+    diff: dict[str, Any],
+    tool_commands: dict[str, int],
+) -> list[str]:
+    errors = []
+    requirements = {row["id"] for row in manifest.get("context", {}).get("requirements", [])}
+    for index, effect in enumerate(effects):
+        label = f"qa: effects[{index}]"
+        if effect["requirement_id"] not in requirements:
+            errors.append(f"{label} must name an accepted requirement")
+        if all(item["kind"] == "requirement" for item in effect["evidence"]):
+            errors.append(f"{label} needs primary evidence")
+        for item in effect["evidence"]:
+            valid, reason = validate_evidence(item, manifest, diff, tool_commands)
+            if not valid:
+                errors.append(f"{label}: {reason}")
+    return errors
+
+
 def apply_qa(
     raw: object,
     findings: list[NormalizedFinding],
@@ -92,6 +114,8 @@ def apply_qa(
         errors.append("qa: RETHINK requires semantic_gap")
     if verdict != "RETHINK" and semantic_gap not in (None, ""):
         errors.append("qa: semantic_gap only allowed for RETHINK")
+
+    errors.extend(_effect_errors(qa.get("effects", []), manifest, diff, tool_commands))
 
     gate_owners = {gate_id: lens for lens, gate_ids in registry.items() for gate_id in gate_ids}
     added_findings = qa.get("added_findings", [])

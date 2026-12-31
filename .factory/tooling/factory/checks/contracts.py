@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal, NotRequired
 
-from pydantic import ConfigDict, Field, StringConstraints, with_config
+from pydantic import ConfigDict, Field, NonNegativeInt, PositiveInt, StringConstraints, with_config
 from typing_extensions import TypedDict
 
 from factory.checks.command import CommandExecution, CommandKind
@@ -45,3 +45,14 @@ class ExecutableCheck(CheckDeclaration):
 
 
 CheckSpec = Annotated[ObservationCheck | ExecutableCheck, Field(discriminator="kind")]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class TestSelection(TypedDict):
+    mode: Literal["full", "filtered"]
+    selected: PositiveInt
+    completed: PositiveInt
+    skipped: NotRequired[NonNegativeInt]
+    files: NotRequired[Annotated[list[Nonblank], Field(min_length=1)]]
+    tests: NotRequired[Annotated[list[Nonblank], Field(min_length=1)]]
+    skipped_tests: NotRequired[list[Nonblank]]

@@ -14,10 +14,11 @@ from factory.git_environment import checkout_environment
 from factory.isolated_runs.binding import control_directory, read_binding
 from factory.processes.records import ProcessRun
 from factory.review import cycle_runtime, review_run, rule_package, selection
-from factory.review.command_plan import stages_for
+from factory.review.command_plan import resolve_command
 from factory.review.protocol.evidence import validate_tool_results
 from factory.review.protocol.plan import review_checks
 from factory.review.protocol.shapes import LocalSnapshot, ReviewContext
+from factory.review.receipt_view import receipt_metadata
 from factory.review.render_review_report import render_report_text
 from factory.review.report_versions import origin_identity, versioned_report
 from factory.review.report_versions import owned_reviews as owned_reviews
@@ -257,7 +258,8 @@ def require_manual_plan(manifest: dict[str, Any], raw: dict[str, Any]) -> None:
     require(
         all(
             actual.get(check["id"]) == check
-            and stages_for(manifest, check["id"]) == stages_for(projected, check["id"])
+            and resolve_command(manifest, check["id"]).stages
+            == resolve_command(projected, check["id"]).stages
             for check in expected
         ),
         "Manual Review does not cover the Implement command plan",
@@ -337,24 +339,26 @@ def require_manual_publication(
             )
             return
         if stage == "checks_failed":
-            receipt = cycle_runtime.receipts(run).get(str(report.get("blocked_check") or ""))
+            key = str(report.get("blocked_check") or "")
+            receipt = cycle_runtime.receipts(run).get(key)
             require(
                 status == "INCOMPLETE"
                 and bool(manifest["scope_files"])
                 and receipt is not None
-                and receipt["status"] in {"FAIL", "BLOCKED"}
-                and receipt["snapshot_id"] == report["snapshot_id"]
-                and report.get("check_receipts", {}).get(receipt["tool_id"], {}).get("attempt_id")
-                == receipt["attempt_id"]
+                and receipt.get("status") in {"FAIL", "BLOCKED"}
+                and receipt.get("snapshot_id") == report["snapshot_id"]
+                and receipt.get("tool_id") == key
+                and report.get("check_receipts", {}).get(key) == receipt_metadata(receipt)
                 and "rule_package" not in run.state.facts,
                 "Review check stop needs the current failed receipt before reading",
             )
             assert receipt is not None
-            _, _, errors, _ = validate_tool_results([receipt], manifest)
+            # The pipeline stopped here. The validator counts only audited receipts,
+            # including valid BLOCKED results with zero completed commands.
+            _, counts, _, _ = validate_tool_results([receipt], manifest)
             require(
-                not errors
-                or receipt["status"] == "BLOCKED"
-                and report["stop_reason"] == "execution_unknown",
+                key in counts
+                and report.get("stop_reason") == cycle_runtime.check_stop_route(receipt)[0],
                 "Review check receipt is invalid",
             )
             return
@@ -614,9 +618,9 @@ def sync(
         publication: dict[str, Any] | None = None
         if run.state.facts.get("final"):
             reference, report = versioned_report(run)
-            if launch == "manual":
-                require_manual_publication(run, report, manifest, state["final_review"]["mode"])
             prior = new.get("report")
+            if launch == "manual" and prior != reference:
+                require_manual_publication(run, report, manifest, state["final_review"]["mode"])
             if prior is None or reference["version"] > prior["version"]:
                 new["report"] = reference
             publication = {

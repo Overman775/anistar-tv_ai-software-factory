@@ -727,20 +727,20 @@ def _check_fields_message(fields: object) -> str:
     generic = "Correct the assigned report fields. Resubmit on this assignment."
     if not isinstance(fields, list) or not 0 < len(fields) <= 20:
         return generic
+    guidance = {
+        ("checks", "status"): "Use checks[{}].result instead of status",
+        ("checks", "evidence"): "checks[{}].evidence must be a string",
+        ("review_checks", "result"): "review_checks[{}].result must be PASS or NOT_APPLICABLE",
+        ("review_checks", "evidence"): "review_checks[{}].evidence must be a nonblank string",
+    }
     messages = []
     for field in fields:
         if not isinstance(field, str):
             return generic
-        match = re.fullmatch(r"(checks|review_checks):(0|[1-9][0-9]{0,3}):(evidence|result)", field)
-        if match is None or (match[1] == "checks" and match[3] != "evidence"):
+        match = re.fullmatch(r"([a-z_]+):(0|[1-9][0-9]{0,3}):([a-z]+)", field)
+        if match is None or (match[1], match[3]) not in guidance:
             return generic
-        name = f"{match[1]}[{match[2]}].{match[3]}"
-        if match[3] == "result":
-            messages.append(f"{name} must be PASS or NOT_APPLICABLE")
-        elif match[1] == "review_checks":
-            messages.append(f"{name} must be a nonblank string")
-        else:
-            messages.append(f"{name} must be a string")
+        messages.append(guidance[match[1], match[3]].format(match[2]))
     return "; ".join(messages) + ". Resubmit on this assignment."
 
 
@@ -884,6 +884,10 @@ def _mcp_send(channel: str, request: object, *, timeout: int | None) -> object:
                 "finding_id": "Use each assigned finding ID once in finding_updates.",
                 "finding_owner": "Use finding_updates with status ready for this assignment's findings.",
                 "invalid_assessment": "Correct the assigned report fields.",
+                "invalid_attempt": (
+                    "Only FAIL_CODE or FAIL_TEST can use unsuccessful_attempt. "
+                    "For blockers give evidence as a string."
+                ),
                 "review_evidence": (
                     "Correct evidence using the assigned submission schema and valid "
                     "citations to the pinned material."
@@ -894,13 +898,17 @@ def _mcp_send(channel: str, request: object, *, timeout: int | None) -> object:
                     "and provide a nonempty reason."
                 ),
                 "review_test_reading": (
-                    "Use the bound reading interface to read changed fragments for unclear "
+                    "Use the bound reading action read_test for changed fragments of unclear "
                     "test relations and the entire old source of deleted tests."
                 ),
                 "review_reply": (
                     "Check the submission schema and assigned directions and gates. Match each "
                     "gate to its direction, avoid NOT_APPLICABLE for core checks, and use valid "
                     "diff citations where required."
+                ),
+                "qa_effect_evidence": (
+                    "Check effects against the accepted requirement_id and primary evidence. "
+                    "Match each quote to the exact line on the pinned side."
                 ),
                 "qa_resolution_evidence": (
                     "Check resolution evidence against source_evidence_locations: use the "
@@ -934,6 +942,12 @@ def _mcp_send(channel: str, request: object, *, timeout: int | None) -> object:
     return cast(object, response["result"])
 
 
+def _review_actions(review: dict[str, str]) -> list[str]:
+    return (
+        ["submit_review", "read_test"] if review["node"] == "reviewer-main" else ["submit_review"]
+    )
+
+
 def _mcp_tool_request(
     arguments: object, node: str, dispatch: str, review: dict[str, str] | None = None
 ) -> dict[str, object]:
@@ -942,12 +956,13 @@ def _mcp_tool_request(
     action = arguments.get("action")
     if review is not None:
         if (
-            action != "submit_review"
+            action not in _review_actions(review)
             or set(arguments) != {"action", "value"}
             or not isinstance(arguments.get("value"), dict)
         ):
             raise ValueError("Invalid Review reply")
-        return {"action": "review-submit", **review, "value": arguments["value"]}
+        operation = "review-read-test" if action == "read_test" else "review-submit"
+        return {**review, "action": operation, "value": arguments["value"]}
     if action == "submit_report":
         if set(arguments) not in ({"action", "draft", "receipt_ids"}, {"action", "draft"}):
             raise ValueError("Invalid tool request")
@@ -1083,7 +1098,7 @@ def _mcp_stdio(channel: str, node: str, dispatch: str, review: dict[str, str] | 
         schema = {
             "type": "object",
             "properties": {
-                "action": {"const": "submit_review"},
+                "action": {"type": "string", "enum": _review_actions(review)},
                 "value": {"type": "object"},
             },
             "required": ["action", "value"],
@@ -1846,28 +1861,26 @@ def _codex_argv(profile: MacProfile) -> list[str]:
 def _prompt_bytes(packet: bytes, profile: MacProfile) -> bytes:
     if profile.review is not None:
         return packet + (
-            b"\n\nRead candidate files from the private draft. "
-            b"Use the assigned packet for source, diff and receipt evidence. "
-            b"Submit the semantic reply with factory_dispatch action submit_review and value. "
-            b"The host applies it only after physical cessation and snapshot verification.\n"
+            b"\n\nInspect the read-only draft. Trace suspected defects through called code. "
+            b"Use packet sources, diff and receipts. Do not rerun checks or write files, even caches. "
+            b"Submit via factory_dispatch with action submit_review and value. "
+            b"The host applies your reply only after exit and snapshot verification.\n"
         )
     boundary = (
-        "The host applies only the verified draft snapshot after this invocation ends. "
+        "Edit only owned paths. Leave no caches. Do not run tests, builds or analyzers here. "
+        "The engine runs project checks after handoff, including those required by AGENTS.md. "
         if profile.owns
-        else "Your draft is a read-only input for this assignment. Leave its files unchanged. "
+        else "The draft is read-only. "
     )
     wrapper = (
-        "\n\n## Native Local attempt boundary\n\n"
-        f"Your working directory is the private attempt draft `{profile.draft}`. "
-        "Use relative paths there. "
-        f"The packet workspace `{profile.target}` is authoritative. "
+        "\n\n## Native Local draft\n\n"
+        f"Work relative to `{profile.draft}` (no Git metadata). "
         f"{boundary}"
-        "Do not write to the authoritative workspace, `.git`, `.factory`, other drafts, "
-        "coordinator state or receipts. "
-        "Use the factory MCP tool (mcp__factory__factory_dispatch in Codex) with action "
-        "submit_report, draft and receipt_ids. Include only executions assigned to this node. "
-        "Use [] if none. The pending ID becomes effective only after "
-        "the host verifies the invocation and snapshot.\n"
+        f"Never write to the authoritative workspace `{profile.target}`, `.git`, `.factory`, "
+        "other drafts, coordinator state or receipts. "
+        "Use mcp__factory__factory_dispatch with action submit_report, draft and receipt_ids "
+        "from this node only ([] if none). After exit the host verifies the invocation "
+        "and snapshot before applying changes and confirming the pending ID.\n"
     )
     return packet + wrapper.encode("utf-8")
 
@@ -1920,6 +1933,7 @@ def profile_for(
             Assignment,
             validate_profile,
         )
+        from factory.runtime.reports.finish_requirements import verification_check_ids
 
         direct_route = validate_profile(profile, model)
         require(review is None, "Pydantic cannot accept a Review assignment")
@@ -1930,7 +1944,7 @@ def profile_for(
                 "harness": profile["harness"],
                 "route": direct_route,
                 "owned": list(owns),
-                "tests": [*task["scope"], *(check["id"] for check in task["required_checks"])],
+                "tests": [*task["scope"], *verification_check_ids(task["required_checks"])],
                 "source_hash": state["graph"]["sources"][task["source"]]["hash"],
             }
         )

@@ -30,7 +30,6 @@ from factory.isolated_runs.binding import (
     Binding,
     control_directory,
     read_binding,
-    runtime_fingerprint,
 )
 from factory.isolated_runs.contracts import (
     BranchDelivery,
@@ -66,6 +65,7 @@ from factory.project.profile_io import (
     configured_policy,
     use_project_locations,
 )
+from factory.runtime.contracts import runtime_fingerprint
 from factory.runtime.graph_inputs import PROPOSAL, ProposedGraph, approved_plan_graph
 from factory.runtime.implement_runtime import (
     acknowledge_pilot_answer,

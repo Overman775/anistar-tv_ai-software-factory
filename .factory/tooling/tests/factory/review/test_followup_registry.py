@@ -19,7 +19,8 @@ from factory.processes import engine
 from factory.project.profile_rules import registered_check as implement_check
 from factory.project.profile_rules import validate
 from factory.review import command_execution, review_run, subject
-from factory.review.command_plan import command_inputs, receipt_errors, scenario_is_covered
+from factory.review.check_receipts import receipt_errors, scenario_is_covered
+from factory.review.command_plan import resolve_command
 from factory.review.protocol.contracts import canonical_scope_hash, validate_manifest, wire_identity
 from factory.review.protocol.plan import prepare, validate_plan
 from factory.review.run_tool_checks import run_command
@@ -135,7 +136,7 @@ class FollowupRegistryTests(unittest.TestCase):
             manifest = run.subject["manifest"]
             self.assertEqual([], manifest["checks"])
             self.assertEqual(["late-response"], [row["id"] for row in manifest["followup_checks"]])
-            self.assertEqual(["check_player.py"], command_inputs(manifest, "late-response"))
+            self.assertEqual(["check_player.py"], resolve_command(manifest, "late-response").inputs)
             self.assertEqual([], validate_manifest(manifest))
             with self.assertRaisesRegex(ValueError, "Unknown check"):
                 review_run.check(opened["run_id"], "late-response", "not-mandatory")

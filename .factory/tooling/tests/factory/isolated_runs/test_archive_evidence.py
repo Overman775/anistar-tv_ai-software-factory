@@ -821,6 +821,8 @@ class ArchiveEvidenceTests(unittest.TestCase):
             ("source_hash", "a" * 64, "Archived check source or assignment differs"),
             ("dispatch_id", "foreign", "Archived check start, completion or dispatch differs"),
             ("command", ["expanded-launcher"], "Check result provenance differs"),
+            ("exit_code", -9, "normal exit"),
+            ("reason", "Unknown error", "block reason"),
             ("criteria", ["foreign"], "Archived command identity or assigned check differs"),
             ("engine_grant", "b" * 64, "Archived worker check has an engine grant"),
         ):
@@ -828,7 +830,14 @@ class ArchiveEvidenceTests(unittest.TestCase):
                 altered = deepcopy(state)
                 record = altered["executions"][command["execution_id"]]
                 if field == "command":
+                    assert isinstance(value, list)
                     record["result"]["command"] = value
+                elif field == "exit_code":
+                    assert isinstance(value, int)
+                    record["result"]["exit_code"] = value
+                elif field == "reason":
+                    assert isinstance(value, str)
+                    record["result"]["reason"] = value
                 elif field == "criteria":
                     assert isinstance(value, list)
                     record["spec"]["criteria"] = value
@@ -889,6 +898,19 @@ class ArchiveEvidenceTests(unittest.TestCase):
                         read_closed_journal(db, run, result)
                     db.execute("ROLLBACK TO missing")
                     db.execute("RELEASE missing")
+                    broken = deepcopy(state)
+                    stage = next(
+                        item
+                        for item in broken["executions"].values()
+                        if item["spec"]["id"] == "actual-tests"
+                    )
+                    stage["selection"]["tests"] = ["one", "two", "three", "unexecuted"]
+                    db.execute("SAVEPOINT excess")
+                    self._reseal(db, broken)
+                    with self.assertRaisesRegex(Invalid, "inconsistent completed and skipped IDs"):
+                        read_closed_journal(db, run, result)
+                    db.execute("ROLLBACK TO excess")
+                    db.execute("RELEASE excess")
                 parent["composite_stages"].reverse()
                 node = next(n for n in state["graph"]["nodes"] if n["id"] == "verify-label")
                 parent["engine_grant"] = verification.grant_for(state, node, parent)
@@ -1000,7 +1022,12 @@ class ArchiveEvidenceTests(unittest.TestCase):
         self.assertEqual(
             {"aggregate", "preflight"}, {c.check_id for c in checks if c.origin == "unknown"}
         )
-        parent["error"] = "Composite stage preflight: " + reason + " (invented)"
+        invented = "Composite stage preflight: " + reason + " (invented)"
+        parent["error"] = invented
+        self._reseal(db, state)
+        with self.assertRaisesRegex(Invalid, "block reason"):
+            read_closed_journal(db, run, result)
+        parent["result"]["reason"] = invented
         self._reseal(db, state)
         with self.assertRaisesRegex(Invalid, "Archived engine grant differs"):
             read_closed_journal(db, run, result)

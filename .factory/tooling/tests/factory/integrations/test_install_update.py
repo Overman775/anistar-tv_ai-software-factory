@@ -440,6 +440,18 @@ def test_real_rollback_across_engine_and_environment_switch(
                 for name, sha in original.items()
             )
 
+    # Doctor must exercise every parser before committing the update, including cold routes.
+    leaf = source / ".factory/tooling/factory/github/fetch_recent_notes.py"
+    original_leaf = leaf.read_text()
+    leaf.write_text(
+        original_leaf.replace("    return parser", "    raise ValueError('broken command parser')")
+    )
+    error = _execute(factory, env, "update", passes=False)
+    assert "broken command parser" in error["message"]
+    assert _execute(factory, env, "doctor") == initial
+    assert (target / ".venv").stat().st_ino == environment
+    leaf.write_text(original_leaf)
+
     bootstrap.write_text(start + "\nraise RuntimeError('broken candidate')\n")
     # The failure occurs in the freshly selected runtime, after the candidate swaps.
     cli = source / ".factory/tooling/factory/cli.py"

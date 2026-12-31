@@ -28,6 +28,7 @@ from factory.isolated_runs import macos_worker
         ("review_test_reading", ("bound reading", "fragments", "entire old source")),
         ("review_reply", ("directions", "gate", "NOT_APPLICABLE", "diff citations")),
         ("qa_resolution_evidence", ("source_evidence_locations", "path", "side", "range")),
+        ("qa_effect_evidence", ("effects", "requirement_id", "evidence", "quote", "line")),
         ("qa_reply", ("QA", "schema", "identity", "verdict")),
     ],
 )

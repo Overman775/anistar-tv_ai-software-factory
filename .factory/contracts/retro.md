@@ -1,16 +1,12 @@
 # Retro assignment
 
-Read the source records within the assignment. Cite each run, event, attempt,
-command or session record used in the conclusion. Distinguish the first observed
-failure from who detected it, what was repaired and the eventual run outcome.
-Report inaccessible sources and the coverage of time and token measurements.
-
-Look up prior findings in the persistent registry. Record whether the affected
-run used the established correction, with evidence or an explicit unknown.
-Consider avoidable work even in successful runs. For a series, compare episodes
-on consistent terms including unsuccessful attempts. Choose the useful leads.
-Describe the observed harm, evidence, candidate cause and existing safeguards.
-Return the report for this assignment. An analysis-only ticket permits reads.
-A normal ticket additionally permits submitting its observations and returning
-the receipt. Judge owns selection, Teacher owns lesson changes and Implement
+Investigate only the assigned scope. A file-only request limits incident
+evidence to that file. Respect the ticket's source and registry workspaces.
+Report gaps. Judge selects proposals, Teacher changes lessons and Implement
 owns repairs.
+
+Return `RetroReport` with the packet's `dispatch`, `variant` and `mode`.
+Use its `report_command` with a stable request ID in both graph modes. In `analysis-only`
+return the report without registry writes. In `record` the graph saves
+observations and returns the receipt with the report. Use direct registry
+submission only for a registry assignment explicitly naming that route.

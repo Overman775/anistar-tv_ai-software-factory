@@ -9,16 +9,14 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Literal
 
 from pydantic import ValidationError
 
-from factory import ocr_cli
-from factory.adapters import acpx_adapter
 from factory.cli_help import (
     ArgumentParser,
-    children,
-    describe,
     path_for,
+    prepare_help,
     render_help,
     topic_names,
 )
@@ -31,46 +29,18 @@ from factory.cli_output import (
     output_mode,
 )
 from factory.cli_topics import ERROR_GUIDANCE, command_summary, help_details
-from factory.context import context
-from factory.decompose import generate_task_graph, source_lock
 from factory.diagnostics.records import error_code
-from factory.gates import catalog
-from factory.github import fetch_note, fetch_recent_notes
 from factory.installation import diagnose, install_arguments, update_arguments
-from factory.integrations import cli as integrations_cli
-from factory.integrations import visibility
-from factory.isolated_runs.arguments import build_parser as run_arguments
+from factory.integrations import MODES, Mode
 from factory.locations import Installation, resolve_project
-from factory.planning import validate_plan
-from factory.processes import cli as process_cli
-from factory.processes import improvement_run, retro_run
-from factory.project import project
-from factory.project.initialize import initialize, require_trust
-from factory.project.profile_io import use_project_locations
-from factory.review import (
-    policy_import,
-    preview_cli,
-    review_run,
-    rules_cli,
-    run_tool_checks,
-    validate_review_protocol,
-)
-from factory.runtime import workflow_cli
-from factory.runtime.knowledge import cli as lessons
-from factory.runtime.observability import cli as telemetry
-from factory.runtime.retro import cli as retro
 from factory.runtime.workflow_core import Invalid, require
-from factory.runtime.workspace import preview_installed_workspace
 
 type Handler = Callable[[argparse.Namespace], int | None]
-type ParserHandler = Callable[[argparse.Namespace, argparse.ArgumentParser], int | None]
-type Configure = Callable[[argparse.ArgumentParser], argparse.ArgumentParser]
 
 
 @dataclass(frozen=True)
 class Command:
     name: str
-    configure: Configure
     bind: Callable[[argparse.ArgumentParser], Handler]
 
 
@@ -80,110 +50,250 @@ class Group:
     commands: tuple[Command | Group, ...]
 
 
-def command(name: str, configure: Configure, run: Handler) -> Command:
-    return Command(name, configure, lambda _parser: run)
+def _workflow(parser: argparse.ArgumentParser, *, checks: bool = False) -> Handler:
+    from factory.runtime import workflow_cli
+
+    workflow_cli.build_parser(parser, checks=checks)
+    return lambda args: workflow_cli.run(args, parser)
 
 
-def parser_command(name: str, configure: Configure, run: ParserHandler) -> Command:
-    def bind(parser: argparse.ArgumentParser) -> Handler:
-        return lambda args: run(args, parser)
+def _runs(parser: argparse.ArgumentParser) -> Handler:
+    from factory.isolated_runs.arguments import build_parser
 
-    return Command(name, configure, bind)
+    def run(args: argparse.Namespace) -> int | None:
+        from factory.isolated_runs.cli import execute
+
+        return execute(args)
+
+    build_parser(parser)
+    return run
 
 
-def _runs(args: argparse.Namespace) -> int | None:
-    from factory.isolated_runs.cli import execute
+def _process(name: Literal["planning", "decompose"], parser: argparse.ArgumentParser) -> Handler:
+    from factory.processes import cli
 
-    return execute(args)
+    cli.build_parser(parser)
+    return partial(cli.execute, name)
+
+
+def _ocr(parser: argparse.ArgumentParser, *, install: bool) -> Handler:
+    from factory import ocr_cli
+
+    configure = ocr_cli.build_install_parser if install else ocr_cli.build_diagnose_parser
+    configure(parser)
+    return partial(ocr_cli.run, install=install)
+
+
+def _integration(mode: Mode, parser: argparse.ArgumentParser) -> Handler:
+    from factory.integrations import cli
+
+    cli.build_parser(parser, mode=mode)
+    return partial(cli.run, mode=mode)
+
+
+def _lessons(parser: argparse.ArgumentParser) -> Handler:
+    from factory.runtime.knowledge import cli
+
+    cli.command_parser(parser)
+    return lambda args: cli.run(args, parser)
+
+
+def _retro(parser: argparse.ArgumentParser) -> Handler:
+    from factory.runtime.retro import cli
+
+    cli.build_parser(parser)
+    return cli.run
+
+
+def _improvement(parser: argparse.ArgumentParser) -> Handler:
+    from factory.processes import improvement_run
+
+    improvement_run.build_parser(parser)
+    return improvement_run.execute
+
+
+def _meta_retro(parser: argparse.ArgumentParser) -> Handler:
+    from factory.processes import retro_run
+
+    retro_run.build_parser(parser)
+    return retro_run.execute
+
+
+def _project(parser: argparse.ArgumentParser) -> Handler:
+    from factory.project import project
+
+    project.build_parser(parser)
+    return lambda args: project.run(args, parser)
+
+
+def _context(parser: argparse.ArgumentParser) -> Handler:
+    from factory.context import context
+
+    context.build_parser(parser)
+    return lambda args: context.run(args, parser)
+
+
+def _catalog(parser: argparse.ArgumentParser) -> Handler:
+    from factory.gates import catalog
+
+    catalog.build_parser(parser)
+    return catalog.run
+
+
+def _telemetry(parser: argparse.ArgumentParser) -> Handler:
+    from factory.runtime.observability import cli
+
+    cli.build_parser(parser)
+    return cli.run
+
+
+def _acpx(parser: argparse.ArgumentParser) -> Handler:
+    from factory.adapters import acpx_adapter
+
+    acpx_adapter.build_parser(parser)
+    return lambda args: acpx_adapter.run(args, parser)
+
+
+def _validate_plan(parser: argparse.ArgumentParser) -> Handler:
+    from factory.planning import validate_plan
+
+    validate_plan.build_parser(parser)
+    return validate_plan.run
+
+
+def _task_graph(parser: argparse.ArgumentParser) -> Handler:
+    from factory.decompose import generate_task_graph
+
+    generate_task_graph.build_parser(parser)
+    return generate_task_graph.run
+
+
+def _source_lock(parser: argparse.ArgumentParser) -> Handler:
+    from factory.decompose import source_lock
+
+    source_lock.build_parser(parser)
+    return source_lock.run
+
+
+def _review(parser: argparse.ArgumentParser) -> Handler:
+    from factory.review import review_run
+
+    review_run.build_parser(parser)
+    return review_run.run
+
+
+def _review_rules(parser: argparse.ArgumentParser) -> Handler:
+    from factory.review import rules_cli
+
+    rules_cli.build_parser(parser)
+    return rules_cli.run
+
+
+def _review_preview(parser: argparse.ArgumentParser) -> Handler:
+    from factory.review import preview_cli
+
+    preview_cli.build_parser(parser)
+    return preview_cli.run
+
+
+def _policy_import(parser: argparse.ArgumentParser) -> Handler:
+    from factory.review import policy_import
+
+    policy_import.build_parser(parser)
+    return policy_import.run
+
+
+def _validate_review(parser: argparse.ArgumentParser) -> Handler:
+    from factory.review import validate_review_protocol
+
+    validate_review_protocol.build_parser(parser)
+    return validate_review_protocol.run
+
+
+def _review_checks(parser: argparse.ArgumentParser) -> Handler:
+    from factory.review import run_tool_checks
+
+    run_tool_checks.build_parser(parser)
+    return run_tool_checks.run
+
+
+def _note(parser: argparse.ArgumentParser) -> Handler:
+    from factory.github import fetch_note
+
+    fetch_note.build_parser(parser)
+    return fetch_note.run
+
+
+def _recent_notes(parser: argparse.ArgumentParser) -> Handler:
+    from factory.github import fetch_recent_notes
+
+    fetch_recent_notes.build_parser(parser)
+    return fetch_recent_notes.run
 
 
 def routes() -> tuple[Command | Group, ...]:
     return (
-        parser_command("workflow", workflow_cli.build_parser, workflow_cli.run),
-        command("runs", run_arguments, _runs),
-        parser_command("checks", partial(workflow_cli.build_parser, checks=True), workflow_cli.run),
-        parser_command("lessons", lessons.command_parser, lessons.run),
-        command("retro", retro.build_parser, retro.run),
-        Group(
-            "self-improvement",
-            (command("run", improvement_run.build_parser, improvement_run.execute),),
-        ),
-        Group("meta-retro", (command("run", retro_run.build_parser, retro_run.execute),)),
-        parser_command("project", project.build_parser, project.run),
-        parser_command("context", context.build_parser, context.run),
-        command("catalog", catalog.build_parser, catalog.run),
-        command("telemetry", telemetry.build_parser, telemetry.run),
-        parser_command("acpx", acpx_adapter.build_parser, acpx_adapter.run),
+        Command("workflow", _workflow),
+        Command("runs", _runs),
+        Command("checks", partial(_workflow, checks=True)),
+        Command("lessons", _lessons),
+        Command("retro", _retro),
+        Group("self-improvement", (Command("run", _improvement),)),
+        Group("meta-retro", (Command("run", _meta_retro),)),
+        Command("project", _project),
+        Command("context", _context),
+        Command("catalog", _catalog),
+        Command("telemetry", _telemetry),
+        Command("acpx", _acpx),
         Group(
             "ocr",
             (
-                command(
-                    "install", ocr_cli.build_install_parser, partial(ocr_cli.run, install=True)
-                ),
-                command(
-                    "diagnose", ocr_cli.build_diagnose_parser, partial(ocr_cli.run, install=False)
-                ),
+                Command("install", partial(_ocr, install=True)),
+                Command("diagnose", partial(_ocr, install=False)),
             ),
         ),
-        Group(
-            "integrations",
-            tuple(
-                command(
-                    mode,
-                    partial(integrations_cli.build_parser, mode=mode),
-                    partial(integrations_cli.run, mode=mode),
-                )
-                for mode in integrations_cli.MODES
-            ),
-        ),
+        Group("integrations", tuple(Command(mode, partial(_integration, mode)) for mode in MODES)),
         Group(
             "planning",
             (
-                command("validate", validate_plan.build_parser, validate_plan.run),
-                command("run", process_cli.build_parser, partial(process_cli.execute, "planning")),
+                Command("validate", _validate_plan),
+                Command("run", partial(_process, "planning")),
             ),
         ),
         Group(
             "decompose",
             (
-                command("run", process_cli.build_parser, partial(process_cli.execute, "decompose")),
-                command("graph", generate_task_graph.build_parser, generate_task_graph.run),
-                command("source-lock", source_lock.build_parser, source_lock.run),
+                Command("run", partial(_process, "decompose")),
+                Command("graph", _task_graph),
+                Command("source-lock", _source_lock),
             ),
         ),
         Group(
             "review",
             (
-                command("run", review_run.build_parser, review_run.run),
-                command("rules", rules_cli.build_parser, rules_cli.run),
-                command("preview", preview_cli.build_parser, preview_cli.run),
-                command("policy-import", policy_import.build_parser, policy_import.run),
-                command(
-                    "validate",
-                    validate_review_protocol.build_parser,
-                    validate_review_protocol.run,
-                ),
-                command("checks", run_tool_checks.build_parser, run_tool_checks.run),
+                Command("run", _review),
+                Command("rules", _review_rules),
+                Command("preview", _review_preview),
+                Command("policy-import", _policy_import),
+                Command("validate", _validate_review),
+                Command("checks", _review_checks),
             ),
         ),
-        Group(
-            "pr",
-            (
-                command("note", fetch_note.build_parser, fetch_note.run),
-                command(
-                    "recent-notes",
-                    fetch_recent_notes.build_parser,
-                    fetch_recent_notes.run,
-                ),
-            ),
-        ),
+        Group("pr", (Command("note", _note), Command("recent-notes", _recent_notes))),
     )
+
+
+def bind_command(command: Command, installed: bool, parser: argparse.ArgumentParser) -> None:
+    parser.set_defaults(_factory_handler=command.bind(parser))
+    if installed and command.name in {"workflow", "acpx", "runs", "project"}:
+        parser.set_defaults(config=None)
 
 
 def add_routes(
     subcommands: argparse._SubParsersAction[argparse.ArgumentParser],
     path: tuple[str, ...],
     commands: tuple[Command | Group, ...],
+    installed: bool,
 ) -> None:
     for command in commands:
         command_path = (*path, command.name)
@@ -191,10 +301,10 @@ def add_routes(
         parser = subcommands.add_parser(command.name, help=summary)
         if isinstance(command, Group):
             children = parser.add_subparsers(required=True, title="commands", metavar="COMMAND")
-            add_routes(children, command_path, command.commands)
+            add_routes(children, command_path, command.commands, installed)
         else:
-            command.configure(parser)
-            parser.set_defaults(_factory_handler=command.bind(parser))
+            assert isinstance(parser, ArgumentParser)
+            parser.configure = partial(bind_command, command, installed and not path)
 
 
 def build_parser(*, installed: bool = False) -> argparse.ArgumentParser:
@@ -239,22 +349,9 @@ def build_parser(*, installed: bool = False) -> argparse.ArgumentParser:
             _factory_handler=lambda _args: doctor.error("Use the installed Factory launcher")
         )
 
-    add_routes(subcommands, path_for(parser), routes())
-    if installed:
-        children(parser)["workflow"].set_defaults(config=None)
-        children(parser)["acpx"].set_defaults(config=None)
-        children(parser)["runs"].set_defaults(config=None)
-        children(parser)["project"].set_defaults(config=None)
+    add_routes(subcommands, path_for(parser), routes(), installed)
     prepare_help(parser)
     return parser
-
-
-def prepare_help(
-    parser: argparse.ArgumentParser, ancestors: tuple[argparse.ArgumentParser, ...] = ()
-) -> None:
-    describe(parser, ancestors)
-    for child in dict.fromkeys(children(parser).values()):
-        prepare_help(child, (*ancestors, parser))
 
 
 def normalize_help_args(args: list[str]) -> list[str]:
@@ -268,6 +365,10 @@ def normalize_help_args(args: list[str]) -> list[str]:
 
 
 def _installed_project(installation: Installation, args: argparse.Namespace) -> int:
+    from factory.integrations import visibility
+    from factory.project.initialize import initialize, require_trust
+    from factory.project.profile_io import use_project_locations
+
     settings = installation.method / "factory.yaml"
     require(
         args.config is None or Path(args.config).absolute() == settings,
@@ -306,15 +407,20 @@ def _installed_command(installation: Installation, args: argparse.Namespace) -> 
             args.config is None or Path(args.config) == installation.method / "factory.yaml",
             "Use the selected method",
         )
+        from factory.runtime.workspace import preview_installed_workspace
+
         selection = preview_installed_workspace(installation, Path(args.workspace))
         emit_json({"ok": True, "result": selection})
         return 0
     if args._factory_command == "lessons":
+        from factory.runtime.knowledge import cli as lessons
+
         with lessons.installed_controller(installation, args.workspace):
             return args._factory_handler(args) or 0
     acpx_setup = args._factory_command == "acpx" and args.action in {"doctor", "setup"}
     if args._factory_command in {"integrations", "ocr"} or acpx_setup:
         from factory.database.sqlite.adapter import use_project_store
+        from factory.project.profile_io import use_project_locations
 
         workspace = Path(args.workspace) if acpx_setup else Path.cwd()
         locations = resolve_project(installation, workspace)
@@ -335,6 +441,8 @@ def _installed_command(installation: Installation, args: argparse.Namespace) -> 
 
         return execute_installed(installation, args)
     if args._factory_command == "telemetry":
+        from factory.runtime.observability import cli as telemetry
+
         return telemetry.execute_installed(installation, args)
     raise Invalid("Installed command requires the bound project storage adapter")
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from pathlib import Path
 from typing import Annotated, Literal
@@ -14,53 +13,9 @@ from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, with_confi
 from typing_extensions import TypedDict
 
 from factory import file_reader
-from factory.gates.catalog import core_result as core_result
-from factory.gates.gate_contract import EvidenceText, GateResult
-from factory.gates.gate_contract import digest as digest
-from factory.gates.gate_contract import evidence as evidence
-from factory.planning.plan_document import API_EVIDENCE_TYPES as API_EVIDENCE_TYPES
-from factory.planning.plan_document import CAPABILITY_RE as CAPABILITY_RE
-from factory.planning.plan_document import CONTINUATIONS as CONTINUATIONS
-from factory.planning.plan_document import DECISION_ID_RE as DECISION_ID_RE
-from factory.planning.plan_document import DECISION_REFERENCE_RE as DECISION_REFERENCE_RE
-from factory.planning.plan_document import EMPTY_VALUES as EMPTY_VALUES
-from factory.planning.plan_document import EXTERNAL_ID_RE as EXTERNAL_ID_RE
-from factory.planning.plan_document import FORBIDDEN_METADATA as FORBIDDEN_METADATA
-from factory.planning.plan_document import HANDOFFS as HANDOFFS
-from factory.planning.plan_document import NO_MATERIAL_DECISIONS as NO_MATERIAL_DECISIONS
-from factory.planning.plan_document import PLAN_ID_RE as PLAN_ID_RE
-from factory.planning.plan_document import PLAN_STATES as PLAN_STATES
-from factory.planning.plan_document import (
-    PREAUTHORIZED_CONTINUATIONS as PREAUTHORIZED_CONTINUATIONS,
-)
-from factory.planning.plan_document import REQUIRED_HEADINGS as REQUIRED_HEADINGS
-from factory.planning.plan_document import REQUIRED_METADATA as REQUIRED_METADATA
-from factory.planning.plan_document import SOURCES as SOURCES
-from factory.planning.plan_document import URL_RE as URL_RE
-
-# Compatibility exports: existing imports and command entry points stay valid.
-from factory.planning.plan_document import declared_capabilities as declared_capabilities
-from factory.planning.plan_document import error as error
-from factory.planning.plan_document import extract_section as extract_section
-from factory.planning.plan_document import is_separator as is_separator
-from factory.planning.plan_document import parse_metadata as parse_metadata
-from factory.planning.plan_document import split_row as split_row
-from factory.planning.plan_document import table_after_header as table_after_header
-from factory.planning.plan_document import validate_applicability as validate_applicability
-from factory.planning.plan_revision import PlanRevision
-from factory.planning.plan_revision import normalize_url as normalize_url
-from factory.planning.plan_revision import semantic_normal_form as semantic_normal_form
-from factory.planning.plan_revision import validate_transition as validate_transition
-from factory.planning.plan_rules import validate_api_evidence as validate_api_evidence
-from factory.planning.plan_rules import validate_cross_section as validate_cross_section
-from factory.planning.plan_rules import validate_decisions as validate_decisions
-from factory.planning.plan_rules import (
-    validate_external_boundaries as validate_external_boundaries,
-)
-from factory.planning.plan_rules import validate_metadata as validate_metadata
-from factory.planning.plan_rules import validate_pseudocode as validate_pseudocode
-from factory.planning.plan_rules import validate_structure as validate_structure
-from factory.tasks.criteria import plan_criteria as plan_criteria
+from factory.gates.catalog import core_result
+from factory.gates.gate_contract import EvidenceText, GateResult, digest, evidence
+from factory.planning.plan_rules import validate
 from factory.validation import validation_message
 
 
@@ -90,51 +45,6 @@ class PlanResult(TypedDict):
 
 COMPLETION_REVIEW = TypeAdapter[CompletionReview](CompletionReview)
 PLAN_RESULT = TypeAdapter[PlanResult](PlanResult)
-
-
-def validate_acceptance(text: str) -> list[dict[str, str]]:
-    """Check acceptance placement and capability references."""
-    errors = []
-    try:
-        if "### Acceptance criteria" not in extract_section(text, "## Readiness and verification"):
-            raise ValueError("Acceptance table belongs in readiness section")
-        criteria = plan_criteria(text)
-        known = declared_capabilities(text)
-        for criterion in criteria:
-            applies = criterion["applies_to"]
-            if applies != "global" and not set(re.findall(r"CAP-\d{2,}", applies)) <= known:
-                errors.append(
-                    error("ACCEPTANCE_INVALID", "Acceptance references unknown capability")
-                )
-    except ValueError as exc:
-        errors.append(error("ACCEPTANCE_INVALID", str(exc)))
-    return errors
-
-
-def validate(
-    text: str,
-    phase: str = "draft",
-    previous_text: str | None = None,
-    *,
-    change_kind: str = "auto",
-    change_evidence: str = "",
-) -> list[dict[str, str]]:
-    revision = PlanRevision(text)
-    metadata, errors = revision.metadata, revision.metadata_errors.copy()
-    errors.extend(validate_structure(text))
-    errors.extend(validate_acceptance(text))
-    errors.extend(validate_pseudocode(text))
-    errors.extend(validate_metadata(metadata, phase))
-    errors.extend(validate_decisions(text))
-    errors.extend(validate_external_boundaries(text))
-    errors.extend(validate_api_evidence(text))
-    errors.extend(validate_cross_section(text, metadata))
-    if previous_text is not None:
-        transition_issues = revision.transition_errors(
-            PlanRevision(previous_text), change_kind=change_kind, change_evidence=change_evidence
-        )
-        errors += [issue for issue in transition_issues if issue not in errors]
-    return errors
 
 
 def build_parser(

@@ -50,9 +50,9 @@ def test_judge_packet_without_project_checks_instructs_observation_copy(
         item["content"] for item in instructions if item["path"].endswith("/contracts/judge.md")
     )
     guidance = (
-        "For each required observation reported as PASS, copy the assigned id, category, "
-        "kind, assessor, criteria and method exactly into the result. Supply current "
-        "evidence for the observation."
+        "For each passing observation copy the assigned id, category, kind, assessor, "
+        "criteria and method exactly into `checks[]`. Set `checks[].result` to PASS "
+        "and supply current evidence as a string in `checks[].evidence`."
     )
     assert guidance in " ".join(judge.split())
     assert guidance.encode() in b" ".join(render(packet).split())

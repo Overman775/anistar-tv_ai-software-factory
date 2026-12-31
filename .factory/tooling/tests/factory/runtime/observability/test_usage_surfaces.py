@@ -43,8 +43,9 @@ from factory.processes.records import Attempt as ProcessAttempt
 from factory.processes.records import ProcessRun, ProcessState, command_identity
 from factory.processes.retro_sources import workflow_material
 from factory.project.profile_io import fingerprint
+from factory.review.check_receipts import stage_execution_id
 from factory.review.command_execution import _directory, attempt_identity, capture_command_evidence
-from factory.review.command_plan import plan_hash, stage_execution_id
+from factory.review.command_plan import resolve_command
 from factory.review.protocol.contracts import wire_identity
 from factory.review.report_versions import ReviewRequest, origin_identity, versioned_report
 from factory.runtime.contracts import LedgerEvent
@@ -480,7 +481,7 @@ class UsageSurfacesTests(unittest.TestCase):
                 "tool_id": tool,
                 "status": "PASS",
                 "attempt_id": attempt,
-                "plan_hash": plan_hash(current_manifest, tool),
+                "plan_hash": resolve_command(current_manifest, tool).digest,
                 "input_hash": "e" * 64,
                 "stages": [
                     {

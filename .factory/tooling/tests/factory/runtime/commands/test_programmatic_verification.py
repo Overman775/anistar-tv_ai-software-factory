@@ -18,7 +18,7 @@ import pytest
 
 from devtools.subject import CHECKOUT, Subject, prepared_subject
 from factory.runtime import command_worker, verification
-from factory.runtime.commands.evidence import check_receipts
+from factory.runtime.commands.evidence import check_output, check_receipts
 from factory.runtime.commands.execution import CheckExecution
 from factory.runtime.contracts import CommandResult, ExecutionReceipt, PendingCheck
 from factory.runtime.run_journal import RunJournal
@@ -188,9 +188,14 @@ def test_selected_red_green_and_reopen(
     reopened = Ledger(checker)
     assert verification.execute(reopened, red_op) == red
     assert_receipt(reopened, red["execution_id"])
-    receipt = reopened.read()["executions"][red["execution_id"]]
+    red_state = reopened.read()
+    receipt = red_state["executions"][red["execution_id"]]
     assert receipt["selection"]["tests"] == [TEST + "[1]"]
     assert "assert 1 == 2" in command_worker.artifact(checker, receipt, "").read_text()
+
+    receipt["verification"][0]["result"] = "PASS"
+    with pytest.raises(Invalid, match="failing stage"):
+        check_output(checker, red_state, receipt)
 
     probe(checker, 1)
     with pytest.raises(Invalid, match="inputs changed"):
@@ -236,7 +241,17 @@ def test_selected_red_green_and_reopen(
         forged = state["executions"][green["execution_id"]]["result"].copy()
         forged["exit_code"] = 42
         check_receipts(checker, state, NODE, [forged], complete=False, engine=True)
+    stripped = reopened.read()
+    stripped["executions"][green["execution_id"]].pop("verification")
+    with pytest.raises(Invalid, match="Filtered Make.*evidence"):
+        check_receipts(checker, stripped, NODE, [green], complete=False, engine=True)
+    changed = reopened.read()
+    altered = changed["executions"][green["execution_id"]]
+    altered["verification"][0]["counts"]["selected"] = 7
+    with pytest.raises(Invalid, match="inconsistent"):
+        check_output(checker, changed, altered)
     green_record = state["executions"][green["execution_id"]]
+    assert "process_facts" not in receipt and "process_facts" not in green_record
     retained = command_worker.artifact(checker, green_record, "").with_suffix(".filtered-make")
     report = retained / "result.json"
     report.write_text(report.read_text() + "\n")
@@ -512,6 +527,11 @@ def test_composite_requires_each_real_child_receipt_on_reopen(
     if fault is None:
         assert parent["result"] == "PASS"
         assert parent_record["output_hash"] != child_record["output_hash"]
+        grant = child_record.pop("engine_grant")
+        for result in (parent_result, child_result):
+            with pytest.raises(Invalid, match="composite"):
+                check_receipts(root, state, NODE, [result], complete=False, engine=True)
+        child_record["engine_grant"] = grant
         (root / child_record["output"]).unlink()
         with pytest.raises(Invalid, match="Runner output missing or changed"):
             verification.execute(reopened, operation)

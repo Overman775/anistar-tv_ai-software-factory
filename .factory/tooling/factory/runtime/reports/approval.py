@@ -1,12 +1,11 @@
 """Verify a narrowly scoped continuation after an external decision."""
 
 import re
-from copy import deepcopy
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
 
-from factory.project.profile_rules import project_check_graph, project_checks
+from factory.project.profile_rules import project_checks
 from factory.runtime.commands.evidence import check_receipts
 from factory.runtime.contracts import (
     ApprovalRequest,
@@ -14,83 +13,15 @@ from factory.runtime.contracts import (
     ExecutionReceipt,
     LockedGraph,
     Node,
-    Report,
     State,
 )
 from factory.runtime.reports import finish_requirements
 from factory.runtime.workflow_core import Invalid, graph_identity, require, snapshot
+from factory.runtime.workflow_graph import extend_verification_scope, require_unbound_graph
 from factory.tasks.contracts import Task
 from factory.validation import validation_message
 
 APPROVAL_REQUEST = TypeAdapter[ApprovalRequest](ApprovalRequest)
-
-
-def bind_request(root: Path, state: State, node: Node, task: Task, report: Report) -> None:
-    request = report["approval_request"]
-    require(
-        node["stage"] == "verify"
-        and report["outcome"] == "BLOCKED"
-        and report.get("stage_result") == "APPROVAL_REQUIRED"
-        and not report.get("observed_source_drift"),
-        "Approval requires a current blocked verification",
-    )
-    action = request["action"]
-    require(
-        not ({"revision", "added_preimages", "id"} & request.keys()),
-        "Approval request runtime identity is assigned by the ledger",
-    )
-    before = report["files"]
-    latest = {
-        receipt["spec"]["id"]: receipt
-        for receipt in state.get("executions", {}).values()
-        if receipt["node_id"] == node["id"] and receipt["dispatch_id"] == report["dispatch_id"]
-    }
-    failed = [receipt for receipt in latest.values() if receipt["status"] != "PASS"]
-    require(
-        len(failed) == 1 and failed[0]["status"] == "FAIL",
-        "Approval requires a single isolated failed check",
-    )
-    failed_id = failed[0]["spec"]["id"]
-    profile = state["config"]["_project"]["data"]
-    policies = project_checks(profile, all_processes=False)
-    policy = next(
-        (
-            check
-            for check in policies
-            if check["id"] == failed_id and check.get("approval_action") == action
-        ),
-        None,
-    )
-    if policy is None:
-        raise Invalid("Failed check does not allow this approval action")
-    result = failed[0].get("result")
-    require(
-        result is not None
-        and result.get("execution_id") == request.get("execution_id")
-        and result in report.get("checks", []),
-        "Approval request needs the current failed check receipt",
-    )
-    require(
-        not any(finding.get("blocking") for finding in report.get("findings", [])),
-        "Approval cannot resolve a blocking finding",
-    )
-    deferred = project_check_graph(profile, all_processes=False).affected_by({failed_id})
-    required = {check["id"] for check in task["required_checks"] if check["kind"] != "observation"}
-    missing = required - latest.keys() - deferred
-    require(not missing, "Missing required check before approval: " + ", ".join(sorted(missing)))
-
-    checks = list(report["checks"])
-    reported = {check.get("id") for check in checks}
-    for check_id, receipt in latest.items():
-        if check_id not in reported:
-            current = receipt.get("result")
-            if current is None:
-                raise Invalid(f"Missing runner result before approval: {check_id}")
-            checks.append(current)
-    check_receipts(root, state, node["id"], checks, complete=False, require_pass=False)
-    report["approval_request"] = _bind_candidate(
-        root, state, node, task, request, before, policy.get("approval_path_regex")
-    )
 
 
 def _bind_candidate(
@@ -186,11 +117,7 @@ def bind_engine_request(
     assert configured is not None
     profile = state["config"]["_project"]["data"]
     required = finish_requirements.independent_approval_checks(profile, node, task, cid)
-    observed: list[CheckResult] = [
-        record["result"]
-        for check_id, record in retained.items()
-        if check_id in required or check_id == cid
-    ]
+    observed: list[CheckResult] = [record["result"] for record in retained.values()]
     missing = required - {check["id"] for check in observed if check["result"] == "PASS"}
     require(
         not missing,
@@ -231,6 +158,7 @@ def expanded_graph(state: State, node: Node, request: ApprovalRequest) -> Locked
     added = request.get("added_preimages", {})
     if not added:
         return state["graph"]
+    require_unbound_graph(state)
     require(
         not any(
             set(added) & set(task["scope"])
@@ -239,9 +167,7 @@ def expanded_graph(state: State, node: Node, request: ApprovalRequest) -> Locked
         ),
         "Approval scope extension overlaps another task",
     )
-    graph = deepcopy(state["graph"])
-    graph["tasks"][node["task"]]["scope"].extend(added)
-    return graph
+    return extend_verification_scope(state["graph"], node["task"], list(added))
 
 
 def validate_resume(

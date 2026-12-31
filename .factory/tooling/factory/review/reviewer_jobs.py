@@ -14,7 +14,8 @@ from factory.processes.records import Attempt, ProcessRun
 from factory.project.contracts import Nonblank
 from factory.project.review_definition import DIRECTIONS
 from factory.review import command_execution, followup_checks, grouping, grouping_owner
-from factory.review.command_plan import scenario_is_covered, stages_for
+from factory.review.check_receipts import scenario_is_covered
+from factory.review.command_plan import resolve_command
 from factory.review.decisions import (
     Method,
     check_evidence,
@@ -193,12 +194,7 @@ def validate_question(run: ProcessRun, manifest: dict[str, Any], value: object) 
             any(check["id"] == test["check_id"] for check in manifest["checks"]),
             "Review test subject names a check outside the pinned plan",
         )
-        require(
-            any(
-                stage["id"] == test["stage_id"] for stage in stages_for(manifest, test["check_id"])
-            ),
-            "Review test subject names a stage outside the pinned check",
-        )
+        resolve_command(manifest, test["check_id"]).stage(test["stage_id"])
         if followup := test.get("followup_check_id"):
             require(
                 any(check["id"] == followup for check in manifest.get("followup_checks", [])),

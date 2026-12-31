@@ -295,7 +295,7 @@ class CLIHelpTests(unittest.TestCase):
             (sqlite3.DatabaseError("private backend value"), "database_error"),
         ):
             with self.subTest(code=code):
-                with patch("factory.cli.workflow_cli.run", side_effect=failure):
+                with patch("factory.runtime.workflow_cli.run", side_effect=failure):
                     output = StringIO()
                     with redirect_stdout(output):
                         self.assertEqual(main(["workflow", "status", "--json"]), 1)
@@ -325,6 +325,27 @@ class CLIHelpTests(unittest.TestCase):
             self.assertNotIn("Traceback", result.stderr)
             self.assertNotIn("private input value", result.stdout + result.stderr)
             self.assertEqual(json.loads(result.stdout)["error"]["code"], "invalid_operation")
+
+    def test_config_and_check_help_do_not_import_the_run_ledger(self) -> None:
+        script = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from factory.cli import main; "
+            "assert main(['help', 'checks', 'run']) == 0; "
+            "assert main(['workflow', 'config']) == 0; "
+            "assert 'factory.runtime.workflow' not in sys.modules"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                [sys.executable, "-c", script, str(TOOLS)],
+                check=False,
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--request", result.stdout)
+        self.assertRegex(result.stdout.splitlines()[-1], r"^[a-f0-9]{64}$")
 
     def test_printed_config_pin_and_instruction_examples_run(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

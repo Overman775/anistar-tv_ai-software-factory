@@ -373,10 +373,11 @@ class ToolBoundaryTests(unittest.TestCase):
 
         class Process:
             pid = 42
+            code = 7
 
             def wait(self, timeout: float | None = None) -> int:
                 events.append(("wait", timeout))
-                return 7
+                return self.code
 
             def kill(self) -> None:
                 raise AssertionError("Unexpected kill on completed process")
@@ -398,6 +399,16 @@ class ToolBoundaryTests(unittest.TestCase):
             self.assertEqual((7, "FAIL", None), result)
             self.assertEqual([("spawn", ["fake-check"]), ("started", 42), ("wait", 9)], events)
             self.assertEqual(b"failure evidence", output.read_bytes())
+            Process.code = -9
+            code, status, error = execute_check(
+                {"argv": ["fake-check"], "cwd": ".", "timeout_seconds": 9},
+                Path(directory),
+                Path(directory) / "killed.log",
+                lambda _: None,
+                popen=popen,
+            )
+            self.assertEqual((code, status), (-9, "BLOCKED"))
+            self.assertIn("normal exit", error or "")
 
     @pytest.mark.level("integration")
     def test_corrupt_persisted_types_fail_before_a_transition_or_write(self) -> None:
@@ -641,12 +652,14 @@ class ToolBoundaryTests(unittest.TestCase):
         original = record_bytes(f.ledger)
         packet = implement_packet(state, "write-label")
         self.assertEqual(packet, validate_packet(packet))
-        for invalid in ({}, None, {**packet["task"]["required_checks"][0], "execution": None}):
+        check = state["graph"]["tasks"]["label"]["required_checks"][0]
+        for invalid in ({}, None, {**check, "execution": None}):
             malformed = deepcopy(packet)
-            malformed["task"]["required_checks"][0] = invalid
+            malformed["task"]["required_checks"] = [invalid]
             with self.subTest(spec=invalid), self.assertRaisesRegex(ValueError, "required_checks"):
                 validate_packet(malformed)
         projected = deepcopy(packet["task"])
+        projected["required_checks"] = [deepcopy(check)]
         projected["required_checks"][0].pop("id")
         with (
             patch("factory.runtime.scheduling.assignment.projected_task", return_value=projected),
@@ -677,8 +690,31 @@ class ToolBoundaryTests(unittest.TestCase):
         f.require_fixture_review()
         f.init()
         f.start("write-label")
-        packet = implement_packet(f.ledger.read(), "write-label")
-        self.assertEqual([command, observation], packet["task"]["required_checks"])
+        state = f.ledger.read()
+        packet = implement_packet(state, "write-label")
+        self.assertTrue(packet["finish_requirements"]["require_writes_ready"])
+        self.assertEqual([], packet["task"]["required_checks"])
+        self.assertNotIn("check_commands", packet)
+        task = state["graph"]["tasks"]["label"]
+        self.assertEqual([command, observation], task["required_checks"])
+        self.assertEqual(task["acceptance_ids"], packet["task"]["acceptance_ids"])
+        self.assertEqual(task["scope"], packet["task"]["scope"])
+        assignment = state["nodes"]["write-label"]["assignment"]
+        self.assertNotIn("regression_check_ids", assignment["requirements"])
+        tests = packet["regression_check_ids"]
+        self.assertEqual(["behavior"], tests)
+        report = f.report("write-label")
+        for unassigned in ("unknown", observation["id"]):
+            report["write_result"]["tests"] = [unassigned]
+            with (
+                self.subTest(check=unassigned),
+                self.assertRaisesRegex(Invalid, "Regression evidence"),
+            ):
+                f.ledger.finish("write-label", report)
+            self.assertEqual(state, f.ledger.read())
+        report["write_result"]["tests"] = tests
+        f.ledger.finish("write-label", report)
+        self.assertEqual("PASS", f.verify()["outcome"])
 
     @pytest.mark.level("integration")
     def test_report_validation_redacts_discriminator_and_dynamic_key(self) -> None:

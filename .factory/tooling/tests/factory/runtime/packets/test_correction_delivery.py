@@ -73,26 +73,26 @@ def _scenario(
     f = WorkflowFixture(request.addfinalizer)
     f.require_fixture_review()
     f.fixture_policy += """gates:
-- id: expanded-work
-  at: [implement.work]
+- id: expanded-verify
+  at: [implement.verify]
   checks:
   - id: expanded-label
-    kind: codegen
+    kind: static
     level: slice
     for:
       paths_any: [lib/supplement.dart]
-    method: Refresh generated label.
+    method: Check the supplementary label.
     execution:
-      argv: [/usr/bin/true]
+      argv: [test, -s, lib/supplement.dart]
       cwd: .
-      outputs: [lib/supplement.dart]
+      inputs: [lib/supplement.dart]
       timeout_seconds: 10
 """
     (check,) = f.verification_commands
     f.register_checks(
         {**check, "execution": {**check["execution"], "inputs": ["lib/supplement.dart"]}}
     )
-    (f.root / "lib/supplement.dart").write_text("Fixture generation output.")
+    (f.root / "lib/supplement.dart").write_text("Fixture supplementary label.")
     if escalate:
         profile = f.config["profiles"]["implementer"]
         profile["escalation"] = {"to": "senior-implementer", "after_failed_attempts": 1}
@@ -154,7 +154,6 @@ def _scenario(
     author = next(n for n in revised["nodes"] if n["id"] == AUTHOR)
     author["read"] = ["pin.md"]
     author["owns"].append("lib/supplement.dart")
-    author["resources"] = ["project-checks"]
     (f.root / "pin.md").write_text(CURRENT_PIN)
     f.ledger.reintake(
         revised, "New approved pin and read scope", "fixture authorization", documents=["pin.md"]
@@ -200,9 +199,14 @@ def test_compact_correction_reconstructs_mandatory_material_and_checks_exact_ack
         render({k: v for k, v in saved.items() if k != "correction_delivery"})
     )
     assert stats["retained_instruction_bytes"] >= len((f.root / "AGENTS.md").read_bytes())
-    assert saved["finish_requirements"]["gates"] == [
-        {"id": "expanded-work", "at": "implement.work", "checks": ["expanded-label"]}
-    ]
+    assert "expanded-label" in saved["regression_check_ids"]
+    assert "expanded-label" not in old_raw["regression_check_ids"]
+    assert not saved.get("check_commands")
+    state = f.ledger.read()
+    verify = next(n for n in state["graph"]["nodes"] if n["stage"] == "verify")
+    assert {"id": "expanded-verify", "at": "implement.verify", "checks": ["expanded-label"]} in (
+        f.ledger.finish_requirements(state, verify)["gates"]
+    )
     assert saved["review_findings"]["REV-1"]["summary"] == FINDING
 
     # Reload the process and reject a reissued bootstrap without a fresh adapter observation.

@@ -2,7 +2,7 @@
 
 ## 1. Выбор процесса
 
-В репозитории хранится [исходная поставка](../.factory/workflow/README.md#source-development) Current из OverFactory Lab (`07d61f19`) с настройками AniStar. Из корня проекта выполните `.factory/tooling/bin/cli setup` с Python 3.14. Команда `.factory/tooling/bin/cli workflow config --role implementer` показывает выбранный профиль. Для проверки архитектора укажите `--role architect`. Персональная установка Factory Local обслуживается отдельно.
+В репозитории хранится [исходная поставка](../.factory/workflow/README.md#source-development) Current из OverFactory Lab (`0860868d`) с настройками AniStar. Из корня проекта выполните `.factory/tooling/bin/cli setup` с Python 3.14. Команда `.factory/tooling/bin/cli workflow config --role implementer` показывает выбранный профиль. Для проверки архитектора укажите `--role architect`. Персональная установка Factory Local обслуживается отдельно.
 
 Назовите скилл в запросе агенту. Опишите ожидаемое поведение, существенные отказы, границы работы и способ проверки. Правила приложения и документы по задаче перечислены в [AGENTS.md](../AGENTS.md).
 

@@ -2,13 +2,19 @@
 
 from uuid import NAMESPACE_URL, uuid5
 
-from factory.runtime.contracts import Node, State
-from factory.runtime.workflow_core import require
+from factory.runtime.contracts import Node, State, active_commands
+from factory.runtime.workflow_core import Invalid, require
 
 
 def assignment_ticket(run_id: str, revision: int, node_id: str, attempt: int) -> str:
     """The same permitted attempt has the same identity in every CLI process."""
     return uuid5(NAMESPACE_URL, f"overfactory/{run_id}/{revision}/{node_id}/{attempt}").hex
+
+
+def next_ticket(state: State, node_id: str) -> str:
+    return assignment_ticket(
+        state["run_id"], state["revision"], node_id, state["nodes"][node_id]["attempt"] + 1
+    )
 
 
 def waiting_tasks(state: State) -> set[str]:
@@ -75,3 +81,30 @@ def check_contention(
         ),
         "QUEUED_SNAPSHOT",
     )
+
+
+def shared_readiness(state: State, requests: set[str]) -> dict[str, bool]:
+    """Keep a queued ticket's position while its checkout or task is unavailable."""
+
+    from factory.runtime.workflow_graph import completed_nodes, execution_graph
+
+    nodes = {node["id"]: node for node in state["graph"]["nodes"]}
+    eligible = execution_graph(nodes).ready(completed_nodes(state))
+    held = waiting_tasks(state) | state.get("escalation_stops", {}).keys()
+    paused = bool(state.get("pause_reason"))
+    commands = bool(active_commands(state))
+    ready: dict[str, bool] = {}
+    for key, attempt in state["nodes"].items():
+        if attempt["status"] != "pending":
+            continue
+        ticket = next_ticket(state, key)
+        if ticket not in requests:
+            continue
+        node = nodes[key]
+        ready[ticket] = not paused and node["task"] not in held and key in eligible
+        if ready[ticket]:
+            try:
+                check_contention(state, nodes, node, has_active_commands=commands)
+            except Invalid:
+                ready[ticket] = False
+    return ready

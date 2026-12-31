@@ -41,10 +41,10 @@ Cross-cutting criteria, mandatory project gates and additional checks —
 Planning, Decompose and Implement; native/ACP receive shared principles; process diagrams belong to skills.
 
 - [common/decisions.md](common/decisions.md): coordinator and assigned evaluator contract; not mandatory reading for unrelated workers.
-- `common/worker-rules.md`: shared worker obligations and handoff.
+- `common/worker-rules.md` covers permissions, obligations and handoff for every worker.
 - `common/implement-handoff.md`: shared Implement result fields and snapshots.
 - `common/implement-result.md`: Implement verification, review and command-stage boundaries.
-- `common/implement-write-result.md`: Write-only author handoff.
+- `common/implement-write-result.md`: Implementer handoff for a write-only assignment.
 - `common/check-execution.md`: reserved command execution/results, conditional on assignment.
 - `common/review-principles.md`: independent review principles for standalone Reviewer and Implement Judge.
 - [common/code-discovery.md](common/code-discovery.md): project search and source confirmation for every worker.

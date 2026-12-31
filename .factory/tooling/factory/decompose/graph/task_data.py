@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import glob
 import hashlib
 import json
 import os
@@ -23,7 +22,7 @@ from factory.decompose.contracts import (
     SourceLock,
     TaskEnvelope,
 )
-from factory.tasks.criteria import criteria_map as criteria_map
+from factory.decompose.staging.files import staged_files, valid_markdown_name
 from factory.tasks.criteria import plan_criteria
 from factory.validation import validation_message
 
@@ -40,23 +39,10 @@ PURPOSE_LABELS = {
 VALID_PURPOSES = set(PURPOSE_LABELS)
 
 
-VALID_CONTRACT_TYPES = {
-    "backend_api",
-    "platform_plugin_api",
-    "storage",
-    "local_contract",
-    "external_contract",
-    "none",
-}
-
-
 VALID_COVERAGE = {"complete", "external", "out_of_scope"}
 
 
 CAPABILITY_ID_RE = re.compile(r"^CAP-\d{2,}$")
-
-
-SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 
 TASK_ID_SEQUENCE_RE = re.compile(r"-(\d{2})$")
@@ -121,7 +107,7 @@ def normalize_estimate(task: dict[str, object]) -> tuple[str, float, float]:
 def find_markdown_file(task: dict[str, object] | LoadedTask, json_filepath: str) -> str | None:
     task_dir = os.path.dirname(json_filepath)
     filename = task.get("filename")
-    if _is_nonempty_text(filename):
+    if _is_nonempty_text(filename) and valid_markdown_name(filename):
         candidate = os.path.join(task_dir, filename)
         if os.path.isfile(candidate):
             return candidate
@@ -185,12 +171,9 @@ def load_tasks(staging_dir: str | Path) -> LoadResult:
     all_tasks: dict[str, LoadedTask] = {}
     envelopes: list[Envelope] = []
     load_violations = []
-    task_files = sorted(
-        glob.glob(
-            os.path.join(glob.escape(os.fspath(staging_dir)), "**", "task_result.json"),
-            recursive=True,
-        )
-    )
+    task_files = [
+        str(path) for path in staged_files(Path(staging_dir)) if path.name == "task_result.json"
+    ]
     if not task_files:
         load_violations.append("🚨 No strict envelope '**/task_result.json' found.")
 

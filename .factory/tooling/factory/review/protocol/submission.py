@@ -3,6 +3,7 @@
 from typing import Any
 
 from factory.review import reviewer_jobs
+from factory.review.protocol.contracts import PacketSchema
 from factory.review.protocol.evidence import EVIDENCE
 from factory.review.protocol.lenses import FINDING, LENS_GATE, LENS_RESULT
 from factory.review.protocol.qa import DISMISSAL, MERGE, OVERRIDE, QA_RESULT
@@ -29,7 +30,7 @@ def _definitions() -> dict[str, Any]:
         ("ManualMerge", MERGE),
         ("SeverityOverride", OVERRIDE),
     ):
-        _add(definitions, name, adapter.json_schema())
+        _add(definitions, name, adapter.json_schema(schema_generator=PacketSchema))
     definitions["Finding"]["properties"]["evidence"]["items"] = _reference("Evidence")
     definitions["LensGate"]["properties"]["evidence"]["items"] = _reference("Evidence")
     definitions["LensResult"]["properties"]["gates"]["items"] = _reference("LensGate")
@@ -90,8 +91,11 @@ def main_schema(operations: list[int], *, questions: bool) -> dict[str, Any]:
         }
         required.append("test_context")
     if questions:
-        _add(definitions, "EvidenceQuestion", reviewer_jobs.QUESTION.json_schema())
-        _add(definitions, "QuestionAnswer", reviewer_jobs.ANSWER.json_schema())
+        for name, adapter in (
+            ("EvidenceQuestion", reviewer_jobs.QUESTION),
+            ("QuestionAnswer", reviewer_jobs.ANSWER),
+        ):
+            _add(definitions, name, adapter.json_schema(schema_generator=PacketSchema))
         properties["questions"] = {
             "type": "array",
             "items": {

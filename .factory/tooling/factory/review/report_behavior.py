@@ -1,18 +1,13 @@
-"""Verify publication-only behavior effects and references to delivered instructions."""
+"""Publish protocol-validated effects and verify references to delivered instructions."""
 
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from pydantic import TypeAdapter
-
 from factory.processes.records import ProcessRun
 from factory.review.materials import CandidateMaterial
 from factory.review.protocol.contracts import sha256_text
-from factory.review.protocol.diff import load_diff_context
-from factory.review.protocol.evidence import quote_matches, validate_evidence, validate_tool_results
-from factory.review.protocol.shapes import BehaviorEffect, RuleReference
-
-EFFECTS = TypeAdapter(list[BehaviorEffect])
+from factory.review.protocol.evidence import quote_matches
+from factory.review.protocol.shapes import RuleReference
 
 
 def _rule_text(
@@ -69,10 +64,9 @@ def saved_rule(
 
 def enrich(
     run: ProcessRun,
-    manifest: dict[str, Any],
     report: dict[str, Any],
     qa: dict[str, Any],
-) -> list[str]:
+) -> None:
     materials = CandidateMaterial(run, Path.cwd())
     package = run.state.facts.get("rule_package", {})
     warnings = []
@@ -114,29 +108,9 @@ def enrich(
     if warnings:
         report["rule_warnings"] = warnings
 
-    diff, errors = load_diff_context(manifest, read_source=materials.text)
-    checks = [bucket[-1] for bucket in run.state.facts.get("checks", {}).values() if bucket]
-    _, command_counts, _, _ = validate_tool_results(checks, manifest)
-    requirements = {row["id"] for row in manifest["context"]["requirements"]}
-    effects = []
-    for row in EFFECTS.validate_python(qa.get("effects", [])):
-        if row["requirement_id"] not in requirements:
-            errors.append("A confirmed behavior effect must name an accepted requirement")
-            continue
-        invalid = [
-            reason
-            for item in row["evidence"]
-            for okay, reason in [validate_evidence(item, manifest, diff, command_counts)]
-            if not okay
-        ]
-        if invalid or all(item["kind"] == "requirement" for item in row["evidence"]):
-            errors.extend(invalid or ["A confirmed behavior effect needs primary evidence"])
-        else:
-            effects.append(row)
-    if effects:
+    if effects := qa.get("effects"):
         report["behavior_effects"] = effects
         notes = report.setdefault("qa_notes", [])
         for row in effects:
             if row["description"] not in notes:
                 notes.append(row["description"])
-    return errors

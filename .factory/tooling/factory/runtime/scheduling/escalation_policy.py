@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from functools import cache
 from graphlib import CycleError
 from typing import Literal, cast
 
 from pydantic import TypeAdapter, ValidationError
-from pydantic_graph import Graph, GraphBuilder, StepContext
 
-from factory.dependency_graph import compile_dependencies, run_program
+from factory.dependency_graph import compile_dependencies
 from factory.runtime.contracts import (
     Config,
     EscalationPolicy,
@@ -207,66 +205,6 @@ def guard(
 type CorrectionRoute = tuple[str, Literal["blocked", "human", "retry", "escalate"]]
 
 
-@dataclass(frozen=True)
-class CorrectionInput:
-    kind: str
-    profile: str
-    policy: EscalationPolicy | None
-    failures: int
-    used: int
-    limit: int
-
-
-async def hold_for_resolution(ctx: StepContext) -> CorrectionRoute:
-    return cast(CorrectionInput, ctx.inputs).profile, "blocked"
-
-
-async def wait_for_human(ctx: StepContext) -> CorrectionRoute:
-    return "human", "human"
-
-
-async def retry_profile(ctx: StepContext) -> CorrectionRoute:
-    return cast(CorrectionInput, ctx.inputs).profile, "retry"
-
-
-async def escalate_profile(ctx: StepContext) -> CorrectionRoute:
-    policy = cast(CorrectionInput, ctx.inputs).policy
-    assert policy is not None
-    return policy["to"], "escalate"
-
-
-@cache
-def correction_graph() -> Graph:
-    builder = GraphBuilder(name="Correction", input_type=CorrectionInput, auto_instrument=False)
-    blocked = builder.step(hold_for_resolution)
-    human = builder.step(wait_for_human)
-    retry = builder.step(retry_profile)
-    escalate = builder.step(escalate_profile)
-    route = (
-        builder.decision(node_id="diagnosis_and_budget")
-        .branch(
-            builder.match(
-                CorrectionInput, matches=lambda c: c.kind in {"environment", "requirements"}
-            ).to(blocked)
-        )
-        .branch(builder.match(CorrectionInput, matches=lambda c: c.used >= c.limit).to(human))
-        .branch(
-            builder.match(
-                CorrectionInput,
-                matches=lambda c: (
-                    c.policy is not None
-                    and c.policy["to"] != "human"
-                    and c.failures >= c.policy["after_failed_attempts"]
-                ),
-            ).to(escalate)
-        )
-        .branch(builder.match(CorrectionInput).to(retry))
-    )
-    builder.add_edge(builder.start_node, route)
-    builder.add(builder.edge_from(blocked, human, retry, escalate).to(builder.end_node))
-    return builder.build()
-
-
 def correction_decision(
     kind: str,
     profile_id: str,
@@ -275,5 +213,14 @@ def correction_decision(
     used: int,
     budget: int,
 ) -> CorrectionRoute:
-    facts = CorrectionInput(kind, profile_id, policy, failures, used, budget)
-    return cast(CorrectionRoute, run_program(correction_graph(), inputs=facts))
+    if kind in {"environment", "requirements"}:
+        return profile_id, "blocked"
+    if used >= budget:
+        return "human", "human"
+    if (
+        policy is not None
+        and policy["to"] != "human"
+        and failures >= policy["after_failed_attempts"]
+    ):
+        return policy["to"], "escalate"
+    return profile_id, "retry"

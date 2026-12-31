@@ -8,45 +8,23 @@ import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from factory import file_reader
-from factory.context.context import accepted_bytes, accepted_path
 from factory.database.provider import current_database
 from factory.database.sqlite.workflow_db import read_only
 from factory.diagnostics.events import event
 from factory.diagnostics.query import read_journal
 from factory.diagnostics.records import error_code
-from factory.graphs.definition import load as load_definitions
 from factory.logging_config import diagnostic_operation, finish, initialize
 from factory.paths import FACTORY_ROOT
 from factory.project.profile_io import bound_project_locations, material_entries
-from factory.runtime import workflow_query
-from factory.runtime.contracts import RoleMaterial, WriteOffer
-from factory.runtime.knowledge.case_search import CaseIndex
-from factory.runtime.observability.usage import read_receipts
-from factory.runtime.packets.content import packet_response
-from factory.runtime.reports import role_material, write_handoff
-from factory.runtime.scheduling import intake
-from factory.runtime.scheduling.orchestrator_graph import orchestrator_graph
-from factory.runtime.state_io import parse_report
-from factory.runtime.workflow import Ledger
-from factory.runtime.workflow_config import (
-    check_config,
-    instruction_pin,
-    load_config,
-    verify_instruction_pin,
-)
+from factory.runtime.reports import MATERIAL
 from factory.runtime.workflow_core import Invalid, digest, graph_identity, require
-from factory.runtime.workflow_graph import (
-    diagram,
-    execution_graph,
-    expand_intake_checks,
-    validate_assignment_lineage,
-    validate_graph,
-)
-from factory.runtime.workflow_sources import SOURCE, lock_source
-from factory.runtime.workspace import check_workspace, prepare_workspace
+
+if TYPE_CHECKING:
+    from factory.runtime.knowledge.case_search import CaseIndex
+    from factory.runtime.workflow import Ledger
 
 
 def build_parser(
@@ -99,7 +77,7 @@ def build_parser(
     selectors.add_argument("--operation", help="Recent events for one diagnostic operation")
     diagnostic.add_argument("--cursor", type=int, default=0)
     diagnostic.add_argument("--limit", type=int, default=30)
-    cfg = command("config", _dispatch_setup)
+    cfg = command("config", _show_config)
     cfg.add_argument("--role", help="Show the effective default profile for this worker role")
     workspace = sub.add_parser("prepare-workspace")
     workspace.add_argument("--dry-run", action="store_true", help="Preview workspace selection")
@@ -194,7 +172,7 @@ def build_parser(
     note.add_argument("node")
     note.add_argument("--dispatch", required=True)
     note.add_argument("--request", help="Stable material delivery ID")
-    note.add_argument("--kind", choices=sorted(set.union(*role_material.MATERIAL.values())))
+    note.add_argument("--kind", choices=sorted(set.union(*MATERIAL.values())))
     note.add_argument("--observation", help="What was observed or checked")
     note.add_argument("--path", action="append", help="Scoped source or document")
     note.add_argument("--check", action="append", help="Requested registered command")
@@ -333,7 +311,9 @@ def build_parser(
     return p
 
 
-def _show_config(args: argparse.Namespace) -> tuple[bool, object]:
+def _show_config(args: argparse.Namespace, _ledger: Ledger | None) -> tuple[bool, object]:
+    from factory.runtime.workflow_config import instruction_pin, load_config
+
     config = load_config(args.config)
     as_json = getattr(args, "json", False)
     role = args.role
@@ -378,10 +358,20 @@ def _show_config(args: argparse.Namespace) -> tuple[bool, object]:
 
 
 def _dispatch_setup(args: argparse.Namespace, ledger: Ledger) -> tuple[bool, object]:
+    from factory.context.context import accepted_bytes, accepted_path
+    from factory.graphs.definition import load as load_definitions
+    from factory.runtime.scheduling import intake
+    from factory.runtime.workflow_config import check_config, load_config, verify_instruction_pin
+    from factory.runtime.workflow_graph import (
+        expand_intake_checks,
+        validate_assignment_lineage,
+        validate_graph,
+    )
+    from factory.runtime.workflow_sources import SOURCE, lock_source
+    from factory.runtime.workspace import check_workspace
+
     result: object = None
-    if args.action == "config":
-        return _show_config(args)
-    elif args.action == "read-instructions":
+    if args.action == "read-instructions":
         if args.pin == "-":
             state = ledger.read()
             require(state["status"] == "active", "Run is not active")
@@ -487,6 +477,11 @@ def _dispatch_workflow(
     *,
     cases: CaseIndex | None = None,
 ) -> tuple[bool, object]:
+    from factory.graphs.dependency_diagram import render_dependencies
+    from factory.runtime import workflow_query
+    from factory.runtime.scheduling.orchestrator_graph import orchestrator_graph
+    from factory.runtime.workflow_graph import diagram, execution_graph, expand_intake_checks
+
     result: object = None
     if args.action == "reset-history-index":
         (current_database().cases if cases is None else cases).reset(ledger.root)
@@ -512,7 +507,7 @@ def _dispatch_workflow(
         state = workflow_query.lookup_state(ledger, args.run)
         if args.view == "pydantic":
             nodes = {node["id"]: node for node in state["graph"]["nodes"]}
-            rendered = execution_graph(nodes).program.render(direction="LR")
+            rendered = render_dependencies(execution_graph(nodes))
         elif args.view == "orchestrator":
             rendered = orchestrator_graph(state["definitions"]).render(direction="LR")
         else:
@@ -571,6 +566,10 @@ def _dispatch_verifier_owner(args: argparse.Namespace, ledger: Ledger) -> tuple[
 
 
 def _dispatch_packets_checks(args: argparse.Namespace, ledger: Ledger) -> tuple[bool, object]:
+    from factory.runtime import workflow_query
+    from factory.runtime.contracts import RoleMaterial, WriteOffer
+    from factory.runtime.reports import role_material, write_handoff
+
     result: object = None
     if args.action == "prepare-packet":
         result = ledger.prepare_packet(args.node, with_diagnostics=args.with_diagnostics)
@@ -660,6 +659,9 @@ def _dispatch_packets_checks(args: argparse.Namespace, ledger: Ledger) -> tuple[
 
 
 def _dispatch_completion(args: argparse.Namespace, ledger: Ledger) -> tuple[bool, object]:
+    from factory.runtime.observability.usage import read_receipts
+    from factory.runtime.state_io import parse_report
+
     result: object = None
     if args.action == "finish":
         ledger.finish(
@@ -707,26 +709,11 @@ def run(args: argparse.Namespace, p: argparse.ArgumentParser) -> None:
     bound_project_locations(args.workspace)
     dry_run = getattr(args, "dry_run", False)
     as_json = getattr(args, "json", False)
-    if args.action in {"verify", "request-approval", "resume-approved"}:
+    if args.action in {"run-check", "verify", "request-approval", "resume-approved"}:
         require(
             not os.environ.get("FACTORY_PILOT_REPORT_SOCKET"),
             "Engine verification belongs to the receiver",
         )
-    if args.action == "run-check" and (channel := os.environ.get("FACTORY_PILOT_REPORT_SOCKET")):
-        from factory.runtime.implement_runtime import execute_worker_check
-
-        require(
-            args.node == os.environ.get("FACTORY_PILOT_NODE")
-            and args.dispatch == os.environ.get("FACTORY_PILOT_DISPATCH"),
-            "Pilot check differs from the assigned node or dispatch",
-        )
-        require(not dry_run, "Pilot check ingress requires an execution request")
-        _result(
-            execute_worker_check(
-                Path(channel), args.node, args.dispatch, args.check_id, args.request
-            )
-        )
-        return
     if args.action == "prepare-report" and (
         channel := os.environ.get("FACTORY_PILOT_REPORT_SOCKET")
     ):
@@ -740,6 +727,9 @@ def run(args: argparse.Namespace, p: argparse.ArgumentParser) -> None:
         _result(submit_worker_draft(Path(channel), json.load(sys.stdin), args.execution_ids))
         return
     if args.action == "prepare-workspace":
+        from factory.runtime.workflow_config import load_config
+        from factory.runtime.workspace import prepare_workspace
+
         try:
             if dry_run:
                 with read_only():
@@ -777,36 +767,42 @@ def run(args: argparse.Namespace, p: argparse.ArgumentParser) -> None:
                 raise
             p.exit(1, f"BLOCKED: {exc}\n")
         return
-    database = current_database()
-    ledger = Ledger(
-        args.workspace,
-        runs=database.runs,
-        packets=database.packets,
-        jobs=database.teacher,
-        history=database.history,
-    )
-    if dry_run or args.action == "explain":
-        try:
-            with read_only():
-                _, preview = args.command_handler(args, ledger)
-            _result(preview)
-        except (Invalid, KeyError, OSError, ValueError) as exc:
-            if as_json:
-                raise
-            p.exit(1, f"BLOCKED: {exc}\n")
-        return
-    handler = initialize(args.workspace, args.action, store=database.diagnostics)
+    ledger = None
+    if args.action != "config":
+        from factory.runtime.workflow import Ledger
+
+        ledger = Ledger(args.workspace)
+        if dry_run or args.action == "explain":
+            try:
+                with read_only():
+                    _, preview = args.command_handler(args, ledger)
+                _result(preview)
+            except (Invalid, KeyError, OSError, ValueError) as exc:
+                if as_json:
+                    raise
+                p.exit(1, f"BLOCKED: {exc}\n")
+            return
+    _run_logged(args, p, ledger)
+
+
+def _run_logged(
+    args: argparse.Namespace, p: argparse.ArgumentParser, ledger: Ledger | None
+) -> None:
+    handler = initialize(args.workspace, args.action, store=current_database().diagnostics)
     failed = False
     result: object
     try:
         done, result = args.command_handler(args, ledger)
-        if args.action in {"export-artifact", "rebind-history"}:
-            event("operation_completed", run_id=args.run_id)
-        elif args.action in {"clean", "reset-history-index"}:
-            event("operation_completed", **ledger.failure_context(None))
+        if ledger is not None:
+            if args.action in {"export-artifact", "rebind-history"}:
+                event("operation_completed", run_id=args.run_id)
+            elif args.action in {"clean", "reset-history-index"}:
+                event("operation_completed", **ledger.failure_context(None))
         if done:
             return
         if args.action == "read-packet":
+            from factory.runtime.packets.content import packet_response
+
             sys.stdout.buffer.write(packet_response(result))
         else:
             _result(result)
@@ -822,11 +818,14 @@ def run(args: argparse.Namespace, p: argparse.ArgumentParser) -> None:
                     if args.action in {"read-packet", "confirm-packet"}
                     else None,
                 )
-                if args.action not in {"init", "validate", "config", "read-instructions"}
+                if ledger is not None
+                and args.action not in {"init", "validate", "read-instructions"}
                 else {}
             ),
         )
-        if not as_json and isinstance(exc, (Invalid, KeyError, OSError, ValueError)):
+        if not getattr(args, "json", False) and isinstance(
+            exc, (Invalid, KeyError, OSError, ValueError)
+        ):
             p.exit(1, f"BLOCKED: {exc}\n")
         raise
     finally:

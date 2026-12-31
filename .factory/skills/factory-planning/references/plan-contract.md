@@ -1,33 +1,20 @@
 # Factory Planning Plan Contract
 
-Canonical contract for the delivered Planning candidate and
-`docs/plans/{plan_id}.md`. Plan is developer map, not evidence warehouse and not
-ticket backlog.
+Review the candidate for `docs/plans/{plan_id}.md` against authorized
+requirements. No fixed word-count target applies.
 
 ## Ownership
 
-Planning owns:
+Plan content is the durable semantic layer. Record the goal, scope,
+non-goals, stable capabilities/requirements (`CAP-{NN}`), observable behavior
+and exceptions, solution, ownership, contracts, decisions, risks, readiness,
+QA intent and handoff advice.
 
-- goal, observable outcome, scope, non-goals;
-- stable capabilities/requirements (`CAP-{NN}`);
-- main behavior and meaningful exceptions;
-- solution shape, ownership, behavior-shaping contract gist;
-- decisions, unknowns, risks, developer readiness, QA intent;
-- handoff recommendation.
-
-Planning does not own task/slice IDs, task purpose, owning scope, affected
-layers, estimates, ticket dependency graph, implementation/deferred task fields, or
-publication ID. `factory-decompose` derives these later without changing approved
-semantics. `factory-implement` may execute any approved plan after explicit user
-choice or pre-authorized delegated continuation, even when recommendation is
-`decompose`; report size/risk warning.
-
-Never use future task/slice IDs in plan applicability or structure.
-
-Plan content is the durable semantic layer. If information must remain true
-after internal refactoring, keep it here. Task-local delivery detail belongs to
-Factory Decompose; checkout-current paths, symbols, edit order, and commands belong to
-Factory Implement execution preparation. A plan-only request stops without current
+Planning does not own task/slice IDs, purpose, boundaries, affected
+layers, estimates, ticket dependency graph, deferred work or publication ID.
+Decompose derives these. Never use future task/slice IDs in plan structure
+or applicability. Implement owns current paths, symbols, edit order and
+commands. A plan-only request stops without current
 implementation-detail lookup.
 
 ## Metadata and State
@@ -46,43 +33,33 @@ handoff_recommendation: direct | decompose | either
 
 No question budgets, counters, publication metadata, task counts, or estimates.
 
-Only a complete preflight-clean plan becomes a user-reviewable revision.
-Unresolved decisions, blockers, and recursive questions remain in
-the working evidence in the Planning run and must not replace the last
-presented revision.
+Only a complete preflight-clean plan becomes a reviewable revision.
+Both states require `PLAN_READY`. A draft has `approved_revision: none`.
+For `status: approved`, require `approved_revision == revision` and one of:
 
-Approval invariants:
+- exact approval of the presented revision `N`,
+- explicit delegated planning captured before discovery, allowing approval
+  without another owner checkpoint.
 
-- user-reviewable draft requires `PLAN_READY`, `status: draft`, and
-  `approved_revision: none`;
-- approved requires `PLAN_READY`, `status: approved`, and
-  `approved_revision == revision`;
+For delegation, record and quote the two entries together. Name the
+source and preserve the exact directive. Keep metadata unchanged.
 
-Approval authorization has two forms:
+```markdown
+- Source and context: {source}
+- Planning authorization: explicit_user_delegation — "{exact directive}"
+```
 
-- exact approval of presented revision `N`;
-- explicit delegated planning captured before discovery, allowing planner to
-  settle and approve a preflight-clean revision without another checkpoint.
+Start at revision `1`. Before first presentation, discovery and draft repairs
+consume no revision. After promotion a semantic change increments once and
+resets approval. Include behavior, scope, outcome, solution, decisions, contracts,
+boundaries, readiness, checks, source conclusions and handoff advice.
 
-Keep metadata unchanged. For delegated planning, record human-readable evidence
-under `Source and context` as
-`Planning authorization: explicit_user_delegation — "{exact directive}"`. This
-distinguishes delegation from exact revision review without adding machine
-contract fields.
+The coordinator classifies changes. Formatting, spelling, URL normalization
+and machine repairs preserving meaning keep draft revision and approval state.
+For a confirmed nonsemantic edit give `--change-kind nonsemantic --change-evidence`
+with a specific rationale. Verify meaning independently. The validator still
+checks IDs, metadata and approval-only byte invariants.
 
-First candidate promoted as reviewable plan is revision `1`. Normal mode
-presents it; delegated planning proceeds to approval without pause. Before that
-promotion, question answers, semantic candidate rewrites, preflight returns,
-and machine-only repairs consume no revision. After promotion, semantic
-change increments exactly once and resets approval. Semantic changes include
-behavior, scope, outcome, solution shape, decision, contract gist, boundary,
-readiness, verification, source conclusion, or handoff recommendation.
-Formatting, spelling, URL normalization, and machine-only repair without
-changed meaning keep revision and approval state for drafts. Coordinator owns
-semantic classification. Default validator comparison is conservative; confirmed
-formatting/spelling repair uses `--change-kind nonsemantic --change-evidence` with
-specific rationale. IDs, metadata identity and approval-only byte invariants remain
-mechanically checked. A classification does not prove unchanged meaning.
 Approved bytes stay immutable in Git history. Keep one canonical
 `docs/plans/{plan_id}.md`; do not create revision-specific plan files. Only explicit
 user-authorized requirements changes start next draft revision in staging. After
@@ -96,41 +73,42 @@ Use the [shared plan content and canonical template](plan-content.md).
 
 ## Working Session and Questions
 
-Use [Factory Planning Working Session](session-contract.md) before creating or
-revising a user-reviewable plan. Active questions, `USER_DECISION`, `BLOCK`,
-contradictions, and answer-impact history stay there; they are discovery state,
-not canonical plan content. Promote only after its exit criteria hold and both
-semantic and deterministic preflight pass.
+Keep questions, `USER_DECISION`, `BLOCK`, contradictions and answer history
+in the [working session](session-contract.md). Require its exit criteria
+before promoting a draft.
 
 ## Transactional Persistence and Approval
 
-For first revision candidate, later revision, or approval candidate:
+1. Check each complete private draft or approval candidate. Record semantic
+   preflight, then deterministic validation. After promotion use `--previous`
+   for each transition. Return gaps to discovery. For a machine-only error
+   allow one repair and rerun both checks.
+2. Record the checked draft using the packet's `PLAN_READY` return. The
+   transaction preserves exact bytes, hash, revision and Architect handle.
+   Use that hash as `--basis` for independent `planning run review`. Give
+   the coordinator's `--actor` and `--evidence`. Send `--outcome needs_work`
+   back to Architect. For `--outcome approved` supply `--reference` and `--file`.
+3. Only an approved plan can replace the public file. Use `prepare-publication`
+   then `publish` for atomic installation of the prepared sibling. Preserve
+   the last valid target and checkpoint on failure or interruption.
 
-1. Render complete temporary sibling; run semantic preflight, then validator.
-2. A semantic gap returns to working session without replacing target or
-   consuming revision. Repair machine-only defects without user approval.
-3. Validate the temporary candidate, never live target. After first promotion,
-   pass `--previous` for revision, approval-only, and nonsemantic transitions.
-4. Flush when supported; atomically replace only after both checks pass. Keep
-   previous valid target/checkpoint after failure or interruption.
+On cancellation stop and report retained session and plan paths. Never
+discard them. Require `Confirm revision N` or prior explicit delegation.
+Delegation gives advance authorization, not exact revision review.
+Discovery answers grant no approval. Keep the revision number. On either
+route the approval candidate must differ only in approval metadata
+from the validated draft.
 
-Never use destructive cleanup. Cancel stops work and reports retained session
-and plan paths. Normal approval is exact `Confirm revision N`; discovery
-answers are not approval. Explicit delegated planning recorded before discovery
-is advance authorization, not exact revision review. Approval-only metadata
-transition does not increment revision. Both paths use same approval candidate;
-approval candidate must differ only in approval metadata from validated draft.
-
-`handoff_recommendation` advises. Without pre-authorization, user chooses
-`factory-implement` direct execution or `factory-decompose` after durable approval. With an
-original explicit implementation/decomposition request plus delegated planning,
-parent orchestrator may continue requested handoff automatically; Factory Planning
-itself never launches downstream.
+`handoff_recommendation` advises. After approval the owner may select
+`factory-implement` even for `decompose` (flag size and risk), or
+`factory-decompose`. Only the parent may continue automatically when
+delegated planning accompanied an explicit request for that next step.
+Planning never launches downstream.
 
 Both downstream paths may apply the shared implementation-detail contract
-without a new semantic approval. Factory Decompose adds slice-relevant anchors to task
-Markdown; Factory Implement records checkout-current anchors in `execution-brief.md`.
-Neither consumer changes approved behavior when current code placement differs.
+without new semantic approval. Decompose adds relevant anchors to task
+Markdown. Implement records current anchors in `execution-brief.md`.
+Placement changes cannot change approved behavior.
 
 ## Execution sketch boundary
 

@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from pydantic import TypeAdapter, ValidationError
+from pydantic.json_schema import GenerateJsonSchema
 
 from factory.project.contracts import ProjectData
 from factory.project.contracts import Snapshot as Snapshot
@@ -29,6 +30,13 @@ from factory.validation import validation_message
 
 MANIFEST = TypeAdapter[Manifest](Manifest)
 SCHEMA_VERSION = "5"
+
+
+class PacketSchema(GenerateJsonSchema):
+    """Keep explicit annotations without echoing each field name as a title."""
+
+    def field_title_should_be_set(self, schema: object) -> bool:
+        return False
 
 
 LENSES = ("system-design", "runtime-safety", "verification-quality")

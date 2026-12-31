@@ -22,7 +22,6 @@ from factory.isolated_runs import (
 from factory.isolated_runs.binding import (
     Binding,
     read_binding,
-    runtime_fingerprint,
 )
 from factory.isolated_runs.docker import SCRATCH
 from factory.isolated_runs.project import (
@@ -37,6 +36,7 @@ from factory.isolated_runs.worktree import installed_receiver_command
 from factory.project.profile_io import bound_project_locations, parse_yaml
 from factory.runtime.contracts import (
     State,
+    runtime_fingerprint,
 )
 from factory.runtime.graph_inputs import load_pilot_bundle, pilot_digest
 from factory.runtime.implement_runtime import (

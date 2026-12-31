@@ -7,7 +7,7 @@ import pytest
 from factory.markdown import split_row
 from factory.paths import FACTORY_ROOT
 from factory.planning.plan_revision import semantic_normal_form, validate_transition
-from factory.planning.validate_plan import validate
+from factory.planning.plan_rules import validate
 from tests.factory.planning.fixture_plan import PLAN
 
 SCRIPT_DIR = FACTORY_ROOT / "gates/skills/planning"

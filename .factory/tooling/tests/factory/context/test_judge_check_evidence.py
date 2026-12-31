@@ -51,15 +51,14 @@ def test_initial_judge_materials_and_evidence_shapes(request: pytest.FixtureRequ
     assert not any(
         item["path"].endswith("/contracts/common/check-execution.md") for item in instructions
     )
-    judge = next(
-        item["content"] for item in instructions if item["path"].endswith("/contracts/judge.md")
-    )
+    materials = " ".join(" ".join(item["content"].split()) for item in instructions)
     rendered = b" ".join(render(packet).split())
     for guidance in (
-        "For an observation, `checks[].evidence` is a string.",
-        "For each project review criterion, `review_checks[].evidence` is a nonblank string.",
+        "Set `checks[].result` to PASS and supply current evidence as a string in `checks[].evidence`.",
+        "`review_checks[].result` (PASS or NOT_APPLICABLE) and nonblank string "
+        "`review_checks[].evidence`.",
     ):
-        assert guidance in " ".join(judge.split())
+        assert guidance in materials
         assert guidance.encode() in rendered
 
     check: CheckEvidence = {

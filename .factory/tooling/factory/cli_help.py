@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from textwrap import fill
-from typing import TYPE_CHECKING, Never, cast
+from typing import TYPE_CHECKING, Any, Never, cast, overload
 
 from factory.cli_output import LAUNCHER, emit_error, emit_json, json_mode
 from factory.cli_topics import ERROR_GUIDANCE, GUIDES, help_details
@@ -22,7 +23,34 @@ class ArgumentParser(argparse.ArgumentParser):
 
     _ancestors: tuple[argparse.ArgumentParser, ...] = ()
 
+    configure: Callable[[argparse.ArgumentParser], None] | None = None
+
+    def activate(self) -> None:
+        if self.configure is not None:
+            configure, self.configure = self.configure, None
+            configure(self)
+            prepare_help(self, self._ancestors)
+
+    @overload
+    def parse_known_args(
+        self, args: Iterable[str] | None = None, namespace: None = None
+    ) -> tuple[argparse.Namespace, list[str]]: ...
+    @overload
+    def parse_known_args[T](
+        self, args: Iterable[str] | None, namespace: T
+    ) -> tuple[T, list[str]]: ...
+    @overload
+    def parse_known_args[T](self, *, namespace: T) -> tuple[T, list[str]]: ...
+
+    def parse_known_args(
+        self, args: Iterable[str] | None = None, namespace: Any = None
+    ) -> tuple[Any, list[str]]:
+        # argparse has already selected this command. Its parser owns the remaining arguments.
+        self.activate()
+        return super().parse_known_args(args, namespace)
+
     def print_help(self, file: SupportsWrite[str] | None = None) -> None:
+        self.activate()
         if json_mode.get():
             render_catalog(self, self._ancestors)
         else:
@@ -90,6 +118,8 @@ def subcommands(
 
 
 def children(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+    if isinstance(parser, ArgumentParser):
+        parser.activate()
     action = subcommands(parser)
     return action.choices if action is not None else {}
 
@@ -125,6 +155,17 @@ def _project_launcher(parser: argparse.ArgumentParser) -> str:
 def _command_examples(parser: argparse.ArgumentParser, examples: tuple[str, ...]) -> list[str]:
     launcher = _project_launcher(parser)
     return [launcher + example.removeprefix(LAUNCHER) for example in examples]
+
+
+def prepare_help(
+    parser: argparse.ArgumentParser, ancestors: tuple[argparse.ArgumentParser, ...] = ()
+) -> None:
+    if isinstance(parser, ArgumentParser) and parser.configure is not None:
+        parser._ancestors = ancestors
+        return
+    describe(parser, ancestors)
+    for child in dict.fromkeys(children(parser).values()):
+        prepare_help(child, (*ancestors, parser))
 
 
 def describe(
@@ -284,8 +325,9 @@ def argument(action: argparse.Action) -> dict[str, object]:
 def entries(
     parser: argparse.ArgumentParser, inherited: tuple[argparse.ArgumentParser, ...] = ()
 ) -> list[dict[str, object]]:
+    branches = children(parser)
     result = [entry(parser, inherited)]
-    for child in dict.fromkeys(children(parser).values()):
+    for child in dict.fromkeys(branches.values()):
         result.extend(entries(child, (*inherited, parser)))
     return result
 

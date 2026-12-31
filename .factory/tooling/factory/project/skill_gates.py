@@ -169,21 +169,3 @@ def check_decomposition_gates(
         },
     )
     return results
-
-
-def run_decomposition_gates(
-    policy: Policy,
-    tasks: dict[str, LoadedTask],
-    envelopes: list[Envelope],
-    staging: str | Path,
-    source_lock: str | Path,
-    output_dir: str | Path,
-) -> list[str]:
-    return [
-        f"{gate['gate_id']}: {c['id']}: {c['status']}: {c['message']}"
-        for gate in check_decomposition_gates(
-            policy, tasks, envelopes, staging, source_lock, output_dir
-        )
-        for c in gate["checks"]
-        if c["status"] != "PASS"
-    ]

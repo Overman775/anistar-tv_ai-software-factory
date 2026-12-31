@@ -8,7 +8,7 @@ import pytest
 
 from devtools.subject import CHECKOUT, Subject, prepared_subject
 from factory.review import command_execution
-from factory.review.command_plan import receipt_errors
+from factory.review.check_receipts import receipt_errors
 from factory.runtime.commands.boundary import run_project_process
 from tests.factory.review.fixture_protocol import ProtocolFixture
 from tests.infrastructure.python_runtime.test_filtered_receipt import (

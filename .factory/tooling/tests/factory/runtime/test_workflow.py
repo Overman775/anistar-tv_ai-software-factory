@@ -44,7 +44,7 @@ from factory.isolated_runs.contracts import (
 from factory.isolated_runs.history import accept_result, ready_result
 from factory.isolated_runs.project import git
 from factory.isolated_runs.receiver_commands import ask, record_isolated_answer
-from factory.isolated_runs.receiver_read import observe, result_from_state
+from factory.isolated_runs.receiver_read import observe, result_from_state, validate_pilot_journal
 from factory.locations import DirectoryIdentity, Installation
 from factory.paths import FACTORY_ROOT
 from factory.processes.records import ProcessRun, ProcessState
@@ -104,6 +104,12 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
             with self.assertRaisesRegex(Invalid, "recorded owner answer"):
                 self.ledger.archive("failed", "Unrecoverable fixture failure")
             question = ask(self.root, "Close with the observed failure?", final_failure=True)
+            held = self.ledger.read()
+            self.assertEqual(question, ask(self.root, question.text, final_failure=True))
+            for action in (None, "Replace the question"):
+                with self.assertRaisesRegex(Invalid, "owner question"):
+                    self.ledger.set_paused(action)
+                self.assertEqual(held, self.ledger.read())
             reply = Answer(
                 question=question.id, text="Yes, record the failure.", authorize_failure=True
             )
@@ -115,6 +121,36 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         assert result is not None
         self.assertEqual(result.outcome, "failed")
         self.assertEqual(archive["isolated_failure_authority"], question.id)
+
+    def test_manual_pause_and_owner_answer_cannot_release_each_other(self) -> None:
+        state = self.init()
+        directory = self.root / ".factory/memory/question-test"
+        binding = Binding(
+            run_id=state["run_id"],
+            workspace=str(self.ledger.root),
+            config_path=".factory/factory.yaml",
+            task="manual pause",
+            mode="worktree",
+        )
+        atomic_json(directory / "start.json", binding.model_dump(mode="json"))
+        with patch.dict(os.environ, {CONTROL: str(directory)}):
+            self.ledger.set_paused("Waiting for a project decision")
+            held = self.ledger.read()
+            with self.assertRaisesRegex(Invalid, "manual pause"):
+                ask(self.root, "Proceed?")
+            self.assertEqual(held, self.ledger.read())
+            self.ledger.set_paused(None)
+            question = ask(self.root, "Proceed?")
+            self.assertEqual(question, ask(self.root, "Proceed?"))
+            answer = Answer(question=question.id, text="Proceed")
+            self.assertTrue(record_isolated_answer(directory, binding, answer))
+            self.ledger.set_paused("Follow up")
+            held = self.ledger.read()
+            self.assertFalse(record_isolated_answer(directory, binding, answer))
+            self.assertEqual(held, self.ledger.read())
+            self.ledger.set_paused(None)
+            self.assertNotIn("pause_reason", self.ledger.read())
+            self.assertEqual("Proceed", self.ledger.read()["isolated_answers"][question.id])
 
     def test_installed_runtime_seals_without_receiver_settings(self) -> None:
         import yaml
@@ -329,7 +365,9 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         )
         mermaid = json.loads(native.stdout)["result"]["mermaid"]
         self.assertIn("stateDiagram-v2", mermaid)
-        self.assertIn("task_write-label --> task_verify-label", mermaid)
+        self.assertIn("node_0: write-label", mermaid)
+        self.assertIn("node_1: verify-label", mermaid)
+        self.assertIn("node_0 --> node_1", mermaid)
         state = self.ledger.read()
         self.assertTrue(default.stdout.startswith("sequenceDiagram\n"))
         self.assertEqual(
@@ -531,6 +569,42 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.assertEqual(1, sum(path.resolve() == module.resolve() for path in reads))
         module.unlink()
         with self.assertRaisesRegex(Invalid, "Missing factory dependency"):
+            load_config(config)
+
+    def test_new_tooling_module_changes_the_executable_set_before_dispatch(self) -> None:
+        path = self.config_file(lambda c: None)
+        self.config = load_config(path)
+        self.init()
+        new = path.parent / "tooling/factory/runtime/commands/dispatcher.py"
+        self.assertFalse(new.exists())
+        new.write_text("def decide(): return True\n")
+        with self.assertRaisesRegex(Invalid, "drift"):
+            self.claim("write-label")
+        new.unlink()
+        launcher = path.parent / "tooling/bin/cli"
+        original = launcher.rename(launcher.with_suffix(".original"))
+        launcher.symlink_to(original)
+        with self.assertRaisesRegex(Invalid, "regular tooling file"):
+            self.claim("write-label")
+        launcher.unlink()
+        original.rename(launcher)
+        new.with_suffix(".txt").write_text("Local note")
+        self.assertTrue(self.claim("write-label"))
+
+    def test_configuration_rejects_shared_or_redirected_module_bytes(self) -> None:
+        config = self.config_file(lambda c: None)
+        package = config.parent / "tooling/factory"
+        alias = package / "runtime/commands/alias.py"
+        alias.hardlink_to(package / "paths.py")
+        with self.assertRaisesRegex(Invalid, "regular tooling file"):
+            load_config(config)
+        alias.unlink()
+        alias.symlink_to(package / "paths.py")
+        with self.assertRaisesRegex(Invalid, "regular tooling file"):
+            load_config(config)
+        alias.unlink()
+        (package / "alias").symlink_to(package / "runtime", target_is_directory=True)
+        with self.assertRaisesRegex(Invalid, "Linked tooling directory"):
             load_config(config)
 
     def test_adapter_reference_resolves_and_is_frozen(self) -> None:
@@ -1204,6 +1278,29 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
             self.ledger.archive("completed", "done")
         self.assertEqual(self.ledger.read()["status"], "active")
 
+    def test_bound_graph_rejects_untracked_revisions_before_persisting(self) -> None:
+        checksum = "a" * 64
+        self.ledger.init(self.g, self.config, pilot_bundle_sha256=checksum)
+        before = self.ledger.read()
+        binding = Binding(
+            run_id=before["run_id"],
+            workspace=str(self.root),
+            config_path=self.config["_path"],
+            task="factory-pilot:sha256:" + checksum,
+            mode="worktree",
+            pilot_bundle_sha256=checksum,
+        )
+        validate_pilot_journal(before, binding)
+        with self.assertRaisesRegex(Invalid, "bound graph"):
+            self.ledger.expand_scope("label", ["lib/extra.dart"], "Widen after binding")
+        self.assertEqual(before, self.ledger.read())
+        graph = deepcopy(before["graph"])
+        graph["nodes"].reverse()
+        self.ledger._revise_managed_correction(graph, "Recorded reassignment order")
+        after = self.ledger.read()
+        self.assertEqual(before["revision"] + 1, after["revision"])
+        validate_pilot_journal(after, binding)
+
     def test_graph_revision_preserves_locked_task(self) -> None:
         s = self.init()
         changed = deepcopy(s["graph"])
@@ -1251,6 +1348,33 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         self.g["nodes"][0]["required_check_ids"] = ["judge-observation"]
         with self.assertRaisesRegex(Invalid, "Required checks need project-checks"):
             self.init()
+
+    def test_worker_cannot_submit_an_engine_approval(self) -> None:
+        self.init()
+        node = "write-label"
+        self.start(node)
+        before = self.ledger.read()
+        for extra in (
+            {"stage_result": "APPROVAL_REQUIRED"},
+            {
+                "approval_request": {
+                    "action": "update-example",
+                    "execution_id": "other",
+                    "files": {"lib/example.dart": "a" * 64},
+                    "evidence": "proposed",
+                }
+            },
+        ):
+            report = self.report(node, "BLOCKED", **extra)
+            draft = dict(report)
+            del draft["files"]
+            with self.assertRaisesRegex(Invalid, "request-approval"):
+                self.ledger.prepare_report(node, draft, [], submit=True)
+            with self.assertRaisesRegex(Invalid, "request-approval"):
+                self.ledger.finish(node, report)
+            self.assertEqual(before, self.ledger.read())
+        self.ledger.finish(node, self.report(node))
+        self.assertEqual(self.ledger.read()["nodes"][node]["status"], "done")
 
     def test_blocked_implementer_can_report_without_test_receipts(self) -> None:
         self.g["agents"]["author"] = {"role": "implementer", "profile": "implementer"}
@@ -2051,46 +2175,20 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         with self.assertRaisesRegex(Invalid, "immutable"):
             self.ledger.archive("completed", "rewritten")
 
-    def test_alternate_policy_path_is_loaded_for_acp(self) -> None:
+    def test_alternate_policy_is_pinned_but_excluded_from_acp_worker_prompt(self) -> None:
+        config = self.config_file(lambda raw: raw.update(orchestration="alternate.md"))
+        policy = config.with_name("alternate.md")
+        marker = "Distinct configured orchestration policy"
+        policy.write_text(marker)
+        self.config = load_config(config)
         self.fake_acp()
-        policy = self.root / "alternate.md"
-        policy.write_text("Distinct configured orchestration policy")
-        # Config relative path must remain within its own root.
-        original = self.config["_path"]
-        self.config["_path"] = str(self.root / "factory.yaml")
-        self.config["orchestration"] = "alternate.md"
-        for p in [*self.config["profiles"].values(), *self.config["adapters"].values()]:
-            for field, value in p.items():
-                if field in (
-                    "role",
-                    "instructions",
-                    "worker_instructions",
-                    "contract",
-                ) and isinstance(value, str):
-                    destination = self.root / value
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    destination.write_text((Path(original).parent / value).read_text())
-        from factory.context.context import factory_files
-
-        for rel in factory_files(self.config) + [self.config["router"]]:
-            destination = self.root / rel
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_text((ROOT / rel).read_text())
-        original_graphs = Path(original).parent / "graphs"
-        new_graphs = self.root / "graphs"
-        shutil.copytree(original_graphs, new_graphs)
-        for name, checksum in tuple(self.config["_files"].items()):
-            path = Path(name)
-            if path.parent == original_graphs:
-                self.config["_files"][str(new_graphs / path.name)] = checksum
-                del self.config["_files"][name]
         self.init()
+        self.assertEqual(marker, self.ledger.read()["config"]["_documents"][str(policy)])
         self.claim("write-label")
         result = prepare_prompt(self.ledger, "write-label")
-        self.assertNotIn(
-            "Distinct configured orchestration policy",
-            Path(result["prompt"]).read_text(encoding="utf-8"),
-        )
+        prompt = Path(result["prompt"]).read_text(encoding="utf-8")
+        self.assertIn("write-label", prompt)
+        self.assertNotIn(marker, prompt)
 
     def test_approved_plan_cannot_be_downgraded_to_direct_mode(self) -> None:
         (self.root / "plan.md").write_text("This is not an approved plan")
@@ -2178,12 +2276,20 @@ class WorkflowTests(unittest.TestCase, WorkflowFixture):
         )
 
     def test_external_route_cannot_bypass_canonical_plan(self) -> None:
+        from tests.factory.planning.fixture_plan import PLAN
+
         source = self.external_source()
-        content = b"---\nplan_id: PLAN-1\nstatus: draft\n---\nNot approved\n"
-        (self.root / "external.md").write_bytes(content)
-        source["external_approval"]["content_sha256"] = digest(content)
-        with self.assertRaisesRegex(Invalid, "canonical plan requires"):
-            lock_source(self.root, source)
+        for content in (
+            b"---\nplan_id: PLAN-1\nstatus: draft\n---\nNot approved\n",
+            PLAN.encode(),
+        ):
+            (self.root / "external.md").write_bytes(content)
+            source["external_approval"]["content_sha256"] = digest(content)
+            with (
+                self.subTest(prefix=content[:30]),
+                self.assertRaisesRegex(Invalid, "canonical plan requires"),
+            ):
+                lock_source(self.root, source)
         source = self.external_source()
         (self.root / "docs/plans").mkdir(parents=True)
         (self.root / "docs/plans/plan.md").write_bytes((self.root / "external.md").read_bytes())

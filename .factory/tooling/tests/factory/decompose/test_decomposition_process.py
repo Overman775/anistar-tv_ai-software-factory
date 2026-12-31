@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import unittest
 from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -13,10 +14,11 @@ import pytest
 
 from factory.database.provider import current_database
 from factory.decompose.assemble import REVIEW_CRITERIA
+from factory.decompose.generate_task_graph import write_graph
 from factory.decompose.graph.task_data import normalized_plan_hash
 from factory.decompose.staging.manifest import staged_manifest
 from factory.gates.gate_contract import digest, evidence
-from factory.processes import cli
+from factory.processes import bundle, cli, decompose, engine
 from factory.project.profile_io import load_profile
 from factory.runtime import graph_inputs
 from tests import CLI
@@ -88,14 +90,6 @@ class DecompositionProcessTests(unittest.TestCase):
         data = json.loads(envelope.read_bytes())
         data["source_plan"]["hash"] = normalized_plan_hash(plan)
         envelope.write_text(json.dumps(data))
-        for card in data["tasks"]:
-            path = envelope.parent / card["filename"]
-            path.write_text(
-                path.read_text()
-                + "- **Depends on:** "
-                + (", ".join(card["depends_on"]) or "—")
-                + "\n"
-            )
 
     def call(
         self,
@@ -128,13 +122,14 @@ class DecompositionProcessTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         if action == "validate" and ok:
             self.assertIn(f"Graph gate: {payload['status']}.", result.stderr)
+            self.assertNotIn("Graph written to", result.stderr)
         else:
             self.assertEqual("", result.stderr)
         if not ok:
             self.assertEqual("decompose_run", payload["error"]["code"])
         return payload
 
-    def begin(self) -> None:
+    def initialize(self) -> None:
         self.run_id = self.call(
             "init",
             "--plan",
@@ -144,6 +139,9 @@ class DecompositionProcessTests(unittest.TestCase):
             "--authorization",
             "owner authorized decomposition of approved revision 2",
         )["run_id"]
+
+    def begin(self) -> None:
+        self.initialize()
         self.author = self.bind("author")
 
     def bind(self, handle: str) -> str:
@@ -151,8 +149,13 @@ class DecompositionProcessTests(unittest.TestCase):
         self.call("bind", "--dispatch", ticket, "--handle", handle)
         return str(ticket)
 
-    def signal(self, ticket: str) -> Any:
-        hashes, count = staged_manifest(self.worker_root)
+    def signal(self, ticket: str, *, count: int = 2) -> Any:
+        # The worker can hash its delivery even when the JSON cannot be parsed.
+        hashes = {
+            path.relative_to(self.worker_root).as_posix(): sha256(path.read_bytes()).hexdigest()
+            for path in sorted(self.worker_root.rglob("*"))
+            if path.is_file()
+        }
         done = {
             "status": "DONE",
             "staging_root": str(self.worker_root),
@@ -177,13 +180,14 @@ class DecompositionProcessTests(unittest.TestCase):
             )
 
     def verdict(self, ticket: str, *, approve: bool) -> tuple[Path, str]:
-        payload = self.call("packet", "--dispatch", ticket, "--handle", "reviewer")[
-            "review_request"
-        ]
+        packet = self.call("packet", "--dispatch", ticket, "--handle", "reviewer", "--json")
+        self.assertIn("SEMANTIC_GAP", packet["returns"])
+        payload = packet["review_request"]
+        self.assertEqual(digest(payload), packet["request_hash"])
         self.assertEqual(sorted([self.first, self.second]), payload["task_ids"])
         report = {k: payload[k] for k in ("run_id", "role", "assignment_id", "reviewer_id")}
         report.update(
-            request_hash=digest(payload),
+            request_hash=packet["request_hash"],
             verdict="APPROVE" if approve else "NEEDS_WORK",
             criteria=[
                 evidence(k, "PASS", "Checked against the approved plan", ["plan.md"])
@@ -201,15 +205,59 @@ class DecompositionProcessTests(unittest.TestCase):
             ],
         )
         file = self.root / ("verdict-" + ticket)
+        if approve:
+            file.write_text(json.dumps({**report, "request_hash": payload["artifact_hash"]}))
+            rejected = self.call("report", "--dispatch", ticket, "--file", str(file), ok=False)
+            self.assertIn("Stale reviewer request or assignment", rejected["error"]["message"])
         file.write_text(json.dumps(report))
         result = self.call("report", "--dispatch", ticket, "--file", str(file))
         self.assertEqual("PASS" if approve else "FAIL", result["status"])
         return file, payload["artifact_hash"]
 
+    def test_invalid_delivery_returns_to_its_author_before_project_commands(self) -> None:
+        self.in_process = True
+        self.begin()
+        self.files(self.author)
+        envelope = "generated/task_result.json"
+        card = "generated/02-orders-show.md"
+        original = (self.worker_root / envelope).read_text()
+        with patch("factory.decompose.generate_task_graph.check_decomposition_gates") as gates:
+            for path, changed, count, expected in (
+                (envelope, original, 1, "task_count"),
+                (envelope, "{", 2, "task JSON"),
+                (envelope, original, 3, "task_count"),
+                (
+                    card,
+                    (self.worker_root / card)
+                    .read_text()
+                    .replace(f"Depends on:** {self.first}", "Depends on:** —"),
+                    2,
+                    "Depends on",
+                ),
+            ):
+                (self.worker_root / path).write_text(changed)
+                self.files(self.author, [path])
+                self.signal(self.author, count=count)
+                gate = self.call("validate")
+                self.assertEqual("FAIL", gate["status"])
+                self.assertIn(expected, str(gate["diagnostics"]))
+                self.assertEqual([], gate["checks"])
+                status = self.call("status")
+                self.assertEqual(self.author, status["dispatch"]["dispatch"])
+                self.assertTrue(status["needs_manifest"])
+            gates.assert_not_called()
+        self.make_tasks([self.first])
+        self.files(self.author, [card])
+        self.signal(self.author)
+        self.assertEqual("PASS", self.call("validate")["status"])
+        self.assertEqual("checked", self.call("status", fresh_process=True)["phase"])
+
     def test_partial_coverage_cycle_review_and_owned_publication(self) -> None:
         self.in_process = True
         self.make_tasks([], missing=True)
         self.begin()
+        generation = self.call("packet", "--dispatch", self.author, "--handle", "author")
+        self.assertNotIn("request_hash", generation)
         self.call(
             "note",
             "--dispatch",
@@ -254,6 +302,7 @@ class DecompositionProcessTests(unittest.TestCase):
             ok=False,
         )
         self.assertIn("Reviewer has read-only access", rejected["error"]["message"])
+        original, _ = staged_manifest(self.worker_root)
         old, before = self.verdict(review, approve=False)
         self.call(
             "authorize-repair",
@@ -267,7 +316,8 @@ class DecompositionProcessTests(unittest.TestCase):
             "F1",
         )
         repair = self.bind("reviewer")
-        self.make_tasks([self.first])
+        repairing = self.call("packet", "--dispatch", repair, "--handle", "reviewer")
+        self.assertNotIn("request_hash", repairing)
         first = "generated/01-orders-load.md"
         rejected = self.call(
             "deliver",
@@ -280,10 +330,23 @@ class DecompositionProcessTests(unittest.TestCase):
             ok=False,
         )
         self.assertIn("File outside the repair assignment", rejected["error"]["message"])
+        # Resubmitting the original set cannot consume the only repair assignment.
+        self.signal(repair)
+        unchanged = self.call("validate")
+        self.assertEqual("FAIL", unchanged["status"])
+        self.assertIn("did not change", str(unchanged["diagnostics"]))
+        self.assertEqual(repair, self.call("status")["dispatch"]["dispatch"])
+        self.make_tasks([self.first])
         self.files(repair, [card, envelope])
         self.signal(repair)
         self.assertEqual("PASS", self.call("validate")["status"])
         final = self.bind("reviewer")
+        packet = self.call("packet", "--dispatch", final, "--handle", "reviewer")
+        self.assertTrue(packet["review_request"]["repaired"])
+        self.assertEqual(original, packet["review_request"]["author_manifest"])
+        current, _ = staged_manifest(self.worker_root)
+        self.assertNotEqual(original, current)
+        self.assertEqual(current, packet["progress"]["received"])
         rejected = self.call("report", "--dispatch", final, "--file", str(old), ok=False)
         self.assertIn("Stale reviewer request or assignment", rejected["error"]["message"])
         _, after = self.verdict(final, approve=True)
@@ -374,6 +437,39 @@ class DecompositionProcessTests(unittest.TestCase):
         self.assertEqual([self.first], state["graph"]["tasks"][self.second]["depends_on"])
         self.assertEqual(self.run_id, state["graph"]["sources"]["request"]["decomposition_run"])
 
+    def test_replaying_a_claim_reconciles_only_the_original_worker(self) -> None:
+        self.in_process = True
+        self.initialize()
+        first = self.call("claim", request="original")
+        self.assertEqual(first["action"], "spawn")
+        ticket = first["dispatch"]
+        self.assertEqual(self.call("claim", request="observer")["action"], "reconcile")
+        self.call("bind", "--dispatch", ticket, "--handle", "author")
+        before = self.call("history")
+        replay = self.call("claim", request="original", fresh_process=True)
+        self.assertEqual(
+            (replay["action"], replay["dispatch"], replay["status"], replay["handle"]),
+            ("reconcile", ticket, "running", "author"),
+        )
+        self.assertEqual(replay["receipt"], first)
+        self.assertEqual(self.call("claim", request="observer")["handle"], "author")
+        self.call("claim", "--dispatch", ticket, request="original", ok=False)
+        self.assertEqual(self.call("history"), before)
+
+        self.call("stopped", "--dispatch", ticket, "--evidence", "Confirmed exit")
+        replacement = self.bind("replacement")
+        self.assertNotEqual(replacement, ticket)
+        replay = self.call("claim", request="original")
+        self.assertEqual(
+            (replay["action"], replay["dispatch"], replay["status"]),
+            ("reconcile", ticket, "failed"),
+        )
+        self.assertEqual(replay["receipt"], first)
+        self.assertEqual(self.call("status")["dispatch"]["dispatch"], replacement)
+        self.call("stopped", "--dispatch", replacement, "--evidence", "Confirmed exit")
+        self.call("cancel", "--evidence", "Owner cancelled")
+        self.assertEqual(self.call("claim", request="original"), replay)
+
     def test_replacement_author_cannot_approve_inherited_material(self) -> None:
         self.in_process = True
         self.make_tasks([], missing=True)
@@ -437,6 +533,75 @@ class DecompositionProcessTests(unittest.TestCase):
         self.assertEqual("PASS", self.call("validate")["status"])
         self.verdict(self.bind("reviewer"), approve=True)
         self.assertEqual(1, len(self.call("history", fresh_process=True)["attempts"]["generate"]))
+
+    def test_code_drift_during_decomposition_checks_does_not_close_the_author(self) -> None:
+        self.in_process = True
+        self.begin()
+        self.files(self.author)
+        self.signal(self.author)
+        repo = current_database().processes
+        before = repo.get(self.root, self.run_id)
+        package = self.config.parent / "tooling/factory"
+        target = package / "context/context.py"
+        original = target.read_bytes()
+
+        def change_during_validation(*args: Any, **kwargs: Any) -> Any:
+            result = write_graph(*args, **kwargs)
+            target.write_bytes(original + b"\n# new context\n")
+            return result
+
+        with patch.object(engine, "PACKAGE", package):
+            self.assertEqual(before.handlers, engine.handlers())
+            with patch.object(bundle, "write_graph", side_effect=change_during_validation):
+                result = self.call("validate", request="drift", ok=False)
+            self.assertIn("handlers changed", result["error"]["message"])
+            self.assertEqual(before, repo.get(self.root, self.run_id))
+            target.write_bytes(original)
+            result = self.call("validate", request="drift")
+            self.assertEqual("PASS", result["status"])
+            self.assertEqual(result, self.call("validate", request="drift"))
+
+    def test_review_identity_includes_the_pinned_execution_code(self) -> None:
+        self.in_process = True
+        self.begin()
+        self.files(self.author)
+        self.signal(self.author)
+        self.assertEqual("PASS", self.call("validate")["status"])
+        ticket = self.bind("reviewer")
+        run = current_database().processes.get(self.root, self.run_id)
+        worker = engine.ticket(run, ticket)
+        request = decompose.review_request(run, worker)
+        self.assertEqual(request, decompose.review_request(run, worker))
+        changed = run.model_copy(update={"handlers": {"tooling": "different"}})
+        self.assertNotEqual(
+            request["policy_hash"], decompose.review_request(changed, worker)["policy_hash"]
+        )
+
+    def test_reviewer_gap_returns_question_and_preserves_checked_bundle(self) -> None:
+        self.in_process = True
+        self.begin()
+        self.files(self.author)
+        self.signal(self.author)
+        self.assertEqual("PASS", self.call("validate")["status"])
+        ticket = self.bind("reviewer")
+        packet = self.call("packet", "--dispatch", ticket, "--handle", "reviewer")
+        self.call("report", "--dispatch", ticket, "--outcome", "SEMANTIC_GAP", ok=False)
+        question = "Which source owns selection for AC-01?"
+        inputs = {"REQUEST_ID": "gap-review", "QUESTION": question}
+        command = [inputs.get(arg, arg) for arg in packet["returns"]["SEMANTIC_GAP"]]
+        command.extend(["--workspace", str(self.root), "--config", str(self.config)])
+        result = invoke_cli(command, cwd=Path.cwd())
+        self.assertEqual(0, result.returncode, result.stdout)
+        gap = json.loads(result.stdout)
+        self.assertEqual("planning", gap["return_to"])
+        self.assertEqual(question, gap["question"])
+        self.assertEqual(packet["subject"]["source_lock"], gap["source"])
+        self.assertEqual("planning", self.call("status")["action"])
+        self.call("prepare-publication", ok=False)
+        history = self.call("history", fresh_process=True)
+        self.assertEqual(packet["files"], history["facts"]["files"])
+        self.assertEqual(packet["subject"], history["subject"])
+        self.assertFalse((self.root / "docs/tasks/orders").exists())
 
     def test_clean_candidate_skips_repair_and_semantic_gap_returns_to_planning(self) -> None:
         self.in_process = True

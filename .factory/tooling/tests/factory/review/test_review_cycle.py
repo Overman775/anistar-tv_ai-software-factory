@@ -24,7 +24,8 @@ from factory.database.provider import current_database
 from factory.processes.records import ProcessRun
 from factory.review import command_execution, cycle_runtime, review_run
 from factory.review.protocol import submission
-from factory.review.protocol.contracts import wire_identity
+from factory.review.protocol.contracts import PacketSchema, wire_identity
+from factory.review.protocol.evidence import EVIDENCE
 from factory.review.report_versions import versioned_report
 from factory.review.run_tool_checks import run_command
 from factory.runtime import final_review, verifier
@@ -114,6 +115,24 @@ class LocalReviewTests(unittest.TestCase):
         self.assertNotIn("LensResult", qa["$defs"])
         for schema in (main, qa):
             check_refs(schema, schema["$defs"])
+            defs = schema["$defs"]
+            self.assertNotIn("title", defs["SourceEvidence"]["properties"]["path"])
+            evidence = EVIDENCE.json_schema(schema_generator=PacketSchema)
+            for name, body in evidence.pop("$defs").items():
+                self.assertEqual(body, defs[name])
+            self.assertEqual(evidence, defs["Evidence"])
+            owners = (
+                ("EvidenceQuestion", "QuestionAnswer", "Finding", "LensGate")
+                if schema is main
+                else ("BehaviorEffect", "Dismissal", "FindingResolution", "Finding")
+            )
+            for name in owners:
+                field = defs[name]["properties"]["evidence"]
+                self.assertEqual({"$ref": "#/$defs/Evidence"}, field["items"], name)
+        self.assertEqual(
+            {"$ref": "#/$defs/Evidence"},
+            main["$defs"]["IndependentEvidence"]["properties"]["source"],
+        )
 
     @pytest.mark.level("integration")
     @unittest.skipUnless(
@@ -252,7 +271,9 @@ class LocalReviewTests(unittest.TestCase):
                         "minor"
                     ] = 0.6
                     stale = {**body, "revision": body["revision"] + 1}
-                    for invalid in (incomplete, bad_distribution, stale):
+                    partial_reply = deepcopy(body)
+                    del partial_reply["answers"]["review-product-impact"]
+                    for invalid in (incomplete, bad_distribution, stale, partial_reply):
                         with self.assertRaises(ValueError):
                             mac(invalid)
                         self.assertFalse(
@@ -411,6 +432,9 @@ sys.exit(not result.wasSuccessful())
                     packet = review_run.managed_review_packet(root, job)
                     if submission == "decision-submit":
                         self.assertFalse(packet["submission_schema"]["additionalProperties"])
+                        self.assertNotIn(
+                            "title", packet["submission_schema"]["properties"]["revision"]
+                        )
                         self.assertFalse(
                             packet["submission_schema"]["properties"]["answers"][
                                 "additionalProperties"
@@ -420,12 +444,26 @@ sys.exit(not result.wasSuccessful())
                         body = assessment_for(packet)
                     elif node == "reviewer-main":
                         self.assertEqual(packet["check_receipts"]["tests"]["status"], "PASS")
-                        source_schema = packet["evidence_schema"]["$defs"]["SourceEvidence"]
+                        self.assertNotIn("evidence_schema", packet)
+                        self.assertIn(
+                            "submission_schema.$defs.Evidence", packet["evidence_instructions"]
+                        )
+                        followup = packet["registered_followup_questions"]
+                        self.assertNotIn("question_schema", followup)
+                        self.assertNotIn("assessment_schema", followup)
+                        schema = packet["submission_schema"]
+                        source_schema = schema["$defs"]["SourceEvidence"]
                         self.assertFalse(source_schema["additionalProperties"])
                         self.assertNotIn("snapshot_id", source_schema["properties"])
-                        schema = packet["submission_schema"]
                         self.assertEqual({"reports", "questions"}, set(schema["properties"]))
-                        self.assertIn("test fragment", packet["submission_instructions"])
+                        self.assertEqual(
+                            {
+                                "question": {"$ref": "#/$defs/EvidenceQuestion"},
+                                "assessment": {"$ref": "#/$defs/QuestionAnswer"},
+                            },
+                            schema["properties"]["questions"]["items"]["properties"],
+                        )
+                        self.assertNotIn("test_reading", packet)
                         instructions = packet["submission_instructions"]
                         for phrase in (
                             "finding on a changed text line, including SYS-INTENT",
@@ -492,6 +530,7 @@ sys.exit(not result.wasSuccessful())
                             }
                         ]
                     elif node == "reviewer-targeted:history":
+                        self.assertNotIn("title", packet["answer_schema"]["properties"]["reason"])
                         self.assertEqual("isolated", packet["session"]["mode"])
                         receipt = packet["followup_check_receipt"]
                         self.assertEqual("PASS", receipt["status"])
@@ -509,6 +548,7 @@ sys.exit(not result.wasSuccessful())
                     else:
                         schema = packet["submission_schema"]
                         self.assertIn("code_verdict", schema["properties"])
+                        self.assertNotIn("title", schema["properties"]["code_verdict"])
                         self.assertIn("snapshot_id", schema["properties"])
                         self.assertNotIn("answers", schema["properties"])
                         self.assertIn("route", packet)

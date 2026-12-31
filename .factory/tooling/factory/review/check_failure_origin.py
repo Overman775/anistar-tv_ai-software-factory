@@ -23,13 +23,8 @@ from factory.review.check_receipt_contract import (
     CheckStageResult,
     PreparedProvenance,
 )
-from factory.review.command_plan import (
-    mode_for,
-    receipt_errors,
-    reported_ids,
-    requires_selection,
-    stages_for,
-)
+from factory.review.check_receipts import mode_for, receipt_errors, reported_ids, requires_selection
+from factory.review.command_plan import resolve_command
 from factory.review.protocol.contracts import identity_errors, validate_manifest
 from factory.review.protocol.evidence import TOOL_RESULT
 from factory.review.protocol.shapes import LocalSnapshot
@@ -105,7 +100,7 @@ def _candidate(
     command = result["commands"][index]
     release = command["exit_code"]
     assert release is not None
-    spec = stages_for(manifest, key)[index]
+    spec = resolve_command(manifest, key).stages[index]
     baseline = manifest["base_sha"]
     owner = baseline_attempt_identity(
         manifest["snapshot_id"], baseline, attempt_id, stage["execution_id"]
@@ -430,11 +425,12 @@ def _run(
         checkout = _export(root, evidence["baseline_sha"], scratch)
         baseline = _baseline_manifest(checkout, manifest, evidence, spec, candidate_scope)
         key = evidence["stage"]
+        plan = resolve_command(baseline, key)
         state = {
             "tool_id": key,
             "attempt_id": evidence["baseline_attempt_id"],
             "commands": [],
-            "input_hash": command_execution._inputs(checkout, baseline, key, None)[1],
+            "input_hash": command_execution._inputs(checkout, plan, None)[1],
         }
     except OSError, ValueError, subprocess.CalledProcessError, tarfile.TarError:
         shutil.rmtree(scratch)
@@ -460,7 +456,7 @@ def _run(
         )
         stage, command = command_execution._physical_stage(
             checkout,
-            baseline,
+            plan,
             None,
             state,
             scratch / "physical.json",
@@ -481,7 +477,7 @@ def _run(
     observed = _observed(root, checkout, evidence, spec, stage, command["exit_code"])
     try:
         current_hash = command_execution._inputs(
-            root, manifest, evidence["check_id"], evidence["baseline_sha"]
+            root, resolve_command(manifest, evidence["check_id"]), evidence["baseline_sha"]
         )[1]
     except OSError, ValueError, subprocess.CalledProcessError:
         current_hash = None
@@ -514,7 +510,8 @@ def compare(
     )
     local = _LOCAL.validate_python(manifest["local_snapshot"])
     require(local_snapshot.matches_checkout(local, root), "Review command candidate drifted")
-    scope, candidate_hash = command_execution._inputs(root, manifest, key, accepted)
+    plan = resolve_command(manifest, key)
+    scope, candidate_hash = command_execution._inputs(root, plan, accepted)
     folder = command_execution._directory(root, manifest, evidence["candidate_attempt_id"])
     journal = folder / "baseline-comparison.json"
     if candidate_hash != evidence["command"]["candidate_input_hash"]:
@@ -540,7 +537,7 @@ def compare(
     try:
         with project_check_resource(root, evidence["baseline_attempt_id"]) as marker:
             # Reconfirm the candidate after acquiring the shared resource.
-            current_scope, current_hash = command_execution._inputs(root, manifest, key, accepted)
+            current_scope, current_hash = command_execution._inputs(root, plan, accepted)
             require(
                 (scope, candidate_hash) == (current_scope, current_hash),
                 "Candidate changed before baseline comparison",

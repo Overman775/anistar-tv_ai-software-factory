@@ -30,7 +30,7 @@ from factory.isolated_runs.contracts import (
 from factory.isolated_runs.hosts import QUALIFICATION_ORIGIN, HostTarget
 from factory.locations import CopyGrant, CopyToken, ProjectLocations, copy_grant
 from factory.paths import ISOLATED_RUN_MEMORY
-from factory.runtime.contracts import Config, GraphTopology, State, agent_key
+from factory.runtime.contracts import Config, GraphTopology, agent_key
 from factory.runtime.workflow_core import (
     Invalid,
     atomic_json,
@@ -455,10 +455,6 @@ def record_terminal_intent(directory: Path, intent: TerminalIntent) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-
-
-def runtime_fingerprint(state: State) -> str | None:
-    return state.get("managed_intake_sha256") or state.get("pilot_bundle_sha256")
 
 
 class TaskDispatch(Record):

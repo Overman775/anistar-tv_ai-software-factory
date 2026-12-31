@@ -8,6 +8,8 @@ from factory import file_reader
 from factory.cli_output import emit_error, emit_json
 from factory.context import context
 from factory.database.provider import current_database
+from factory.decompose.generate_task_graph import report_gate
+from factory.gates.gate_contract import digest as request_hash
 from factory.maintenance import reservation
 from factory.paths import FACTORY_ROOT
 from factory.processes import bundle, decompose, engine, planning, publication
@@ -343,15 +345,6 @@ def worker_packet(root: Path, run: ProcessRun, args: argparse.Namespace) -> dict
         result["returns"] = {
             "file": [*prefix, "deliver", *common, "--path", "RELATIVE_PATH", "--file", "FILE"],
             "manifest": [*prefix, "manifest", *common, "--file", "MANIFEST"],
-            "SEMANTIC_GAP": [
-                *prefix,
-                "report",
-                *common,
-                "--outcome",
-                "SEMANTIC_GAP",
-                "--evidence",
-                "QUESTION",
-            ],
         }
     else:
         result["returns"] = {"assessment": [*prefix, "report", *common, "--file", "REVIEW_REPORT"]}
@@ -364,9 +357,19 @@ def worker_packet(root: Path, run: ProcessRun, args: argparse.Namespace) -> dict
         )
         result["materials"] = {k: facts[k] for k in fields if k in facts}
     if process == "decompose":
+        result["returns"]["SEMANTIC_GAP"] = [
+            *prefix,
+            "report",
+            *common,
+            "--outcome",
+            "SEMANTIC_GAP",
+            "--evidence",
+            "QUESTION",
+        ]
         result.update(progress=decompose.progress(run), files=run.state.facts.get("files", {}))
         if attempt.node in {"review", "recheck"}:
-            result["review_request"] = decompose.review_request(run, attempt)
+            request = decompose.review_request(run, attempt)
+            result.update(review_request=request, request_hash=request_hash(request))
         if attempt.node == "repair":
             result.update(
                 allowed=run.state.facts["allowed"],
@@ -513,7 +516,10 @@ def operate(args: argparse.Namespace, process: Process) -> dict[str, Any]:
 
 def execute(process: Process, args: argparse.Namespace) -> int:
     try:
-        emit_json(operate(args, process))
+        result = operate(args, process)
+        if process == "decompose" and args.action == "validate":
+            report_gate(result["status"], result["diagnostics"])
+        emit_json(result)
         return 0
     except (ValueError, OSError, KeyError) as exc:
         emit_error(process + "_run", str(exc))

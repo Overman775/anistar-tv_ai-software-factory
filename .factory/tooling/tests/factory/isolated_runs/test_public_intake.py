@@ -174,6 +174,42 @@ class Intake:
         )
 
 
+@pytest.mark.parametrize("explicit_nodes", [False, True])
+def test_generator_proposal_requires_a_reserved_writer(
+    installed: Installation, tmp_path: Path, explicit_nodes: bool
+) -> None:
+    intake = Intake(installed, tmp_path)
+    if explicit_nodes:
+        explicit = proposal()
+        intake.graph["agents"] = explicit["agents"]
+        intake.graph["nodes"] = explicit["nodes"]
+        observation = intake.graph["tasks"]["label"]["required_checks"][0]
+        assert observation["kind"] == "observation"
+        observation["assessor"] = "verifier"
+        intake.write()
+    intake.gates.write_text(
+        intake.gates.read_text()
+        + """  - id: write-label
+    at: [implement.work]
+    checks:
+      - id: generate-label
+        kind: codegen
+        level: slice
+        method: Produce the configured label.
+        execution: {argv: [generate], cwd: ., outputs: [lib/example.dart], timeout_seconds: 10}
+"""
+    )
+    intake.commit()
+    intake.approve()
+    if explicit_nodes:
+        assert intake.propose()["id"]
+    else:
+        error = intake.propose(code=1)
+        assert "project-checks reservation" in error, error
+    assert intake.invoke("list") == []
+    assert (intake.root / "lib/example.dart").read_text() == "label\n"
+
+
 def test_installed_intake_registers_once_and_replays_after_head_moves(
     installed: Installation, tmp_path: Path
 ) -> None:
@@ -375,7 +411,10 @@ def test_installed_intake_preserves_explicit_plan_approval(
         "--ac",
         "AC-01",
     )
-    assert "approved revision required" in intake.propose(*args, code=1)
+    refusal = intake.propose(*args, code=1)
+    assert "BLOCKED_NO_APPROVED_PLAN" in refusal
+    assert "PHASE_STATUS_MISMATCH: approved revision required" in refusal
+    assert intake.invoke("list") == []
     plan.write_text(
         PLAN.replace("status: draft", "status: approved").replace(
             "approved_revision: none", "approved_revision: 1"

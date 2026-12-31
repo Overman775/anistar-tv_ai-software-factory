@@ -7,11 +7,12 @@ from typing import NotRequired
 
 from typing_extensions import TypedDict
 
+from factory.checks.contracts import TestSelection
 from factory.review import local_snapshot
 from factory.review.protocol.shapes import LocalSnapshot
 from factory.runtime import verifier
 from factory.runtime.commands.evidence import check_receipts
-from factory.runtime.contracts import Node, State, TestSelection
+from factory.runtime.contracts import Node, State
 from factory.runtime.workflow_core import Invalid, require
 
 
@@ -57,10 +58,17 @@ def capture(state: State, node: Node, dependencies: Mapping[str, object]) -> Jud
             continue
         saved = state["nodes"][key]
         if verification := saved.get("engine_verification"):
-            for execution_id in verification["receipts"].values():
+            ids = verification["receipts"].values()
+            check_receipts(
+                root,
+                state,
+                key,
+                [state["executions"][k]["result"] for k in ids],
+                complete=False,
+                engine=True,
+            )
+            for execution_id in ids:
                 record = state["executions"][execution_id]
-                result = record["result"]
-                check_receipts(root, state, key, [result], complete=False, engine=True)
                 entry: ReceiptEvidence = {
                     "execution_id": execution_id,
                     "files": {

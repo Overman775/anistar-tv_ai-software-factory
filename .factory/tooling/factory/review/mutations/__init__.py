@@ -12,11 +12,18 @@ from factory.graphs.program import Operations
 from factory.processes import routing
 from factory.processes.records import Attempt, ProcessRun
 from factory.review import decisions, reviewer_jobs
-from factory.review.command_plan import scenario_is_covered, stages_for
+from factory.review.check_receipts import (
+    observed_status,
+    reported_error,
+    reported_ids,
+    scenario_is_covered,
+)
+from factory.review.command_plan import CommandPlan, resolve_command
 from factory.review.materials import CandidateMaterial
 from factory.review.protocol.contracts import valid_scope_path
 from factory.review.protocol.evidence import validate_tool_results
 from factory.review.receipt_view import mutation_attempt
+from factory.runtime.commands.verification import is_filtered_make
 from factory.runtime.workflow_core import digest, graph_identity, require
 
 from .contracts import (
@@ -150,40 +157,52 @@ def _check_snapshot(run: ProcessRun, manifest: dict[str, Any]) -> str:
     return cast(str, manifest["snapshot_id"])
 
 
-def command_spec(manifest: dict[str, Any], command: CommandRef) -> dict[str, Any]:
-    stage = next(
-        (spec for spec in stages_for(manifest, command.tool_id) if spec["id"] == command.stage_id),
-        None,
-    )
-    require(stage and stage["execution"]["argv"], "Unknown physical stage for mutation testing")
-    assert stage is not None
-    return stage
+type MutationPlan = dict[tuple[str, str], CommandPlan]
 
 
-def command_plan(manifest: dict[str, Any], scenario: MutationScenario) -> list[CommandRef]:
+def command_plan(manifest: dict[str, Any], scenario: MutationScenario) -> MutationPlan:
     # Keep the pinned stage order, including the necessary prefix of a composite.
     selected: dict[str, set[str]] = {}
     for command in [scenario.activation, *scenario.tests]:
         selected.setdefault(command.tool_id, set()).add(command.stage_id)
 
     by_id = {spec["id"]: spec for spec in manifest["checks"]}
+    require(
+        selected.keys() <= by_id.keys(), "Mutation requires a command from the pinned Review plan"
+    )
     pending = [dep for tool in selected for dep in by_id[tool].get("after", [])]
     prerequisites: set[str] = set()
     while pending:
         dep = pending.pop()
         if dep not in prerequisites:
             prerequisites.add(dep)
-            selected.setdefault(dep, set()).add(stages_for(manifest, dep)[-1]["id"])
             pending.extend(by_id[dep].get("after", []))
-    planned = []
+    planned: MutationPlan = {}
     for tool_id in by_id:
-        if tool_id in selected:
-            for spec in stages_for(manifest, tool_id):
-                planned.append(CommandRef(tool_id=tool_id, stage_id=spec["id"]))
+        if tool_id not in selected and tool_id not in prerequisites:
+            continue
+        resolved = resolve_command(manifest, tool_id)
+        for spec in resolved.stages:
+            planned[tool_id, spec["id"]] = resolved
+            if tool_id not in prerequisites:
                 selected[tool_id].discard(spec["id"])
                 if not selected[tool_id]:
                     break
+    require(
+        all(
+            (ref.tool_id, ref.stage_id) in planned for ref in [scenario.activation, *scenario.tests]
+        ),
+        "Physical stage outside the pinned check",
+    )
     return planned
+
+
+def require_mutation_runner(spec: dict[str, Any]) -> None:
+    execution = spec["execution"]
+    require(
+        execution.get("runner") != "factory-check" and not is_filtered_make(execution),
+        f"Mutation stage {spec['id']} requires a verified checker report unavailable in disposable copies",
+    )
 
 
 def _direct(scenario: MutationScenario, disposition: Disposition, checks: dict[str, Any]) -> bool:
@@ -312,16 +331,16 @@ def _check_scenario(
     )
     identities = {(test.tool_id, test.stage_id, test.test) for test in scenario.tests}
     require(len(identities) == len(scenario.tests), "Duplicate mutation test")
-    command_spec(manifest, scenario.activation)
+    plan = command_plan(manifest, scenario)
     for test in scenario.tests:
-        stage = command_spec(manifest, test)
+        stage = plan[test.tool_id, test.stage_id].stage(test.stage_id)
         require(stage.get("kind") == "tests", "Mutation test must use a registered test stage")
 
 
 def _protected_paths(root: Path, manifest: dict[str, Any], checks: dict[str, Any]) -> set[str]:
     declared = set()
     for check in manifest["checks"]:
-        for stage in stages_for(manifest, check["id"]):
+        for stage in resolve_command(manifest, check["id"]).stages:
             execution = stage["execution"]
             for argument in execution["argv"]:
                 path = Path(argument)
@@ -458,6 +477,10 @@ def _attempt_outcome(scenario: MutationScenario, receipt: MutationReceipt) -> tu
         return "base_unstable", "The equivalent baseline test did not pass"
     if receipt.error:
         return "open", receipt.error
+    for lane, items in (("baseline", receipt.baseline), ("mutant", receipt.mutant)):
+        for entry in items:
+            if reason := lane_stop(lane, entry, scenario):
+                return "open", reason
     for test in scenario.tests:
         if not any(
             (item.tool_id, item.stage_id) == (test.tool_id, test.stage_id)
@@ -477,34 +500,14 @@ def _attempt_outcome(scenario: MutationScenario, receipt: MutationReceipt) -> tu
             f"Activation witness gave {value}; the prescribed fault requires {scenario.activated}",
         )
 
-    observed_tests: list[tuple[str, str]] = []
+    stages = {(item.tool_id, item.stage_id): item for item in receipt.mutant}
+    detected = set()
     for test in scenario.tests:
-        item = next(
-            (
-                entry
-                for entry in receipt.mutant
-                if (entry.tool_id, entry.stage_id) == (test.tool_id, test.stage_id)
-            ),
-            None,
-        )
-        if item is None:
-            return "open", "Missing registered mutant stage"
-        if item.status == "PASS" and _selected(item, test.test):
-            observed_tests.append((test.level, "pass"))
-        elif (
-            item.status == "FAIL"
-            and _selected(item, test.test)
-            and any(
-                (failure.test, failure.assertion, failure.expected, failure.observed)
-                == (test.test, test.assertion, scenario.expected, scenario.activated)
-                for failure in item.target_failures
-            )
-        ):
-            observed_tests.append((test.level, "detected"))
-        else:
-            return "open", "Missing test execution or failure on a different assertion"
-
-    detected = {level for level, result in observed_tests if result == "detected"}
+        item = stages.get((test.tool_id, test.stage_id))
+        if item is None or not _selected(item, test.test):
+            return "open", "The exact test was not observed on the mutant"
+        if any(failure.test == test.test for failure in item.target_failures):
+            detected.add(test.level)
     if not detected:
         return "survived", "The prescribed fault took effect and every applicable test passed"
     if scenario.required_level and scenario.required_level not in detected:
@@ -819,6 +822,27 @@ def execution_inputs(
     )
 
 
+def lane_stop(lane: str, entry: CommandReceipt, scenario: MutationScenario) -> str | None:
+    """Only a failure of the intended assertion may continue the mutant sequence."""
+    if entry.status == "BLOCKED" or (entry.status == "FAIL" and lane == "baseline"):
+        return "Mutation baseline or test execution failed to complete"
+    if entry.status == "PASS":
+        return "Passing command reported assertion failures" if entry.target_failures else None
+    targets = {
+        (test.test, test.assertion)
+        for test in scenario.tests
+        if (test.tool_id, test.stage_id) == (entry.tool_id, entry.stage_id)
+        and _selected(entry, test.test)
+    }
+    if not entry.target_failures or any(
+        (failure.test, failure.assertion) not in targets
+        or (failure.expected, failure.observed) != (scenario.expected, scenario.activated)
+        for failure in entry.target_failures
+    ):
+        return "Mutant command failed outside the registered target assertion"
+    return None
+
+
 def _validate_receipt(
     run: ProcessRun, manifest: dict[str, Any], state: dict[str, Any], receipt: MutationReceipt
 ) -> None:
@@ -845,13 +869,14 @@ def _validate_receipt(
         receipt.applied_patch_sha256 in {None, patch["sha256"]}, "Applied mutation patch differs"
     )
     plan = command_plan(manifest, scenario)
+    require(
+        not receipt.mutant or len(receipt.baseline) == len(plan),
+        "Mutant requires a complete baseline",
+    )
     for lane, items in (("baseline", receipt.baseline), ("mutant", receipt.mutant)):
         require(
             len(items) <= len(plan)
-            and all(
-                (item.tool_id, item.stage_id) == (command.tool_id, command.stage_id)
-                for item, command in zip(items, plan, strict=False)
-            ),
+            and [(item.tool_id, item.stage_id) for item in items] == list(plan)[: len(items)],
             "Mutation receipts must follow the pinned command plan",
         )
         if receipt.error is None:
@@ -860,7 +885,11 @@ def _validate_receipt(
                 "A complete mutation receipt requires the applied patch and every command",
             )
         for item in items:
-            expected = command_spec(manifest, item)["execution"]
+            resolved = plan[item.tool_id, item.stage_id]
+            spec = resolved.stage(item.stage_id)
+            if item.status != "BLOCKED":
+                require_mutation_runner(spec)
+            expected = spec["execution"]
             require(
                 (item.argv, item.cwd, item.timeout_seconds)
                 == (expected["argv"], expected["cwd"], expected["timeout_seconds"])
@@ -868,10 +897,25 @@ def _validate_receipt(
                 "Mutation command receipt differs from its pinned execution",
             )
             require(
-                (item.status != "PASS" or item.exit_code == 0 and item.error is None)
-                and (
-                    item.status != "FAIL" or item.exit_code not in {None, 0} and item.error is None
+                reported_error(
+                    item.execution_id,
+                    item.observations,
+                    reported_ids(spec),
+                    blocked=item.status == "BLOCKED",
                 )
+                is None,
+                "Mutation observations differ from the pinned execution",
+            )
+            status, _ = observed_status(
+                spec,
+                resolved.sealed_scope(),
+                item.exit_code,
+                item.error,
+                item.selection,
+                item.observations,
+            )
+            require(
+                item.status == status
                 and (
                     item.activation is None
                     or (item.tool_id, item.stage_id, item.activation.scenario_id)
@@ -880,6 +924,13 @@ def _validate_receipt(
                 and all(failure.scenario_id == key for failure in item.target_failures),
                 "Mutation command receipt contradicts the observed result",
             )
+            if lane_stop(lane, item, scenario):
+                require(
+                    receipt.error
+                    and item is items[-1]
+                    and (lane == "mutant" or not receipt.mutant),
+                    "Mutation must stop after a blocked or unrelated result",
+                )
 
 
 def execution_identity(attempt_id: str, lane: str, command: CommandRef) -> str:
@@ -904,12 +955,13 @@ def record(run: ProcessRun, manifest: dict[str, Any], value: object) -> dict[str
         )
         assert available is not None
         attempt = available
-        accepted = receipt.model_dump(mode="json")
-        require(
-            attempt["result"] is None or attempt["result"] == accepted,
-            "Mutation attempt already has a different receipt",
-        )
-        attempt.update(status="done", reason=None, result=accepted)
+        if attempt["result"] is None:
+            attempt.update(status="done", reason=None, result=receipt.model_dump(mode="json"))
+        else:
+            require(
+                MutationReceipt.model_validate(attempt["result"]) == receipt,
+                "Mutation attempt already has a different receipt",
+            )
     else:
         available = _latest(state, data.scenario_id)
         require(

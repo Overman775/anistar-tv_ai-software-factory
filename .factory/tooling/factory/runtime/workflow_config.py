@@ -22,6 +22,7 @@ from factory import file_reader
 from factory.context import context
 from factory.graphs.definition import load as load_definitions
 from factory.locations import Installation
+from factory.paths import engine_files
 from factory.project.contracts import Policy, Selection
 from factory.project.profile_io import (
     configured_policy,
@@ -818,9 +819,6 @@ def load_config(
         "gates/skills/decompose/gate.md",
         "gates/skills/code-review/gate.md",
         "contracts/common/review-findings.md",
-        "tooling/bin/cli",
-        "tooling/bin/cli.cmd",
-        "tooling/bootstrap.py",
         "tooling/factory/planning/validate_plan.py",
         "tooling/factory/runtime/reports/acceptance.py",
         "tooling/factory/runtime/workflow.py",
@@ -844,7 +842,6 @@ def load_config(
         "tooling/factory/project/profile_rules.py",
         "tooling/factory/project/profile_io.py",
         "tooling/factory/project/project.py",
-        "tooling/factory/planning/validate_plan.py",
         "tooling/factory/planning/plan_document.py",
         "tooling/factory/planning/plan_rules.py",
         "tooling/factory/planning/plan_revision.py",
@@ -854,8 +851,7 @@ def load_config(
         dependencies.add(contract)
     for reference in (method / "skills/factory-implement/references").glob("*.md"):
         dependencies.add(relative(method, reference.relative_to(method).as_posix()))
-    for module in (engine / "factory").rglob("*.py"):
-        dependencies.add(relative(engine, module.relative_to(engine).as_posix()))
+    dependencies.update(acceptance_guard(engine_files, engine))
     for rel in context.factory_files(c):
         file = dependency_path(rel)
         require(file.is_file(), f"Missing context dependency: {rel}")
@@ -1043,6 +1039,11 @@ def check_config(state: State) -> None:
         _connected_project_root(config)
     documents = document_paths(config)
     pinned_definitions(state)
+    engine = Path(config.get("_engine", Path(config["_path"]).parent / "tooling"))
+    require(
+        all(str(path) in config["_files"] for path in acceptance_guard(engine_files, engine)),
+        "Executable configuration/tooling drift; reconcile explicitly",
+    )
     graph_dir = Path(config["_path"]).parent / "graphs"
     pinned = {str(graph_dir / f"{name}.yaml") for name in state["definitions"]}
     for path, expected in config["_files"].items():

@@ -97,6 +97,7 @@ from factory.runtime.scheduling import lifecycle_graph
 from factory.runtime.workflow import Ledger
 from factory.runtime.workflow_config import control_config_path, load_config
 from factory.runtime.workflow_core import Invalid, atomic_json, lock
+from tests.factory.control.fixtures import saved_facts
 from tests.factory.isolated_runs.local_capacity import (
     exclusive_installed_local_capacity as exclusive_installed_local_capacity,
 )
@@ -516,7 +517,7 @@ def test_installed_owner_can_answer_stop_and_resume_watch(tmp_path: Path) -> Non
         before = registry.change(
             run_id, lambda run: run.model_copy(update={"questions": (question,)})
         )
-        checkpoint = registry.read_facts(run_id, None)[-1][0]
+        checkpoint = saved_facts(registry, run_id)[-1][0]
 
     assert "Unknown isolated run" in shell.invoke(
         other.root, "answer", run_id, question.id, "Yes", code=1

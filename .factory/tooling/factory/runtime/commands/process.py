@@ -187,6 +187,12 @@ def run_process(
     return {"exit_code": code, "error": error}
 
 
+def exit_error(code: int | None) -> str | None:
+    if code is None or code < 0:
+        return "Command stopped without a normal exit"
+    return None
+
+
 def execute_check(
     execution: object,
     cwd: Path,
@@ -197,7 +203,8 @@ def execute_check(
 ) -> tuple[int | None, Literal["PASS", "FAIL", "BLOCKED"], str | None]:
     """Implement receipts interpret a normal nonzero command exit as FAIL."""
     result = run_process(execution, cwd, output, on_started, popen=popen)
-    code, error = result["exit_code"], result["error"]
+    code = result["exit_code"]
+    error = result["error"] or exit_error(code)
     status: Literal["PASS", "FAIL", "BLOCKED"] = (
         "BLOCKED" if error else "PASS" if code == 0 else "FAIL"
     )

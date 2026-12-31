@@ -1,135 +1,78 @@
 # Agent Checkpoint Contract
 
-Parent orchestrators use this shared contract to validate delegated handoffs and
-preserve resumable state. It has no timer-based liveness mechanism and does not
-infer failure from silence.
-
-## Scope
-
-Apply to every delegated role with a separate handle: investigation, planning,
-decomposition, implementation, tests, review, and documentation.
-
-For an in-session role pass without a separate handle, validate the same
-contract-owned checkpoint and Done Signal when control returns.
-
-## Core Rule
-
-Silence is not failure. A role may spend several minutes reasoning, generating
-content, or waiting on its own advancing tool call without emitting a message or
-artifact.
-
-- Do not count quiet or silent windows.
-- Do not classify a running handle as stalled because no heartbeat arrived.
-- Do not interrupt, close, reject, or replace a running handle because time
-  elapsed or an artifact has not appeared yet.
-- Runtime capability differences do not create role failure.
-
-Parent-controlled waits may stay bounded so the parent can process user steering
-and send concise updates. A wait timeout means only "no new event during this
-poll"; repeated timeouts have no failure semantics.
-
-## Worker handoff
-
-Worker progress and results follow [assignment](worker-rules.md) and their role
-contract. Give workers that contract, not this coordinator lifecycle procedure.
+Coordinators use this for every delegated handle. For an in-session pass
+validate the same role-owned artifact and Done Signal on return.
 
 ## Coordinator communication
 
-Read [communication](communication.md). Include purpose, scope, inputs,
-constraints, expected result and artifact language in each assignment.
-Preserve original sources and evidence. Summaries and translations supplement them.
-Combine updates for the user. Report material findings, decisions, blockers and
-questions. Keep required feedback and handoffs. Skip unchanged status.
+Build the current process, role and stage packet with purpose, scope, inputs,
+constraints, result and artifact language. Give workers
+[Worker Rules](worker-rules.md) and their own contract. Check actual autoload
+and isolation. Avoid inheriting the parent transcript by default. Disclose
+isolation limits. Preserve original sources alongside summaries or translations.
+Follow [communication](communication.md). Combine material updates, decisions,
+blockers and questions. Skip unchanged status.
 
 ## Parent Wait Loop
 
-1. Prefer event-based wait/handoff when exposed; otherwise inspect status as needed.
-   A timeout does not authorize duplicate work or a repeated status narration.
-2. Re-enter periodically only to stay responsive to user steering. Do not turn
-   poll count or elapsed time into a liveness verdict.
-3. Request one status/checkpoint when it is useful for user visibility or when
-   the role itself reported a blocker. Do not send repeated timer-driven nudges.
-4. Continue waiting while runtime reports the handle as running and no explicit
-   cancellation condition exists.
-5. Validate the role-owned artifact, contract headers, source lock, and Done
-   Signal after the role returns.
+Use the active host adapter and only exposed operations. Host capabilities
+determine how to observe work, never whether silence is failure. Prefer events.
+With a blocking call wait for return, then validate the handoff. Inspect
+available status when needed and stay responsive to user steering.
+Ask for a checkpoint when useful for visibility or a reported blocker.
 
-Never run two writer roles concurrently against the same owned target.
+Silence is not failure. A wait timeout means only that no event arrived
+during this poll. Missing artifacts and unchanged status do not terminate
+running work. No timed nudges, duplicate launches,
+replacement or failure inference. Never run two writer roles concurrently
+against the same owned target.
 
 ## Allowed Interruption
 
-Interrupt or close a running handle only when one of these conditions is true:
+Before interrupting preserve source lock, user changes and the last valid
+artifact. Report what stopped and why. Only these events permit interruption.
 
-- user explicitly cancels, replaces, or redirects the delegated work;
-- runtime reports a terminal tool/agent failure and requires cleanup;
-- role reports an explicit blocker and parent must stop it before a different
-  authorized path can proceed;
-- duplicate-writer protection requires stopping the newer conflicting handle.
-
-Before interruption, preserve source lock, user changes, and last valid
-contract-owned artifact. Report what was stopped and why. Ordinary silence,
-missing heartbeat, unchanged artifact, or generic `running` status never meet
-this threshold.
+- explicit user cancellation, replacement or redirection,
+- terminal runtime failure requiring cleanup,
+- a reported blocker requiring a stop before authorized work can proceed,
+- a duplicate writer, stopping the newer conflicting handle.
 
 ## Completion and Failure
 
-Successful handoff requires the role contract's Done Signal plus valid evidence
-or artifact. A returned result with missing/invalid evidence is an invalid
-handoff, not a timeout.
-
-Role failure exists only when:
-
-- runtime returns an explicit terminal failure;
-- role returns its contract-defined blocked/failure signal;
-- control returns with an invalid handoff that cannot be repaired from the last
-  valid checkpoint.
+On return verify the Done Signal, contract headers, source lock, artifact
+and evidence. Identify a terminal runtime failure, a role-defined blocker
+or failure, or an invalid handoff that cannot be repaired from its last
+checkpoint. A missing host capability alone establishes none of these.
 
 ## Recovery
 
-Preserve source, diffs, and valid artifacts. Recovery starts only after explicit
-failure or invalid returned handoff, never while the original role remains
-running.
+Reconcile a lost response with process status and the original ticket.
+Recover only after explicit failure or an invalid returned handoff and
+confirmation the original has stopped. Preserve diffs, artifacts and prior
+observations. Planning and Decompose keep exact delivered bytes. Review
+retains healthy directions and confirmed findings.
 
-Use the process status and original ticket after a lost response. A live handle continues its assigned work. Record a stopped handle and the transport evidence before a replacement. Planning and Decompose retain earlier observations and exact delivered bytes. Standalone Review keeps each healthy direction and its confirmed findings. An agent's silence is never evidence that its session stopped.
-
-If allowed recovery also returns explicit failure or an invalid handoff, use
-`BLOCKED_AGENT_FAILURE` with role, last valid stage, artifact, recovery attempted,
-and exact resume action. This status never results from elapsed time or silence.
-
-In Implement, technical recovery uses its separate configured budget; it does not
-consume the task's confirmed-defect repair budget. Other processes retain their
-own recovery and revision limits.
+Use the process's recovery and revision limits. Implement technical recovery
+has a separate budget from defect repair. If permitted recovery also fails
+or yields an invalid handoff, report `BLOCKED_AGENT_FAILURE` with role,
+last valid stage, artifact, recovery attempted and exact resume action.
 
 ## Same-Run Role Continuation
 
-For dynamic Factory Implement, identity is run + logical agent, while each
-assignment binds task/node/dispatch and immutable source hash. Reuse a suitable
-session for related tasks/slices only after reading the new assignment and
-checking specialization, permissions, instructions and context. Related assignments may bind different accepted sources. Missing or invalid
-accepted snapshots block dependent work. Reviewer never shares any author's session.
+Implement identity is run plus logical agent. Before reuse check assignment,
+snapshot, permissions, specialization, instructions and context. Sources can
+differ. Other processes have their own limits.
 
-A new physical session increments its epoch and gets an explicit handoff: goal,
-decisions, completed work, remaining findings/checks and current files. It has
-no automatic memory. Preserve previous handle and applicable task budgets.
-Confirm an old writer is terminal before replacing it. Unknown outcome remains
-reserved until runtime/diff/artifacts are reconciled. `retired` bookkeeping is
-not proof a host thread closed or a provider request stopped.
+Confirm the previous writer stopped before replacement. Retirement alone
+proves nothing. Hold capacity until host, diff and artifacts reconcile.
+Record termination proof, reason, old handle, new epoch and handle.
 
-Planning/decomposition and other skills retain their own identity/continuation
-boundaries. Role changes require a fresh physical session. At terminalization
-close through a supported runtime operation; if absent record actual known
-terminal status and any retained host capacity rather than inventing a close.
+A role or profile change requires a fresh physical session. Give the new
+worker a self-contained packet naming the profile and fresh start, task,
+node, dispatch, request, goal, source hash, scope, decisions, prior outcome
+and limits, user restrictions, diff, files, artifacts, findings, checks and next work.
+Preserve counters. Independent review requires a separate assignment,
+its own budget and a session independent of the author.
 
-## Runtime Mapping
-
-Use active `.factory/adapters/{runtime}.md` for concrete spawn, wait, follow-up,
-status, interrupt, and close actions. Use only operations actually exposed by
-the runtime. Tool inventory changes how the parent observes a role, not whether
-silence is failure.
-
-## Assignment delivery
-
-Build full current role/process/stage packets through the context builder.
-Do not inherit the parent transcript by default. Confirm actual host autoload and
-inheritance; unavailable isolation remains an explicit limitation. Role changes
-require a fresh physical session; preserve budgets and unresolved work.
+At terminalization use supported close operations. If unavailable record
+known terminal status and any retained host capacity.

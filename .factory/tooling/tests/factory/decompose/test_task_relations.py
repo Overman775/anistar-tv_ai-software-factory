@@ -12,8 +12,10 @@ from factory.decompose.graph.relations import (
     check_mixed_relation_cycles,
     check_parent_task_cycles,
 )
-from factory.decompose.graph.render import generate_mermaid_graph
+from factory.decompose.graph.render import generate_mermaid_graph, render_view
 from factory.decompose.graph.validation import validate_dependencies
+from factory.dependency_graph import compile_dependencies
+from factory.graphs.dependency_diagram import render_dependencies
 
 pytestmark = pytest.mark.level("unit")
 
@@ -117,6 +119,28 @@ def test_long_dependency_chain() -> None:
     assert TaskRelationGraph.for_relation(tasks, "depends_on").predecessors("0") == {
         str(i) for i in range(1, depth + 1)
     }
+
+
+def test_execution_view_combines_only_internal_hard_dependencies() -> None:
+    keys = ("parent-01", "producer-02", "review-03", "task-04")
+    tasks = {key: task(key) for key in keys}
+    tasks["task-04"] = task(
+        "task-04",
+        parent_task="parent-01",
+        depends_on=["producer-02"],
+        blocked_by=["review-03", "API access, including `sandbox`"],
+    )
+    expected = compile_dependencies(
+        {
+            "parent-01": [],
+            "producer-02": [],
+            "review-03": [],
+            "task-04": ["producer-02", "parent-01", "review-03"],
+        }
+    )
+    assert (
+        render_view(tasks, "pydantic") == "```mermaid\n" + render_dependencies(expected) + "\n```"
+    )
 
 
 def test_parent_and_blocker_edges() -> None:

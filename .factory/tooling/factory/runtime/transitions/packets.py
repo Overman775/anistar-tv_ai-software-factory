@@ -292,20 +292,17 @@ def protected_packet_prompt(
         assert packet is not None
         assignment = packet["run_id"], packet["node_id"]
     run, node = assignment
-    address = " Pass this assignment's dispatch_id on every tool call." if packet is None else ""
+    address = " Include dispatch_id on every call." if packet is None else ""
     retained = (
-        " Include retained_ack with the final acknowledgement of your preceding assignment. "
-        "Use only the receipt already present in this session. If unavailable, report missing "
-        "context and stop without acting."
+        " On chunk 1 pass the previous assignment's final acknowledgement as retained_ack. "
+        "If absent from this session, report missing context and stop."
         if retained_context
         else ""
     )
     question_help = (
-        " Proceed with the assignment once the packet is acknowledged. If a specific "
-        "unresolved decision requires the owner before you can proceed, use ask with text "
-        "and a stable request_id, then wait for the answer. Acknowledge the answer with "
-        "ack_answer, passing the response's question as question_id, command as command_id, "
-        "and proof_file."
+        " For a blocking owner decision, use ask with text and a stable request_id. "
+        "Wait, then call ack_answer with the answer's question as question_id, "
+        "command as command_id and proof_file."
         if questions
         else ""
     )
@@ -313,10 +310,10 @@ def protected_packet_prompt(
         f"# Factory assignment {node}\n\n"
         f"Run `{run}`, dispatch `{dispatch['dispatch_id']}`.\n\n"
         f"Use factory_dispatch action read_packet with chunk 1.{address}{retained} "
-        "Follow next in order, passing each acknowledgement as received. In a scriptable "
-        "tool host, loop over several sequential reads per turn. Display the full content "
-        "in small batches and reread any truncated parts. Only after reading the entire "
-        "packet, call ack_packet with received set to the last acknowledgement and "
-        "materials from the last response. Wait for "
-        f"confirmation before working or submitting.{question_help}\n"
+        "Pass next as chunk and acknowledgement as received, in order. "
+        "In scriptable hosts loop over reads and retain the final response. "
+        "Display all content in small batches. Reread truncated parts. "
+        "After reading everything, call ack_packet. From the final response pass "
+        "acknowledgement as received and all 64 hex digits of materials as materials. "
+        f"Forward both unchanged. Wait for confirmation before work or submission.{question_help}\n"
     )

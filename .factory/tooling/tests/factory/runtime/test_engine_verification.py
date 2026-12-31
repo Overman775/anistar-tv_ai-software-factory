@@ -36,7 +36,7 @@ from tests.factory.runtime.commands.test_programmatic_verification import (
 from tests.factory.runtime.commands.test_programmatic_verification import (
     checker as checker,
 )
-from tests.factory.runtime.workflow_fixture import WorkflowFixture
+from tests.factory.runtime.workflow_fixture import REPORT_FULL_TEST, WorkflowFixture
 
 pytestmark = pytest.mark.level("integration")
 
@@ -430,6 +430,104 @@ def test_right():
     approve_and_archive(author.ledger)
 
 
+@pytest.mark.parametrize("controlled", ["prerequisite", "before-suite", "stage", "suite"])
+def test_approval_defers_dependents_but_runs_independent_final(
+    tmp_path: Path, request: pytest.FixtureRequest, controlled: str
+) -> None:
+    root = tmp_path / "owner"
+    root.mkdir()
+    path = "lib/allowed.dart"
+    proposal = b"approved"
+    direct: dict[str, object] = {
+        "argv": [sys.executable, "-c", "print('ran')"],
+        "cwd": ".",
+        "timeout_seconds": 10,
+        "mode": "full",
+    }
+    failure = {
+        **direct,
+        "argv": [
+            sys.executable,
+            "-c",
+            f"from pathlib import Path; raise SystemExit(not Path({path!r}).exists())",
+        ],
+    }
+    command = {"kind": "static", "level": "slice", "method": "Required", "execution": direct}
+    suite = "bundle" if controlled != "suite" else CHECK
+    first = CHECK if controlled == "stage" else "first"
+    children: list[dict[str, object]] = [
+        {
+            **command,
+            "id": "independent",
+            "level": "slice" if controlled == "before-suite" else "final",
+        },
+    ]
+    aggregate: dict[str, object] = {
+        "argv": [],
+        "cwd": ".",
+        "timeout_seconds": 10,
+        "stages": [first, "last"],
+    }
+    if controlled == "prerequisite":
+        children.append({**command, "id": "dependent", "after": [CHECK]})
+        expected = {CHECK, "independent"}
+    else:
+        if controlled != "suite":
+            children.append({**command, "id": suite, "execution": aggregate})
+        if controlled == "before-suite":
+            children.append({**command, "id": first, "after": [CHECK]})
+        elif controlled == "suite":
+            children.append({**command, "id": first, "execution": failure})
+        children.extend(
+            [
+                {**command, "id": "last"},
+                {**command, "id": "dependent", "after": ["last"]},
+            ]
+        )
+        expected = (
+            {CHECK, "independent"}
+            if controlled == "before-suite"
+            else {suite, first, "independent"}
+        )
+    ledger = ready(
+        root,
+        request,
+        tmp_path,
+        reserve=False,
+        execution=aggregate if controlled == "suite" else failure,
+        approval={
+            "approval_action": "update-example",
+            "approval_path_regex": r"lib/allowed[.]dart",
+        },
+        children=tuple(children),
+    )
+    ticket = ledger.next_actions()["verification_tickets"][NODE]
+    red = cast(EngineVerification, ledger.verify(NODE, ticket))
+    assert red["outcome"] == "FAIL"
+    assert set(red["receipts"]) == expected
+    assert "dependent" in red["blockers"]
+    assert ledger.next_actions()["verification_repairs"] == {}
+    assert not (root / path).exists()
+    bound = ledger.request_approval(
+        NODE,
+        ticket,
+        {
+            "action": "update-example",
+            "execution_id": red["receipts"][CHECK],
+            "evidence": "Owner reviewed the exact proposed file.",
+            "files": {path: digest(proposal)},
+        },
+    )
+    (root / path).write_bytes(proposal)
+    ledger.resume_approved(NODE, bound["id"], "Owner approved this version")
+    fresh = ledger.next_actions()["verification_tickets"][NODE]
+    assert fresh != ticket
+    green = cast(EngineVerification, ledger.verify(NODE, fresh))
+    assert green["outcome"] == "PASS"
+    assert set(green["receipts"]) == {CHECK, *(child["id"] for child in children)}
+    assert green["receipts"]["independent"] != red["receipts"]["independent"]
+
+
 def test_approval_uses_exact_failed_receipt_and_owner_candidate(
     checker: Path,
     request: pytest.FixtureRequest,
@@ -525,8 +623,180 @@ def test_high_risk_full_verification_requires_a_test(
     assert not Ledger(checker).runs.has_current(checker)
 
 
-def test_independent_failure_can_be_repaired_without_clearing_protected_approval(
-    checker: Path, request: pytest.FixtureRequest, tmp_path: Path
+@pytest.mark.parametrize("batch", [True, False])
+def test_owner_approval_survives_batch_scope_and_expires_on_revision(
+    request: pytest.FixtureRequest, batch: bool
+) -> None:
+    f = WorkflowFixture(request.addfinalizer)
+    if batch:
+        f.batch()
+    path = "lib/allowed.dart"
+    proposal = b"approved"
+    f.register_checks(
+        {
+            "id": "baseline",
+            "kind": "tests",
+            "level": "slice",
+            "method": "Compare to approved baseline.",
+            "approval_action": "update-example",
+            "approval_path_regex": r"lib/allowed[.]dart",
+            "execution": {
+                "argv": [
+                    sys.executable,
+                    "-c",
+                    f"from pathlib import Path; assert Path({path!r}).is_file(); "
+                    + REPORT_FULL_TEST,
+                ],
+                "cwd": ".",
+                "timeout_seconds": 10,
+            },
+        }
+    )
+    f.init()
+    f.start("write-label")
+    f.ledger.finish("write-label", f.report("write-label"))
+    ticket = f.ledger.next_actions()["verification_tickets"][NODE]
+    red = f.verify()
+    assert red["outcome"] == "FAIL"
+    raw = {
+        "action": "update-example",
+        "evidence": "Review this version.",
+        "execution_id": red["receipts"]["baseline"],
+        "files": {path: digest(proposal)},
+    }
+    bound = f.ledger.request_approval(NODE, ticket, raw)
+    assert f.ledger.request_approval(NODE, ticket, raw) == bound
+    with pytest.raises(Invalid, match="Conflicting approval"):
+        f.ledger.request_approval(NODE, ticket, {**raw, "evidence": "Different request."})
+    if not batch:
+        graph = f.ledger.read()["graph"]
+        graph["nodes"].reverse()
+        f.ledger.revise(graph, "Change declaration order only")
+        with pytest.raises(Invalid, match="current approval|current failed"):
+            f.ledger.resume_approved(NODE, bound["id"], "Stale request")
+        assert f.ledger.next_actions()["verification_approvals"][NODE]["request"] is None
+        fresh = f.ledger.request_approval(NODE, ticket, raw)
+        assert fresh["revision"] == bound["revision"] + 1
+        assert fresh["id"] != bound["id"]
+        history = [
+            e["approval"] for e in f.ledger.read()["events"] if e["event"] == "approval_requested"
+        ]
+        assert history == [bound, fresh]
+        bound = fresh
+    (f.root / path).write_bytes(proposal)
+    f.ledger.resume_approved(NODE, bound["id"], "Owner approved this version")
+    tasks = f.ledger.read()["graph"]["tasks"]
+    assert path in tasks["label"]["scope"]
+    if batch:
+        assert tasks["integrated"]["scope"].count(path) == 1
+        assert path not in tasks["second"]["scope"]
+    assert f.verify()["outcome"] == "PASS"
+
+
+def test_independent_blocker_allows_recovery_before_owner_approval(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> None:
+    root = tmp_path / "owner"
+    root.mkdir()
+    direct = {"cwd": ".", "timeout_seconds": 10}
+    ledger = ready(
+        root,
+        request,
+        tmp_path,
+        reserve=False,
+        execution={**direct, "argv": [sys.executable, "-c", "raise SystemExit(1)"]},
+        approval={
+            "approval_action": "update-example",
+            "approval_path_regex": r"lib/allowed[.]dart",
+        },
+        children=(
+            {
+                "id": "independent",
+                "kind": "static",
+                "level": "final",
+                "method": "Check a separately installed tool.",
+                "execution": {**direct, "argv": [sys.executable, "-c", "print(1)"]},
+            },
+        ),
+    )
+    prepare = verification.prepare
+
+    def unavailable(
+        journal: RunJournal, node_id: str, check_id: str
+    ) -> verification.VerificationOperation:
+        if check_id == "independent":
+            raise Invalid("Tool unavailable")
+        return prepare(journal, node_id, check_id)
+
+    ticket = ledger.next_actions()["verification_tickets"][NODE]
+    with patch.object(verification, "prepare", unavailable):
+        blocked = cast(EngineVerification, ledger.verify(NODE, ticket))
+    assert blocked["blockers"]["independent"] == "Tool unavailable"
+    assert blocked["outcome"] == "BLOCKED"
+    original = blocked["receipts"][CHECK]
+    actions = ledger.next_actions()
+    assert not actions["verification_repairs"] and not actions["verification_approvals"]
+    retry = actions["verification_retries"][NODE]
+    assert retry["dispatch_id"] == ticket
+    ledger.retry(
+        NODE, "recovery", "Tool restored", retry["terminal_evidence"], expected_dispatch=ticket
+    )
+    fresh = ledger.next_actions()["verification_tickets"][NODE]
+    assert fresh != ticket
+    red = cast(EngineVerification, ledger.verify(NODE, fresh))
+    assert red["outcome"] == "FAIL"
+    assert original != red["receipts"][CHECK]
+    assert ledger.read()["executions"][original]["status"] == "FAIL"
+    assert not ledger.next_actions()["verification_retries"]
+    bound = ledger.request_approval(
+        NODE,
+        fresh,
+        {
+            "action": "update-example",
+            "execution_id": red["receipts"][CHECK],
+            "evidence": "Review the exact proposed file.",
+            "files": {"lib/allowed.dart": "a" * 64},
+        },
+    )
+    assert bound["execution_id"] == red["receipts"][CHECK]
+
+
+def test_composite_and_its_stage_cannot_claim_the_same_failure(
+    request: pytest.FixtureRequest, tmp_path: Path
+) -> None:
+    root = tmp_path / "owner"
+    root.mkdir()
+    direct = {"cwd": ".", "timeout_seconds": 10}
+    with pytest.raises(Invalid, match="approval.*composite.*stage"):
+        ready(
+            root,
+            request,
+            tmp_path,
+            reserve=False,
+            execution={**direct, "argv": [], "stages": ["first", "last"]},
+            approval={"approval_action": "update-suite"},
+            children=tuple(
+                {
+                    "id": name,
+                    "kind": "static",
+                    "level": "slice",
+                    "method": "Check the stage.",
+                    "execution": {
+                        **direct,
+                        "argv": [sys.executable, "-c", "raise SystemExit(1)"],
+                        "mode": "full",
+                    },
+                    **({"approval_action": "update-stage"} if name == "first" else {}),
+                }
+                for name in ("first", "last")
+            ),
+        )
+    assert not Ledger(root).runs.has_current(root)
+
+
+@pytest.mark.parametrize("both_controlled", [False, True])
+def test_independent_failures_only_offer_a_valid_recovery(
+    checker: Path, request: pytest.FixtureRequest, tmp_path: Path, both_controlled: bool
 ) -> None:
     failure = {
         "argv": [sys.executable, "-c", "raise SystemExit(1)"],
@@ -548,8 +818,9 @@ def test_independent_failure_can_be_repaired_without_clearing_protected_approval
                 "id": "ordinary",
                 "kind": "static",
                 "level": "slice",
-                "method": "Retain the separate ordinary failure.",
+                "method": "Retain the separate failure.",
                 "execution": failure,
+                **({"approval_action": "accept-copy"} if both_controlled else {}),
             },
         ),
     )
@@ -558,10 +829,15 @@ def test_independent_failure_can_be_repaired_without_clearing_protected_approval
     assert terminal["outcome"] == "FAIL"
     assert set(terminal["receipts"]) == {CHECK, "ordinary"}
     actions = ledger.next_actions()
-    assert actions["verification_approvals"][NODE]["request"] is None
-    repair = actions["verification_repairs"][NODE]["request"]
-    assert repair["reason"] == "Registered check ordinary failed"
-    with pytest.raises(Invalid, match="independent required check"):
+    assert actions["verification_approvals"] == {}
+    assert not actions["verification_retries"]
+    assert actions["verification"][NODE]["checks"][CHECK]["receipt"] == terminal["receipts"][CHECK]
+    issue = (
+        "one current approval-controlled failure"
+        if both_controlled
+        else "independent required check"
+    )
+    with pytest.raises(Invalid, match=issue):
         ledger.request_approval(
             NODE,
             ticket,
@@ -572,8 +848,15 @@ def test_independent_failure_can_be_repaired_without_clearing_protected_approval
                 "files": {"lib/allowed.dart": "a" * 64},
             },
         )
-    decision = ledger.correct("work-label", repair)
-    assert decision["cause"] == "static"
+    if both_controlled:
+        assert actions["verification_repairs"] == {}
+        assert "Multiple approval-controlled failures" in actions["blockers"][NODE]
+        assert CHECK in actions["blockers"][NODE] and "ordinary" in actions["blockers"][NODE]
+    else:
+        repair = actions["verification_repairs"][NODE]["request"]
+        assert repair["reason"] == "Registered check ordinary failed"
+        decision = ledger.correct("work-label", repair)
+        assert decision["cause"] == "static"
     assert not (checker / "lib/allowed.dart").exists()
     assert not any(event["event"] == "approval_resumed" for event in ledger.read()["events"])
 

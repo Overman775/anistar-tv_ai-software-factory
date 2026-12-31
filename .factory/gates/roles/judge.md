@@ -1,25 +1,17 @@
 # Judge completion gates
 
-## Verdict
+Match `verdict` to `outcome` on the current candidate.
 
-- `APPROVE`: matching required verification is `PASS` (tests may be explicitly `NOT_APPLICABLE` only where the task policy permits), no significant finding, and
-  every required final static check passed.
-- `NEEDS_WORK`: concrete correction exists inside locked source.
-- `RETHINK`: material missing/conflicting semantic decision only.
+- `APPROVE` / `PASS` requires current PASS evidence for every mandatory
+  check including static checks, sufficient coverage, no significant
+  defect and fresh closure of all blocking findings. Tests may be
+  `NOT_APPLICABLE` only where task policy allows.
+- `NEEDS_WORK` / `FAIL` for a concrete correction within locked scope.
+- `RETHINK` / `BLOCKED` for a material unresolved decision.
+- `BLOCKED_TOOL_ERROR` / `BLOCKED` for failed tool execution.
 
-Implementation defects remain `NEEDS_WORK`.
-
-## Review the verified candidate
-
-Read the combined requirements, source map, final diff, test assertions, verification
-report and task-qualified findings. Use its report reference to inspect receipts
-and relevant logs. Verify each applicable gate belongs to the final candidate and
-was executed with the required coverage. A green test proves only its assertion.
-Read-only evidence inspection (JSON parsing, hashing and diff display) is permitted
-when the profile grants commands. It is not a verification run or receipt. All
-project test/static/build/whitespace checks run through registered verification.
-
-Request additional execution through the coordinator when an existing check
-was omitted. Return code or test corrections to the author through the same
-coordinator. Preserve finding IDs, evidence and retry budgets. Judge closes Judge-origin findings and delivers the independent verdict. Missing, failed
-or stale required evidence prevents approval.
+Missing, stale or failed required evidence prevents approval. For a
+[check request](../../contracts/judge.md#review-output) use `BLOCKED`
+with `RETHINK`, or `NEEDS_WORK` only with an open blocking defect and
+`stage_result: CHECKS_REQUESTED`. Preserve budgets and finding identity.
+Judge closes Judge-origin findings.

@@ -11,11 +11,15 @@ import yaml
 
 from factory.checks.command import literal_make_target, validate_execution
 from factory.checks.contracts import ExecutableCheck
+from factory.checks.contracts import TestSelection as SelectionEvidence
+from factory.checks.ordering import command_dependencies
+from factory.database.sqlite.adapter import storage_file
 from factory.project.profile_rules import required_checks
+from factory.review.command_plan import ordered_commands as review_commands
 from factory.runtime import verification
 from factory.runtime.commands.verification import selection_error
-from factory.runtime.contracts import EngineVerification, TestSelection
-from factory.runtime.reports.finish_requirements import for_node, ordered_commands
+from factory.runtime.contracts import EngineVerification
+from factory.runtime.reports.finish_requirements import command_plan, for_node
 from factory.runtime.scheduling.intake import configure_verifier
 from factory.runtime.workflow_config import load_config
 from factory.runtime.workflow_core import Invalid
@@ -133,12 +137,7 @@ def test_pinned_intake_and_execution(project: WorkflowFixture) -> None:
     node = next(node for node in state["graph"]["nodes"] if node["id"] == "verify-label")
     policy = state["config"]["_project"]["data"]
     checks = for_node(state, node)["allowed_checks"]
-    assert [
-        check["id"]
-        for check in ordered_commands(
-            policy, [check for check in checks if check["kind"] != "observation"]
-        )
-    ] == ["static", "focused", "final"]
+    assert list(command_plan(policy, checks)) == ["static", "focused", "final"]
     f.start("work-label")
     f.ledger.finish("work-label", f.report("work-label"))
     node_id = "verify-label"
@@ -165,6 +164,40 @@ def test_pinned_intake_and_execution(project: WorkflowFixture) -> None:
     }
     assert f.ledger.verify(node_id, ticket) == result
     assert check_starts(f) == ["static", "static", "focused", "final"]
+
+
+@pytest.mark.level("unit")
+def test_review_suite_cannot_replace_full_tests_with_filtered_selection() -> None:
+    suite = {"id": "all", "kind": "tests", "execution": {"argv": [], "stages": ["unit"]}}
+    unit = {"id": "unit", "kind": "tests", "execution": {"argv": ["run"]}}
+    assert [c["id"] for c in review_commands([suite, unit])] == ["all"]
+    with pytest.raises(ValueError, match="full"):
+        review_commands([suite, {**unit, "execution": {"argv": ["run"], "mode": "filtered"}}])
+
+
+@pytest.mark.level("integration")
+@pytest.mark.parametrize("project", ["composite"], indirect=True)
+@pytest.mark.parametrize("process", ["review", "implement"])
+@pytest.mark.parametrize("error", ["out of order", "test stage"])
+def test_invalid_composite_fails_at_planning(
+    project: WorkflowFixture, process: str, error: str
+) -> None:
+    policy = project.config["_project"]["data"]
+    checks = next(gate for gate in policy["gates"] if gate["id"] == "verify")["checks"]
+    if error == "test stage":
+        suite = next(check for check in checks if check["id"] == "composite")
+        assert suite["kind"] == "static"
+        suite["kind"] = "tests"
+    else:
+        first = next(check for check in checks if check["id"] == "static")
+        first["after"] = ["composite"]
+    with pytest.raises(ValueError, match=error):
+        if process == "review":
+            review_commands([dict(check) for check in checks])
+        else:
+            graph = expand_intake_checks(project.g, project.config)
+            validate_graph(graph, project.config, project.root)
+    assert not project.ledger.runs.has_current(project.root)
 
 
 @pytest.mark.level("integration")
@@ -194,6 +227,13 @@ def test_composite_child_cannot_launch_as_a_standalone_command(project: Workflow
     ]
     with pytest.raises(Invalid, match="Check belongs to a registered composite: static"):
         verification.prepare(f.ledger, node, "static")
+    # A dependency on the child needs the successful enclosing run, too.
+    log = storage_file(f.root, root["evidence"])
+    original = log.read_bytes()
+    log.write_bytes(b"stale composite summary")
+    with pytest.raises(Invalid, match="output missing or changed"):
+        verification.prepare(f.ledger, node, "focused")
+    log.write_bytes(original)
     focused = verification.execute(f.ledger, verification.prepare(f.ledger, node, "focused"))
     assert focused["result"] == "PASS"
     assert check_starts(f) == ["static", "focused"]
@@ -260,12 +300,24 @@ def test_verifier_intake_keeps_focused_prerequisites(project: WorkflowFixture) -
     specifications = f.ledger.finish_requirements(
         f.ledger.init(graph, f.config), nodes["verify-label"]
     )["required_checks"]
-    assert [
-        spec["id"]
-        for spec in ordered_commands(
-            policy, [spec for spec in specifications if spec["kind"] != "observation"]
-        )
-    ] == ["static", "focused", "final"]
+    assert list(command_plan(policy, specifications)) == ["static", "focused", "final"]
+
+
+@pytest.mark.level("unit")
+def test_stage_dependencies_apply_to_the_whole_command() -> None:
+    stages = {"use": [], "bundle": ["build", "run"], "build": [], "run": [], "prepare": []}
+    after = {"run": ["build", "prepare"], "use": ["run", "build", "bundle"]}
+    assert command_dependencies(stages, after, test_modes={}) == {
+        "use": ["bundle"],
+        "bundle": ["prepare"],
+        "prepare": [],
+    }
+    for invalid in ({"build": ["run"]}, {"bundle": ["build"]}, {"run": ["missing"]}):
+        with pytest.raises(ValueError):
+            command_dependencies(stages, invalid, test_modes={})
+    for invalid_parts in (["build"], ["bundle"], ["use"], ["missing"]):
+        with pytest.raises(ValueError):
+            command_dependencies({**stages, "use": invalid_parts}, after, test_modes={})
 
 
 @pytest.mark.level("unit")
@@ -312,12 +364,12 @@ def test_exact_node_evidence_cannot_be_replaced_with_counts_or_sibling() -> None
     }
     file = f"tooling/{TEST_PATH}"
     before = {file: "content"}
-    result: TestSelection = {"mode": "filtered", "files": [file], "selected": 1, "completed": 1}
+    result: SelectionEvidence = {"mode": "filtered", "files": [file], "selected": 1, "completed": 1}
     for tests in ([], [f"{file}::test_other"]):
-        wrong: TestSelection = {**result, "tests": tests} if tests else result
+        wrong: SelectionEvidence = {**result, "tests": tests} if tests else result
         assert "expected completed IDs" in (selection_error(spec, wrong, before, []) or "")
     for test in (f"{file}::test_value", f"{file}::test_value[case-1]"):
-        matched: TestSelection = {**result, "tests": [test]}
+        matched: SelectionEvidence = {**result, "tests": [test]}
         assert selection_error(spec, matched, before, []) is None
     spec["execution"]["argv"][-1] = f"TARGET={TEST_PATH}"
     assert selection_error(spec, result, before, []) is None

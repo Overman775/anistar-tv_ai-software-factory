@@ -5,19 +5,29 @@ description: "Install, diagnose, update or recover Factory Local and selected in
 
 # Factory Install
 
-For a trusted downloaded source, run `SRC/.factory/tooling/bin/cli install --preview`, review the result, then run `SRC/.factory/tooling/bin/cli install`. The installed entry is `$HOME/.factory/bin/factory`. These are different layouts. Never copy the source `.factory` into a project.
+Inspect first. Show prerequisites, exact destinations and proposed changes.
+Use existing authorization and ask only for missing choices. Preserve the
+application, settings, history, credentials and unowned files. Stop on legacy
+data or a collision and report the path. Leave shell startup, host permissions
+and unrelated settings alone.
 
-Preview first, report prerequisites, exact destinations and selected changes. Respect existing authorization; ask only for missing choices. Do not edit shell startup or host permissions. Read [dependencies](references/dependencies.md), [integration](references/integration.md), [maintenance](references/maintenance.md), and [verification](references/verification.md) for the requested operation. Do not install application dependencies or configure optional integrations without authorization.
+- **Check source settings** in a prepared source checkout using
+  `.factory/.venv/bin/python -I -B` from its root. Call
+  `factory.runtime.workflow_config.load_config(".factory/factory.yaml")`
+  and inspect the resolved profile. Keep credentials private.
+- **Install Local** on macOS or Linux. From a trusted pinned source run
+  `SRC/.factory/tooling/bin/cli install --preview`, review, then `install`.
+  Use the [installed launcher](references/integration.md#bundle-and-host)
+  and check the [required Context7 connection](references/integration.md#mcp).
+- **Attach a checkout** with `factory project init --preview` and the
+  [owner's review and trust](references/integration.md#project-local-scope).
+  Never copy the source `.factory` into a project.
+- **Add a tool, skill or MCP connection** using the selected
+  [dependencies and official sources](references/dependencies.md) and the
+  relevant [integration](references/integration.md). Review hooks before use.
+  Application setup and optional integrations require their own authorization.
+- **Diagnose, update or repair** using [maintenance](references/maintenance.md).
+  Diagnose is read-only. Review changes before applying them.
 
-From a project root, use `factory project init --preview` and follow its precise next action. The owner reviews and commits exact policy and command inputs and approves the displayed hash before writing submissions. Existing tracked profiles do not need to be recreated. Preserve settings, project data, history and unowned discovery links. Stop on a legacy installation or collision and report the diagnostic; do not delete it.
-
-Report installed, configured, verified and blocked capabilities separately. Do not claim client discovery or a live model run from a file check.
-
-For a requested external Git skill, identify and review its repository, full
-commit, skill directory and integration ID before download. Prepare the
-[card](references/dependencies.md#git-skill-card); use `skill.visible: true`
-for discovery by Codex and Claude, or `false` for an internal dependency. Run
-`factory integrations install ID` and verify the canonical path and requested
-host links as described in [skill discovery](references/integration.md#skill-discovery).
-Review installation hooks as trusted code before rebuilding. Consult upstream
-instructions for selected tools; do not invent unavailable vendor steps.
+[Verify](references/verification.md) the selected capabilities. Report installed,
+configured, verified and blocked separately, including pending checks and causes.

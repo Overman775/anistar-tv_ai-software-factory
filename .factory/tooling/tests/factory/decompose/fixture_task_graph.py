@@ -7,8 +7,10 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from factory.decompose import generate_task_graph as graph
 from factory.decompose.contracts import LoadedTask
+from factory.decompose.graph.task_data import load_tasks, normalize_estimate
+from factory.project.profile_io import load_profile
+from factory.project.project import configured_profile
 from tests.fixture_bundle import ROOT as FIXTURE_ROOT
 
 
@@ -74,7 +76,7 @@ class TaskGraphFixture:
             if not isinstance(filename, str) or Path(filename).name != filename or "\\" in filename:
                 continue
             if markdown is None:
-                estimate_label = graph.normalize_estimate(task)[0]
+                estimate_label = normalize_estimate(task)[0]
                 local = task.get("local_acceptance_criteria", [])
                 local_table = ""
                 if local:
@@ -94,7 +96,11 @@ class TaskGraphFixture:
                     f"- **Contribution to plan criteria:** {', '.join(task.get('contributes_to_acceptance_ids', [])) or '—'}\n"
                     f"- **Purpose:** {purpose_labels.get(str(task.get('purpose')), task.get('purpose', '—'))}\n"
                     f"- **Scope:** {task.get('scope', '—')}\n"
-                    f"- **Estimate:** {estimate_label}\n" + local_table
+                    f"- **Estimate:** {estimate_label}\n"
+                    f"- **Parent task:** {task.get('parent_task') or '—'}\n"
+                    f"- **Depends on:** {', '.join(map(str, task.get('depends_on') or [])) or '—'}\n"
+                    f"- **Blocked by:** {', '.join(map(str, task.get('blocked_by') or [])) or '—'}\n"
+                    + local_table
                 )
             elif isinstance(markdown, dict):
                 content = markdown.get(str(task_id), "")
@@ -132,8 +138,8 @@ class TaskGraphFixture:
                     "plan_hash": plan_hash,
                     "plan_content_hash": "sha256:"
                     + hashlib.sha256(plan_path.read_bytes()).hexdigest(),
-                    "project_policy_sha256": graph.load_profile(
-                        graph.configured_profile(FIXTURE_ROOT / "factory.yaml")
+                    "project_policy_sha256": load_profile(
+                        configured_profile(FIXTURE_ROOT / "factory.yaml")
                     )["hash"],
                     "plan_path": str(plan_path),
                     "capability_ids": [item["capability_id"] for item in coverage],
@@ -144,7 +150,7 @@ class TaskGraphFixture:
             encoding="utf-8",
         )
         self.write_payload(payload)
-        return graph.load_tasks(str(self.tasks_dir))["tasks"]
+        return load_tasks(str(self.tasks_dir))["tasks"]
 
     def write_payload(self, payload: dict[str, Any]) -> None:
         scope_dir = self.tasks_dir / "generated"

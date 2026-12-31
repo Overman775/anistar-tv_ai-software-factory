@@ -84,13 +84,17 @@ class Attempt:
 
 @dataclass(frozen=True)
 class ReviewToolBinding:
-    """The one protected semantic reply the Review worker can send."""
+    """Bind Review requests to one role and dispatch."""
 
     review_id: str
     node: str
     role: str
     dispatch: str
     handle: str
+
+    @property
+    def actions(self) -> list[str]:
+        return ["submit_review", "read_test"] if self.node == "reviewer-main" else ["submit_review"]
 
     @property
     def submission(self) -> str:
@@ -2451,7 +2455,7 @@ _MCP_INSTRUCTIONS = (
     "Use the protected question operations to ask and acknowledge a bound owner response."
 )
 _REVIEW_MCP_INSTRUCTIONS = (
-    "Submit only the typed semantic reply to your assigned Review packet. "
+    "Use the assigned Review packet and submit its typed reply. "
     "Correct rejected replies on this same assignment."
 )
 
@@ -2479,13 +2483,13 @@ def _pilot_mcp_request(
     if review is not None:
         review.validate(node, dispatch)
         if (
-            action != "submit_review"
+            action not in review.actions
             or set(arguments) != {"action", "value"}
             or not isinstance(arguments["value"], dict)
         ):
             raise ValueError("Invalid Review tool request")
         request = {
-            "action": "review-submit",
+            "action": "review-read-test" if action == "read_test" else "review-submit",
             "review_id": review.review_id,
             "node": review.node,
             "dispatch": review.dispatch,
@@ -2561,6 +2565,10 @@ def _pilot_mcp_exchange(channel: str, request: dict[str, object], *, timeout: in
                 "coordinator to reconcile and replace the session."
             ),
             "invalid_assessment": "Invalid report assessment; correct the assigned fields.",
+            "invalid_attempt": (
+                "Only FAIL_CODE or FAIL_TEST can use unsuccessful_attempt. "
+                "For blockers give evidence as a string."
+            ),
             "review_criteria": "Answer each selected Review criterion in review_checks.",
             "review_unavailable": "Pinned Review evidence is unavailable or stale.",
             "evidence_unavailable": "Protected evidence is unavailable.",
@@ -2569,8 +2577,12 @@ def _pilot_mcp_exchange(channel: str, request: dict[str, object], *, timeout: in
                 "Invalid Review test context. Submit top-level test_context with an entry for each "
                 "operation in test_context_submission, including relation and a nonempty reason."
             ),
-            "review_test_reading": "Missing protected Review test reading receipts.",
+            "review_test_reading": "Use read_test for missing protected Review test reading receipts.",
             "review_reply": "Invalid Review reply. Check direction identities, gates and evidence.",
+            "qa_effect_evidence": (
+                "Check effects against the accepted requirement_id and primary evidence. "
+                "Match each quote to the exact line on the pinned side. Resubmit on this ticket."
+            ),
             "qa_resolution_evidence": "Invalid QA resolution evidence. Check the cited changed line.",
             "qa_reply": "Invalid QA reply. Check the assigned QA evidence fields.",
         }
@@ -2633,7 +2645,7 @@ def _pilot_mcp_stdio(
         schema = {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["submit_review"]},
+                "action": {"type": "string", "enum": review.actions},
                 "value": {"type": "object"},
             },
             "required": ["action", "value"],

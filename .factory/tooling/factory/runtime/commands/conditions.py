@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import platform
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -22,17 +23,30 @@ def uses_make_checker(execution: Execution) -> bool:
     return execution.get("runner") == "factory-check" or is_filtered_make(execution)
 
 
-def verification_conditions(
-    root: Path, cwd: Path, execution: Execution, *, launcher: str | None
-) -> CommandConditions:
-    checker = uses_make_checker(execution)
-    return command_conditions(
-        root,
-        cwd.resolve(),
-        "make" if checker else launcher,
-        env=make_environment() if checker else None,
-        checker=checker,
+@dataclass
+class VerificationEnvironment:
+    """Fingerprint each launcher once per decision, never across separate commands or reads."""
+
+    root: Path
+    _observed: dict[tuple[Path, str | None, bool], CommandConditions] = field(
+        default_factory=dict, init=False
     )
+
+    def conditions(
+        self, cwd: Path, execution: Execution, *, launcher: str | None
+    ) -> CommandConditions:
+        checker = uses_make_checker(execution)
+        program = "make" if checker else launcher
+        key = (cwd.resolve(), program, checker)
+        if key not in self._observed:
+            self._observed[key] = command_conditions(
+                self.root,
+                key[0],
+                program,
+                env=make_environment() if checker else None,
+                checker=checker,
+            )
+        return self._observed[key]
 
 
 def record_environment(root: Path, record: ExecutionReceipt) -> dict[str, str | None]:
@@ -44,12 +58,13 @@ def record_environment(root: Path, record: ExecutionReceipt) -> dict[str, str | 
         "python": python,
         "executable": None,
     }
+    observed = VerificationEnvironment(root)
     for spec in [record["spec"], *(stage["spec"] for stage in record.get("composite_stages", []))]:
         execution = spec["execution"]
         if not execution["argv"]:
             continue
         cwd = root / execution["cwd"]
-        conditions = verification_conditions(root, cwd, execution, launcher=execution["argv"][0])
+        conditions = observed.conditions(cwd, execution, launcher=execution["argv"][0])
         encoded = json.dumps(conditions, sort_keys=True, separators=(",", ":")).encode()
         environment[f"{spec['id']}:environment_sha256"] = hashlib.sha256(encoded).hexdigest()
         executable = conditions["executable"]

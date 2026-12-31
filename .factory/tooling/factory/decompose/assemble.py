@@ -14,7 +14,6 @@ from factory import file_reader
 from factory.decompose.contracts import Text
 from factory.decompose.staging.manifest import Sha256
 from factory.decompose.staging.output_safety import (
-    review_inputs,
     review_worker_materials,
 )
 from factory.gates.gate_contract import GateCheck, digest, evidence
@@ -38,14 +37,6 @@ def policy_evidence(
     policy = configured_policy(config, workspace)
     bound = bound_project_locations(workspace)
     method = bound.installation.method if bound else FACTORY_ROOT
-    core = {
-        (
-            ("tooling/" + p.relative_to(bound.installation.engine).as_posix())
-            if bound and p.is_relative_to(bound.installation.engine)
-            else p.relative_to(method).as_posix()
-        ): sha(file_reader.read_bytes(p))
-        for p in sorted(review_inputs())
-    }
     selections: list[Selection] = [dict(process="decompose", audience="coordinator", scope=None)]
     selections += [
         dict(process="decompose", audience="worker", role=r, scope=None)
@@ -73,7 +64,6 @@ def policy_evidence(
     identity = digest(
         {
             "project": policy["hash"],
-            "core": core,
             "documents": documents,
             "agents": agents_hash,
             "workers": workers,

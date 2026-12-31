@@ -12,6 +12,7 @@ from typing import Annotated, Literal, NotRequired, TypedDict
 from pydantic import Field, TypeAdapter
 
 from factory import file_reader
+from factory.checks.contracts import TestSelection
 from factory.source_digest import source_digest
 
 TEST_STAGES = frozenset({"testcov", "test-installed"})
@@ -50,6 +51,7 @@ class StageReport(TypedDict):
     exit_code: NotRequired[int]
     commands: list[Annotated[list[str], Field(min_length=1)]]
     tests: NotRequired[TestCounts]
+    selection: NotRequired[TestSelection]
 
 
 class Report(SourceIdentity):
@@ -206,10 +208,12 @@ def retain_report(source: Path, destination: Path) -> None:
 
 def read_report(
     report: Path, checkout: Path, identity: SourceIdentity, stages: list[str], exit_code: int
-) -> Report:
+) -> tuple[Report, str]:
+    """Return the checked report and the digest of the exact bytes validated."""
     if not report.is_file() or report.is_symlink() or report.stat().st_size > 8_000_000:
         raise ValueError("Missing or invalid factory check report")
-    report_data = _REPORT.validate_json(file_reader.read_bytes(report), strict=True)
+    content = file_reader.read_bytes(report)
+    report_data = _REPORT.validate_json(content, strict=True)
     if (
         Path(report_data["source"]) != checkout / FACTORY_DIRECTORY
         or not report_data["source_unchanged"]
@@ -247,4 +251,4 @@ def read_report(
         raise ValueError("Factory check report differs from the observed exit status")
     if not passed and not any(stage["status"] == "FAIL" for stage in reported):
         raise ValueError("Factory check had no verified failing stage")
-    return report_data
+    return report_data, sha256(content).hexdigest()

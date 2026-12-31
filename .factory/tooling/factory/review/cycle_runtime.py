@@ -3,13 +3,15 @@
 import argparse
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
+from factory.dependency_graph import compile_dependencies
 from factory.gates.catalog import core_result
 from factory.gates.gate_contract import digest, evidence
 from factory.processes import engine
 from factory.processes.records import Attempt, ProcessRun
 from factory.review import (
+    command_execution,
     decisions,
     file_coverage,
     group_actions,
@@ -35,12 +37,56 @@ def receipts(run: ProcessRun) -> dict[str, Any]:
     return {key: bucket[-1] for key, bucket in run.state.facts.get("checks", {}).items() if bucket}
 
 
-def checks_green(run: ProcessRun, manifest: dict[str, Any]) -> bool:
+class CheckProgress(NamedTuple):
+    counts: dict[str, int]
+    errors: list[str]
+    ready: frozenset[str]
+    stale: dict[str, str]
+    green: bool
+
+
+def check_progress(
+    run: ProcessRun, manifest: dict[str, Any], *, before: str | None = None, history: bool = False
+) -> CheckProgress:
     found = receipts(run)
-    return (
+    results, counts, errors, failures = validate_tool_results(list(found.values()), manifest)
+    graph = compile_dependencies({c["id"]: c.get("after", []) for c in manifest["checks"]})
+    passed = {
+        key
+        for key in counts
+        if results[key]["status"] == "PASS" and found.get(key, {}).get("tool_id") == key
+    }
+    if before is not None:
+        passed &= graph.ancestors(before)
+    stale = {}
+    if passed and not history:
+        stale = command_execution.stale_evidence(
+            Path(run.subject["workspace"]),
+            manifest,
+            run.subject["tool_revision"],
+            {key: results[key] for key in sorted(passed)},
+        )
+    errors.extend(stale.values())
+    current = frozenset(passed - graph.affected_by((graph.parents.keys() - passed) | stale.keys()))
+    return CheckProgress(
+        counts,
+        errors,
+        graph.ready(current),
+        stale,
         not run.state.facts.get("executing")
-        and all(found.get(check["id"], {}).get("status") == "PASS" for check in manifest["checks"])
-        and not validate_tool_results(list(found.values()), manifest)[2]
+        and not errors
+        and not failures
+        and len(current) == len(graph.parents),
+    )
+
+
+def checks_green(run: ProcessRun, manifest: dict[str, Any]) -> bool:
+    return check_progress(run, manifest).green
+
+
+def require_green(run: ProcessRun, manifest: dict[str, Any]) -> None:
+    require(
+        checks_green(run, manifest), "Review needs current PASS receipts for all mandatory commands"
     )
 
 
@@ -113,10 +159,6 @@ def register_question(
 
 def _offered(run: ProcessRun, manifest: dict[str, Any], node: str) -> engine.Offer:
     require(
-        checks_green(run, manifest),
-        "All mandatory command receipts must pass before Reviewer intake",
-    )
-    require(
         not run.state.facts.get("followup_executing"), "Reconcile the outstanding Review command"
     )
     if node == reviewer_jobs.MAIN:
@@ -184,6 +226,17 @@ def _question(run: ProcessRun, node: str) -> dict[str, Any]:
             for kind in reviewer_jobs.FOLLOWUPS
         }
     )
+
+
+def reserved_worker(run: ProcessRun, node: str, issued: dict[str, Any]) -> Attempt | None:
+    """A saved packet can request capacity only for its own unbound attempt."""
+    if run.state.terminal or run.state.paused:
+        return None
+    worker = run.state.attempts[node][-1]
+    key = "attempt" if node.startswith(group_actions.PREFIX) else "dispatch"
+    if worker.status == "reserved" and issued[key] == worker.dispatch:
+        return worker
+    return None
 
 
 def packet(
@@ -370,6 +423,7 @@ def worker_action(
 ) -> dict[str, Any]:
     worker = None
     if args.action == "assignment":
+        require_green(run, manifest)
         offered = _offered(run, manifest, args.id)
         attempts = run.state.attempts.get(args.id, [])
         continuing = (
@@ -420,6 +474,8 @@ def worker_action(
         args.action == "submit" and worker.status == "running" and bool(worker.handle),
         "Submit through the bound live ticket",
     )
+    if not managed:  # Protected replies are applied only when their worker is sealed.
+        require_green(run, manifest)
     if worker.node == reviewer_jobs.MAIN:
         require(not grouping.closure_errors(run), "; ".join(grouping.closure_errors(run)))
         require(
@@ -459,8 +515,6 @@ def worker_action(
 def pending_commands(
     run: ProcessRun, manifest: dict[str, Any], prefix: list[str]
 ) -> list[list[str]]:
-    if not checks_green(run, manifest):
-        return []
     route = decisions.decision_route(run)
     if route["verification"] is None or route["depth"] is None:
         commands = [[*prefix, "decision-packet", "--run", run.run_id]]
@@ -608,6 +662,19 @@ def incomplete_result(
     }
 
 
+def check_stop_route(value: dict[str, Any]) -> tuple[str, str]:
+    if value["status"] == "FAIL":
+        return "check_failed", "diagnose_failure"
+    if any(
+        stage["status"] == "BLOCKED"
+        and stage["launched"] is not False
+        and value["commands"][stage["command_index"]]["exit_code"] is None
+        for stage in value["stages"]
+    ):
+        return "execution_unknown", "reconcile_check"
+    return "evidence_missing", "obtain_evidence"
+
+
 def publish_check_stop(
     run: ProcessRun,
     manifest: dict[str, Any],
@@ -617,16 +684,7 @@ def publish_check_stop(
 ) -> None:
     if value["status"] not in {"FAIL", "BLOCKED"}:
         return
-    unknown = value["status"] == "BLOCKED" and any(
-        item.get("exit_code") is None for item in value["commands"]
-    )
-    stop, action = (
-        ("execution_unknown", "reconcile_check")
-        if unknown
-        else ("check_failed", "diagnose_failure")
-        if value["status"] == "FAIL"
-        else ("evidence_missing", "obtain_evidence")
-    )
+    stop, action = check_stop_route(value)
     found = receipts(run)
     result = {
         **wire_identity(manifest),

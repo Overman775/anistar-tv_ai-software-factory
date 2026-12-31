@@ -912,6 +912,29 @@ class LessonTests(unittest.TestCase):
 
 class TeacherWorkflowTests(unittest.TestCase):
     @pytest.mark.level("integration")
+    def test_teacher_uses_the_archived_engine_across_relocation_and_detects_context_drift(
+        self,
+    ) -> None:
+        fixture = WorkflowFixture(self.addCleanup)
+        bundle = fixture.config_file(lambda c: None).parent
+        fixture.init()
+        fixture.complete()
+        fixture.ledger.archive("completed", "verified")
+        [key] = teacher.pending(fixture.root)
+        original = teacher.read_event(fixture.root, key)
+        package = bundle / "tooling/factory"
+        with patch.object(teacher, "PACKAGE", package):
+            teacher.require_checkout(fixture.root, original)
+            for target in (package / "context/context.py", package.parent / "requirements.txt"):
+                saved = target.read_bytes()
+                target.write_bytes(saved + b"\n# updated input\n")
+                with self.assertRaisesRegex(ValueError, "Restore the registered Teacher handlers"):
+                    teacher.require_checkout(fixture.root, original)
+                self.assertEqual(original, teacher.read_event(fixture.root, key))
+                target.write_bytes(saved)
+                teacher.require_checkout(fixture.root, original)
+
+    @pytest.mark.level("integration")
     def test_final_feedback_scopes_queries_to_reported_attempts_and_tracks_catalog(self) -> None:
         f = WorkflowFixture(self.addCleanup)
         run = f.init()["run_id"]

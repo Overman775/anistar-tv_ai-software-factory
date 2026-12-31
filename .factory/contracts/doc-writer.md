@@ -1,43 +1,24 @@
 # Doc Writer Contract
 
-Inspect `workflow note NODE --dispatch TICKET` to recover edited files and missing
-reviews. Record edits with `--request ID --kind documents --path FILE
---observation TEXT`. Record the content and link check with `--kind document-review`.
-One terminal report can supply both records in `role_material`.
-
-## Required Reading
-
-Follow [Worker Rules](common/worker-rules.md) for mandatory project documents,
-assigned source/evidence, missing inputs and paths read.
-
-## Input
-
-- Documentation task and assigned scope.
-- Existing related docs and documentation indexes.
-
-## Allowed Writes
-
-- Documentation files in assigned scope.
-- Submit assignment evidence with `workflow prepare-report` and return its `report_id` to the coordinator.
-- Existing `AGENTS.md` and the project documentation index when required.
-
-## Forbidden Writes
-
-- Production code, tests, generated code, unrelated indexes, approved plans and locked source tasks.
+Apply [Worker Rules](common/worker-rules.md). Edit only assigned docs and
+required existing indexes in scope. Preserve production code, tests,
+generated files, approved plans and locked sources.
 
 ## Done Signal
 
-- `DOCS_UPDATED`
-- `NEEDS_PLANNING`
-- `BLOCKED_VERIFY`
-- `BLOCKED_SCOPE`
+After [completion checks](../roles/doc-writer.md#completion-checks) give
+`outcome: PASS`, `stage_result: DOCS_UPDATED`. Describe changes, indexes
+and limits in `summary`. Missing facts or authority require `outcome: BLOCKED`
+and `stage_result` of `BLOCKED_VERIFY` or `BLOCKED_SCOPE` respectively.
+Reserve `NEEDS_PLANNING` for a material semantic gap.
 
 ## Evidence
 
-- Changed documentation files, verified references, and index changes.
-- Completed writing and meaning checks.
-- `NEEDS_PLANNING` names missing behavior, scope, architecture, or contract truth
-  required for accurate documentation, includes Material Semantic Gap Gate
-  evidence and directive mode, and is routed by parent.
+After the last edit supply two `role_material` records, each with exactly
+the changed documents in `paths`. Use `kind: documents` for changes and
+`kind: document-review` for content and link checks. Cite sources and
+targets in each applicable `observation`. Never claim read-only paths.
 
-Execution procedure: `.factory/roles/doc-writer.md` (executor reading).
+For incremental CLI work inspect `workflow note NODE --dispatch TICKET`.
+Append each record with `--request ID --kind KIND --path FILE --observation TEXT`.
+Use the assigned report channel.

@@ -22,6 +22,7 @@ from factory.decompose.graph.task_data import (
     _relation_ids,
 )
 from factory.decompose.staging.output_safety import atomic_write_text
+from factory.graphs.dependency_diagram import render_dependencies
 
 
 def _escape_mermaid_label(value: object) -> str:
@@ -113,10 +114,12 @@ def generate_mermaid_graph(tasks: dict[str, LoadedTask]) -> str:
 def render_view(tasks: dict[str, LoadedTask], view: str) -> str:
     if view == "scope":
         return generate_mermaid_graph(tasks)
-    program = TaskRelationGraph.for_relation(tasks, "depends_on").program
+    if view != "pydantic":
+        raise ValueError(f"Unknown task graph view: {view}")
+    program = TaskRelationGraph(build_relation_graph(tasks)).program
     if program is None:
         raise ValueError("Dependency cycle")
-    return "```mermaid\n" + program.program.render(direction="LR") + "\n```"
+    return "```mermaid\n" + render_dependencies(program) + "\n```"
 
 
 def _ensure_directory(path: str | Path) -> None:

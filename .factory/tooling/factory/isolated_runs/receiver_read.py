@@ -27,7 +27,6 @@ from factory.isolated_runs.binding import (
     pilot_binding,
     programmatic,
     read_binding,
-    runtime_fingerprint,
     worker_ticket,
 )
 from factory.isolated_runs.contracts import (
@@ -47,9 +46,15 @@ from factory.isolated_runs.receiver_records import (
     RoleRoute,
     StartReceipt,
 )
-from factory.runtime.commands.evidence import active_commands
-from factory.runtime.contracts import LedgerEvent, PilotQuestion, State, agent_key
-from factory.runtime.scheduling.claim_policy import assignment_ticket, waiting_tasks
+from factory.runtime.contracts import (
+    LedgerEvent,
+    PilotQuestion,
+    State,
+    active_commands,
+    agent_key,
+    runtime_fingerprint,
+)
+from factory.runtime.scheduling.claim_policy import next_ticket, waiting_tasks
 from factory.runtime.scheduling.run_sessions import question_is_current
 from factory.runtime.transport.streams import ProviderPause, current_provider_pause_observation
 from factory.runtime.workflow_core import graph_identity, require
@@ -284,12 +289,7 @@ def _role_routes(root: Path, state: State) -> list[RoleRoute]:
 def _held_question_tickets(state: State) -> set[str]:
     held_tasks = waiting_tasks(state) | state.get("escalation_stops", {}).keys()
     return {
-        assignment_ticket(
-            state["run_id"],
-            state["revision"],
-            node["id"],
-            state["nodes"][node["id"]]["attempt"] + 1,
-        )
+        next_ticket(state, node["id"])
         for node in state["graph"]["nodes"]
         if node["task"] in held_tasks and state["nodes"][node["id"]]["status"] == "pending"
     }
@@ -793,7 +793,7 @@ def _pilot_worker_evidence(
                 )
             )
     pending = {
-        assignment_ticket(state["run_id"], state["revision"], node, attempt["attempt"] + 1)
+        next_ticket(state, node)
         for node, attempt in state["nodes"].items()
         if attempt["status"] == "pending"
     }
@@ -892,7 +892,7 @@ def obsolete_worker_requests(directory: Path, state: State, requests: Sequence[L
         if attempt["status"] in {"reserved", "running", "unknown"} and "dispatch_id" in attempt
     }
     valid.update(
-        assignment_ticket(state["run_id"], state["revision"], node, attempt["attempt"] + 1)
+        next_ticket(state, node)
         for node, attempt in state["nodes"].items()
         if attempt["status"] == "pending"
     )

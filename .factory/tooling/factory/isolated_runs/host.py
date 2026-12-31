@@ -36,7 +36,6 @@ from factory.isolated_runs.binding import (
     Lease,
     read_answer,
     read_binding,
-    runtime_fingerprint,
     worker_ticket,
 )
 from factory.isolated_runs.contracts import (
@@ -139,7 +138,7 @@ from factory.isolated_runs.service import (
 from factory.maintenance import runtime_use
 from factory.project.profile_io import bound_project_locations
 from factory.runtime import teacher
-from factory.runtime.contracts import agent_key
+from factory.runtime.contracts import agent_key, runtime_fingerprint
 from factory.runtime.graph_inputs import load_run_intake
 from factory.runtime.history.artifact_ref import ArtifactDeferred, ArtifactPage, ArtifactRange
 from factory.runtime.implement_runtime import record_pilot_answer_locked

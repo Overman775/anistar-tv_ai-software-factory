@@ -16,7 +16,7 @@ from hashlib import file_digest, sha256
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Literal
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 from factory import file_reader
 from factory.checks import factory_check
@@ -29,22 +29,17 @@ from factory.review.check_receipt_contract import (
     CheckStageResult,
     CommandProvenance,
     PreparedProvenance,
-    ReportedStage,
 )
-from factory.review.command_plan import (
-    command_inputs,
+from factory.review.check_receipts import (
+    capture_evidence,
     mode_for,
-    plan_hash,
+    observed_status,
     receipt_errors,
-    registered_check,
     reported_ids,
-    requires_selection,
-    selection_error,
+    reported_stages,
     stage_execution_id,
-    stages_for,
-    test_failure_error,
-    test_id_matches,
 )
+from factory.review.command_plan import CommandPlan, resolve_command
 from factory.review.protocol.contracts import wire_identity
 from factory.review.protocol.evidence import TOOL_RESULT
 from factory.review.protocol.shapes import CommandResult, LocalSnapshot
@@ -63,7 +58,7 @@ from factory.review.run_tool_checks import run_command
 from factory.runtime.command_worker import group_live, project_check_resource
 from factory.runtime.commands import verification
 from factory.runtime.commands.boundary import make_for_project, run_project_process
-from factory.runtime.commands.conditions import uses_make_checker, verification_conditions
+from factory.runtime.commands.conditions import VerificationEnvironment, uses_make_checker
 from factory.runtime.commands.process import ProcessResult
 from factory.runtime.workflow_core import (
     atomic_json,
@@ -75,7 +70,6 @@ from factory.runtime.workflow_core import (
     snapshot,
 )
 
-_SELECTION = TypeAdapter[CheckSelection](CheckSelection)
 _LOCAL = TypeAdapter[LocalSnapshot](LocalSnapshot)
 _PROVENANCE = TypeAdapter[CommandProvenance](CommandProvenance)
 
@@ -98,20 +92,28 @@ def project_checks(
         yield marker
 
 
-def _inputs(
-    root: Path, manifest: Mapping[str, Any], key: str, revision: str | None
-) -> tuple[dict[str, str], str]:
+def _inputs(root: Path, plan: CommandPlan, revision: str | None) -> tuple[dict[str, str], str]:
     # Follow-up validation reloads the canonical workspace even if opened via an alias.
     root = root.resolve()
-    tool_scope = command_inputs(manifest, key)
-    scope = _candidate_inputs(root, manifest)
-    scope.update(snapshot(root, tool_scope))
-    identity: list[object] = [manifest["snapshot_id"], revision, scope]
-    for spec in stages_for(manifest, key):
+    return _plan_inputs(
+        VerificationEnvironment(root), plan, revision, _candidate_inputs(root, plan.manifest)
+    )
+
+
+def _plan_inputs(
+    environment: VerificationEnvironment,
+    plan: CommandPlan,
+    revision: str | None,
+    candidate: dict[str, str],
+) -> tuple[dict[str, str], str]:
+    root = environment.root
+    scope = {**candidate, **snapshot(root, plan.inputs)}
+    identity: list[object] = [plan.manifest["snapshot_id"], revision, scope]
+    for spec in plan.stages:
         execution = spec["execution"]
         checkout = (root / execution["cwd"]).resolve()
         launcher, prepared = subject.command_launcher(root, revision, checkout, execution["argv"])
-        identity.append(verification_conditions(root, checkout, execution, launcher=launcher))
+        identity.append(environment.conditions(checkout, execution, launcher=launcher))
         if prepared is not None:
             marker = prepared / ".factory-ready.json"
             identity.append(factory_check.file_sha256(marker) if marker.is_file() else None)
@@ -133,9 +135,11 @@ def _candidate_inputs(root: Path, manifest: Mapping[str, Any]) -> dict[str, str]
         require(
             local_snapshot.matches_checkout(candidate, root), "Review command candidate drifted"
         )
+        visible = set(manifest["scope_files"])
         return {
             path: sides["new"]["sha256"] if sides["new"] else "DELETED"
             for path, sides in candidate["files"].items()
+            if path in visible
         }
     if manifest["mode"] in {"branch", "pr"}:
 
@@ -187,7 +191,8 @@ def require_check_capabilities(manifest: Mapping[str, Any], check: str | None = 
     # All Review process routes currently use the project command sandbox.
     keys = [check] if check is not None else [item["id"] for item in manifest["checks"]]
     for key in keys:
-        for spec in [registered_check(manifest, key), *stages_for(manifest, key)]:
+        plan = resolve_command(manifest, key)
+        for spec in [plan.tool, *plan.stages]:
             if spec["execution"].get("runner") == "factory-check":
                 raise ValueError(
                     f"CHECK_CAPABILITY_UNAVAILABLE: {spec['id']} in {spec['execution']['cwd']} "
@@ -202,7 +207,7 @@ def require_followup_selector(spec: dict[str, Any], expected: str) -> None:
     if target := literal_make_target(execution):
         registered = (PurePosixPath(execution["cwd"]) / target).as_posix()
         require(
-            "::" in registered and test_id_matches(expected, registered),
+            "::" in registered and verification.test_id_matches(expected, registered),
             "Registered command does not select the exact requested Review test",
         )
     else:
@@ -210,74 +215,6 @@ def require_followup_selector(spec: dict[str, Any], expected: str) -> None:
             expected in execution["argv"],
             "Registered command does not select the exact requested Review test",
         )
-
-
-def _sample_selection(
-    files: list[Path],
-    observations: list[verification.Verification],
-    spec: Mapping[str, Any],
-) -> CheckSelection | None:
-    if spec["execution"].get("result_format"):
-        runs = [item for item in observations if item.get("complete") is not None]
-        if not runs or any(
-            not item["complete"] or item["scope"] != mode_for(spec) for item in runs
-        ):
-            return None
-        completed = sum(item["counts"]["completed_test_count"] for item in runs)
-        skipped = sum(item["counts"].get("skipped_test_count", 0) for item in runs)
-        return {
-            "mode": mode_for(spec),
-            "selected": completed + skipped,
-            "completed": completed,
-            "skipped": skipped,
-        }
-    reported: CheckSelection | None = None
-    marker = b"FACTORY_TEST_SELECTION "
-    for path in files:
-        with file_reader.open_binary(path) as stream:
-            for line in stream:
-                if line.startswith(marker):
-                    if reported is not None:
-                        return None
-                    try:
-                        reported = _SELECTION.validate_json(line[len(marker) :])
-                    except ValidationError:
-                        return None
-    return reported
-
-
-def _observations(
-    captured: list[verification.Verification],
-    expected: list[str],
-    instance: str,
-    reason: str | None,
-) -> list[ReportedStage]:
-    by_suite: dict[str, verification.Verification] = {}
-    for item in captured:
-        label = item["suite"]
-        if label in by_suite:
-            by_suite[label] = {
-                **item,
-                "result": "BLOCKED",
-                "diagnostics": [*item["diagnostics"], "Duplicate suite result"],
-            }
-        else:
-            by_suite[label] = item
-    if "e2e" in by_suite:
-        by_suite = {key: value for key, value in by_suite.items() if not key.startswith("e2e:")}
-    return [
-        {
-            "id": label,
-            "execution_id": stage_execution_id(instance, label),
-            "status": by_suite[label]["result"]
-            if label in by_suite
-            else "NOT_RUN"
-            if reason
-            else "BLOCKED",
-            "observation": by_suite.get(label),
-        }
-        for label in expected or list(by_suite)
-    ]
 
 
 def _skipped(spec: dict[str, Any], attempt: str, reason: str) -> CheckStageResult:
@@ -290,7 +227,7 @@ def _skipped(spec: dict[str, Any], attempt: str, reason: str) -> CheckStageResul
         "command_index": None,
         "reason": reason,
         "selection": None,
-        "observations": _observations([], reported_ids(spec), stage, reason),
+        "observations": reported_stages([], reported_ids(spec), stage, reason),
         "log_hashes": {},
     }
 
@@ -325,40 +262,6 @@ def _matches_logs(result: Mapping[str, Any]) -> bool:
         )
     except OSError, KeyError, IndexError, TypeError:
         return False
-
-
-def _observed_status(
-    spec: dict[str, Any],
-    scope: dict[str, str],
-    result: CommandResult,
-    selection: CheckSelection | None,
-    observations: list[ReportedStage],
-) -> tuple[Literal["PASS", "FAIL", "BLOCKED"], str | None]:
-    if result.get("error") or result["exit_code"] is None or result["exit_code"] < 0:
-        return "BLOCKED", result.get("error") or "Command stopped without a normal exit"
-    if selection is not None and (selection["selected"] == 0 or selection["completed"] == 0):
-        return "BLOCKED", "Zero executed tests"
-    selection_required = requires_selection(spec)
-    if selection_required and (error := selection_error(spec, selection, scope, observations)):
-        return "BLOCKED", error
-    if result["exit_code"] != 0:
-        if error := test_failure_error(spec, observations):
-            return "BLOCKED", error
-        return "FAIL", f"Command exited {result['exit_code']}"
-    if any(item["status"] != "PASS" for item in observations):
-        return "BLOCKED", "Missing or inconsistent stage results"
-    for item in observations:
-        observation = item["observation"]
-        if observation is None:
-            continue
-        if observation.get("complete") is False:
-            return "BLOCKED", "Incomplete test execution evidence"
-        if observation["suite"] == "unittest" and observation["scope"] == "unknown":
-            if selection_required and selection is not None:
-                observation["scope"] = selection["mode"]
-        elif observation.get("complete") is True and observation["scope"] != mode_for(spec):
-            return "BLOCKED", "Reported test scope differs from the pinned command mode"
-    return "PASS", None
 
 
 def _run_filtered_stage(
@@ -429,7 +332,7 @@ def _require_process_exit(pid: int | None) -> None:
 
 def _physical_stage(
     root: Path,
-    manifest: Mapping[str, Any],
+    plan: CommandPlan,
     revision: str | None,
     state: dict[str, Any],
     journal: Path,
@@ -440,7 +343,7 @@ def _physical_stage(
     baseline_revision: str | None = None,
     report_output: Path | None = None,
 ) -> tuple[CheckStageResult, CommandResult]:
-    scope, current_hash = _inputs(root, manifest, state["tool_id"], revision)
+    scope, current_hash = _inputs(root, plan, revision)
     require(state["input_hash"] == current_hash, "Review command inputs drifted before launch")
     execution = spec["execution"]
     argv, cwd = execution["argv"], execution["cwd"]
@@ -527,30 +430,21 @@ def _physical_stage(
         observed, report_error = _checker_observations(report_path, directory, provenance, result)
         selection = None
     else:
-        result_format = execution.get("result_format")
-        captured = [
-            item
-            for path in logs
-            for item in verification.capture(
-                path, directory, start, result["exit_code"], result_format=result_format
-            )
-        ]
-        observed = [item for item in captured if item["suite"] != "unknown" or item["counts"]]
-        if not observed and result_format:
-            observed = [captured[0]]
-        selection = _sample_selection(logs, observed, spec)
+        selection, observed = capture_evidence(logs, directory, start, result["exit_code"], spec)
         report_error = None
-    observations = _observations(
+    observations = reported_stages(
         observed,
         reported_ids(spec),
         stage_id,
         "command stopped before reported stage" if result["exit_code"] else None,
     )
-    status, reason = _observed_status(spec, scope, result, selection, observations)
+    status, reason = observed_status(
+        spec, scope, result["exit_code"], result.get("error"), selection, observations
+    )
     if report_error:
         status, reason = "BLOCKED", report_error
     try:
-        _, after_hash = _inputs(root, manifest, state["tool_id"], revision)
+        _, after_hash = _inputs(root, plan, revision)
     except OSError, ValueError:
         after_hash = None
     if current_hash != after_hash:
@@ -588,7 +482,7 @@ def _checker_observations(
     if exit_code is None or exit_code < 0:
         return [], None
     try:
-        report = factory_check.read_report(
+        report, digest = factory_check.read_report(
             path,
             checkout,
             {
@@ -607,7 +501,6 @@ def _checker_observations(
             or factory_check.file_sha256(Path(metadata["runtime"])) != metadata["runtime_sha256"]
         ):
             raise ValueError("Factory check report differs from the prepared Python runtime")
-        digest = _log_hash(path)
     except (OSError, ValueError) as exc:
         return [], f"Factory check report could not be verified: {exc}"
     metadata.update({"report_path": str(path), "report_sha256": digest})
@@ -663,14 +556,12 @@ def _prior_stages(
     }
 
 
-def _new_state(
-    root: Path, manifest: Mapping[str, Any], key: str, attempt: str, revision: str | None
-) -> dict[str, Any]:
+def _new_state(root: Path, plan: CommandPlan, attempt: str, revision: str | None) -> dict[str, Any]:
     return {
         "attempt_id": attempt,
-        "tool_id": key,
-        "plan_hash": plan_hash(manifest, key),
-        "input_hash": _inputs(root, manifest, key, revision)[1],
+        "tool_id": plan.tool["id"],
+        "plan_hash": plan.digest,
+        "input_hash": _inputs(root, plan, revision)[1],
         "stages": [],
         "commands": [],
         "pending": None,
@@ -698,12 +589,12 @@ def run_check(
                 marker.unlink()
             return recovered
         raise ValueError("Original command attempt has unknown outcome; reconcile it before retry")
-    specs = stages_for(manifest, key)
-    state = _new_state(root, manifest, key, attempt, revision)
+    plan = resolve_command(manifest, key)
+    state = _new_state(root, plan, attempt, revision)
     prior_stages = _prior_stages(root, manifest, state, prior)
     atomic_json(journal, state)
     atomic_json(marker, {"kind": "review", "owner": attempt, "journal": str(journal)})
-    for spec in specs:
+    for spec in plan.stages:
         if state["stages"] and (previous := state["stages"][-1])["status"] != "PASS":
             state["stages"].append(
                 _skipped(spec, attempt, f"Prior stage {previous['id']} has no PASS")
@@ -714,7 +605,7 @@ def run_check(
             stage = carry_stage(prior_result, attempt, len(state["commands"]))
         else:
             try:
-                stage, command = _physical_stage(root, manifest, revision, state, journal, spec)
+                stage, command = _physical_stage(root, plan, revision, state, journal, spec)
             except PreparationFailed as exc:
                 return _reconcile_stopped(
                     manifest, state, journal, marker, str(exc), preparation=True
@@ -741,6 +632,35 @@ def validate_receipt(
     return dict(validated)
 
 
+def stale_evidence(
+    root: Path,
+    manifest: Mapping[str, Any],
+    revision: str | None,
+    results: Mapping[str, Mapping[str, Any]],
+) -> dict[str, str]:
+    """Check the physical evidence needed for *new* work. Audit one checkout per decision."""
+    if not results:
+        return {}
+    root = root.resolve()
+    candidate = _candidate_inputs(root, manifest)
+    environment = VerificationEnvironment(root)
+    issues = {}
+    for key, result in results.items():
+        if not _matches_logs(result):
+            issues[key] = f"tool {key}: command logs or reports are missing or changed"
+            continue
+        try:
+            _, current = _plan_inputs(
+                environment, resolve_command(manifest, key), revision, candidate
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            issues[key] = f"tool {key}: cannot verify command inputs: {exc}"
+            continue
+        if current != result["input_hash"]:
+            issues[key] = f"tool {key}: command inputs or launch conditions changed"
+    return issues
+
+
 def validate_current_receipt(
     root: Path,
     manifest: Mapping[str, Any],
@@ -751,7 +671,7 @@ def validate_current_receipt(
 ) -> dict[str, Any]:
     result = validate_receipt(manifest, key, request, receipt)
     require(
-        result["input_hash"] == _inputs(root, manifest, key, revision)[1],
+        result["input_hash"] == _inputs(root, resolve_command(manifest, key), revision)[1],
         "Review command receipt belongs to different inputs",
     )
     return result
@@ -782,7 +702,7 @@ def reconcile(
             state is not None
             and not state.get("pending")
             and (
-                len(state["stages"]) == len(stages_for(manifest, key))
+                len(state["stages"]) == len(resolve_command(manifest, key).stages)
                 or any(stage["status"] != "PASS" for stage in state["stages"])
             )
         ):
@@ -793,7 +713,7 @@ def reconcile(
             if state is None:
                 if os.path.lexists(marker) or os.path.lexists(journal.parent):
                     return None
-                state = _new_state(root, manifest, key, attempt, revision)
+                state = _new_state(root, resolve_command(manifest, key), attempt, revision)
             elif "pending" not in state or state["pending"] is not None:
                 return None
             return _reconcile_stopped(
@@ -802,7 +722,7 @@ def reconcile(
         if not stopped or not stopped.strip():
             return None
         if state is None:
-            state = _new_state(root, manifest, key, attempt, revision)
+            state = _new_state(root, resolve_command(manifest, key), attempt, revision)
         return _reconcile_stopped(manifest, state, journal, marker, stopped)
 
 
@@ -846,7 +766,7 @@ def _reconcile_stopped(
         pid is None or os.name != "posix" or not group_live(pid),
         "Recorded command process group is still running",
     )
-    specs = stages_for(manifest, state["tool_id"])
+    specs = resolve_command(manifest, state["tool_id"]).stages
     remaining = specs[len(state["stages"]) :]
     if remaining and all(stage["status"] == "PASS" for stage in state["stages"]):
         spec, *remaining = remaining
@@ -858,7 +778,10 @@ def _reconcile_stopped(
         ) + stopped
         stage = _skipped(spec, state["attempt_id"], reason)
         stage["status"] = "BLOCKED"
-        stage["launched"] = True if pid is not None else None if pending else False
+        # The intent is recorded before command preparation. Only a lost launch
+        # after preparation can leave the process identity unknown.
+        if pending and not preparation:
+            stage["launched"] = True if pid is not None else None
         stage["command_index"] = len(state["commands"])
         state["stages"].append(stage)
         command: CommandResult = {

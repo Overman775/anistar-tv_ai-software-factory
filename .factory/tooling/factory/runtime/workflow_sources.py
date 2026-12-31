@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import re
-import subprocess
-import sys
 from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
 
 from factory import file_reader
-from factory.environment import bundle_python_environment
+from factory.planning.plan_document import split_metadata_block
 from factory.runtime import upstream
 from factory.runtime.contracts import LockedSource, Source
 from factory.runtime.reports import acceptance
@@ -22,10 +20,16 @@ from factory.runtime.workflow_core import (
     relative,
     require,
 )
+from factory.tasks.card import identifiers, task_header
 from factory.validation import validation_message
 
 SOURCE = TypeAdapter[Source](Source)
 LOCKED_SOURCE = TypeAdapter[LockedSource](LockedSource)
+
+
+def _has_plan_metadata(text: str) -> bool:
+    header, _ = split_metadata_block(text)
+    return bool(re.search(r"(?m)^(?:plan_id|approved_revision|plan_state)\s*:", header))
 
 
 def require_programmatic_source(source: LockedSource) -> None:
@@ -33,12 +37,11 @@ def require_programmatic_source(source: LockedSource) -> None:
     if source["kind"] == "approved_plan":
         return
     path = Path(source.get("path", ""))
-    header = re.split(r"(?m)^## ", source["snapshot"], maxsplit=1)[0]
     require(
         not (
             path.parts[:2] == ("docs", "plans")
             and len(path.parts) == 3
-            or re.search(r"(?m)^(?:plan_id|approved_revision|plan_state)\s*:", header)
+            or _has_plan_metadata(source["snapshot"])
         ),
         "BLOCKED_NO_APPROVED_PLAN: submit the plan with its approval evidence",
     )
@@ -58,6 +61,7 @@ def lock_source(root: str | Path, raw: object, check_expected: bool = True) -> L
         if src.get("path")
         else src["text"].encode()
     )
+    text = content.decode("utf-8")
     src.setdefault("kind", "local_task" if src.get("path") else "direct")
     src.setdefault(
         "execution_mode", "approved_plan" if src["kind"] == "approved_plan" else "single_task"
@@ -79,13 +83,8 @@ def lock_source(root: str | Path, raw: object, check_expected: bool = True) -> L
         approval_kind = src.get("approval_evidence", "canonical_plan_metadata")
         if approval_kind == "explicit_external_hash_approval":
             # Canonical sources must never bypass their revision/status validator.
-            text = content.decode()
-            frontmatter = re.match(r"\A---\s*\n(.*?)\n---(?:\s|$)", text, re.DOTALL)
-            canonical = Path(src["path"]).parts[:2] == ("docs", "plans") or (
-                frontmatter and re.search(r"(?m)^(?:plan_id|approved_revision)\s*:", frontmatter[1])
-            )
             require(
-                not canonical,
+                Path(src["path"]).parts[:2] != ("docs", "plans") and not _has_plan_metadata(text),
                 "BLOCKED_NO_APPROVED_PLAN: canonical plan requires canonical validation",
             )
             approval = src.get("external_approval")
@@ -101,59 +100,31 @@ def lock_source(root: str | Path, raw: object, check_expected: bool = True) -> L
             # Provenance authenticity and semantic scope are checked by the parent,
             # like actual user authorization elsewhere in this ledger.
         else:
-            check = subprocess.run(
-                [
-                    sys.executable,
-                    "-P",
-                    "-s",
-                    "-B",
-                    "-m",
-                    "factory.cli",
-                    "planning",
-                    "validate",
-                    "--plan",
-                    str(relative(root, src["path"])),
-                    "--phase",
-                    "approved",
-                ],
-                env=bundle_python_environment(),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            declared = upstream.plan_identity(text, src["path"], src["selected_scope"])
             require(
-                check.returncode == 0,
-                "BLOCKED_NO_APPROVED_PLAN: " + check.stdout[-1000:] + check.stderr[-1000:],
+                src.get("acceptance") == declared["acceptance"],
+                "Acceptance differs from approved plan; re-intake required",
             )
-    if src["execution_mode"] == "approved_plan" and approval_kind == "canonical_plan_metadata":
-        extracted = acceptance_guard(acceptance.plan_criteria, content.decode())
-        require(
-            src.get("acceptance") == extracted,
-            "Acceptance differs from approved plan; re-intake required",
-        )
-        declared = upstream.plan_identity(content.decode(), src["path"], src["selected_scope"])
-        for label in ("plan_id", "plan_revision", "approved_revision"):
-            if check_expected and label in src:
-                require(src.get(label) == declared.get(label), "Approved plan identity changed")
-        src.update(declared)
+            for label in ("plan_id", "plan_revision", "approved_revision"):
+                if check_expected and label in src:
+                    require(src.get(label) == declared.get(label), "Approved plan identity changed")
+            src.update(declared)
     if "decomposition_run" in src or "upstream_tasks" in src:
         require(
             src["kind"] == "approved_plan" and bool(src.get("decomposition_run")),
             "Decomposition needs its approved source and published run ID",
         )
-        imported = upstream.decomposition(Path(root), content.decode(), src["decomposition_run"])
+        imported = upstream.decomposition(Path(root), text, src["decomposition_run"])
         if check_expected and "upstream_tasks" in src:
             require(src["upstream_tasks"] == imported, "SOURCE_DRIFT in prepared decomposition")
         src["upstream_tasks"] = imported
     acceptance_guard(acceptance.criteria_map, src.get("acceptance"))
     if src["kind"] == "factory_decompose_task":
-        match = re.search(r"(?m)^- \*\*Acceptance criteria:\*\* (.+)$", content.decode())
-        if not (match is not None):
-            raise Invalid("Task acceptance field missing from decomposition")
-        inherited = set(re.findall(r"AC-\d{2,}", match[1]))
+        fields = acceptance_guard(task_header, text, "Acceptance criteria")
+        inherited = identifiers(fields["Acceptance criteria"])
         if inherited:
             require(
-                inherited == {c["id"] for c in src["acceptance"]},
+                sorted(inherited) == sorted(c["id"] for c in src["acceptance"]),
                 "Task acceptance differs from decomposition",
             )
         else:
@@ -162,8 +133,7 @@ def lock_source(root: str | Path, raw: object, check_expected: bool = True) -> L
                 "Preparatory task needs local acceptance and parent plan provenance",
             )
     normalized = "\n".join(
-        line.rstrip()
-        for line in content.decode().replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        line.rstrip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     ).rstrip()
     semantic = {
         "content": normalized,
@@ -193,5 +163,5 @@ def lock_source(root: str | Path, raw: object, check_expected: bool = True) -> L
             "SOURCE_DRIFT in prepared graph semantics",
         )
     src["content_hash"], src["hash"] = content_hash, semantic_hash
-    src["snapshot"] = content.decode()
+    src["snapshot"] = text
     return LOCKED_SOURCE.validate_python(src)

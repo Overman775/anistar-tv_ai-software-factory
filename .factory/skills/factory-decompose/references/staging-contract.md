@@ -2,11 +2,11 @@
 
 ## Transactional staging
 
-A delivery records exact bytes and their relative name under the assignment in SQLite. The worker may author in its own temporary directory. Use the hashes returned by the process to identify missing bytes on resume. Only the public task Markdown and its generated companion files are installed in the requested destination.
+Temporary authoring directories are allowed. Delivery stores relative paths and exact bytes by assignment in SQLite. On resume, use the returned hashes to identify missing files. Publish only public task Markdown and generated companions.
 
 ## Internal Envelope
 
-Deliver each scope envelope under `{scope}/task_result.json`:
+Deliver one envelope per scope at `{scope}/task_result.json`.
 
 ```json
 {
@@ -47,21 +47,19 @@ Deliver each scope envelope under `{scope}/task_result.json`:
 }
 ```
 
-Each `**/task_result.json` must be an envelope with a `tasks` list and the fields
-above. Single-task/list payloads, version tags and inferred filenames are rejected.
-Regenerate tagged inputs using the current envelope and task fields.
-Internal schema never appears in final task Markdown.
+Use a nonempty `tasks` array even for one task. Regenerate bare tasks, lists
+and versioned payloads. Internal schema never appears in final task Markdown.
 
-Gate every envelope:
+When `acceptance_ids` is empty, including for technical preparation, supply
+nonempty arrays of plan IDs in `contributes_to_acceptance_ids` and local
+criteria in `local_acceptance_criteria`. Each criterion needs `id` (e.g. `AC-01`),
+`applies_to`, `requirement` and `verification`.
 
-- source tuple exactly matches locked source;
-- `tasks` is non-empty;
-- each capability has exactly one disposition;
-- referenced task IDs exist;
-- every task belongs to at least one `complete` capability when source has
-  `CAP-*` declarations;
-- core visible Markdown identity, provenance, capability list, purpose, module,
-  and estimate agree with staging values;
-- filenames are safe, unique basenames in format `NN-slug.md`, where `NN`
-  exactly matches final `-NN` sequence of task ID; for example,
-  `orders-list-core-01` becomes `01-orders-list-core.md`.
+## Envelope checks
+
+- Match the locked source tuple exactly.
+- Give every declared capability one disposition. Reference existing tasks.
+  If the plan declares capabilities, include each task in a `complete` capability.
+- Match Markdown identity, provenance, capabilities, purpose, module and estimate.
+- Supply unique, safe `NN-slug.md` basenames using the task ID's final `-NN`,
+  as above. Never infer filenames.

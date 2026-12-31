@@ -218,11 +218,14 @@ class RetroRunTests(unittest.TestCase):
                     (confirmed["action"], confirmed["dispatch"], confirmed["model"]),
                     ("spawn", ticket["dispatch"], ticket["model"]),
                 )
-                self.assertEqual(self.call(*retry)["action"], "reconcile")
+                replay = self.call(*retry)
+                self.assertEqual(replay["action"], "reconcile")
+                self.assertEqual(replay["receipt"], confirmed)
                 identity = [*run, "--dispatch", ticket["dispatch"], "--handle", "worker"]
                 with self.assertRaisesRegex(Invalid, "bound"):
                     self.call("packet", *identity)
                 self.call("bind", *identity, "--request", "binding")
+                self.assertEqual(self.call(*retry)["handle"], "worker")
                 if mode == "record":
                     # One transition outside opt-in leaves this cycle local.
                     authorized.return_value = False

@@ -14,6 +14,7 @@ from factory.project.contracts import ProjectCommand
 from factory.project.profile_io import load_profile
 from factory.project.profile_rules import required_checks
 from factory.runtime.contracts import EngineVerification, State, agent_key
+from factory.runtime.reports.finish_requirements import verification_check_ids
 from factory.runtime.scheduling.assignment import ImplementPacket, validate_packet
 from factory.runtime.scheduling.orchestrator_graph import assignment_ticket
 from factory.runtime.workflow import Ledger
@@ -163,8 +164,6 @@ class WorkflowFixture:
         s = self.ledger.read()
         n = next(n for n in s["graph"]["nodes"] if n["id"] == node)
         task = s["graph"]["tasks"][n["task"]]
-        assigned = self.ledger.finish_requirements(s, n)["required_checks"]
-        check = assigned[0] if assigned else task["required_checks"][0]
         return {
             "run_id": s["run_id"],
             "dispatch_id": s["nodes"][node]["dispatch_id"],
@@ -179,7 +178,7 @@ class WorkflowFixture:
                 {
                     "write_result": {
                         "code": list(n["owns"]),
-                        "tests": [check["id"]],
+                        "tests": verification_check_ids(task["required_checks"])[:1],
                         "docs_current": "The fixture edits an internal label with no public contract change.",
                     }
                 }

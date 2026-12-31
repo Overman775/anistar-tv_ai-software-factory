@@ -268,7 +268,7 @@ class ToolEvidence(TypedDict):
     command_index: Index
 
 
-Evidence = Annotated[
+type Evidence = Annotated[
     SourceEvidence
     | Inspection
     | Binary

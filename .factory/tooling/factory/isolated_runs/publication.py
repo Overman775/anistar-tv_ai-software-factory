@@ -422,7 +422,9 @@ def verify_combined_result(root: Path, run_id: str, check_id: str) -> CombinedCh
             selection, reason = verification.selected_tests(
                 stdout, spec, before, observations, stderr=stderr
             )
-            reason = reason or verification.observation_error(observations, passed=code == 0)
+            reason = reason or verification.observation_error(
+                execution, observations, passed=code == 0
+            )
     try:
         require(
             working.combined(root, intent).sha256 == snapshot.sha256,

@@ -7,8 +7,9 @@ from typing import TypedDict
 
 from factory import file_reader
 from factory.context.context import WORKER_PROFILE_FIELDS, factory_materials
-from factory.decompose.graph.task_data import load_source_lock
-from factory.paths import FACTORY_ROOT, TOOLING_ROOT
+from factory.decompose.contracts import SourceLock
+from factory.decompose.staging.files import reject_symlink_ancestors
+from factory.paths import FACTORY_ROOT, TOOLING_ROOT, engine_files
 from factory.project.contracts import Policy
 from factory.project.profile_io import bound_project_locations, parse_yaml, safe_path, sha
 from factory.runtime.workflow_config import (
@@ -29,22 +30,6 @@ def atomic_write_text(path: str | Path, content: str) -> None:
         os.replace(temporary, target)
     finally:
         Path(temporary).unlink(missing_ok=True)
-
-
-def reject_symlink_ancestors(path: Path) -> None:
-    """Check all user-controlled components, excluding the host temp prefix."""
-    absolute = path if path.is_absolute() else Path.cwd() / path
-    if ".." in absolute.parts:
-        raise ValueError("Parent traversal in projection path")
-    temp_root = Path(tempfile.gettempdir())
-    if absolute.is_relative_to(temp_root):
-        base, parts = temp_root.resolve(), absolute.relative_to(temp_root).parts
-    else:
-        base, parts = Path(absolute.anchor), absolute.parts[1:]
-    for part in parts:
-        base = base / part
-        if base.is_symlink():
-            raise ValueError("Symlink in projection path")
 
 
 def factory_inputs() -> set[Path]:
@@ -71,20 +56,13 @@ def factory_inputs() -> set[Path]:
             "contracts/common/agent-checkpoint.md",
             "contracts/common/worker-rules.md",
             "contracts/common/project-policy.md",
-            "adapters/worker/common.md",
             "gates/common/verification-rules.md",
         ]
     ]
     files += list((method / "contracts/common").rglob("*.md"))
     files += list((method / "adapters/worker").rglob("*.md"))
-    engine_files = [
-        *(engine / "factory").rglob("*.py"),
-        *(engine / name for name in ("bootstrap.py", "bin/cli", "bin/cli.cmd")),
-    ]
-    return {
-        safe_path(parent, p.relative_to(parent).as_posix())
-        for parent, owned in ((method, files), (engine, engine_files))
-        for p in owned
+    return engine_files(engine) | {
+        safe_path(method, p.relative_to(method).as_posix()) for p in files
     }
 
 
@@ -102,41 +80,6 @@ def configured_worker_inputs(config: str | Path) -> set[Path]:
         if "worker_instructions" in adapter:
             result.add(safe_path(config.parent, adapter["worker_instructions"]))
     return result
-
-
-def review_inputs() -> set[Path]:
-    """Review instructions and the code dependencies of assembly and its gates."""
-    inputs = factory_inputs()
-    selected = bound_project_locations()
-    engine = selected.installation.engine if selected else TOOLING_ROOT
-    package = engine / "factory"
-    relevant_packages = {
-        "decompose",
-        "planning",
-        "tasks",
-        "project",
-        "gates",
-        "checks",
-        "decisions",
-    }
-    shared = {"__init__.py", "file_reader.py", "markdown.py", "paths.py", "validation.py"}
-    runtime = {
-        package / "runtime/commands/process.py",
-        package / "runtime/workflow_config.py",
-        package / "runtime/workflow_core.py",
-    }
-    return {
-        path
-        for path in inputs
-        if path.suffix == ".py"
-        and (
-            not path.is_relative_to(package)
-            or (len(path.relative_to(package).parts) == 1 and path.name in shared)
-            or path.relative_to(package).parts[0] in relevant_packages
-            or path in runtime
-            or path == package / "context/context.py"
-        )
-    }
 
 
 class ReviewWorkerMaterial(TypedDict):
@@ -199,7 +142,11 @@ def review_worker_materials(
 
 
 def protected_inputs(
-    config: str | Path, staging: str | Path, source: str | Path, policy: Policy
+    config: str | Path,
+    staging: str | Path,
+    source: str | Path,
+    policy: Policy,
+    lock: SourceLock | None,
 ) -> set[Path]:
     """Inventory all source, policy and project materials before any output write."""
     protected = {Path(config).resolve(), Path(staging).resolve(), Path(source).resolve()}
@@ -207,7 +154,6 @@ def protected_inputs(
     protected.update(path.resolve() for path in factory_inputs())
     protected.update(path.resolve() for path in configured_worker_inputs(config))
     protected.add((Path(policy["workspace"]) / "AGENTS.md").resolve())
-    lock, _ = load_source_lock(source)
     if lock and isinstance(lock.get("plan_path"), str):
         protected.add(Path(lock["plan_path"]).resolve())
     for document in policy["data"].get("documents", {}).values():

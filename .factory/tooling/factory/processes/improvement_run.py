@@ -495,9 +495,7 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
             return improvement_delivery.advance(root, record, payload)
         return _control(root, record, selected, action, data)
 
-    outcome = engine.change(
-        root, PROCESS, args.run, args.request, args.action, data, apply, reconcile_dispatch=True
-    )
+    outcome = engine.change(root, PROCESS, args.run, args.request, args.action, data, apply)
     from factory.processes.improvement_selection import ballot_with_questions
 
     return ballot_with_questions(root, run.subject["variant"], run.run_id, outcome)

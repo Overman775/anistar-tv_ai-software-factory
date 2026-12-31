@@ -22,6 +22,7 @@ from typing_extensions import TypedDict
 # Direct CLI execution and import-by-path use the same tool modules.
 from factory import file_reader
 from factory.logging_config import diagnostic_operation
+from factory.paths import ENGINE_RUNTIME_FILES
 from factory.project.contracts import (
     BoundaryGate,
     MaterialEntry,
@@ -68,7 +69,6 @@ PROCESS_ROLES = {
     "code-review": {"reviewer"},
 }
 COMMON = [
-    "adapters/worker/common.md",
     "contracts/common/worker-rules.md",
     "gates/common/verification-rules.md",
     "contracts/common/communication.md",
@@ -151,7 +151,12 @@ STAGE_RULES = (
         "implement",
         roles=frozenset({"judge", "verifier"}),
     ),
-    MaterialRule((WRITE_RESULT_CONTRACT,), "Implement write handoff", "implement", roles=AUTHORS),
+    MaterialRule(
+        (WRITE_RESULT_CONTRACT,),
+        "Implement write handoff",
+        "implement",
+        roles=frozenset({"implementer"}),
+    ),
 )
 WORKER_PROFILE_FIELDS = ("role", "contract", "adapter", "capabilities", "enforcement", "mcp")
 IMPLEMENT_STAGES = {"work", "docs", "explore", "verify", "review"}
@@ -277,14 +282,7 @@ def factory_files(config: Config) -> list[str]:
             "skills/factory-meta-self-improvement/SKILL.md",
         ]
     )
-    result.update(
-        [
-            "tooling/bootstrap.py",
-            "tooling/bin/cli",
-            "tooling/bin/cli.cmd",
-            "tooling/requirements.txt",
-        ]
-    )
+    result.update(f"tooling/{name}" for name in ENGINE_RUNTIME_FILES)
     result.update(p for rule in STAGE_RULES for p in rule.paths)
     result.update(p for refs in ROLE_REFS.values() for p in refs)
     result.add(SELECTION_CONTRACT)
@@ -387,7 +385,7 @@ def factory_materials(
                 and rule.paths in {(HANDOFF_CONTRACT,), (WRITE_RESULT_CONTRACT,)}
             ):
                 continue
-            if WRITE_RESULT_CONTRACT in rule.paths and not write_only:
+            if WRITE_RESULT_CONTRACT in rule.paths and node.get("stage") not in {"work", "docs"}:
                 continue
             if "contracts/common/implement-result.md" in rule.paths and write_only:
                 continue

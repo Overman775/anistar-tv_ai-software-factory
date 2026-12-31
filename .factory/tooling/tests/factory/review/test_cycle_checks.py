@@ -26,24 +26,20 @@ from factory.project.project import review_snapshot
 from factory.review import (
     check_failure_origin,
     command_execution,
+    cycle_runtime,
     local_snapshot,
     review_run,
     subject,
 )
 from factory.review.check_receipt_contract import CheckSelection
-from factory.review.command_plan import (
-    command_inputs,
-    receipt_errors,
-    scenario_is_covered,
-    selection_error,
-    stages_for,
-)
+from factory.review.check_receipts import receipt_errors, scenario_is_covered, selection_error
+from factory.review.command_plan import resolve_command
 from factory.review.protocol.evidence import validate_tool_results
 from factory.review.protocol.plan import prepare
 from factory.review.protocol.shapes import CommandResult
 from factory.review.run_tool_checks import run_command
 from factory.runtime.command_worker import project_check_resource
-from factory.runtime.final_review import require_manual_plan
+from factory.runtime.final_review import require_manual_plan, require_manual_publication
 from factory.runtime.workflow_core import snapshot as file_snapshot
 from tests.factory.review.cycle_fixture import ReviewCycleFixture
 
@@ -90,7 +86,9 @@ class CheckFixture:
         scenario: str = "late response",
         overrides: dict[str, list[str]] | None = None,
         timeout: int = 10,
+        parent_inputs: tuple[str, ...] = (),
     ) -> None:
+        self.parent_inputs = parent_inputs
         self.root = folder / "project"
         self.commands = RecordedCheck(self.root, folder / "flags")
         profile = self.root / ".factory/project/project.yaml"
@@ -174,6 +172,11 @@ class CheckFixture:
                     "cwd": ".",
                     "timeout_seconds": timeout,
                     **({"stages": stages} if stages else {}),
+                    **(
+                        {"inputs": list(self.parent_inputs)}
+                        if stages and self.parent_inputs
+                        else {}
+                    ),
                 },
             }
 
@@ -520,10 +523,12 @@ gates:
                     "mode": "filtered",
                     "timeout_seconds": 10,
                 }
-                self.assertIsNone(selection_error({"execution": filtered}, selection))
+                self.assertIsNone(selection_error({"execution": filtered}, selection, {}, []))
                 full_selection: CheckSelection = {**selection, "mode": "full"}
                 self.assertEqual(
-                    selection_error({"execution": {**filtered, "mode": "full"}}, full_selection),
+                    selection_error(
+                        {"execution": {**filtered, "mode": "full"}}, full_selection, {}, []
+                    ),
                     "Missing valid full test selection/completion evidence: inconsistent selected, "
                     "completed or skipped counts",
                 )
@@ -542,6 +547,217 @@ gates:
             raw = {**f.manifest, "project_policy": supplied}
             with self.assertRaisesRegex(ValueError, "Feature review policy differs"):
                 subject.capture(raw, FACTORY_ROOT)
+
+    def start_feature(self, f: CheckFixture) -> str:
+        f.use_mode("feature")
+        raw = dict(f.manifest)
+        raw["project_policy"] = review_snapshot(f.root, f.candidate.base_sha)
+        return str(review_run.initialize_request(raw, "current-evidence")["run_id"])
+
+    @pytest.mark.level("integration")
+    def test_current_pass_requires_live_evidence_before_each_dependent(self) -> None:
+        with fixture() as f, chdir(f.root):
+            run_id = self.start_feature(f)
+            first = review_run.check(run_id, "check", "initial")
+            self.assertEqual("PASS", first["status"])
+            record = review_run.record(run_id)
+            receipt = cycle_runtime.receipts(record)["check"]
+            log = Path(receipt["commands"][1]["stdout_path"])
+            original = log.read_bytes()
+            for key in ("e2e", "build"):
+                log.write_bytes(original + b"unrecorded output\n")
+                # Replay a completed request without launching it again.
+                self.assertEqual(first, review_run.check(run_id, "check", "initial"))
+                starts = f.commands.runs()
+                with self.assertRaisesRegex(ValueError, "check.*(logs|evidence)"):
+                    review_run.check(run_id, key, key)
+                self.assertIsNone(review_run.managed_review_job(f.root, "owner", run_id))
+                self.assertEqual(starts, f.commands.runs())
+                record = review_run.record(run_id)
+                self.assertFalse(record.state.facts.get("executing"))
+                status = review_run.inspect(record, record.subject["manifest"])
+                self.assertNotIn(key, [c[4] for c in status["commands"] if c[2] == "check"])
+                self.assertEqual("BLOCKED", status["checks"]["check"])
+                self.assertTrue(any("command logs" in e for e in status["check_errors"]))
+                log.write_bytes(original)
+                self.assertEqual("PASS", review_run.check(run_id, key, key)["status"])
+                self.assertCountEqual([*starts, key], f.commands.runs())
+            self.assertCountEqual(["format", "unit", "e2e", "build"], f.commands.runs())
+
+    @pytest.mark.level("integration")
+    def test_live_approval_expires_without_changing_protocol_replay(self) -> None:
+        with fixture() as f, chdir(f.root):
+            run_id = self.start_feature(f)
+            for key in ("check", "e2e", "build"):
+                self.assertEqual("PASS", review_run.check(run_id, key, key)["status"])
+            record = review_run.record(run_id)
+            manifest = record.subject["manifest"]
+            self.assertTrue(cycle_runtime.checks_green(record, manifest))
+            receipts = cycle_runtime.receipts(record)
+            log = Path(receipts["check"]["commands"][1]["stderr_path"])
+            body = log.read_bytes()
+            log.unlink()
+            self.assertEqual([], validate_tool_results(list(receipts.values()), manifest)[2])
+            self.assertFalse(cycle_runtime.checks_green(record, manifest))
+            status = review_run.inspect(record, manifest)
+            self.assertTrue(any("command logs" in e for e in status["check_errors"]))
+            self.assertFalse(any(c[2] == "decision-packet" for c in status["commands"]))
+            log.write_bytes(body)
+            with patch(
+                "factory.runtime.commands.conditions.command_conditions",
+                return_value={"executable_sha256": "different"},
+            ):
+                self.assertFalse(cycle_runtime.checks_green(record, manifest))
+            self.assertTrue(cycle_runtime.checks_green(record, manifest))
+
+    @pytest.mark.level("integration")
+    def test_manual_review_stops_with_one_audited_failure_before_other_commands(self) -> None:
+        for zero in (False, True):
+            with self.subTest(zero=zero), fixture(zero=zero) as f, chdir(f.root):
+                run_id = self.start_feature(f)
+                if not zero:
+                    f.commands.fail_next("format")
+                check = review_run.check(run_id, "check", "stopped")
+                self.assertEqual("BLOCKED" if zero else "FAIL", check["status"])
+                record = review_run.record(run_id)
+                manifest = record.subject["manifest"]
+                report = record.state.facts["final"][-1]["result"]
+                self.assertEqual("checks_failed", report["completed_stage"])
+                self.assertEqual({"check"}, set(cycle_runtime.receipts(record)))
+                self.assertGreater(len(manifest["checks"]), 1)
+                require_manual_publication(record, report, manifest, "auto")
+                self.assertEqual(["format", "unit"] if zero else ["format"], f.commands.runs())
+
+    @pytest.mark.level("integration")
+    def test_manual_execution_unknown_does_not_hide_a_bad_receipt(self) -> None:
+        with fixture(zero=True) as f, chdir(f.root):
+            run_id = self.start_feature(f)
+            review_run.check(run_id, "check", "zero")
+            record = review_run.record(run_id)
+            manifest = record.subject["manifest"]
+            report = record.state.facts["final"][-1]["result"]
+            report["stop_reason"] = "execution_unknown"
+            with self.assertRaisesRegex(ValueError, "receipt"):
+                require_manual_publication(record, report, manifest, "auto")
+            report["stop_reason"] = "evidence_missing"
+            receipt = cycle_runtime.receipts(record)["check"]
+            receipt["stages"][0]["command_index"] = 999
+            report["check_receipts"]["check"]["stages"][0]["command_index"] = 999
+            with self.assertRaisesRegex(ValueError, "receipt"):
+                require_manual_publication(record, report, manifest, "auto")
+
+    @pytest.mark.level("integration")
+    def test_new_manual_binding_checks_live_logs_without_reopening_history(self) -> None:
+        with fixture() as f, chdir(f.root):
+            run_id = self.start_feature(f)
+            for key in ("check", "e2e", "build"):
+                self.assertEqual("PASS", review_run.check(run_id, key, key)["status"])
+            record = review_run.record(run_id)
+            manifest = record.subject["manifest"]
+            record.state.terminal = "completed"
+            report = {
+                "pipeline_status": "COMPLETE",
+                "completed_stage": "reading",
+                "rules_policy_id": record.subject["rules_policy"]["id"],
+                "decision_route": {"depth": "medium"},
+            }
+            require_manual_publication(record, report, manifest, "medium")
+            log = Path(cycle_runtime.receipts(record)["check"]["commands"][0]["stderr_path"])
+            log.unlink()
+            history = review_run.inspect(record, manifest)
+            self.assertEqual("PASS", history["checks"]["check"])
+            with self.assertRaisesRegex(ValueError, "current green"):
+                require_manual_publication(record, report, manifest, "medium")
+            self.assertCountEqual(["format", "unit", "e2e", "build"], f.commands.runs())
+
+    @pytest.mark.level("integration")
+    def test_review_does_not_ask_to_reconcile_a_command_that_never_started(self) -> None:
+        with fixture() as f, chdir(f.root):
+            run_id = self.start_feature(f)
+            with patch(
+                "factory.review.command_execution.subject.command_arguments",
+                side_effect=ValueError("accepted interpreter missing"),
+            ):
+                review_run.check(run_id, "check", "missing")
+            record = review_run.record(run_id)
+            report = record.state.facts["final"][-1]["result"]
+            self.assertEqual([], f.commands.runs())
+            self.assertFalse(record.state.facts.get("executing"))
+            self.assertIs(report["check_receipts"]["check"]["stages"][0]["launched"], False)
+            self.assertEqual("evidence_missing", report["stop_reason"])
+            self.assertEqual("obtain_evidence", report["next_action"])
+            require_manual_publication(record, report, record.subject["manifest"], "auto")
+
+    @pytest.mark.level("integration")
+    def test_reserved_decision_cannot_launch_from_expired_checks(self) -> None:
+        with fixture() as f, chdir(f.root):
+            run_id = self.start_feature(f)
+            for key in ("check", "e2e", "build"):
+                review_run.check(run_id, key, key)
+            job = review_run.managed_review_job(f.root, "owner", run_id)
+            assert job is not None
+            self.assertEqual(job.node, "managed-review-decision")
+            record = review_run.record(run_id)
+            log = Path(cycle_runtime.receipts(record)["check"]["commands"][0]["stderr_path"])
+            body = log.read_bytes()
+            log.unlink()
+            self.assertIsNone(review_run.managed_review_job(f.root, "owner", run_id))
+            self.assertEqual("reserved", review_run.managed_review_state(f.root, job).status)
+            log.write_bytes(body)
+            self.assertEqual(job, review_run.managed_review_job(f.root, "owner", run_id))
+
+    @pytest.mark.level("integration")
+    def test_bound_decision_cannot_get_a_new_packet_but_can_stop_on_expired_checks(self) -> None:
+        with fixture() as f, chdir(f.root):
+            run_id = self.start_feature(f)
+            for key in ("check", "e2e", "build"):
+                review_run.check(run_id, key, key)
+            job = review_run.managed_review_job(f.root, "owner", run_id)
+            assert job is not None
+            review_run.managed_review_checkpoint(f.root, job, "bound", {"handle": job.handle})
+            self.assertTrue(review_run.managed_review_packet(f.root, job))
+            record = review_run.record(run_id)
+            log = Path(cycle_runtime.receipts(record)["check"]["commands"][0]["stderr_path"])
+            log.unlink()
+            self.assertEqual(job, review_run.managed_review_job(f.root, "owner", run_id))
+            with self.assertRaisesRegex(ValueError, "receipts"):
+                review_run.managed_review_packet(f.root, job)
+            proof = {"operation_key": job.operation("create"), "proof_id": "a" * 64, "stop": True}
+            reply = review_run.managed_review_checkpoint(f.root, job, "sealed", proof)
+            self.assertEqual("failed", reply["status"])
+            self.assertEqual(
+                reply, review_run.managed_review_checkpoint(f.root, job, "sealed", proof)
+            )
+
+    @pytest.mark.level("integration")
+    def test_decision_with_stale_evidence_records_stop_without_applying_the_reply(self) -> None:
+        from tests.factory.review.test_review_cycle import assessment_for
+
+        with fixture() as f, chdir(f.root):
+            run_id = self.start_feature(f)
+            job = review_run.managed_review_job(f.root, "owner", run_id)
+            assert job is not None
+            self.assertEqual("managed-review-decision", job.node)
+            review_run.managed_review_checkpoint(f.root, job, "bound", {"handle": job.handle})
+            review_run.managed_review_checkpoint(
+                f.root, job, "prompt", {"operation_key": job.operation("prompt")}
+            )
+            answer = assessment_for(review_run.managed_review_packet(f.root, job))
+            accepted = review_run.managed_review_checkpoint(f.root, job, "reply", answer)
+            record = review_run.record(run_id)
+            Path(cycle_runtime.receipts(record)["check"]["commands"][0]["stderr_path"]).unlink()
+            self.assertEqual(
+                accepted, review_run.managed_review_checkpoint(f.root, job, "reply", answer)
+            )
+            proof = {"operation_key": job.operation("prompt"), "proof_id": "b" * 64}
+            result = review_run.managed_review_checkpoint(f.root, job, "sealed", proof)
+            self.assertEqual("failed", result["status"])
+            saved = review_run.record(run_id)
+            self.assertNotIn("decisions", saved.state.facts)
+            self.assertIn("receipts", saved.state.facts["managed_review_blocker"]["reason"])
+            self.assertEqual(
+                result, review_run.managed_review_checkpoint(f.root, job, "sealed", proof)
+            )
 
     @pytest.mark.level("integration")
     def test_feature_failure_sets_a_terminal_diagnostic_limit(self) -> None:
@@ -566,7 +782,7 @@ gates:
         with fixture() as f, chdir(f.root):
             inputs = "unit-settings.txt"
             (f.root / inputs).write_text("frozen unit settings\n", encoding="utf-8")
-            stage = stages_for(f.manifest, "check")[1]
+            stage = resolve_command(f.manifest, "check").stages[1]
             strengthened = {
                 "id": stage["id"],
                 "kind": stage["kind"],
@@ -599,11 +815,144 @@ gates:
             captured = subject.capture(expected, FACTORY_ROOT)
             manifest = captured["manifest"]
             require_manual_plan(manifest, expected)
-            self.assertIn(inputs, command_inputs(manifest, "check"))
-            self.assertEqual(stages_for(manifest, "check")[1]["after"], ["format"])
+            self.assertIn(inputs, resolve_command(manifest, "check").inputs)
+            self.assertEqual(resolve_command(manifest, "check").stages[1]["after"], ["format"])
             (f.root / inputs).write_text("changed settings\n", encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "review source drift"):
                 subject.fresh(captured)
+
+    @pytest.mark.level("integration")
+    def test_marker_cannot_override_negative_evidence_in_either_stream(self) -> None:
+        marker = (
+            'FACTORY_TEST_SELECTION {"mode":"full","selected":1,"completed":1,"tests":["case"]}'
+        )
+        for output in (
+            "No tests found",
+            "\x1b[33mno tests ran in 0.02s\x1b[0m",
+            "Ran 1 test in 1s",
+            "Ran 1 test in 1s\nFAILED (failures=1)",
+        ):
+            for stream in ("stdout", "stderr"):
+                code = f"import sys; print({marker!r}); print({output!r}, file=sys.{stream})"
+                argv = [sys.executable, "-B", "-c", code]
+                with (
+                    self.subTest(output=output, stream=stream),
+                    fixture(overrides={"unit": argv}) as f,
+                ):
+                    check = f.run("check", "contradiction")
+                    self.assertEqual(check["commands"][1]["exit_code"], 0)
+                    self.assertEqual(check["status"], "BLOCKED")
+                    self.assertEqual(check["stages"][1]["observations"][0]["status"], "BLOCKED")
+                    self.assertFalse(scenario_is_covered(check, "unit", "case"))
+                    self.assertEqual(check, f.run("check", "contradiction"))
+
+    @pytest.mark.level("integration")
+    def test_replay_uses_the_same_stage_evidence_as_execution(self) -> None:
+        marker = (
+            'FACTORY_TEST_SELECTION {"mode":"full","selected":1,"completed":1,"tests":["case"]}'
+        )
+        code = f"import sys; print({marker!r}); print('Ran 1 test in 1s\\nOK', file=sys.stderr)"
+        with fixture(overrides={"unit": [sys.executable, "-B", "-c", code]}) as f:
+            check = f.run("check", "positive")
+            self.assertEqual(check["status"], "PASS")
+            self.assertEqual(receipt_errors(f.manifest, check), [])
+            observation = check["stages"][1]["observations"][0]
+            self.assertEqual(observation["observation"]["scope"], "full")
+            for change in (
+                {"complete": False},
+                {"scope": "filtered"},
+                {"result": "BLOCKED"},
+                {"counts": {**observation["observation"]["counts"], "passed": 1, "failures": 1}},
+                {"failures": [{"name": "case", "diagnostic": "misreported PASS"}]},
+            ):
+                with self.subTest(change=change):
+                    edited = deepcopy(check)
+                    row = edited["stages"][1]["observations"][0]
+                    row["observation"].update(change)
+                    row["status"] = row["observation"]["result"]
+                    self.assertTrue(receipt_errors(f.manifest, edited))
+            for changes in (
+                {"tests": ["case", "another"]},
+                {"skipped_tests": ["case"]},
+                {"tests": ["case", "case"], "selected": 2, "completed": 2},
+            ):
+                edited = deepcopy(check)
+                edited["stages"][1]["selection"].update(changes)
+                self.assertTrue(receipt_errors(f.manifest, edited))
+                self.assertFalse(scenario_is_covered(edited, "unit", "case"))
+
+    @pytest.mark.level("integration")
+    def test_large_static_progress_log_does_not_claim_test_execution(self) -> None:
+        argv = [sys.executable, "-B", "-c", "print('X' * 8_000_001)"]
+        with fixture(overrides={"format": argv}) as f:
+            check = f.run("check", "large-progress")
+            self.assertEqual(check["status"], "PASS")
+            self.assertEqual(check["stages"][0]["observations"], [])
+            self.assertEqual(receipt_errors(f.manifest, check), [])
+
+    @pytest.mark.level("integration")
+    def test_one_large_log_cannot_suppress_a_contradiction_in_the_other(self) -> None:
+        marker = (
+            'FACTORY_TEST_SELECTION {"mode":"full","selected":1,"completed":1,"tests":["case"]}'
+        )
+        code = (
+            f"import sys; print({marker!r}); print('X' * 8_000_001); "
+            "print('Ran 1 test in 1s\\nFAILED (failures=1)', file=sys.stderr)"
+        )
+        with fixture(overrides={"unit": [sys.executable, "-B", "-c", code]}) as f:
+            check = f.run("check", "too-large")
+            self.assertEqual(check["commands"][1]["exit_code"], 0)
+            self.assertEqual(check["status"], "BLOCKED")
+            observed = check["stages"][1]["observations"][0]["observation"]
+            self.assertIn("exceeds artifact", observed["diagnostics"][0])
+
+    @pytest.mark.level("integration")
+    def test_optional_test_claims_must_also_match_the_command_and_snapshot(self) -> None:
+        marker = (
+            'FACTORY_TEST_SELECTION {"mode":"filtered","selected":1,"completed":2,"tests":["case"]}'
+        )
+        for message in (marker, "FACTORY_TEST_SELECTION {}"):
+            argv = [sys.executable, "-B", "-c", f"print({message!r})"]
+            with fixture(overrides={"format": argv}) as f:
+                receipt = f.run("check", "contradiction")
+                self.assertEqual(receipt["status"], "BLOCKED")
+                self.assertEqual(receipt["stages"][1]["status"], "NOT_RUN")
+        with fixture() as f:
+            check = f.run("check", "valid")
+            self.assertEqual(check["status"], "PASS")
+            check["stages"][0]["selection"] = {
+                "mode": "full",
+                "selected": 1,
+                "completed": 1,
+                "tests": ["case"],
+                "files": ["outside.py"],
+            }
+            self.assertIn("missing from input snapshot", str(receipt_errors(f.manifest, check)))
+
+    @pytest.mark.level("integration")
+    def test_deleted_path_is_not_a_completed_test_at_replay(self) -> None:
+        with fixture() as f:
+            check = f.run("check", "visible")
+            self.assertEqual(check["status"], "PASS")
+            check["stages"][1]["selection"]["files"] = [f.candidate.deleted_path]
+            self.assertIn("missing from input snapshot", str(receipt_errors(f.manifest, check)))
+
+    @pytest.mark.level("integration")
+    def test_unit_may_select_a_file_pinned_only_by_the_composite(self) -> None:
+        selection = {"mode": "full", "selected": 1, "completed": 1, "files": ["AGENTS.md"]}
+        code = f"print('FACTORY_TEST_SELECTION ' + {json.dumps(selection)!r})"
+        with fixture(
+            parent_inputs=("AGENTS.md",), overrides={"unit": [sys.executable, "-B", "-c", code]}
+        ) as f:
+            self.assertNotIn("AGENTS.md", f.manifest["scope_files"])
+            check = f.run("check", "pinned")
+            self.assertEqual(check["status"], "PASS")
+            self.assertEqual(receipt_errors(f.manifest, check), [])
+            self.assertEqual(f.run("check", "pinned"), check)
+        with fixture(overrides={"unit": [sys.executable, "-B", "-c", code]}) as f:
+            check = f.run("check", "outside")
+            self.assertEqual(check["status"], "BLOCKED")
+            self.assertIn("missing from input snapshot", check["stages"][1]["reason"])
 
     @pytest.mark.level("integration")
     def test_final_plan_reserves_resource_and_runs_nested_unit_once(self) -> None:
@@ -737,7 +1086,7 @@ gates:
             ):
                 receipt = f.run("check", "missing")
             self.assertEqual(receipt["status"], "BLOCKED")
-            self.assertFalse(receipt["stages"][0]["launched"])
+            self.assertIs(receipt["stages"][0]["launched"], False)
             self.assertIsNone(receipt["commands"][0]["exit_code"])
             self.assertIn("accepted interpreter missing", receipt["stages"][0]["reason"])
             self.assertEqual(f.commands.runs(), [])

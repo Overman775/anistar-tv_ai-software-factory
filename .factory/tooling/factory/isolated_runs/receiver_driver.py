@@ -57,9 +57,9 @@ from factory.runtime.implement_runtime import (
     record_pilot_cessation,
     worker_report_ingress,
 )
-from factory.runtime.scheduling.claim_policy import private_writer
+from factory.runtime.reports.finish_requirements import require_managed_checks
+from factory.runtime.scheduling.claim_policy import next_ticket, private_writer
 from factory.runtime.scheduling.dispatch import mark_unknown
-from factory.runtime.scheduling.orchestrator_graph import assignment_ticket
 from factory.runtime.transport.evidence import prompt_request, recorded_prompt_return
 from factory.runtime.workflow import Ledger
 from factory.runtime.workflow_config import (
@@ -630,6 +630,9 @@ def _initialize_pilot_ledger(
     require(graph is not None, "Managed Runtime needs a bound graph")
     assert graph is not None
     expanded = expand_intake_checks(graph, candidate)
+    if binding.worker_scope is not None:
+        for task in expanded["tasks"].values():
+            require_managed_checks(task["required_checks"])
     if binding.native_local:
         from factory.isolated_runs.macos_worker import validate_native_local_routes
 
@@ -706,11 +709,7 @@ def _local_question_driver(
         state = ledger.read()
         node = state["nodes"][node_id]
         definition = next(node for node in state["graph"]["nodes"] if node["id"] == node_id)
-        ticket = (
-            assignment_ticket(state["run_id"], state["revision"], node_id, node["attempt"] + 1)
-            if node["status"] == "pending"
-            else node["dispatch_id"]
-        )
+        ticket = next_ticket(state, node_id) if node["status"] == "pending" else node["dispatch_id"]
         if node_id in active and active[node_id][0] != ticket:
             # A revision may make this node pending again after its previous
             # attempt settled. Collect the old result before starting that ticket.

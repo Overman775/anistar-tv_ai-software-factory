@@ -11,7 +11,6 @@ from unittest.mock import patch
 import pytest
 
 from factory.decompose.graph.task_data import load_tasks
-from factory.decompose.staging.metadata import envelope_paths
 from tests.factory.decompose.fixture_task_graph import TaskGraphFixture
 
 
@@ -19,7 +18,6 @@ from tests.factory.decompose.fixture_task_graph import TaskGraphFixture
 class LoadResultTests(unittest.TestCase):
     def test_empty_or_malformed_inputs_keep_fixed_result_and_diagnostics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual([], envelope_paths(Path(tmp)))
             for content in (None, "{broken json", "[]"):
                 with self.subTest(content=content):
                     if content is not None:
@@ -52,14 +50,11 @@ class LoadResultTests(unittest.TestCase):
                 normal_data.pop(key)
                 literal_data.pop(key)
             self.assertEqual(normal_data, literal_data)
-        self.assertEqual(
-            [path.relative_to(fixture.tasks_dir) for path in envelope_paths(fixture.tasks_dir)],
-            [path.relative_to(literal) for path in envelope_paths(literal)],
-        )
-        self.assertEqual(
-            [Path("generated/task_result.json")],
-            [path.relative_to(literal) for path in envelope_paths(literal)],
-        )
+        for loaded in (normal, bracketed):
+            self.assertEqual(
+                [Path("generated/task_result.json")],
+                [Path(item["relative_file"]) for item in loaded["envelopes"]],
+            )
 
     def test_invalid_encoding_reports_read_failure(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

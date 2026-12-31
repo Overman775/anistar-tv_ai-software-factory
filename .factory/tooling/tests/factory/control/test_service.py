@@ -210,29 +210,35 @@ class ControlServiceTests(unittest.TestCase):
     def test_watch_reads_committed_terminal_event_after_an_empty_read(self) -> None:
         address = self.submit("watch-race")
         neighbor = self.submit("watch-neighbor")
-        preceding = self.registry.read_facts(address.run_id, None)[-1][0]
+        preceding = self.registry.read_facts(address, None)[1][-1][0]
         for index in range(9):
             self.registry.publish_fact(
                 address.run_id,
                 RunUpdate(source_id=f"fixture:{index}", kind="poll", data={"at": index + 1}),
             )
-        ninth = self.registry.read_facts(address.run_id, preceding)[-1][0]
+        ninth = self.registry.read_facts(address, preceding)[1][-1][0]
         barrier = Barrier(2)
         original = Registry.read_facts
         intercepted = False
 
         def read_facts(
-            registry: Registry, run_id: str, after: str | None
-        ) -> list[tuple[str, RunUpdate]]:
+            registry: Registry, selected: RunAddress, after: str | None, limit: int | None
+        ) -> tuple[bool, list[tuple[str, RunUpdate]]]:
             nonlocal intercepted
-            rows = original(registry, run_id, after)
-            if run_id == address.run_id and after == ninth and not rows and not intercepted:
+            finished, rows = original(registry, selected, after, limit)
+            self.assertLessEqual(len(rows), 2)
+            if selected == address and after == ninth and not rows and not intercepted:
+                self.assertFalse(finished)
                 intercepted = True
                 barrier.wait(timeout=5)
                 barrier.wait(timeout=5)
-            return rows
+            return finished, rows
 
-        with patch.object(Registry, "read_facts", read_facts), ThreadPoolExecutor() as executor:
+        with (
+            patch("factory.control.observations.WATCH_PAGE_SIZE", 2),
+            patch.object(Registry, "read_facts", read_facts),
+            ThreadPoolExecutor() as executor,
+        ):
             watched = executor.submit(
                 lambda: list(self.control.watch(self.context, address, preceding))
             )
@@ -255,6 +261,20 @@ class ControlServiceTests(unittest.TestCase):
         self.assertEqual([], list(self.control.watch(self.context, address, events[-1].cursor)))
         with self.assertRaisesRegex(Invalid, "Invalid run cursor"):
             list(self.control.watch(self.context, neighbor, events[-1].cursor))
+
+    def test_slow_reader_drains_facts_until_terminal_snapshot_is_empty(self) -> None:
+        address = self.submit("slow-reader")
+        self.registry.stop(address.run_id, "Finish before subscribing")
+        watched = self.control.watch(self.context, address)
+        self.assertTrue(any(row.kind == "stop_requested" for row in watched))
+        for tick in range(1, 4):
+            cursor = self.registry.publish_fact(
+                address.run_id,
+                RunUpdate(source_id=f"late-{tick}", kind="poll", data={"at": tick}),
+            )
+            row = next(watched)
+            self.assertEqual((cursor, f"late-{tick}"), (row.cursor, row.source_id))
+        self.assertEqual([], list(watched))
 
     def test_owner_answer_is_tagged_and_preserves_safe_summary(self) -> None:
         address = self.submit("owner-answer")

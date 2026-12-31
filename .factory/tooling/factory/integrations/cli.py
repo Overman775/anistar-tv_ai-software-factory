@@ -2,9 +2,9 @@
 
 import argparse
 from pathlib import Path
-from typing import Literal
 
 from factory.cli_output import emit_json
+from factory.integrations import Mode as Mode
 from factory.integrations import ocr
 from factory.integrations.acpx import ACPX
 from factory.integrations.contracts import ID, Backend, IntegrationError, load_card, local_directory
@@ -16,9 +16,6 @@ from factory.integrations.sources import GIT_SKILL, target_source
 from factory.maintenance import MaintenanceBlocked, blockers
 from factory.paths import FACTORY_ROOT
 from factory.project.profile_io import bound_project_locations
-
-type Mode = Literal["install", "update", "repair", "diagnose"]
-MODES: tuple[Mode, ...] = ("install", "update", "repair", "diagnose")
 
 BACKENDS = {"ocr": ocr.BACKEND, "acpx": ACPX, "graphify": GRAPHIFY}
 REJECTED_STATUSES = frozenset(

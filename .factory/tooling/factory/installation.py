@@ -251,18 +251,27 @@ def _verify_ready(home: Path, record: InstallRecord, *, preview: bool) -> None:
         require(record == read_receipt(home), "Installation changed during inspection")
 
 
+def _validate_cli() -> None:
+    """Exercise every command binding before the installation or update is accepted."""
+    from factory.cli import build_parser
+    from factory.cli_contracts import validate_catalog
+    from factory.cli_help import catalog_document
+
+    validate_catalog(catalog_document(build_parser(installed=True)))
+
+
 def finalize(home: Path, origin: SourceOrigin, asset: Path | None) -> None:
     """Validate configuration and prepare the selected, pinned shared dependency."""
     import yaml
 
-    from factory import cli, ocr
+    from factory import ocr
     from factory.integrations.contracts import Installed, load_card
     from factory.integrations.files import RECEIPT as COMPONENT_RECEIPT
     from factory.integrations.files import inventory
     from factory.integrations.ocr import source_matches, validated_source
     from factory.runtime.workflow_config import validate_installed_settings
 
-    cli.build_parser(installed=True)
+    _validate_cli()
     settings = home / SETTINGS
     if _regular(settings):
         validate_installed_settings(yaml.safe_load(settings.read_bytes()))
@@ -336,6 +345,7 @@ def diagnose(installation: Installation, *, as_json: bool) -> int:
 
     from factory.runtime.workflow_config import validate_installed_settings
 
+    _validate_cli()
     home = installation.home.directory
     record = read_receipt(home)
     missing = _missing(home, record["files"])

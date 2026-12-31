@@ -18,6 +18,8 @@ from factory.contracts.runs import (
     FactPage,
     FactSource,
     LedgerFact,
+    RunAddress,
+    RunMaintenance,
     RunUpdate,
     ledger_source_id,
     same_ledger_fact,
@@ -168,16 +170,29 @@ def _require_run(db: Connection, run_id: str) -> Run:
     return run
 
 
-def _require_public_chain(
-    db: Connection, predecessor: str | None, *, child: str | None = None
-) -> None:
+def _public_predecessor(db: Connection, predecessor: str, *, child: str | None = None) -> Run:
+    """Return the immediate parent from the same traversal that checks its ancestry."""
     seen = {child}
-    while predecessor is not None:
-        require(predecessor not in seen, "Dependency would create a cycle")
-        seen.add(predecessor)
-        parent = _require_run(db, predecessor)
-        require(parent.private_input is None, "A private Worktree run cannot be a predecessor")
-        predecessor = parent.predecessor
+    parent = current = _require_run(db, predecessor)
+    while True:
+        require(current.id not in seen, "Dependency would create a cycle")
+        require(current.private_input is None, "A private Worktree run cannot be a predecessor")
+        if current.predecessor is None:
+            return parent
+        seen.add(current.id)
+        current = _require_run(db, current.predecessor)
+
+
+def _input_wait(run: Run, kind: Literal["dependency", "configuration"], reason: str) -> Run:
+    # A root owns its submitted base. Only a predecessor-derived binding can be discarded.
+    return run.model_copy(
+        update={
+            "base": run.base if run.predecessor is None else None,
+            "predecessor_result_id": None,
+            "wait_reason": kind,
+            "reason": reason,
+        }
+    )
 
 
 def _private_bases(db: Connection) -> tuple[str, ...]:
@@ -1379,9 +1394,67 @@ class Registry:
             _store(db, settled)
             return receipt.result_id
 
-    def read_facts(self, run_id: str, after: str | None) -> list[tuple[str, RunUpdate]]:
+    @contextmanager
+    def _control_read(self, factory_id: str) -> Iterator[Connection]:
+        """Scope an owner read to one authorized snapshot. Never span a client yield."""
+        require(database_path(self.root, control=True).is_file(), "Access denied")
         with read_only(), database(self.root, control=True) as db:
-            _require_run(db, run_id)
+            db.execute("BEGIN")
+            require(_project_id(db) == factory_id, "Access denied")
+            yield db
+
+    def control_run(self, address: RunAddress) -> Run:
+        with self._control_read(address.factory_id) as db:
+            return _require_run(db, address.run_id)
+
+    def control_list(
+        self, factory_id: str, limit: int | None
+    ) -> list[tuple[Run, RunMaintenance | None]]:
+        with self._control_read(factory_id) as db:
+            runs = [
+                _read_run(*row)
+                for row in db.execute(
+                    "SELECT record,result_id FROM isolated_runs ORDER BY seq LIMIT ?",
+                    (limit if limit is not None else -1,),
+                )
+            ]
+            servers = {run.target.server for run in runs if run.target is not None}
+            maintenance: dict[str, RunMaintenance] = {}
+            if servers:
+                # Aliases can share one server. Include reservations outside the requested prefix.
+                reserved = Counter(
+                    HostTarget.model_validate_json(target).server
+                    for (target,) in db.execute(
+                        """SELECT json_extract(record,'$.target') FROM isolated_runs
+                           WHERE finished_at IS NULL AND reserved=1"""
+                    )
+                    if target is not None
+                )
+                draining = {
+                    row[0]
+                    for row in db.execute("SELECT server FROM isolated_hosts WHERE draining=1")
+                }
+                maintenance = {
+                    server: RunMaintenance(
+                        draining=server in draining, reserved_runs=reserved[server]
+                    )
+                    for server in servers
+                }
+        return [
+            (run, maintenance[run.target.server] if run.target is not None else None)
+            for run in runs
+        ]
+
+    def read_facts(
+        self, address: RunAddress, after: str | None, limit: int | None = None
+    ) -> tuple[bool, list[tuple[str, RunUpdate]]]:
+        run_id = address.run_id
+        with self._control_read(address.factory_id) as db:
+            run = db.execute(
+                "SELECT finished_at FROM isolated_runs WHERE run_id=?", (run_id,)
+            ).fetchone()
+            if run is None:
+                raise Invalid(f"Unknown isolated run: {run_id}")
             position = 0
             if after is not None:
                 row = db.execute(
@@ -1391,10 +1464,13 @@ class Registry:
                 assert row is not None
                 position = int(row[0])
             rows = db.execute(
-                "SELECT cursor,payload FROM run_observations WHERE run_id=? AND seq>? ORDER BY seq",
-                (run_id, position),
+                """SELECT cursor,payload FROM run_observations
+                   WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?""",
+                (run_id, position, limit if limit is not None else -1),
             ).fetchall()
-        return [(str(cursor), RunUpdate.model_validate_json(payload)) for cursor, payload in rows]
+        return run[0] is not None, [
+            (str(cursor), RunUpdate.model_validate_json(payload)) for cursor, payload in rows
+        ]
 
     def record_answer(
         self, run_id: str, question_id: str, text: str, authorize_failure: bool
@@ -1748,8 +1824,7 @@ class Registry:
     def require_predecessor(self, predecessor: str | None) -> None:
         if predecessor is not None:
             with read_only(), database(self.root, control=True) as db:
-                _require_public_chain(db, predecessor)
-                parent = _require_run(db, predecessor)
+                parent = _public_predecessor(db, predecessor)
                 if parent.result is not None and parent.result.accepted_sha is not None:
                     require_public_base(self.root, parent.result.accepted_sha, _private_bases(db))
 
@@ -1765,7 +1840,8 @@ class Registry:
             db.execute("BEGIN IMMEDIATE")
             if existing := self._retry(db, request, config_path):
                 return existing
-            _require_public_chain(db, request.predecessor)
+            if request.predecessor is not None:
+                _public_predecessor(db, request.predecessor)
             run = new()
             if run.original_head is not None:
                 require_public_base(self.root, run.original_head, _private_bases(db))
@@ -1984,7 +2060,6 @@ class Registry:
                 if run.reserved or run.result or run.operation != "queue" or run.admission_blocked:
                     continue
                 try:
-                    _require_public_chain(db, run.predecessor, child=run.id)
                     candidate = self._candidate(db, run)
                     if (
                         candidate.base is not None
@@ -1994,29 +2069,14 @@ class Registry:
                         known = _private_bases(db) if known is None else known
                         if known or (self.root / ".git").exists():
                             require_public_base(self.root, candidate.base.commit, known)
-                except (OSError, ValueError) as exc:
-                    _store(
-                        db,
-                        _wait_checkpoint(
-                            run,
-                            run.model_copy(
-                                update={
-                                    "reason": str(exc),
-                                    "wait_reason": "configuration",
-                                    "base": None,
-                                    "predecessor_result_id": None,
-                                }
-                            ),
-                        ),
-                    )
-                    continue
-                if candidate.base is not None:
-                    if candidate != candidates.get(run.id):
+                    if candidate.base is not None and candidate != candidates.get(run.id):
                         continue
-                    if candidate.predecessor is not None and isinstance(readiness[run.id], str):
-                        candidate = candidate.model_copy(
-                            update={"base": None, "predecessor_result_id": None}
-                        )
+                    capacity = readiness[run.id] if candidate.base is not None else None
+                except (OSError, ValueError) as exc:
+                    candidate, capacity = run, str(exc)
+                if isinstance(capacity, str):
+                    candidate = _input_wait(candidate, "configuration", capacity)
+                elif candidate.base is not None:
                     target = candidate.target
                     server = (
                         self._server(db, target.server) if target is not None else ServerState()
@@ -2025,10 +2085,11 @@ class Registry:
                         server = ServerState(
                             capacity=HostCapacity(invalid=True), draining=server.draining
                         )
+                    # A busy shared checkout skipped qualification. Keep its original inputs.
                     candidate = self._reserve(
                         db,
-                        candidate,
-                        readiness[run.id],
+                        run if capacity is None else candidate,
+                        capacity,
                         reserved,
                         server,
                         server_slots[target.server] if target is not None else 0,
@@ -2060,7 +2121,6 @@ class Registry:
                 if run.reserved or run.result or run.operation != "queue" or run.admission_blocked:
                     continue
                 try:
-                    _require_public_chain(db, run.predecessor, child=run.id)
                     candidate = self._candidate(db, run)
                     if candidate.base is not None:
                         candidates[run.id] = candidate
@@ -2126,33 +2186,23 @@ class Registry:
     def _candidate(db: Connection, run: Run) -> Run:
         if run.predecessor is None:
             return run
-        parent = _require_run(db, run.predecessor)
+        parent = _public_predecessor(db, run.predecessor, child=run.id)
         if parent.finished_at is not None and (
             parent.result is None or not parent.result.accepted_sha
         ):
             outcome = parent.result.outcome if parent.result is not None else "unknown"
-            return run.model_copy(
-                update={
-                    "base": None,
-                    "predecessor_result_id": None,
-                    "wait_reason": "dependency",
-                    "reason": f"Predecessor {parent.id} ended {outcome}. "
-                    f"Use runs after {run.id} NEW_ID or runs stop {run.id} REASON.",
-                }
+            return _input_wait(
+                run,
+                "dependency",
+                f"Predecessor {parent.id} ended {outcome}. "
+                f"Use runs after {run.id} NEW_ID or runs stop {run.id} REASON.",
             )
         if (
             parent.finished_at is None
             or parent.result is None
             or parent.result.accepted_sha is None
         ):
-            return run.model_copy(
-                update={
-                    "base": None,
-                    "predecessor_result_id": None,
-                    "reason": f"Waiting for accepted run {parent.id}",
-                    "wait_reason": "dependency",
-                }
-            )
+            return _input_wait(run, "dependency", f"Waiting for accepted run {parent.id}")
         require(parent.result_id is not None, "Predecessor has no accepted result receipt")
         assert parent.result_id is not None
         # This transaction fences the SQLite identity verified by the application reader.
@@ -2177,7 +2227,6 @@ class Registry:
         with read_only(), database(self.root, control=True) as db:
             db.execute("BEGIN")
             current = _require_run(db, run.id)
-            _require_public_chain(db, current.predecessor, child=current.id)
             candidate = self._candidate(db, current)
             expected = (run.predecessor, run.predecessor_result_id, run.base)
             require(
@@ -2192,7 +2241,7 @@ class Registry:
     def _reserve(
         db: Connection,
         run: Run,
-        limit: int | str | None,
+        limit: int | None,
         slots: int,
         server: ServerState,
         host_slots: int,
@@ -2206,8 +2255,6 @@ class Registry:
             )
         if limit is None:
             return run  # Shared became available after readiness was checked.
-        if isinstance(limit, str):
-            return run.model_copy(update={"reason": limit, "wait_reason": "configuration"})
         target = run.target
         reason = slot_reason(limit, slots, server, host_slots, target.name if target else None)
         if reason is not None:
@@ -2381,8 +2428,7 @@ class Registry:
             )
             require(run.finished_at is None, "Run is already closed")
             require(run.private_input is None, "Cannot retarget a private Worktree")
-            _require_public_chain(db, new_parent, child=run.id)
-            parent = _require_run(db, new_parent)
+            parent = _public_predecessor(db, new_parent, child=run.id)
             known = _private_bases(db)
             if (
                 parent.result is not None

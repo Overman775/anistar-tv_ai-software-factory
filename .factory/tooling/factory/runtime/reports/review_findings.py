@@ -73,6 +73,7 @@ def consistent(report: Report, review: bool = False) -> None:
         ensure(outcome == "FAIL", "Contradictory stage_result/outcome")
     if stage.startswith("BLOCKED") or stage == "RETHINK":
         ensure(outcome == "BLOCKED", "Contradictory stage_result/outcome")
+    validate_attempt(report)
     if verdict is not None or review:
         expected = {
             "APPROVE": "PASS",
@@ -268,6 +269,16 @@ class FindingHandoffError(ValueError):
         self.finding_id = finding_id
         self.missing = missing
         self.check_id = check_id
+
+
+def validate_attempt(report: ReportCore) -> None:
+    """Check this field before a draft can become pending or immutable."""
+    if "unsuccessful_attempt" in report and (
+        report["outcome"] != "FAIL" or report["stage_result"] not in {"FAIL_CODE", "FAIL_TEST"}
+    ):
+        raise FindingHandoffError(
+            "unsuccessful_attempt requires FAIL with FAIL_CODE or FAIL_TEST", "invalid_attempt"
+        )
 
 
 def _changed_identity(finding: Finding, old: FindingRecord) -> str | None:

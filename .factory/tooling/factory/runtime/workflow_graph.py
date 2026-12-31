@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 import unicodedata
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
@@ -27,9 +28,11 @@ from factory.runtime.contracts import (
     Dispatch,
     Graph,
     GraphTopology,
+    LockedGraph,
     Node,
     State,
     agent_key,
+    runtime_fingerprint,
 )
 from factory.runtime.reports import acceptance, finish_requirements
 from factory.runtime.scheduling.intake import needs_judge
@@ -44,6 +47,39 @@ from factory.tasks.contracts import Task
 from factory.validation import validation_message
 
 GRAPH = TypeAdapter[Graph](Graph)
+
+
+def require_unbound_graph(state: State) -> None:
+    require(
+        runtime_fingerprint(state) is None, "Only a recorded correction can change a bound graph"
+    )
+
+
+def replace_graph(state: State, graph: LockedGraph, *, correction: bool = False) -> None:
+    """Advance graph and revision together. A receiver can replay only recorded corrections."""
+    if correction:
+        state["events"].append(
+            dict(at=time.time(), event="correction_graph", previous_graph=state["graph"])
+        )
+    else:
+        require_unbound_graph(state)
+    state["graph"] = graph
+    state["revision"] += 1
+    for dispatch in state["nodes"].values():
+        dispatch.pop("engine_approval", None)
+
+
+def extend_verification_scope(
+    original: LockedGraph, task_id: str, paths: Sequence[str]
+) -> LockedGraph:
+    """Keep the integration gate responsible for the union of its inputs."""
+    graph = deepcopy(original)
+    for key, task in graph["tasks"].items():
+        if key == task_id or (
+            task["kind"] == "integration" and task_id in task.get("depends_on", [])
+        ):
+            task["scope"] = list(dict.fromkeys([*task["scope"], *paths]))
+    return graph
 
 
 def expand_intake_checks(raw: object, config: Config) -> Graph:

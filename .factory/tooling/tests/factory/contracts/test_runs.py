@@ -13,7 +13,6 @@ from factory.contracts.runs import (
     PublicRunEvent,
     RunAddress,
     RunControl,
-    RunEvent,
     RunUpdate,
 )
 from factory.control.observations import Observations
@@ -119,8 +118,8 @@ class ObservationContractTests(unittest.TestCase):
         foreign = RunAddress(factory_id="foreign", run_id=self.address.run_id)
         wrong_context = CallContext(factory_id=foreign.factory_id, actions=frozenset({"read"}))
         with (
-            patch.object(self.registry, "get") as get,
-            patch.object(self.registry, "list") as list_runs,
+            patch.object(self.registry, "control_run") as get,
+            patch("factory.database.sqlite.isolated_run_registry._read_run") as read_run,
             patch.object(self.registry, "stop") as stop,
             patch.object(self.registry, "record_answer") as record_answer,
         ):
@@ -137,7 +136,7 @@ class ObservationContractTests(unittest.TestCase):
             with self.assertRaisesRegex(Invalid, "Access denied"):
                 self.control.submit(self.reader, factory_id, "config", Request(key="k", task="t"))
             get.assert_not_called()
-            list_runs.assert_not_called()
+            read_run.assert_not_called()
             stop.assert_not_called()
             record_answer.assert_not_called()
         self.wake.assert_not_called()
@@ -167,19 +166,19 @@ class ObservationContractTests(unittest.TestCase):
     def test_event_between_history_and_wait_reaches_connected_reader(self) -> None:
         history_read = Event()
         release_reader = Event()
-        real_events = self.service.observations.events
+        real_events = self.registry.read_facts
 
         def at_boundary(
-            context: CallContext, address: RunAddress, after: str | None = None
-        ) -> list[RunEvent]:
-            rows = real_events(context, address, after)
+            address: RunAddress, after: str | None, limit: int | None
+        ) -> tuple[bool, list[tuple[str, RunUpdate]]]:
+            rows = real_events(address, after, limit)
             if not history_read.is_set():
                 history_read.set()
                 self.assertTrue(release_reader.wait(5))
             return rows
 
         received: list[PublicRunEvent] = []
-        with patch.object(self.service.observations, "events", side_effect=at_boundary):
+        with patch.object(self.registry, "read_facts", side_effect=at_boundary):
             watcher = self.control.watch(self.reader, self.address, self.initial_cursor)
             thread = Thread(target=lambda: received.append(next(watcher)))
             thread.start()

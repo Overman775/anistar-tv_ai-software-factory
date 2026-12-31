@@ -14,27 +14,23 @@ from factory import file_reader
 from factory.cli_output import emit_error
 from factory.decompose.contracts import SourceLock
 from factory.decompose.graph.task_data import SOURCE_LOCK, normalized_plan_hash
-from factory.planning.plan_document import declared_capabilities, parse_metadata, parse_revision
-from factory.planning.validate_plan import validate
+from factory.planning.plan_document import declared_capabilities
+from factory.planning.plan_rules import approved_plan
 from factory.project.profile_io import configured_policy
-from factory.tasks.criteria import plan_criteria
 
 
 def prepare(plan: Path, config: Path, *, workspace: Path | None = None) -> SourceLock:
     content = file_reader.read_bytes(plan)
     text = content.decode("utf-8")
-    errors = validate(text, phase="approved")
-    if errors:
-        raise ValueError("Approved plan validation failed: " + str(errors))
-    metadata, _ = parse_metadata(text)
+    metadata, criteria = approved_plan(text)
     lock = {
         "plan_id": metadata["plan_id"],
-        "plan_revision": parse_revision(metadata["revision"]),
+        "plan_revision": int(metadata["revision"]),
         "plan_path": str(plan),
         "plan_hash": normalized_plan_hash(text),
         "plan_content_hash": "sha256:" + hashlib.sha256(content).hexdigest(),
         "capability_ids": sorted(declared_capabilities(text)),
-        "acceptance_ids": sorted(c["id"] for c in plan_criteria(text)),
+        "acceptance_ids": sorted(c["id"] for c in criteria),
         "project_policy_sha256": configured_policy(config, workspace)["hash"],
     }
     return SOURCE_LOCK.validate_python(lock)

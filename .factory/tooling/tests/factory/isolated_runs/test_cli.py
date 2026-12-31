@@ -65,6 +65,7 @@ from factory.runtime.scheduling import lifecycle_graph
 from factory.runtime.workflow import Ledger
 from factory.runtime.workflow_core import Invalid, atomic_json, digest
 from tests import CLI, CLI_TIMEOUT
+from tests.factory.control.fixtures import saved_facts
 from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
 CONFIG = ".factory/factory.yaml"
@@ -889,9 +890,7 @@ class IsolatedRunsCliTests(unittest.TestCase):
                 self.command("answer", run_id, question["id"], "Continue")["state"], "unknown"
             )
         self.assertFalse(
-            any(
-                fact.kind == "answer_accepted" for _, fact in self.registry.read_facts(run_id, None)
-            )
+            any(fact.kind == "answer_accepted" for _, fact in saved_facts(self.registry, run_id))
         )
 
         for _ in range(2):
@@ -902,7 +901,7 @@ class IsolatedRunsCliTests(unittest.TestCase):
         self.assertEqual(accepted["command_id"], command["command_id"])
         published = [
             fact.data["command_id"]
-            for _, fact in self.registry.read_facts(run_id, None)
+            for _, fact in saved_facts(self.registry, run_id)
             if fact.kind == "answer_accepted"
         ]
         self.assertEqual(published, [command["command_id"]])
@@ -945,7 +944,7 @@ class IsolatedRunsCliTests(unittest.TestCase):
         answer_kinds = {"answer_command_recorded", "answer_ledger_recorded", "answer_accepted"}
         answer_facts = [
             (fact.kind, fact.data["command_id"])
-            for _, fact in self.registry.read_facts(run.id, None)
+            for _, fact in saved_facts(self.registry, run.id)
             if fact.kind in answer_kinds
         ]
         command_id = first["command_id"]

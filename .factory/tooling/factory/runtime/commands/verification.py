@@ -21,12 +21,12 @@ from typing_extensions import TypedDict
 from factory import file_reader
 from factory.checks import factory_check
 from factory.checks.command import Execution, literal_make_target
-from factory.checks.contracts import ExecutableCheck
+from factory.checks.contracts import ExecutableCheck, TestSelection
 from factory.checks.factory_check import Report, file_sha256, make_environment
+from factory.runtime.commands.process import ProcessResult, exit_error
 
 if TYPE_CHECKING:
-    from factory.runtime.commands.process import ProcessResult
-    from factory.runtime.contracts import TestSelection
+    from factory.runtime.contracts import ExecutionReceipt
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
@@ -48,6 +48,10 @@ class Verification(TypedDict):
     failures: list[Failure]
     diagnostics: list[str]
     complete: NotRequired[bool]
+
+
+def selection_mode(execution: Execution) -> Literal["full", "filtered"]:
+    return "filtered" if execution.get("mode") == "filtered" else "full"
 
 
 def requires_selection(spec: ExecutableCheck, *, passed: bool) -> bool:
@@ -86,6 +90,23 @@ def _structured_counts(
     }
 
 
+def test_id_matches(case: str, expected: str) -> bool:
+    return case == expected or (
+        "[" not in expected and case.startswith(expected + "[") and case.endswith("]")
+    )
+
+
+def consistent_test_ids(selection: TestSelection) -> bool:
+    """A summary can name a subset, but each named case consumes exactly one slot."""
+    tests = selection.get("tests", [])
+    skipped = selection.get("skipped_tests", [])
+    return (
+        len(tests) <= selection["completed"]
+        and len(skipped) <= selection.get("skipped", 0)
+        and len(set(tests + skipped)) == len(tests) + len(skipped)
+    )
+
+
 def selection_error(
     spec: ExecutableCheck,
     selection: TestSelection | None,
@@ -96,9 +117,7 @@ def selection_error(
 ) -> str | None:
     """Enforce the same frozen test selection contract at capture and consumption."""
     execution = spec["execution"]
-    mode: Literal["full", "filtered"] = (
-        "filtered" if execution.get("mode") == "filtered" else "full"
-    )
+    mode = selection_mode(execution)
     prefix = f"Missing valid {mode} test selection/completion evidence"
     if selection is None:
         return prefix
@@ -116,6 +135,8 @@ def selection_error(
         or (mode == "full" and (execution.get("selection_files") or composite_stage) and skipped)
     ):
         return f"{prefix}: inconsistent selected, completed or skipped counts"
+    if not consistent_test_ids(selection):
+        return f"{prefix}: inconsistent completed and skipped IDs"
     files = selection.get("files", [])
     if len(set(files)) != len(files) or (execution.get("selection_files") and not files):
         return f"{prefix}: expected distinct executed test files"
@@ -136,16 +157,12 @@ def selection_error(
         if delimiter or tests or "skipped_tests" in selection:
             if len(tests) != completed:
                 return f"{prefix}: expected completed IDs for {file}{delimiter}{scenario}"
-            if len(skipped_tests) != skipped or len(set(tests + skipped_tests)) != selected:
+            if len(skipped_tests) != skipped:
                 return f"{prefix}: inconsistent completed and skipped IDs"
         all_tests = tests + skipped_tests
         if delimiter:
             target_id = f"{file}::{scenario}"
-            if not all(
-                case == target_id
-                or ("[" not in scenario and case.startswith(target_id + "[") and case.endswith("]"))
-                for case in all_tests
-            ):
+            if not all(test_id_matches(case, target_id) for case in all_tests):
                 return f"{prefix}: expected completed IDs and skipped IDs matching {target_id}"
         elif any(not case.startswith(file + "::") or case == file + "::" for case in all_tests):
             return f"{prefix}: expected selected IDs in {file}"
@@ -164,9 +181,8 @@ def selection_error(
     return None
 
 
-def _marker_selection(*logs: Path) -> tuple[TestSelection | None, str | None]:
-    from factory.runtime.contracts import TestSelection
-
+def marker_selection[T](validate: Callable[[bytes], T], *logs: Path) -> tuple[T | None, str | None]:
+    """Read one record across both streams, with the consumer's wire constraints."""
     marker = b"FACTORY_TEST_SELECTION "
     record = None
     for log in logs:
@@ -179,12 +195,15 @@ def _marker_selection(*logs: Path) -> tuple[TestSelection | None, str | None]:
     if record is None:
         return None, None
     try:
-        return TypeAdapter[TestSelection](TestSelection).validate_json(record), None
+        return validate(record), None
     except ValidationError as exc:
         fields = ", ".join(
             dict.fromkeys(str(error["loc"][0]) for error in exc.errors() if error["loc"])
         )
         return None, "invalid " + (fields or "FACTORY_TEST_SELECTION record")
+
+
+_SELECTION = TypeAdapter[TestSelection](TestSelection)
 
 
 def selected_tests(
@@ -199,18 +218,16 @@ def selected_tests(
 ) -> tuple[TestSelection | None, str | None]:
     """Read the registered producer and normalize one selection for the receipt."""
     execution = spec["execution"]
-    mode: Literal["full", "filtered"] = (
-        "filtered" if execution.get("mode") == "filtered" else "full"
-    )
+    mode = selection_mode(execution)
     if is_filtered_make(execution):
         selection = verified_selection
         detail = None if selection else "missing verified filtered Make checker result"
     elif execution.get("result_format") or execution.get("runner") == "factory-check":
-        selection = _observed_selection(observations, mode)
+        selection = observed_selection(observations, mode)
         detail = None if selection else "missing matching structured selection or completed tests"
     else:
         logs = (log,) if stderr is None else (log, stderr)
-        selection, detail = _marker_selection(*logs)
+        selection, detail = marker_selection(_SELECTION.validate_json, *logs)
         if (
             selection is None
             and detail is None
@@ -219,7 +236,7 @@ def selected_tests(
             and len(observations) == 1
             and observations[0]["suite"] == "unittest"
         ):
-            selection = _observed_selection([{**observations[0], "scope": mode}], mode)
+            selection = observed_selection([{**observations[0], "scope": mode}], mode)
         if selection is None and detail is None:
             detail = "missing FACTORY_TEST_SELECTION record"
     error = selection_error(spec, selection, before, observations, composite_stage=composite_stage)
@@ -238,16 +255,116 @@ def selected_tests(
     return selection, None
 
 
-def observation_error(observations: list[Verification], *, passed: bool) -> str | None:
-    if any(
-        item["result"] == "BLOCKED" or (passed and item["result"] == "FAIL")
-        for item in observations
+def _consistent_counts(counts: dict[str, int]) -> bool:
+    """A producer may omit optional totals, but all supplied counts must agree."""
+    if any(value < 0 for value in counts.values()):
+        return False
+    completed = counts.get("completed_test_count")
+    if completed is None:
+        return True
+    if "selected" in counts and counts["selected"] != completed + counts.get(
+        "skipped_test_count", 0
     ):
-        return "Structured command evidence incomplete or inconsistent"
+        return False
+    outcomes = sum(counts.get(key, 0) for key in ("passed", "failures", "errors"))
+    return outcomes == completed if "passed" in counts else outcomes <= completed
+
+
+def observation_error(
+    execution: Execution, observations: list[Verification], *, passed: bool
+) -> str | None:
+    if is_filtered_make(execution) and (
+        len(observations) != 1
+        or observations[0]["suite"] != "test"
+        or observations[0].get("complete") is not True
+    ):
+        return "Filtered Make requires verified checker evidence"
+    if execution.get("runner") == "factory-check" and not observations:
+        return "Missing factory check stage evidence"
+    if (
+        not passed
+        and (is_filtered_make(execution) or execution.get("runner") == "factory-check")
+        and not any(item["result"] == "FAIL" for item in observations)
+    ):
+        return "Failed checker exit without a failing stage"
+    for item in observations:
+        if item["result"] == "BLOCKED" or (passed and item["result"] != "PASS"):
+            return "Structured command evidence incomplete or inconsistent"
+        if item["result"] == "PASS" and (
+            item["failures"] or item["counts"].get("failures") or item["counts"].get("errors")
+        ):
+            return "Successful exit contradicts reported test failures/errors"
+        if not _consistent_counts(item["counts"]):
+            return "Structured command test counts are inconsistent"
+        if passed and item.get("complete") is False:
+            return "Incomplete test execution evidence"
+        if passed and item.get("complete") is True and item["scope"] != selection_mode(execution):
+            return "Reported test scope differs from the pinned command mode"
     return None
 
 
-def _observed_selection(
+def command_description(execution: Execution) -> list[str] | str:
+    return execution["argv"] or "registered stages: " + ", ".join(execution.get("stages", []))
+
+
+def result_error(record: ExecutionReceipt, execution_id: str) -> str | None:
+    """The same retained result binds the live run and its archived journal."""
+    result = record.get("result")
+    spec = record["spec"]
+    if not (
+        result is not None
+        and "ended_at" in record
+        and result["execution_id"] == execution_id
+        and all(result.get(key) == value for key, value in spec.items())
+        and result["command"] == command_description(spec["execution"])
+        and result["cwd"] == spec["execution"]["cwd"]
+        and result["evidence"] == record["output"]
+        and (record["status"] == "BLOCKED" or record.get("output_hash") is not None)
+    ):
+        return "Check result provenance differs"
+    return receipt_error(record, result["exit_code"])
+
+
+def receipt_error(record: ExecutionReceipt, exit_code: int | None) -> str | None:
+    """Reconcile, consume and reopen the same Implement evidence without rereading test output."""
+    result = record.get("result")
+    if result is not None and (
+        result["result"] != record["status"]
+        or (record["status"] != "BLOCKED" and record.get("error"))
+    ):
+        return "Runner verdict differs from the stored result or error"
+    if result is not None and "reason" in result:
+        if record["status"] != "BLOCKED" or result["reason"] != record.get("error"):
+            return "Command block reason differs from runner evidence"
+    if record["status"] == "BLOCKED":
+        return None
+    if problem := exit_error(exit_code):
+        return problem
+    passed = exit_code == 0
+    if result is not None and record["status"] != ("PASS" if passed else "FAIL"):
+        return "Runner verdict differs from command exit status"
+    spec = record["spec"]
+    observed = record.get("verification", [])
+    if requires_selection(spec, passed=passed):
+        if issue := selection_error(
+            spec,
+            record.get("selection"),
+            record["files"],
+            observed,
+            composite_stage="composite_parent" in record and passed,
+        ):
+            return issue
+    execution = spec["execution"]
+    if (
+        spec["kind"] == "tests"
+        or execution.get("result_format")
+        or execution.get("runner") == "factory-check"
+    ):
+        return observation_error(execution, observed, passed=passed)
+    return None
+
+
+def observed_selection(
     observations: list[Verification], mode: Literal["full", "filtered"]
 ) -> TestSelection | None:
     counts = _structured_counts(observations, mode)
@@ -283,18 +400,14 @@ def _filtered_make_args(execution: Execution) -> list[str]:
     return ["test", f"TARGET={target}", *(f"{k}={v}" for k, v in settings.items())]
 
 
-def _filtered_report_selection(
-    report_path: Path, stage: factory_check.StageReport, log: Path
-) -> TestSelection:
-    from factory.runtime.contracts import TestSelection
-
-    document = json.loads(file_reader.read_bytes(report_path))
-    selection = TypeAdapter[TestSelection](TestSelection).validate_python(
-        document["stages"][0]["selection"]
-    )
+def _filtered_report_selection(stage: factory_check.StageReport, log: Path) -> TestSelection:
+    selection = stage.get("selection")
+    if selection is None:
+        raise ValueError("Filtered Make report has no verified test selection")
     counts = stage.get("tests")
     if (
         not counts
+        or not selection.get("files")
         or not selection.get("tests")
         or "skipped_tests" not in selection
         or counts
@@ -307,7 +420,7 @@ def _filtered_report_selection(
         or len(stage["commands"]) != 1
     ):
         raise ValueError("Filtered Make report has inconsistent test completion")
-    marker, problem = _marker_selection(log)
+    marker, problem = marker_selection(_SELECTION.validate_json, log)
     if marker != selection:
         raise ValueError(problem or "Filtered Make marker differs from the checker report")
     return selection
@@ -356,9 +469,8 @@ def run_filtered_make(
         if result["error"] or code is None or code < 0:
             return result, None, []
         report_path = retained / "result.json"
-        report = factory_check.read_report(report_path, cwd, inputs, ["test"], code)
-        stage = report["stages"][0]
-        selection = _filtered_report_selection(report_path, stage, log)
+        report, digest = factory_check.read_report(report_path, cwd, inputs, ["test"], code)
+        selection = _filtered_report_selection(report["stages"][0], log)
         if runner != factory_check.runner_digest(cwd) or environment_sha != file_sha256(ready):
             raise ValueError(
                 "Filtered Make checker or prepared environment changed during execution"
@@ -368,7 +480,7 @@ def run_filtered_make(
         ):
             raise ValueError("Filtered Make report used a different development environment")
         with log.open("a", encoding="utf-8") as stream:
-            stream.write(f"\nFACTORY_FILTERED_REPORT {file_sha256(report_path)}\n")
+            stream.write(f"\nFACTORY_FILTERED_REPORT {digest}\n")
             stream.flush()
             os.fsync(stream.fileno())
         if not filtered_report_current(log):
@@ -694,12 +806,7 @@ def _report(directory: Path, started: float) -> Verification:
         type(data.get("completed_test_count")) is int and data["completed_test_count"] > 0
     ):
         diagnostics.append("Missing nonzero completed test count")
-    completed = counts.get("completed_test_count")
-    if (
-        completed is not None
-        and "passed" in counts
-        and completed != sum(counts.get(key, 0) for key in ("passed", "failures", "errors"))
-    ):
+    if not _consistent_counts(counts):
         diagnostics.append("Inconsistent completed/pass/failure/error counts")
     failures = _failures(directory, started)
     _enrich_failures(directory, failures, started)
@@ -754,6 +861,18 @@ def _report(directory: Path, started: float) -> Verification:
     return result
 
 
+def invalid_report(reason: str) -> Verification:
+    return {
+        "suite": "unknown",
+        "scope": "unknown",
+        "phase": "report-validation",
+        "result": "BLOCKED",
+        "counts": {},
+        "failures": [],
+        "diagnostics": [reason],
+    }
+
+
 def capture(
     log: Path,
     root: Path,
@@ -772,21 +891,7 @@ def capture(
         if stderr is not None:
             lines.extend(read_artifact(stderr).splitlines())
     except OSError, ValueError:
-        return (
-            [
-                {
-                    "suite": "unknown",
-                    "scope": "unknown",
-                    "phase": "report-validation",
-                    "result": "BLOCKED",
-                    "counts": {},
-                    "failures": [],
-                    "diagnostics": ["Command log unavailable or exceeds artifact read limit"],
-                }
-            ]
-            if result_format
-            else []
-        )
+        return [invalid_report("Command log unavailable or exceeds artifact read limit")]
     if formatting_paths is not None:
         return [_lint_observation(lines, formatting_paths, exit_code)]
     for line in lines:
@@ -815,17 +920,7 @@ def capture(
         try:
             results.append(_report(directory, started))
         except OSError, ValueError, KeyError, TypeError, ET.ParseError:
-            results.append(
-                {
-                    "suite": "unknown",
-                    "scope": "unknown",
-                    "phase": "report-validation",
-                    "result": "BLOCKED",
-                    "counts": {},
-                    "failures": [],
-                    "diagnostics": ["Current structured report unavailable or invalid"],
-                }
-            )
+            results.append(invalid_report("Current structured report unavailable or invalid"))
     if not results:
         return [_unstructured_observation(lines, exit_code, result_format)]
     if any(item["suite"] == "e2e" for item in results):
@@ -866,6 +961,8 @@ def _unittest_summary(lines: list[str]) -> tuple[dict[str, int], str | None]:
 def _unstructured_observation(
     lines: list[str], exit_code: int | None, result_format: str | None
 ) -> Verification:
+    # Remove terminal styling only for recognition. The retained logs stay byte-for-byte intact.
+    lines = [re.sub(r"\x1b\[[0-9;:]*m", "", line) if "\x1b[" in line else line for line in lines]
     diagnostics = [
         short(line)
         for line in lines
@@ -881,7 +978,8 @@ def _unstructured_observation(
     if result_format:
         diagnostics.append("Expected current structured command report unavailable")
     empty = ("completed_test_count" in counts and counts["completed_test_count"] <= 0) or any(
-        re.search(r"No tests (?:ran|found)", line, re.IGNORECASE) for line in lines
+        re.match(r"\s*(?:=+\s*|error:\s*)?no tests (?:ran|found)\b", line, re.IGNORECASE)
+        for line in lines
     )
     if empty:
         diagnostics.append("Zero executed tests")

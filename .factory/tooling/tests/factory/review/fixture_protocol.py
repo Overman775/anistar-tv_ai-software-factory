@@ -11,7 +11,8 @@ from typing import Any, Literal
 
 from factory.paths import FACTORY_ROOT
 from factory.project.profile_io import load_profile, snapshot
-from factory.review.command_plan import plan_hash, stage_execution_id, stages_for
+from factory.review.check_receipts import stage_execution_id
+from factory.review.command_plan import resolve_command
 from factory.review.protocol.contracts import expected_gates as resolve_gates
 from factory.review.protocol.contracts import wire_identity
 from factory.review.protocol.shapes import ProtocolResult
@@ -236,7 +237,7 @@ class ProtocolFixture:
         *,
         error: str = "TimeoutExpired",
     ) -> dict[str, Any]:
-        (spec,) = stages_for(self.manifest, tool_id)
+        (spec,) = resolve_command(self.manifest, tool_id).stages
         attempt_id = graph_identity([self.manifest["snapshot_id"], "fixture-attempt", tool_id])
         physical = command(1 if status == "FAIL" else 0)
         physical.update(
@@ -259,7 +260,7 @@ class ProtocolFixture:
             "status": status,
             "commands": [physical],
             "attempt_id": attempt_id,
-            "plan_hash": plan_hash(self.manifest, tool_id),
+            "plan_hash": resolve_command(self.manifest, tool_id).digest,
             "input_hash": graph_identity([self.manifest["snapshot_id"], "fixture-input"]),
             "stages": [
                 {

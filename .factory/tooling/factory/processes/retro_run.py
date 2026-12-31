@@ -268,16 +268,7 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
             "usage": improvement_usage.process_usage(record),
         }
 
-    return engine.change(
-        root,
-        "meta-retro",
-        args.run,
-        args.request,
-        args.action,
-        inputs,
-        apply,
-        reconcile_dispatch=True,
-    )
+    return engine.change(root, "meta-retro", args.run, args.request, args.action, inputs, apply)
 
 
 def execute(args: argparse.Namespace) -> int:

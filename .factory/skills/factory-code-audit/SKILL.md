@@ -5,132 +5,79 @@ description: "Read-only quality audit of an existing project, package or subsyst
 
 # Factory Code Audit
 
-Read `.factory/contracts/common/project-policy.md`. Before dependent work, resolve
-project inputs with `factory project context --process code-audit --audience coordinator`
-(add `--scope PATH` for every known scope path). Read the returned instructions and
-actual applicable documents. Unknown scope retains obligations; it never waives them.
-
-
-Audit the whole repo like the senior developer who just inherited it and
-will be paged when it breaks. Correct, safe, holds under load, tested, fast,
-lean. Every extra line must be read, tested and fixed later. Give the requested
-report in full.
-
-Read [communication](../../contracts/common/communication.md) for language and
-format; [shared review criteria](../../contracts/common/review-principles.md) for
-professional checks, project reading routes and finding evidence.
+Read [communication](../../contracts/common/communication.md),
+[project policy](../../contracts/common/project-policy.md) and
+[review principles](../../contracts/common/review-principles.md).
+Use the policy's checkout launcher and scopes for
+`project context --process code-audit --audience coordinator`. Read the selected material.
 
 ## Boundaries and routing
 
-- Current-source audit, including old problems; no diff required. Coordinator
-  performs one audit, no mandatory reviewer team, Code Review gates or schemas.
-- PR/branch/diff review: use [Code Review](../factory-code-review/SKILL.md).
-  "Simplify this module" stays here with lean-only focus. Full quality audit is
-  default; name any requested narrower focus. Marked debt inventory:
-  [Code Debt](../factory-code-debt/SKILL.md).
-- Read and report only. No code/test/config/prompt edits, formatting, generation,
-  dependency changes or automatic fixes. Return report in chat; persist only
-  when requested or required by an authorized handoff, using an unoccupied path.
-- Read project instructions before commands. Run applicable non-mutating checks
-  only within available permissions; record actual commands/results. Missing
-  tools limit evidence, not permission to install them. Audit is not release approval.
+One coordinator audits current source, including existing problems. Use the
+requested focus or cover all six areas. Simplification requests focus on
+Lean. Route PR, branch and diff review with the original focus to
+[Code Review](../factory-code-review/SKILL.md) and marked inventory to
+[Code Debt](../factory-code-debt/SKILL.md).
+
+Read and report only. Run only permitted non-mutating checks after reading
+project instructions. No edits, generation, formatting, installs or automatic
+fixes. Return in chat. Save only on request or for an authorized handoff at
+an unoccupied path. No release approval.
 
 ## 1. Map first
 
-- Resolve named folder, package or repo. No target: current project repo.
-  Unknown project root or conflicting targets: clarify before dependent work.
-- Read `AGENTS.md`, README, dependencies, build/deploy config, entry points and
-  tests. Follow selected profile reading routes and actual architecture, behavior
-  and verification contracts.
-- Establish current source: HEAD if available, dirty/untracked scope, and content
-  hashes for cited files. Never reset/stash changes. Recheck cited bytes before
-  final report/handoff; changed evidence must be revalidated or marked stale.
-- Trace main flows end to end: inputs, state/storage, output. Read high-risk
-  paths fully: auth, data writes, background work, shared/session state.
-- Establish expected load from project evidence. State material assumptions.
-- Large repo: go deep where errors cost most, not file by file. List inspected
-  flows and uninspected areas. A sampled audit cannot certify the whole repo.
-- Skip dependencies, build output and generated source by default. Read generated
-  contracts when needed to understand behavior; fix recommendations target their
-  maintained source. Read docs/config as evidence. Changes to their semantics or
-  factory instructions require explicit scope; do not propose unrelated rewrites.
+- Resolve the named scope or default to the project repo. Clarify an
+  unknown root or conflicting targets. Read AGENTS.md, README, dependencies,
+  build and deployment config, entry points, tests and project contracts.
+- Record HEAD if available, dirty and untracked scope and hashes of cited
+  files. Preserve local work. Revalidate cited bytes before reporting or
+  handoff. Recheck changes or mark evidence stale.
+- Trace inputs through state and storage to outputs. Read high-impact paths
+  fully, including access checks, writes, background work and shared state. Establish
+  expected load and assumptions. On large projects disclose sampling.
+- Skip dependencies and build output. Trace generated contracts to maintained
+  sources. Keep docs, config and factory instruction changes in explicit scope.
 
 ## 2. Look for
 
-Apply all shared criteria to scoped current source; narrow only when requested.
-The common contract owns review criteria; the profile owns project constraints.
+Apply shared criteria to the requested scope.
 
-1. **Bug:** wrong result, crash, edge case, inconsistent callers or duplicated rules.
-2. **Risk:** security hole, trust-boundary failure, swallowed error or data loss.
-3. **Scale:** races, repeated work, unbounded state or cost exceeding expected load.
-4. **Missing test:** risky logic without a test that detects its failure.
-   Apply [acceptance](../../gates/common/verification-rules.md); one test is a floor,
-   never a ceiling or substitute for required project suites.
-5. **Speed:** actual slow paths; distinguish source reasoning from measurements.
-6. **Lean:** delete, reuse, standard library/platform, unnecessary abstraction,
-   merge or split by responsibility. Preserve project layers and observable behavior.
+- **Bug** — wrong results, edge cases and inconsistent callers.
+- **Risk** — trust boundaries, lost data and swallowed failures.
+- **Scale** — races, repeated work or growth beyond expected load.
+- **Missing test** — risky behavior without a test that detects failure.
+  Keep [required suites](../../gates/common/verification-rules.md).
+- **Speed** — costly paths. Separate reasoning from measurements.
+- **Lean** — deletion, reuse or simpler boundaries preserving behavior.
 
 ## 3. Check before you report
 
-Use shared finding verification: concrete condition/cause/consequence for defects;
-concrete redundancy, bounded replacement and preservation evidence for lean findings.
-Search all relevant callers, tests, fixtures, config and dynamic references before
-calling code unused. No style taste, vague worries or line-count targets.
-
-Check a documented shortcut against present requirements and expected load.
-`factory-debt:`, `shortcut:` and older `ponytail:` comments are evidence of a
-stated limit, not automatic proof of approval. A complete ledger belongs to Code Debt.
-
-Propose the smallest correct fix. Preserve validation, data-loss handling, security,
-accessibility, required tests/logging and project boundaries. Preserve the project's documented lifecycle, state and resource invariants.
+Confirm condition, cause and consequence. For Lean show redundancy,
+replacement and preservation evidence. Check callers, dynamic references,
+tests, fixtures and config before claiming code is unused. Compare documented
+shortcuts with current requirements and load. Markers alone grant no approval.
+Keep the smallest correct fix consistent with project layers, validation,
+safety, accessibility, tests, logging, lifecycle and resource rules.
 
 ## 4. Output
 
-Reader's language under communication. Start with what the repo/subsystem does
-in two or three sentences, scope/focus, source identity and assumed load.
+Start with purpose, scope, focus, source version and load. Rank up to 20
+confirmed findings under Must fix, Should fix and Nice to have. Number across
+groups. State count and importance of omitted findings. Cite each affected site by
+current `path:line`, including every occurrence in a combined finding.
+Give evidence without secrets, purpose, problem, bounded fix, consequence
+of delay and verification needed.
 
-Findings, most important first; omit empty groups:
-
-- **Must fix:** bug, security, data loss, failure at expected load.
-- **Should fix:** risky code without a meaningful test, real slowness, duplication,
-  mixed responsibilities or code without a current purpose.
-- **Nice to have:** concrete smaller improvements with demonstrated value.
-
-Number findings across groups, at most 20. Disclose count and importance of
-confirmed findings omitted by the cap; never present the cap as complete coverage.
-Keep numbers stable within the report and handoff.
-Each finding: path/current line, evidence, and four parts:
-what this is; problem; bounded fix; consequence if skipped.
-Include required verification. Do not quote secrets in evidence.
-
-Example (language follows reader; code stays exact):
-
-2. **Orders land on the wrong day** (`billing/close_day.py:L40-52`)
-   - **What this is:** At midnight this job closes the day and bills all orders of that day.
-   - **Problem:** It takes "today" from the server clock, which runs in UTC. An order placed
-     at 00:30 in Berlin is billed on the day before.
-   - **Fix:** Compute the day once in the shop's time zone:
-     `datetime.now(ZoneInfo("Europe/Berlin")).date()`. One line, nothing else changes.
-   - **If we skip it:** Late orders show the wrong date, and accounting fixes them by hand.
-
-End with:
-- `Verdict:` health of inspected scope or what to fix first; incomplete when
-  material evidence is unavailable/stale. No PR approval or release verdict.
-- `Lean:` estimated reductions only when supported; otherwise unknown.
-- `Checked:` inspected flows and actually executed commands with cwd/exit code.
-- `Not checked:` skipped areas, unavailable checks and limits.
-
-No findings: say none found in inspected scope, state checks and limits.
-Never equate missing evidence, sampling or unavailable tools with a clean whole repo.
+End with Verdict on inspected scope, Lean estimate with basis or unknown,
+Checked flows and actual commands with cwd and exit code, and Not checked
+areas and limitations. Say when none found. Material gaps or stale evidence
+leave the audit incomplete.
 
 ## Apply selected findings
 
-If fixes are authorized, hand selected findings to
-[Factory Implement](../factory-implement/SKILL.md) through its normal source intake:
-report/inline findings, scope, current revision/hashes, evidence, required behavior,
-preserved invariants and verification needs. Revalidate source before edits.
-Bug correction uses task guidance; behavior-preserving simplification uses refactor
-guidance. Material behavior/API/architecture gaps follow source intake/planning.
-Do not route every audit fix as refactor. Existing authorization suffices within
-its scope; this handoff adds no confirmation requirement. Commit, push and
-publication follow existing explicit authorization rules.
+Pass authorized fixes to [Implement](../factory-implement/SKILL.md) with
+stable finding IDs, scope, current revision and hashes, evidence, behavior,
+invariants and checks. Revalidate before edits. Use task guidance for bugs,
+refactor guidance for behavior-preserving changes and source intake for
+material decisions. Honor existing scope. Commit, push and publication
+require explicit authority.

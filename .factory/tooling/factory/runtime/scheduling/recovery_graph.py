@@ -1,15 +1,11 @@
-"""Graph-owned gates and transitions for repair and resumption of an existing attempt."""
+"""Validate retries once, then preview or commit them under the caller's Ledger lock."""
 
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from functools import cache
 from typing import TYPE_CHECKING, Literal, cast
 
-from pydantic_graph import Graph, GraphBuilder, StepContext
-
-from factory.dependency_graph import run_program
 from factory.runtime import upstream, verifier
 from factory.runtime.contracts import Node, RepairIntent, State, agent_key
 from factory.runtime.reports import approval
@@ -31,18 +27,19 @@ from factory.runtime.workflow_core import (
     require,
     snapshot,
 )
-from factory.runtime.workflow_graph import execution_graph, settled_investigations, validate_graph
+from factory.runtime.workflow_graph import (
+    execution_graph,
+    replace_graph,
+    settled_investigations,
+    validate_graph,
+)
 
 if TYPE_CHECKING:
     from factory.runtime.workflow import Ledger
 
 
-class RecoveryCommand:
-    """A user- or coordinator-authorized request to reopen work."""
-
-
 @dataclass(frozen=True)
-class Retry(RecoveryCommand):
+class Retry:
     node_id: str
     stage: str
     reason: str
@@ -50,33 +47,6 @@ class Retry(RecoveryCommand):
     dry_run: bool
     dispatch_id: str | None
     evidence_dispatch: str | None
-    readiness_dispatch: str | None = None
-
-
-@dataclass(frozen=True)
-class ResumeTask(RecoveryCommand):
-    task_id: str
-    evidence: str
-    stop_id: str | None
-
-
-@dataclass(frozen=True)
-class SourceDecision:
-    request: ResumeTask
-    reason: str
-
-
-@dataclass(frozen=True)
-class ResumeApproval(RecoveryCommand):
-    node_id: str
-    request_id: str
-    evidence: str
-
-
-@dataclass(frozen=True)
-class Repair:
-    ledger: Ledger
-    state: State
 
 
 @dataclass(frozen=True)
@@ -88,9 +58,15 @@ class ValidatedRetry:
     affected: set[str]
 
 
-async def retry_gate(ctx: StepContext) -> ValidatedRetry:
-    repair, req = cast(Repair, ctx.state), cast(Retry, ctx.inputs)
-    ledger, s = repair.ledger, repair.state
+def retry(ledger: Ledger, state: State, request: Retry) -> dict[str, object] | None:
+    checked = _retry_gate(ledger, state, request)
+    if request.dry_run:
+        return _preview_retry(state, checked)
+    _commit_retry(ledger, state, checked)
+    return None
+
+
+def _retry_gate(ledger: Ledger, s: State, req: Retry) -> ValidatedRetry:
     node_id, stage, reason, terminal_evidence, expected_dispatch = (
         req.node_id,
         req.stage,
@@ -140,8 +116,7 @@ async def retry_gate(ctx: StepContext) -> ValidatedRetry:
             and stage == "recovery"
             and expected_dispatch == v.get("dispatch_id")
             and terminal_evidence == graph_identity(result)
-            and req.evidence_dispatch is None
-            and req.readiness_dispatch is None,
+            and req.evidence_dispatch is None,
             "Verification retry needs the current technical blocker and exact dispatch",
         )
         ledger.check_sources(s, s["graph"]["tasks"][n["task"]])
@@ -157,7 +132,6 @@ async def retry_gate(ctx: StepContext) -> ValidatedRetry:
     if budget is not None:
         budget.require_available()
     affected = execution_graph(nodes).affected_by({node_id}) - settled
-    require(req.readiness_dispatch is None, "Tester readiness recovery is retired")
     blocked = [key for key in affected if s["nodes"][key]["status"] == "blocked"]
     decisions = Checkpoint(s, nodes, ledger).evaluate(blocked)
     holds = [decision for decision in decisions.values() if isinstance(decision, Hold)]
@@ -265,9 +239,8 @@ def require_diagnostic_refresh(
     raise Invalid("Diagnosis probe evidence is current")
 
 
-async def preview_retry(ctx: StepContext) -> dict[str, object]:
-    repair, checked = cast(Repair, ctx.state), cast(ValidatedRetry, ctx.inputs)
-    s, req, budget, affected = repair.state, checked.request, checked.budget, checked.affected
+def _preview_retry(s: State, checked: ValidatedRetry) -> dict[str, object]:
+    req, budget, affected = checked.request, checked.budget, checked.affected
     node_id, stage, reason, terminal_evidence = req.node_id, req.stage, req.reason, req.evidence
     return {
         "dry_run": True,
@@ -298,9 +271,8 @@ async def preview_retry(ctx: StepContext) -> dict[str, object]:
     }
 
 
-async def commit_retry(ctx: StepContext) -> None:
-    repair, checked = cast(Repair, ctx.state), cast(ValidatedRetry, ctx.inputs)
-    ledger, s, req, affected = repair.ledger, repair.state, checked.request, checked.affected
+def _commit_retry(ledger: Ledger, s: State, checked: ValidatedRetry) -> None:
+    req, affected = checked.request, checked.affected
     node_id, stage, reason, terminal_evidence = req.node_id, req.stage, req.reason, req.evidence
     if checked.exhausted:
         node = next(item for item in s["graph"]["nodes"] if item["id"] == node_id)
@@ -340,43 +312,32 @@ async def commit_retry(ctx: StepContext) -> None:
     )
 
 
-async def classify_resume(ctx: StepContext) -> ResumeTask | SourceDecision:
-    state, req = cast(Repair, ctx.state).state, cast(ResumeTask, ctx.inputs)
-    require(req.task_id in state["graph"]["tasks"], "Unknown task")
-    pending = upstream.pending_prerequisites(state, req.task_id)
-    if req.stop_id in pending:
-        assert req.stop_id is not None
-        return SourceDecision(req, pending[req.stop_id])
+def resume_task(
+    ledger: Ledger, state: State, task_id: str, evidence: str, stop_id: str | None
+) -> None:
+    require(task_id in state["graph"]["tasks"], "Unknown task")
+    pending = upstream.pending_prerequisites(state, task_id)
+    if stop_id is not None and stop_id in pending:
+        require(
+            state["status"] == "active" and evidence.strip(),
+            "Need active run and resolution evidence",
+        )
+        require(not state.get("pause_reason"), "Run is paused by user")
+        check_config(state)
+        ledger.check_sources(state, state["graph"]["tasks"][task_id])
+        ledger.save(
+            state,
+            "source_prerequisite_resolved",
+            task=task_id,
+            request_id=stop_id,
+            reason=pending[stop_id],
+            evidence=evidence,
+        )
+        return
     require(
-        not pending or req.task_id in state.get("escalation_stops", {}),
+        not pending or task_id in state.get("escalation_stops", {}),
         "Task stop decision is stale",
     )
-    return req
-
-
-async def resolve_source_prerequisite(ctx: StepContext) -> None:
-    repair, decision = cast(Repair, ctx.state), cast(SourceDecision, ctx.inputs)
-    state, req = repair.state, decision.request
-    require(
-        state["status"] == "active" and req.evidence.strip(),
-        "Need active run and resolution evidence",
-    )
-    require(not state.get("pause_reason"), "Run is paused by user")
-    check_config(state)
-    repair.ledger.check_sources(state, state["graph"]["tasks"][req.task_id])
-    repair.ledger.save(
-        state,
-        "source_prerequisite_resolved",
-        task=req.task_id,
-        request_id=req.stop_id,
-        reason=decision.reason,
-        evidence=req.evidence,
-    )
-
-
-async def resume_task(ctx: StepContext) -> None:
-    repair, req = cast(Repair, ctx.state), cast(ResumeTask, ctx.inputs)
-    ledger, state, task_id, evidence = repair.ledger, repair.state, req.task_id, req.evidence
     require(
         state["status"] == "active" and evidence.strip(),
         "Need active run and resolved blocker/human decision",
@@ -394,7 +355,7 @@ async def resume_task(ctx: StepContext) -> None:
     )
     stop = state["escalation_stops"][task_id]
     require(
-        req.stop_id is None or req.stop_id == stop_identity(state, task_id),
+        stop_id is None or stop_id == stop_identity(state, task_id),
         "Task stop decision is stale",
     )
     ledger.check_sources(state, state["graph"]["tasks"][task_id])
@@ -430,15 +391,9 @@ async def resume_task(ctx: StepContext) -> None:
     # Work is pending; dispatch still requires a separate claim and bind.
 
 
-async def resume_approval(ctx: StepContext) -> None:
-    repair, req = cast(Repair, ctx.state), cast(ResumeApproval, ctx.inputs)
-    ledger, state, node_id, request_id, evidence = (
-        repair.ledger,
-        repair.state,
-        req.node_id,
-        req.request_id,
-        req.evidence,
-    )
+def resume_approval(
+    ledger: Ledger, state: State, node_id: str, request_id: str, evidence: str
+) -> None:
     require(not state.get("pause_reason"), "Run is paused by user")
     require(not ledger.active_commands(state), "Unresolved project commands")
     require(state["status"] == "active", "Run is not active")
@@ -458,8 +413,7 @@ async def resume_approval(ctx: StepContext) -> None:
     if added:
         validate_graph(graph, state["config"], ledger.root)
         state["config"] = freeze_project(state["config"], graph, ledger.root)
-        state["graph"] = graph
-        state["revision"] += 1
+        replace_graph(state, graph)
     roots = {node_id} | {
         key
         for key, candidate in nodes.items()
@@ -481,49 +435,4 @@ async def resume_approval(ctx: StepContext) -> None:
         request_id=request_id,
         evidence=evidence,
         added_scope=added,
-    )
-
-
-@cache
-def recovery_graph() -> Graph:
-    b = GraphBuilder(
-        name="AttemptRecovery",
-        state_type=Repair,
-        input_type=RecoveryCommand,
-        auto_instrument=False,
-    )
-    check = b.step(retry_gate)
-    apply = b.step(commit_retry)
-    preview = b.step(preview_retry)
-    task, approved = b.step(resume_task), b.step(resume_approval)
-    classify, resolved = b.step(classify_resume), b.step(resolve_source_prerequisite)
-    route = (
-        b.decision(node_id="recovery_command")
-        .branch(b.match(Retry).to(check))
-        .branch(b.match(ResumeTask).to(classify))
-        .branch(b.match(ResumeApproval).to(approved))
-    )
-    confirmation = (
-        b.decision(node_id="retry_mode")
-        .branch(b.match(ValidatedRetry, matches=lambda r: r.request.dry_run).to(preview))
-        .branch(b.match(ValidatedRetry).to(apply))
-    )
-    b.add_edge(b.start_node, route)
-    b.add_edge(
-        classify,
-        b.decision(node_id="task_resolution")
-        .branch(b.match(SourceDecision).to(resolved))
-        .branch(b.match(ResumeTask).to(task)),
-    )
-    b.add_edge(check, confirmation)
-    b.add(b.edge_from(resolved, task, approved, preview, apply).to(b.end_node))
-    return b.build()
-
-
-def execute(
-    ledger: Ledger, state: State, command: Retry | ResumeTask | ResumeApproval
-) -> dict[str, object] | None:
-    return cast(
-        dict[str, object] | None,
-        run_program(recovery_graph(), state=Repair(ledger, state), inputs=command),
     )

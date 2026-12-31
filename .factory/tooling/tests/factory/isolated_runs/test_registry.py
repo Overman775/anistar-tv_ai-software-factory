@@ -197,6 +197,7 @@ from factory.runtime.transport.streams import ProviderPause
 from factory.runtime.workflow_core import Invalid, atomic_json, digest, graph_identity, lock
 from factory.runtime.workflow_graph import expand_intake_checks
 from factory.runtime.workflow_sources import lock_source
+from tests.factory.control.fixtures import saved_facts
 from tests.factory.isolated_runs.local_capacity import (
     exclusive_installed_local_capacity as exclusive_installed_local_capacity,
 )
@@ -2065,7 +2066,7 @@ class RegistryTests(unittest.TestCase):
                         for watcher in watchers:
                             watcher.close()
         self.assertEqual(starts, [0, 0, 1])
-        rows = Registry(self.root).read_facts(run.id, None)
+        rows = saved_facts(Registry(self.root), run.id)
         self.assertEqual(
             [item.model_dump() for _, item in rows if item.source_id == fact.source_id],
             [fact.model_dump()],
@@ -2074,14 +2075,14 @@ class RegistryTests(unittest.TestCase):
     def test_observer_reservation_survives_unknown_launch_and_reaped_before_clear(self) -> None:
         run, environment, workspace = self._started_worktree(2)
         source = environment.fact_source(workspace)
-        before = self.registry.read_facts(run.id, None)
+        before = saved_facts(self.registry, run.id)
         original, position = self.registry.reserve_observer(source)
         self.assertEqual(position, 0)
         restarted = Registry(self.root)
         self.assertNotIn("observer_pending", restarted.get(run.id).public(detail=True))
         with self.assertRaises(StaleCheckpoint):
             restarted.reserve_observer(source)
-        self.assertEqual(restarted.read_facts(run.id, None), before)
+        self.assertEqual(saved_facts(restarted, run.id), before)
         # The fixture proves this original launch never reached transport.
         restarted.clear_observer(original)
         launches = Event()
@@ -2153,7 +2154,7 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(reconciler.get(run.id).observer_pending, replacement)
             reconciler.clear_observer(replacement)
         self.assertIsNone(Registry(self.root).get(run.id).observer_pending)
-        self.assertEqual(Registry(self.root).read_facts(run.id, None), before)
+        self.assertEqual(saved_facts(Registry(self.root), run.id), before)
 
     def test_unknown_retirement_preserves_check_cadence_warning_and_stop(self) -> None:
         run, resource, source = self._started_sandbox(1)
@@ -2319,7 +2320,7 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(verify.call_count, 3)
             self.assertIsNotNone(live.runs[run.id].session)
 
-    def test_readiness_can_write_elsewhere_and_skips_an_occupied_shared_checkout(self) -> None:
+    def _shared(self, number: int, *, predecessor: str | None = None) -> Run:
         graph: LockedGraph = {
             "nodes": [],
             "tasks": {},
@@ -2336,22 +2337,76 @@ class RegistryTests(unittest.TestCase):
             source_files={},
         )
 
-        def shared(number: int) -> Run:
-            run = self.request(number)
-            return self.submit(
-                run.model_copy(
-                    update={
-                        "mode": "shared",
-                        "intake": intake,
-                        "request": run.request.model_copy(update={"task": proposal}),
-                    }
-                )
+        run = self.request(number, predecessor=predecessor)
+        return self.submit(
+            run.model_copy(
+                update={
+                    "mode": "shared",
+                    "intake": intake,
+                    "request": run.request.model_copy(update={"task": proposal}),
+                }
             )
+        )
 
-        owner = shared(2)
+    def test_busy_shared_checkout_does_not_bind_unverified_predecessor(self) -> None:
+        owner = self._shared(2)
+        self.registry.admit(lambda _: 3)
+        parent = self.submit(self.request(3))
+        completed = self.registry.change(
+            parent.id,
+            lambda run: run.model_copy(
+                update={
+                    "finished_at": 4.0,
+                    "result": Result(outcome="completed", reason="accepted", accepted_sha=ACCEPTED),
+                }
+            ),
+        )
+        receipt = bind_fixture_receipt(self.root, completed)
+        child = self._shared(4, predecessor=parent.id)
+        checked: list[str] = []
+
+        def verify(candidate: Run) -> None:
+            checked.append(candidate.id)
+
+        with patch.object(registry_module, "verify_accepted_ref") as ref:
+            for _ in range(2):
+                self.registry.admit(lambda _: 3, verify_predecessor=verify)
+                pending = self.registry.get(child.id)
+                self.assertEqual(pending.wait_reason, "project_slot")
+                self.assertEqual(len(pending.waits), 1)
+                self.assertIsNone(pending.base)
+                self.assertIsNone(pending.predecessor_result_id)
+            ref.assert_not_called()
+            self.assertFalse(checked)
+            self.registry.change(
+                owner.id,
+                lambda run: run.model_copy(
+                    update={
+                        "reserved": False,
+                        "finished_at": 5.0,
+                        "result": Result(outcome="cancelled", reason="owner stopped"),
+                    }
+                ),
+            )
+            ref.side_effect = Invalid("Missing accepted ref")
+            self.registry.admit(lambda _: 3, verify_predecessor=verify)
+            pending = self.registry.get(child.id)
+            self.assertIn("Missing accepted ref", pending.reason or "")
+            self.assertIsNone(pending.base)
+            self.assertIsNone(pending.predecessor_result_id)
+            ref.side_effect = None
+            self.registry.admit(lambda _: 3, verify_predecessor=verify)
+            admitted = self.registry.get(child.id)
+            self.assertTrue(admitted.reserved)
+            self.assertEqual(admitted.predecessor_result_id, receipt.result_id)
+            self.assertEqual(checked, [child.id, child.id])
+            self.assertEqual(ref.call_count, 2)
+
+    def test_readiness_can_write_elsewhere_and_skips_an_occupied_shared_checkout(self) -> None:
+        owner = self._shared(2)
         self.registry.admit(lambda _: 3)
         self.assertTrue(self.registry.get(owner.id).reserved)
-        waiting = shared(4)
+        waiting = self._shared(4)
         worktree = self.submit(self.request(6))
         qualified: list[str] = []
 
@@ -2868,7 +2923,7 @@ class RegistryTests(unittest.TestCase):
                     self.assertIs(state.session, session)
                     receipts = [
                         item.model_dump()
-                        for _, item in self.registry.read_facts(run.id, None)
+                        for _, item in saved_facts(self.registry, run.id)
                         if item.source_id == fact.source_id
                     ]
                     self.assertEqual(receipts, [fact.model_dump()])
@@ -5655,7 +5710,7 @@ while not release.exists() and time.monotonic() < deadline:
         page = FactPage(start=0, head=2, facts=(fact,))
         checkpoint = self.registry.fact_checkpoint(source)
         rival = Registry(self.root)
-        before = rival.read_facts(run.id, None)
+        before = saved_facts(rival, run.id)
         guarded_cursors: list[str] = []
 
         current_generation = 2
@@ -5665,7 +5720,7 @@ while not release.exists() and time.monotonic() < deadline:
             if generation != current_generation:
                 raise StaleCheckpoint("Observer generation changed")
             yield None
-            rows = rival.read_facts(run.id, before[-1][0])
+            rows = saved_facts(rival, run.id, before[-1][0])
             self.assertEqual(len(rows), 1, "Ledger page must commit before the session guard exits")
             ((cursor, stored),) = rows
             self.assertEqual(stored.model_dump(), fact.model_dump())
@@ -5676,7 +5731,7 @@ while not release.exists() and time.monotonic() < deadline:
             rival.apply_fact_page(checkpoint, source, page, session=owner_session(1))
 
         def interrupted_write(*_args: object) -> None:
-            self.assertEqual(rival.read_facts(run.id, None), before)
+            self.assertEqual(saved_facts(rival, run.id), before)
             raise OSError("interrupted before position write")
 
         with (
@@ -5688,7 +5743,7 @@ while not release.exists() and time.monotonic() < deadline:
         ):
             self.registry.apply_fact_page(checkpoint, source, page, session=nullcontext())
         self.assertEqual(rival.fact_checkpoint(source), checkpoint)
-        self.assertEqual(rival.read_facts(run.id, None), before)
+        self.assertEqual(saved_facts(rival, run.id), before)
         committed = self.registry.apply_fact_page(
             checkpoint, source, page, session=owner_session(current_generation)
         )
@@ -5698,7 +5753,7 @@ while not release.exists() and time.monotonic() < deadline:
         reopened = Registry(self.root)
         after = reopened.fact_checkpoint(source)
         self.assertEqual(after.next_fact, 1)
-        self.assertEqual(len(reopened.read_facts(run.id, None)), len(before) + 1)
+        self.assertEqual(len(saved_facts(reopened, run.id)), len(before) + 1)
         replay = reopened.apply_fact_page(after, source, page, session=nullcontext())
         self.assertTrue(replay.duplicate)
         self.assertEqual(replay.cursors, committed.cursors)
@@ -5762,7 +5817,7 @@ while not release.exists() and time.monotonic() < deadline:
             with self.assertRaisesRegex(Invalid, "shorter"):
                 append_final_facts(db, stopped, source, [])
             self.assertEqual(append_final_facts(db, stopped, source, [fact, tail]), 2)
-        rows = reopened.read_facts(run.id, committed.cursors[0])
+        rows = saved_facts(reopened, run.id, committed.cursors[0])
         self.assertEqual(rows[-1][1].model_dump(), tail.model_dump())
         self.assertNotIn("private-answer", str(rows))
         self.assertEqual(reopened.fact_checkpoint(source).next_fact, 2)
@@ -5790,7 +5845,7 @@ while not release.exists() and time.monotonic() < deadline:
                 self.registry.change(
                     run.id, lambda run: run.model_copy(update={"reason": "control recorded"})
                 )
-        rows = Registry(self.root).read_facts(run.id, cursor)
+        rows = saved_facts(Registry(self.root), run.id, cursor)
         self.assertEqual(len(rows), 449)
         self.assertEqual(rows[0][1].kind, "checkpoint")
         self.assertEqual(
@@ -7860,6 +7915,37 @@ while not release.exists() and time.monotonic() < deadline:
             ["dependency", "dependency", "project_slot", "project_slot"],
         )
 
+    def test_root_rechecks_the_same_base_after_a_temporary_admission_failure(self) -> None:
+        submitted = self.submit(self.request(2))
+        known = ("b" * 40,)
+        with (
+            patch.object(registry_module, "_private_bases", return_value=known),
+            patch.object(
+                registry_module,
+                "require_public_base",
+                side_effect=[OSError("Git unavailable"), OSError("Git unavailable"), None],
+            ) as verify,
+        ):
+            self.registry.admit(lambda _: 1)
+            blocked = self.registry.get(submitted.id)
+            self.assertFalse(blocked.reserved)
+            self.assertEqual(blocked.wait_reason, "configuration")
+            self.assertEqual(blocked.reason, "Git unavailable")
+            self.assertEqual(blocked.base, submitted.base)
+            facts = saved_facts(self.registry, submitted.id)
+            Registry(self.root).admit(lambda _: 1)
+            self.assertEqual(self.registry.get(submitted.id), blocked)
+            self.assertEqual(saved_facts(self.registry, submitted.id), facts)
+            Registry(self.root).admit(lambda _: 1)
+            self.assertEqual(verify.call_count, 3)
+            self.assertEqual(
+                [item.args for item in verify.call_args_list], [(self.root, BASE, known)] * 3
+            )
+        admitted = self.registry.get(submitted.id)
+        self.assertTrue(admitted.reserved)
+        self.assertEqual(admitted.base, submitted.base)
+        self.assertIsNone(admitted.wait_reason)
+
     def test_one_slot_for_both_modes_with_two_concurrent_admissions(self) -> None:
         one, two = [self.submit(self.request(number)) for number in (1, 2)]
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -8703,7 +8789,7 @@ while not release.exists() and time.monotonic() < deadline:
         self.assertFalse(
             any(
                 fact.source_id.startswith("ledger:")
-                for _, fact in self.registry.read_facts(run.id, None)
+                for _, fact in saved_facts(self.registry, run.id)
             )
         )
         with database(self.root) as db:
@@ -9131,14 +9217,14 @@ while not release.exists() and time.monotonic() < deadline:
         available = shared.ledger.worker_pool_available
         reads = 0
 
-        def change_between_checks(pool: str, profile_limit: int) -> bool:
+        def change_between_checks(pool: str, profile_limit: int, dispatch: str) -> bool:
             nonlocal reads
             reads += 1
             if reads == 2:
                 selected.write_bytes(raw + b"\nnative: {}\n")
             if reads == 3:
                 selected.write_bytes(raw)
-            return available(pool, profile_limit)
+            return available(pool, profile_limit, dispatch)
 
         with patch.object(shared.ledger, "worker_pool_available", change_between_checks):
             changed = shared.ledger.next_actions()
@@ -9164,8 +9250,8 @@ while not release.exists() and time.monotonic() < deadline:
         next_lease = Lease(run_id=run.id, dispatch="c" * 32, pool="native")
         available = shared.ledger.worker_pool_available
 
-        def grant_between_preview_and_save(pool: str, profile_limit: int) -> bool:
-            allowed = available(pool, profile_limit)
+        def grant_between_preview_and_save(pool: str, profile_limit: int, dispatch: str) -> bool:
+            allowed = available(pool, profile_limit, dispatch)
             self.assertTrue(registry.worker_lease(lease, 1))
             return allowed
 
@@ -9175,19 +9261,21 @@ while not release.exists() and time.monotonic() < deadline:
         ):
             shared.claim("write-label")
         self.assertEqual(shared.ledger.read()["nodes"]["write-label"]["status"], "pending")
-        self.assertFalse(available("native", 2))
+        self.assertFalse(available("native", 2, next_lease.dispatch))
         registry.release_workers(run.id, [lease.dispatch])
         shared.claim("write-label")
-        self.assertFalse(available("native", 2))
+        self.assertFalse(available("native", 2, next_lease.dispatch))
         self.assertFalse(registry.worker_lease(next_lease, 1))
 
-    def test_shared_cli_can_join_an_already_full_pool_without_dispatching(self) -> None:
-        shared = WorkflowFixture(self.addCleanup, programmatic=True)
+    def _full_pool(
+        self, fixture: WorkflowFixture | None = None, limit: int = 1
+    ) -> tuple[WorkflowFixture, Registry, Lease, Lease]:
+        shared = fixture or WorkflowFixture(self.addCleanup, programmatic=True)
         shared.init()
         root = shared.ledger.root
         selected = root / ".factory/factory.yaml"
         policy = yaml.safe_load(Path(shared.config["_path"]).read_text(encoding="utf-8"))
-        policy["native"]["max_parallel_agents"] = 1
+        policy["native"]["max_parallel_agents"] = limit
         selected.write_text(yaml.safe_dump(policy), encoding="utf-8")
         registry = Registry(root)
         run = self.request(1)
@@ -9195,7 +9283,149 @@ while not release.exists() and time.monotonic() < deadline:
         registry.admit(lambda _: 1)
         active = Lease(run_id=run.id, dispatch="b" * 32, pool="native")
         newcomer = Lease(run_id=run.id, dispatch="c" * 32, pool="native")
-        self.assertTrue(registry.worker_lease(active, 1))
+        self.assertTrue(registry.worker_lease(active, limit))
+        return shared, registry, active, newcomer
+
+    def test_shared_preview_respects_ticket_and_fifo_before_and_after_grant(self) -> None:
+        shared = WorkflowFixture(self.addCleanup, programmatic=True)
+        shared.parallel_graph()
+        _, registry, active, newcomer = self._full_pool(shared)
+        with self.assertRaisesRegex(Invalid, "QUEUED_CAPACITY"):
+            shared.claim("worker1")
+        registry.release_workers(active.run_id, [active.dispatch])
+        for granted in (False, True):
+            if granted:
+                self.assertFalse(registry.worker_lease(newcomer, 1))
+            view = shared.ledger.next_actions()
+            self.assertIn("worker1", view["runnable"])
+            self.assertNotIn("worker0", view["runnable"])
+            self.assertEqual("QUEUED_CAPACITY", view["blockers"]["worker0"])
+            with database(shared.root) as db:
+                actual = db.execute(
+                    "SELECT status FROM worker_requests WHERE source='shared'"
+                ).fetchall()
+            self.assertEqual(actual, [("granted" if granted else "waiting",)])
+        shared.claim("worker1")
+        self.assertEqual(shared.ledger.read()["nodes"]["worker1"]["status"], "reserved")
+
+    def test_shared_slot_settlement_yields_only_for_conflicting_attempts(self) -> None:
+        for writers in (True, False):
+            with self.subTest(writers=writers):
+                shared = WorkflowFixture(self.addCleanup, programmatic=True)
+                shared.parallel_graph()
+                if not writers:
+                    for node in shared.g["nodes"]:
+                        node["owns"] = []
+                _, registry, active, newcomer = self._full_pool(shared, limit=2)
+                second = active.model_copy(update={"dispatch": "d" * 32})
+                self.assertTrue(registry.worker_lease(second, 2))
+                tickets = shared.ledger.next_actions()["assignment_tickets"]
+                for node_id in ("worker0", "worker1"):
+                    with self.assertRaisesRegex(Invalid, "QUEUED_CAPACITY"):
+                        shared.claim(node_id)
+                registry.release_workers(active.run_id, [active.dispatch, second.dispatch])
+                shared.claim("worker0")
+                with database(shared.root) as db:
+                    request = db.execute(
+                        "SELECT seq,status,ready FROM worker_requests WHERE dispatch_id=?",
+                        (tickets["worker1"],),
+                    ).fetchone()
+                self.assertEqual(request[1:], ("waiting", 0) if writers else ("granted", 1))
+                self.assertEqual(registry.worker_lease(newcomer, 2), writers)
+                if writers:
+                    shared.ledger.unknown("worker0", "No delivery confirmation")
+                    with self.assertRaisesRegex(Invalid, "QUEUED_COPY"):
+                        shared.claim("worker1")
+                    shared.ledger.resolve("worker0", "blocked", "Confirmed not delivered")
+                shared.claim("worker1")
+                with database(shared.root) as db:
+                    self.assertEqual(
+                        db.execute(
+                            "SELECT seq,status FROM worker_requests WHERE dispatch_id=?",
+                            (tickets["worker1"],),
+                        ).fetchone(),
+                        (request[0], "attached"),
+                    )
+
+    def test_retry_pauses_queued_successor_until_dependency_is_reaccepted(self) -> None:
+        def request(root: Path, ticket: str) -> tuple[int, str, int]:
+            with database(root) as db:
+                seq, status, ready = db.execute(
+                    "SELECT seq,status,ready FROM worker_requests WHERE dispatch_id=?",
+                    (ticket,),
+                ).fetchone()
+                return seq, status, ready
+
+        for granted in (False, True):
+            with self.subTest(granted=granted):
+                shared = WorkflowFixture(self.addCleanup)
+                shared.batch()
+                _, registry, active, newcomer = self._full_pool(shared)
+                registry.release_workers(active.run_id, [active.dispatch])
+                shared.complete()
+                self.assertTrue(registry.worker_lease(newcomer, 1))
+                ticket = shared.ledger.next_actions()["assignment_tickets"]["write-second"]
+
+                with self.assertRaisesRegex(Invalid, "QUEUED_CAPACITY"):
+                    shared.claim("write-second")
+                if granted:
+                    registry.release_workers(newcomer.run_id, [newcomer.dispatch])
+                    other = active.model_copy(update={"dispatch": "d" * 32})
+                    self.assertFalse(registry.worker_lease(other, 1))
+                seq, status, ready = request(shared.root, ticket)
+                self.assertEqual((status, ready), ("granted" if granted else "waiting", 1))
+                shared.ledger.retry("write-label", "recovery", "retry predecessor", "terminal")
+                self.assertEqual(request(shared.root, ticket), (seq, "waiting", 0))
+                if granted:
+                    registry.release_workers(other.run_id, [other.dispatch])
+                else:
+                    registry.release_workers(newcomer.run_id, [newcomer.dispatch])
+                self.assertIn("write-label", shared.ledger.next_actions()["runnable"])
+                shared.complete()
+                shared.claim("write-second")
+                self.assertEqual(request(shared.root, ticket), (seq, "attached", 1))
+
+    def test_revision_ends_the_wait_for_a_superseded_ticket(self) -> None:
+        shared, _, _, _ = self._full_pool()
+        with self.assertRaisesRegex(Invalid, "QUEUED_CAPACITY"):
+            shared.claim("write-label")
+        graph = shared.ledger.read()["graph"]
+        graph["tasks"]["label"]["scope"].append("lib/new.txt")
+        shared.ledger.revise(graph, "discovered another generated file")
+        with database(shared.root) as db:
+            status, ready, queued, released = db.execute(
+                "SELECT status, ready, requested_at, released_at FROM worker_requests WHERE source='shared'"
+            ).fetchone()
+        self.assertEqual((status, ready), ("released", 0))
+        self.assertGreaterEqual(released, queued)
+
+    def test_archiving_retires_queued_shared_claims_before_cleanup(self) -> None:
+        for granted in (False, True):
+            with self.subTest(granted=granted):
+                shared, registry, active, newcomer = self._full_pool()
+                with self.assertRaisesRegex(Invalid, "QUEUED_CAPACITY"):
+                    shared.claim("write-label")
+                if granted:
+                    registry.release_workers(active.run_id, [active.dispatch])
+                    self.assertFalse(registry.worker_lease(newcomer, 1))
+                    with (
+                        patch(
+                            "factory.database.sqlite.sqlite_history_repository.confirmed_files",
+                            side_effect=Invalid("Archive interrupted"),
+                        ),
+                        self.assertRaisesRegex(Invalid, "Archive interrupted"),
+                    ):
+                        shared.ledger.archive("cancelled", "Owner stopped pending work")
+                    self.assertFalse(registry.worker_lease(newcomer, 1))
+                shared.ledger.archive("cancelled", "Owner stopped pending work")
+                if not granted:
+                    self.assertFalse(registry.worker_lease(newcomer, 1))
+                    registry.release_workers(active.run_id, [active.dispatch])
+                self.assertTrue(registry.worker_lease(newcomer, 1))
+
+    def test_shared_cli_can_join_an_already_full_pool_without_dispatching(self) -> None:
+        shared, registry, active, newcomer = self._full_pool()
+        root = shared.ledger.root
         args = ["workflow", "--workspace", str(root)]
         output = io.StringIO()
         with redirect_stdout(output):
@@ -9222,7 +9452,7 @@ while not release.exists() and time.monotonic() < deadline:
                 ).fetchone(),
                 ("waiting",),
             )
-        registry.release_workers(run.id, [active.dispatch])
+        registry.release_workers(active.run_id, [active.dispatch])
         self.assertFalse(registry.worker_lease(newcomer, 1))
         with redirect_stdout(io.StringIO()):
             self.assertEqual(main(claim), 0)

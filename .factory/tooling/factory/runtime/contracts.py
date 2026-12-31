@@ -10,7 +10,13 @@ from pydantic_core import PydanticCustomError
 from typing_extensions import TypedDict
 
 from factory.checks.command import CommandExecution
-from factory.checks.contracts import CheckId, CheckSpec, ExecutableCheck, ObservationAssessor
+from factory.checks.contracts import (
+    CheckId,
+    CheckSpec,
+    ExecutableCheck,
+    ObservationAssessor,
+    TestSelection,
+)
 from factory.gates.gate_contract import GateResult
 from factory.project.contracts import BoundaryGate, Policy
 from factory.review.protocol.shapes import ImprovementStart, ReviewReportRef
@@ -78,6 +84,7 @@ class CommandResult(ExecutableCheck):
     result: Literal["PASS", "FAIL", "BLOCKED"]
     evidence: Nonblank
     execution_id: Nonblank
+    reason: NotRequired[Nonblank]
     reported_runtime: NotRequired[ReportedCheckRuntime]
 
 
@@ -874,17 +881,6 @@ class Dispatch(TypedDict, total=False):
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
-class TestSelection(TypedDict):
-    mode: Literal["full", "filtered"]
-    selected: Positive
-    completed: Positive
-    skipped: NotRequired[Budget]
-    files: NotRequired[Annotated[list[Nonblank], Field(min_length=1)]]
-    tests: NotRequired[Annotated[list[Nonblank], Field(min_length=1)]]
-    skipped_tests: NotRequired[list[Nonblank]]
-
-
-@with_config(ConfigDict(strict=True, extra="forbid"))
 class CompositeStage(TypedDict):
     execution_id: str
     spec: ExecutableCheck
@@ -981,6 +977,7 @@ class DeliveryVolume(TypedDict):
 
 @with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class LedgerEvent(TypedDict):
+    approval: NotRequired[ApprovalRequest]
     repair: NotRequired[RepairIntent]
     route: NotRequired[list[str]]
     lesson_retro: NotRequired[RetroNote]
@@ -1189,3 +1186,15 @@ def agent_key(node: Node) -> str:
     if agent is None:
         raise ValueError("Worker node requires an agent")
     return agent
+
+
+def runtime_fingerprint(state: State) -> str | None:
+    return state.get("managed_intake_sha256") or state.get("pilot_bundle_sha256")
+
+
+def active_commands(state: State) -> dict[str, ExecutionReceipt]:
+    return {
+        key: record
+        for key, record in state.get("executions", {}).items()
+        if record["status"] == "RUNNING"
+    }

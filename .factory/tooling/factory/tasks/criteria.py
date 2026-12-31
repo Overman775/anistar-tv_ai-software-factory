@@ -45,6 +45,21 @@ def criteria_map(criteria: object) -> dict[str, Criterion]:
     return result
 
 
+def task_criteria(
+    acceptance: object, contributions: object, local: object
+) -> tuple[set[str], set[str], set[str]]:
+    """Every task in an approved plan must be verifiable before its handoff."""
+    closing = ids(acceptance, "task acceptance_ids", empty=True)
+    contributing = ids(contributions, "contributes_to_acceptance_ids", empty=True)
+    ensure(isinstance(local, list), "Invalid local_acceptance_criteria")
+    local_ids = {"local:" + cid for cid in criteria_map(local)} if local else set()
+    ensure(
+        closing or (contributing and local_ids),
+        "Missing task acceptance_ids or local contribution acceptance",
+    )
+    return closing, contributing, local_ids
+
+
 def plan_criteria(text: str) -> list[Criterion]:
     """Read the single canonical table; ignore prose references to AC IDs."""
     marker = "### Acceptance criteria"

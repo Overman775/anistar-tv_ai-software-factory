@@ -35,8 +35,8 @@ from factory.runtime.scheduling.assignment import (
     implement_packet,
     projected_source,
     projected_task,
+    regression_check_ids,
     validate_packet,
-    worker_node,
 )
 from factory.runtime.workflow_core import (
     Invalid,
@@ -228,6 +228,10 @@ def freeze_packet(
     """Freeze a validated dispatch under the caller's ledger lock."""
     node_id = n["id"]
     task = s["graph"]["tasks"][n["task"]]
+    if pilot_tool or managed_linux:
+        finish_requirements.require_managed_checks(
+            v["assignment"]["requirements"]["allowed_checks"]
+        )
     rel = f".factory/memory/state/{s['run_id']}-{node_id}-{v['dispatch_id']}.packet.md"
     p = storage_file(root, rel)
     existing = v.get("packet_file")
@@ -262,12 +266,6 @@ def freeze_packet(
         packet["report_command"] = "Submit author evidence once with return_report."
     elif pilot_tool:
         packet["report_command"] = PILOT_TOOL_REPORT_COMMAND
-        for check in packet.get("check_commands", []):
-            check["run_command"] = (
-                "Use factory_dispatch action run_check with this check_id and request_id."
-            )
-            check["results_command"] = "Use the returned check receipt."
-            check["reconcile_command"] = "Use the returned check receipt."
     document = PacketDocument.from_value(packet)
     if continuity is not None:
         previous = _correction_parent(
@@ -431,9 +429,10 @@ def read_packet_document(
         and packet.get("model") == s["config"]["models"][profile["model"]]
         and packet.get("source") == projected_source(s["graph"]["sources"][task["source"]], task, n)
         and packet.get("source_resolutions", {}) == upstream.resolution_evidence(s, n["task"])
-        and packet.get("node") == worker_node(n)
+        and packet.get("node") == n
         and packet.get("task") == projected_task(task, n, obligations)
         and packet.get("finish_requirements") == obligations
+        and packet.get("regression_check_ids") == regression_check_ids(task, n, agent["role"])
         and packet.get("assignment_sha256") == graph_identity(v["assignment"])
         and packet.get("dependency_results") == dependency_results(s, n),
         "Packet content identity mismatch",

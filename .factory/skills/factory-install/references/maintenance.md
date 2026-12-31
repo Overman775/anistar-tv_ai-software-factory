@@ -1,156 +1,83 @@
 # Update, repair and diagnosis
 
-Use the personal installation launcher (`~/.factory/bin/factory`). With `--json`, read `ok` and each row in
-`components`, including its ID, status, reason and next action when present.
-Keep application settings, unrelated skills, user files and credentials in place.
+Use `~/.factory/bin/factory` from the selected installation. For integrations
+read `ok` and each `components` row, including reason and next action.
+Review the selected [upstream instructions](dependencies.md) before changes.
+Show affected projects and active work. Finish or stop runs using files
+before replacing them. Respect admission refusals.
 
 ## Factory update
 
-Run `factory update --preview` before `factory update`. An explicit
-`--from /absolute/source` or `--from REPOSITORY@FULL_COMMIT` applies to one
-operation. The preview identity can be supplied with `--expect SHA256`.
-On interruption, invoke the installed launcher from a fresh shell and follow
-the diagnostic. For an incomplete initial install, use the original source
-launcher with `install --repair`. Preserve history and user-owned files.
+Run `factory update --preview`. Check source, target, compatibility, ownership
+and local edits. Pass `--from /absolute/source` or `--from REPOSITORY@FULL_COMMIT`
+for a one-off source and `--to DIRECTORY` for a separate target. Repeat the
+chosen options on `factory update --expect SHA256` with the preview identity.
+A fresh target starts with initial settings.
+
+After interruption run the same installed launcher from a new shell and follow
+its recovery diagnostic. For incomplete **first install** use the original
+source launcher with `install --repair`. Preserve legacy data and SQLite
+sidecars on storage refusal. Never delete them to force an update.
 
 ## Diagnose
 
-```sh
-factory integrations diagnose ocr acpx graphify --json
-```
-
-Pass the IDs to inspect, or omit IDs to inspect every card. Diagnose checks the
-local path, installed and pinned versions, and readiness. Distinguish a ready
-copy, a missing copy, a missing or damaged installed file, and an installed
-version that differs from the card. For a missing copy, report that it is absent
-on this machine and suggest `integrations install ID`. If the interpreter is
-missing, report the setup prerequisite. Keep diagnose read-only, including
-when a check fails. Setup, downloads, indexing and agent sessions require
-separate operations.
-
-Report a skill visibility mismatch with the affected host paths. For normal
-OCR, ACPX and Graphify operations, use the local copy and return its result.
-Report version drift through diagnose or update. If a normal operation fails,
-retain its error status and report the tool and concrete cause.
+`factory integrations diagnose ID... --json` checks selected IDs or, without
+IDs, all cards. Keep it read-only. Distinguish missing prerequisites, absent
+copy, damaged files, pin drift, hook or discovery mismatch and ready state.
+Report actual paths, versions, conflicts and original tool errors. Offer install
+for an absent copy. Keep downloads, repairs, indexing and sessions separate.
 
 ## Update
 
-```sh
-factory integrations update --json
-```
+`factory integrations update --json` lists installed versions, pins and offers.
+Stable pins get stable releases. Flag unavailable sources independently.
+Use only approved targets. “All” covers installed components with an offer.
+Handle first installs separately.
 
-Show the installed version, card pin and offered target for each card before
-making changes. A stable pin gets stable releases. A prerelease pin can get
-prereleases. Mark uninstalled components and unavailable sources in the overview
-and keep offers from other sources available.
-
-Ask the owner to approve all available updates for installed components, choose
-specific updates, or skip. For “all,” use the exact target of every selected
-installed component with an available update. Use a separate install request
-for an uninstalled component. Repeat `--target` for each approved target. In
-this example, the variables hold the exact strings from the selected overview
-rows, including `@COMMIT` where returned:
-
-```sh
-factory integrations update --target "ocr=$OCR_TARGET" --target "acpx=$ACPX_TARGET" --target "graphify=$GRAPHIFY_TARGET" --json
-```
-
-Pass the selected target unchanged when retrying. A newer release can appear in
-the next overview. If the approved release is unavailable, report the failure
-and the condition of the previous installation. Prepare and verify each selected
-component before activating it and recording the new pin in its card. OCR also
-checks and updates its release manifest. On a failure, verify that component's
-rollback independently of the other selections. Check the previous local copy,
-card and manifest against their pre-attempt states, including when the card
-already differed from the copy. Report any failed rollback diagnosis and offer
-repair of the restored version as a separate decision.
+Repeat `--target ID=VERSION[@COMMIT]` on `factory integrations update --json`
+for each exact selection. Preview with `--dry-run` first. Keep targets
+unchanged on retry. A newer offer needs a new decision.
 
 ## Repair and local edits
 
-Select the component that needs repair. These example commands are independent:
+`factory integrations repair ID --json` rebuilds the card's exact pin.
+Preview before replacing. For any `confirmation_required` result, including
+migration on install, show the listed `changes` without secrets. Offer skip
+or explicit approval of these replacements and their backup. Only then repeat
+the operation with `--confirm ID=TOKEN` using the returned `confirmation`.
+Changes to the list, target or hooks require renewed approval.
 
-```sh
-factory integrations repair ocr --json
-factory integrations repair acpx --json
-factory integrations repair graphify --json
-```
-
-Repair checks the component and restores the exact pin in its card. Run diagnose
-after the repair and report the result or the step that failed.
-
-For update and repair, preserve local edits outside the replacement's scope.
-When the command returns `confirmation_required`, show the specific
-`changes` without exposing secrets. General approval to update or repair
-does not authorize replacing these edits. Offer to skip or approve the listed
-replacements and their backup. On explicit approval, repeat the same operation
-with the component ID and returned `confirmation` digest. For example, set
-`CONFIRM_TOKEN` to the approved OCR repair digest:
-
-```sh
-factory integrations repair ocr --confirm "ocr=$CONFIRM_TOKEN" --json
-```
-
-Repeat approval if the listed changes or target change. Apply the same
-confirmation procedure when install reports a conflicting migration edit.
-Stop the active factory run before changing the integration it uses.
+Run diagnose after changes. On failure check the previous copy, card, OCR
+manifest and managed links against their individual original states, even
+when installed and pinned versions differed. Report rollback errors and
+offer repair separately. Check each component independently.
 
 ## Hook changes and confirmation
 
-Diagnose, update overview and `--dry-run` leave hook code unexecuted. For a ready
-installation at the pinned revision, Diagnose reports `hook_mismatch` when
-the configured hook identities differ from the receipt. Compare
-`installed_hooks` and `pinned_hooks` by phase, path and SHA-256.
+Diagnose, update overview and dry-run do not run hooks. Compare `installed_hooks`
+and `pinned_hooks` by phase, path and SHA-256 for `hook_mismatch`. Old receipts
+without hook records describe no hooks. Install reuses a ready copy with the
+same pin and hooks. Changed hooks or repair rebuild it.
 
-The installation receipt records which hook scripts actually ran. Older
-receipts without hook data represent installations with no hooks. A repeat
-install reuses a ready copy at the same pin with matching hook identities.
-Changing a configured script or its path triggers a rebuild on install.
-Repair rebuilds the current pin with the current trusted scripts.
-
-Review hook changes before submitting confirmation. Each replacement attempt
-builds the candidate again, including attempts with `--confirm`. Changing a
-hook's path or bytes invalidates the previous token even when the displayed
-conflict files are identical. Show the new decision to the owner.
-
-A successful rebuild with hooks reports `hooks_applied` as a map from
-phase name to `{path, sha256}`. If a hook fails, report its phase and original
-error. Check that the prior install, card and related manifest stayed intact.
-Other selected components continue independently.
+Review scripts before confirmation. Each replacement builds again. Changed
+script paths or bytes invalidate the token even for identical conflict files.
+Check `hooks_applied` against the approved scripts. Report the failed phase
+and original error.
 
 ## Skill visibility
 
-To update an external skill, use its exact approved release target. Repair
-restores its installed directory from the current pin. To change only visibility,
-edit `skill.visible` in the card and use install on the same revision:
-
-```sh
-factory integrations install fixture-guide --json
-```
-
-Changing to `false` removes only the two discovery links that still point to
-the managed directory. The canonical installed path still serves the caller.
-Changing to `true` recreates the links using the verified installed copy.
-If an owner has replaced a link with a folder or redirected it, keep their
-entry and report the path as a conflict. A failure publishing managed links
-or their ownership record rolls back the component, including its card and
-manifest changes. A replacement confirmation applies to
-the explicitly listed managed files and settings. Resolve user-owned discovery
-name conflicts before requesting a link there.
+To change visibility alone set `skill.visible` and repeat install at the same
+revision. Verify both links when enabled. Disabling removes only owned links
+still targeting this copy. Preserve and report redirected links or occupied
+names. Confirm the internal skill path remains readable.
 
 ## Bundle changes
 
-For a bundle update, identify the current and target versions, read compatibility
-notes and compare local edits before replacing owned files. Preserve existing
-settings, live state and lesson scopes. Finish or stop active runs before
-replacing files they use. Repeat relevant CLI, host, connection and corpus
-checks after the change, and report remaining blockers and restart requirements.
+[Recheck](verification.md) affected commands, settings, host discovery,
+connections and corpus. Report restart requirements and outstanding blockers.
 
 ## Project settings and lessons
 
-Keep the personal `~/.factory/factories/current/factory.yaml` and each project's
-`.factory/project.yaml` and lesson cards. Common lessons are installed under
-`~/.factory/factories/current/lessons/`; project state, queues and archives stay
-under the installation's `projects/<local-id>/`. Updates preserve them. Never
-seed or overwrite USER.md, delete old state, or migrate a legacy checkout implicitly.
-Verify selected settings and report missing model or authorization without
-inventing values. A live run requires its own authorization.
+Preserve [personal settings, lessons and checkout data](integration.md#project-local-scope),
+project inputs, queues, archives, user files and credentials. Never seed
+`USER.md`, migrate legacy state or substitute example model settings.

@@ -7,11 +7,9 @@ from typing import Literal, Never, cast
 from uuid import NAMESPACE_URL, uuid5
 
 from pydantic import ValidationError
-from pydantic_graph import Graph, StepContext
 
 from factory.database.sqlite.adapter import project_store, storage_directory, storage_lock
-from factory.dependency_graph import run_program
-from factory.graphs.program import Operations, compile_program
+from factory.graphs.program import Operations, Program, compile_program
 from factory.paths import MEMORY
 from factory.processes.configuration import load_process_config
 from factory.runtime import teacher
@@ -47,8 +45,7 @@ class Request:
         return next((a for a in self.event.attempts if a.dispatch_id == self.dispatch), None)
 
 
-async def reserve(ctx: StepContext) -> dict[str, object]:
-    req = cast(Request, ctx.inputs)
+def reserve(req: Request, _: object) -> dict[str, object]:
     require(not req.event.done and not req.event.waiting_for, "Teacher event is closed or waiting")
     require(req.action == "claim" and req.attempt() is None, "Teacher assignment already issued")
     require(req.dispatch == current_ticket(req.key, req.event), "Stale Teacher assignment ticket")
@@ -67,8 +64,7 @@ async def reserve(ctx: StepContext) -> dict[str, object]:
     }
 
 
-async def inspect(ctx: StepContext) -> dict[str, object]:
-    req = cast(Request, ctx.inputs)
+def inspect(req: Request, _: object) -> dict[str, object]:
     attempt = req.attempt()
     require(attempt is not None, "Teacher assignment not found")
     assert attempt is not None
@@ -82,8 +78,7 @@ async def inspect(ctx: StepContext) -> dict[str, object]:
     }
 
 
-async def reconcile(ctx: StepContext) -> dict[str, object]:
-    req = cast(Request, ctx.inputs)
+def reconcile(req: Request, _: object) -> dict[str, object]:
     require(
         not req.event.done and req.value.strip(), "Need an open Teacher event and observed evidence"
     )
@@ -107,8 +102,7 @@ async def reconcile(ctx: StepContext) -> dict[str, object]:
     }
 
 
-async def event_status(ctx: StepContext) -> dict[str, object]:
-    req = cast(Request, ctx.inputs)
+def event_status(req: Request, _: object) -> dict[str, object]:
     return {
         "event_id": req.key,
         "action": "done" if req.event.done else "wait",
@@ -121,7 +115,7 @@ def reject(_: Request, reason: str) -> Never:
 
 
 @lru_cache(maxsize=16)
-def delivery_graph(entry: str, documents: tuple[tuple[str, str], ...]) -> Graph:
+def delivery_graph(entry: str, documents: tuple[tuple[str, str], ...]) -> Program:
     decisions = {
         "teacher_event": {
             "observation": lambda r: r.action != "claim",
@@ -144,7 +138,6 @@ def delivery_graph(entry: str, documents: tuple[tuple[str, str], ...]) -> Graph:
         Operations(
             actions, decisions, reject, inputs=dict.fromkeys([*actions, *decisions], Request)
         ),
-        batch=False,
     )
 
 
@@ -176,10 +169,7 @@ def deliver(
         )
         result = cast(
             dict[str, object],
-            run_program(
-                delivery_graph(event.graph_entry, tuple(sorted(event.definitions.items()))),
-                inputs=req,
-            ),
+            delivery_graph(event.graph_entry, tuple(sorted(event.definitions.items()))).run(req),
         )
         if result.get("action") not in {"reconcile", "wait", "done"}:
             if automatic:

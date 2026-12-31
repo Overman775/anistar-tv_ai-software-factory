@@ -72,7 +72,7 @@ def _review(
     retained, _, errors, _, _, _ = apply_qa(
         {**identity, "code_verdict": "NEEDS_WORK", **decisions},
         findings,
-        {**identity, "scope_files": [SOURCE_PATH]},
+        {**identity, "scope_files": [SOURCE_PATH], "context": {"requirements": [{"id": "AC1"}]}},
         {"read_source": _read_source, "feature_sources_valid": True},
         {"tests": 1},
         {"runtime-safety": [GATE]},
@@ -85,6 +85,32 @@ def _two_high_findings() -> list[NormalizedFinding]:
         _lens_finding("RUN-1", "An update returns the old value."),
         _lens_finding("RUN-2", "A read observes a stale value after the update."),
     ]
+
+
+@pytest.mark.level("unit")
+@pytest.mark.parametrize(
+    ("requirement", "citation", "problem"),
+    [
+        ("AC1", {"kind": "requirement", "requirement_id": "AC1"}, "primary evidence"),
+        ("other", {"kind": "tool", "tool_id": "tests", "command_index": 0}, "accepted requirement"),
+        ("AC1", {"kind": "tool", "tool_id": "tests", "command_index": 1}, "outside validated"),
+        ("AC1", {"kind": "tool", "tool_id": "tests", "command_index": 0}, None),
+    ],
+)
+def test_qa_effect_evidence_is_validated_in_the_protocol(
+    requirement: str, citation: dict[str, object], problem: str | None
+) -> None:
+    effect = {
+        "description": "Read after update",
+        "requirement_id": requirement,
+        "evidence": [citation],
+    }
+    _, errors = _review([], effects=[effect])
+    if problem:
+        assert len(errors) == 1
+        assert errors[0].startswith("qa: effects") and problem in errors[0]
+    else:
+        assert errors == []
 
 
 @pytest.mark.level("unit")

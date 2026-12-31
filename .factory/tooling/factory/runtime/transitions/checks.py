@@ -8,19 +8,22 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from factory.checks.command import CommandExecution
 from factory.database.sqlite.adapter import storage_file
 from factory.isolated_runs.binding import mutation, require_copy_grant
-from factory.project.profile_rules import project_check_graph
 from factory.runtime import command_worker, verification
 from factory.runtime.commands.conditions import environment_current, record_environment
-from factory.runtime.commands.evidence import active_commands, check_output, check_receipts
+from factory.runtime.commands.evidence import (
+    check_output,
+    check_receipts,
+    check_record,
+    latest_commands,
+)
 from factory.runtime.commands.execution import CheckExecution
 from factory.runtime.commands.verification import (
+    command_description,
     filtered_report_current,
     is_filtered_make,
-    requires_selection,
-    selection_error,
+    receipt_error,
 )
 from factory.runtime.contracts import (
     CommandResult,
@@ -28,9 +31,9 @@ from factory.runtime.contracts import (
     ExecutionReceipt,
     Node,
     PendingCheck,
-    PilotReportBinding,
     StageFacts,
     State,
+    active_commands,
 )
 from factory.runtime.history.artifact_ref import Artifact
 from factory.runtime.packets.content import pending_packet_confirmations
@@ -56,15 +59,11 @@ def run_check(
     request_id: str | None = None,
     *,
     expected_dispatch: str | None = None,
-    pilot_prompt: PilotReportBinding | None = None,
     dry_run: bool = False,
 ) -> CommandResult | PendingCheck | dict[str, object]:
     """Persist intent, run outside the ledger lock, then reconcile real process facts."""
     process = None
-    with (
-        mutation(journal.root) if pilot_prompt is not None else nullcontext(),
-        nullcontext() if dry_run else journal.locked(wait=pilot_prompt is not None),
-    ):
+    with nullcontext() if dry_run else journal.locked():
         state = journal.read()
         current = state["nodes"][node_id]
         dispatch_id = current.get("dispatch_id")
@@ -73,7 +72,6 @@ def run_check(
             expected_dispatch is None or expected_dispatch == dispatch_id,
             "Execution request dispatch is stale",
         )
-        require(pilot_prompt is None, "Tester command dispatch is retired; use registered Verify")
         if dispatch_id is not None:
             journal.diagnostic_attempt = (node_id, dispatch_id)
         request_id = check_id if request_id is None else request_id
@@ -235,7 +233,7 @@ def engine_evidence(
     journal: RunJournal, state: State, node: Node, unavailable: dict[str, str]
 ) -> EngineVerification:
     """Evaluate exactly the required checks using their current physical receipts."""
-    obligations = finish_requirements.for_node(state, node, engine=True)
+    obligations, plan = finish_requirements.plan_for_node(state, node, engine=True)
     required = obligations["required_checks"]
     attempt = state["nodes"][node["id"]]
     run, dispatch = state["run_id"], attempt["dispatch_id"]
@@ -249,7 +247,7 @@ def engine_evidence(
             retained.setdefault(record["spec"]["id"], []).append((key, record))
     receipts: dict[str, str] = {}
     blockers: dict[str, str] = {}
-    failed = False
+    failed: set[str] = set()
     for spec in required:
         cid = spec["id"]
         records = retained.get(cid, [])
@@ -271,14 +269,10 @@ def engine_evidence(
                 blockers[cid] = "Command has no terminal result"
                 continue
             try:
-                check_receipts(
-                    journal.root,
-                    state,
-                    node["id"],
-                    [result],
-                    complete=False,
-                    require_pass=False,
-                    engine=True,
+                if spec["kind"] == "observation":
+                    raise Invalid("Engine verification requires a command")
+                check_record(
+                    journal.root, state, node, spec, record, require_pass=False, engine=True
                 )
             except (Invalid, OSError) as exc:
                 blockers[cid] = str(exc)
@@ -288,7 +282,7 @@ def engine_evidence(
                 blockers[cid] = (
                     result.get("evidence", "") or f"Check failed; log {record['output']}"
                 )
-                failed = True
+                failed.add(cid)
     if obligations["require_test_receipt"] and not any(
         spec["kind"] == "tests"
         and (receipt_key := receipts.get(spec["id"])) is not None
@@ -298,8 +292,17 @@ def engine_evidence(
         for spec in required:
             if spec["kind"] == "tests":
                 blockers.setdefault(spec["id"], "Missing passing high-risk test receipt")
+    outcome: Literal["PASS", "FAIL", "BLOCKED"] = "PASS" if required and not blockers else "BLOCKED"
+    if failed:
+        # A controlled failure can wait for the owner only after independent checks
+        # finish. Give genuine independent defects precedence over technical retries.
+        deferred: set[str] = set()
+        for cid in failed & obligations.get("approval_policies", {}).keys():
+            deferred.update(finish_requirements.deferred_checks(plan, cid))
+        if failed - deferred or blockers.keys() <= deferred:
+            outcome = "FAIL"
     return {
-        "outcome": "FAIL" if failed else "BLOCKED" if blockers or not required else "PASS",
+        "outcome": outcome,
         "receipts": receipts,
         "blockers": blockers,
     }
@@ -334,38 +337,12 @@ def _check_intent(
     )
     task = state["graph"]["tasks"][node["task"]]
     journal.check_sources(state, task)
-    obligations = finish_requirements.for_node(state, node, engine=engine)
+    obligations, plan = finish_requirements.plan_for_node(state, node, engine=engine)
     available = {c["id"]: c for c in obligations["allowed_checks"] if c["kind"] != "observation"}
     require(check_id in available, "Unknown assigned command")
-    profile = state["config"]["_project"]["data"]
-    if engine or "source" in state["config"]:
-        roots = finish_requirements.ordered_commands(profile, list(available.values()))
-        require(
-            any(check["id"] == check_id for check in roots),
-            "Check belongs to a registered composite: " + check_id,
-        )
+    require(check_id in plan, "Check belongs to a registered composite: " + check_id)
     child_ids = available[check_id]["execution"].get("stages", [])
-    require(
-        len(set(child_ids)) == len(child_ids)
-        and check_id not in child_ids
-        and set(child_ids) <= set(available),
-        "Composite requires distinct assigned command stages",
-    )
-    dependencies = project_check_graph(profile).parents
-    require(
-        not child_ids or {check_id, *child_ids} <= dependencies.keys(),
-        "Composite and child checks must be registered",
-    )
-    require(
-        not any(available[cid]["execution"].get("stages") for cid in child_ids),
-        "Composite children must be direct commands",
-    )
-    previous: dict[str, ExecutionReceipt] = {
-        r["spec"]["id"]: r
-        for r in state.get("executions", {}).values()
-        if r["node_id"] == node_id and r["dispatch_id"] == dispatch["dispatch_id"]
-    }
-    included: set[str] = set()
+    previous = latest_commands(state, node_id)
     for cid in (check_id, *child_ids):
         spec = available[cid]
         execution = spec["execution"]
@@ -381,24 +358,22 @@ def _check_intent(
             ),
             "Generator outputs must be exact owned task paths",
         )
-        for dependency in dependencies.get(cid, ()):
-            if dependency in included:
-                continue
-            prior = previous.get(dependency)
-            require(
-                prior is not None
-                and prior["status"] == "PASS"
-                and prior["after_files"] == snapshot(journal.root, prior["input_scope"]),
-                "Project check dependency missing/failed/stale: " + dependency,
-            )
-            assert prior is not None
-            owner = state["executions"].get(prior.get("composite_parent", ""), prior)
-            require(
-                environment_current(journal.root, owner),
-                "Project check dependency environment changed: " + dependency,
-            )
-            check_output(journal.root, state, prior)
-        included.add(cid)
+    for dependency in plan[check_id].after:
+        prior = previous.get(dependency)
+        require(
+            prior is not None and prior["status"] == "PASS" and "result" in prior,
+            "Project check dependency missing/failed/stale: " + dependency,
+        )
+        assert prior is not None
+        check_record(
+            journal.root,
+            state,
+            node,
+            available[dependency],
+            prior,
+            require_pass=True,
+            engine=engine,
+        )
     # Freeze all declared inputs and outputs before the first stage starts.
     scope = sorted(
         set(task["scope"]).union(
@@ -544,6 +519,9 @@ def _finish_check(
     ):
         parent_error = parent_error or "Missing passing test stage for composite test command"
     parent = _complete_check(journal.root, rid, record, parent_facts, parent_error)
+    # Reconciliation has materialized each stage. Keep raw facts if a discrepancy blocked it.
+    if parent["result"] != "BLOCKED":
+        record.pop("process_facts", None)
     node_id = record["node_id"]
     journal.save_artifacts(
         state,
@@ -587,10 +565,6 @@ def _check_results(state: State, rid: str) -> list[CommandResult]:
     ]
 
 
-def command_description(execution: CommandExecution) -> list[str] | str:
-    return execution["argv"] or "registered stages: " + ", ".join(execution.get("stages", []))
-
-
 def _complete_check(
     root: Path,
     rid: str,
@@ -622,15 +596,7 @@ def _complete_check(
         if outputs:
             record["output_before"] = {path: before[path] for path in outputs}
             record["output_after"] = {path: after[path] for path in outputs}
-        error = error or observed["error"]
-        if code is not None and requires_selection(spec, passed=code == 0):
-            error = error or selection_error(
-                spec,
-                record.get("selection"),
-                before,
-                record.get("verification", []),
-                composite_stage="composite_parent" in record and code == 0,
-            )
+        error = error or observed["error"] or receipt_error(record, code)
     if mode := execution.get("mode"):
         record["mode"] = mode
     if after != snapshot(root, record["input_scope"]):
@@ -663,6 +629,8 @@ def _complete_check(
         "evidence": record["output"],
         "execution_id": rid,
     }
+    if error:
+        result["reason"] = error
     if observed is not None and "reported_runtime" in observed:
         result["reported_runtime"] = observed["reported_runtime"]
     record.update(

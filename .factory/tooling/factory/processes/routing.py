@@ -4,10 +4,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Never
 
-from pydantic_graph import StepContext
-from pydantic_graph.step import StepFunction
-
-from factory.graphs.program import Operations
+from factory.graphs.program import Handler, Operations
 from factory.processes.records import Attempt, ProcessRun
 from factory.runtime.workflow_core import Invalid, require
 
@@ -19,8 +16,8 @@ class Offer:
     reason: str | None = None
 
 
-def offer(action: str, role: str | None = None) -> StepFunction:
-    async def execute(ctx: StepContext) -> Offer:
+def offer(action: str, role: str | None = None) -> Handler:
+    def execute(_: object, _state: object) -> Offer:
         return Offer(action, role)
 
     return execute
@@ -30,9 +27,7 @@ def reject(_: ProcessRun, reason: str) -> Never:
     raise Invalid(reason)
 
 
-def register(
-    phases: tuple[str, ...], decision: str, actions: Mapping[str, StepFunction]
-) -> Operations:
+def register(phases: tuple[str, ...], decision: str, actions: Mapping[str, Handler]) -> Operations:
     def at(phase: str) -> Callable[[ProcessRun], bool]:
         return lambda run: run.state.phase == phase
 

@@ -8,6 +8,7 @@ from urllib.parse import unquote, urlsplit
 from factory import file_reader
 from factory.runtime.commands.evidence import check_receipts
 from factory.runtime.contracts import Dispatch, Node, Report, RoleMaterial, RoleRecord, State
+from factory.runtime.reports import MATERIAL
 from factory.runtime.run_journal import RunJournal
 from factory.runtime.workflow_config import check_config
 from factory.runtime.workflow_core import (
@@ -17,12 +18,6 @@ from factory.runtime.workflow_core import (
     snapshot,
 )
 from factory.runtime.workflow_graph import validate_graph
-
-MATERIAL = {
-    "bug-hunter": {"reproduction", "observation", "request-check", "cause"},
-    "doc-writer": {"documents", "document-review", "analysis"},
-    "code-explorer": {"analysis"},
-}
 
 
 def targets(root: Path, paths: list[str]) -> dict[str, str]:

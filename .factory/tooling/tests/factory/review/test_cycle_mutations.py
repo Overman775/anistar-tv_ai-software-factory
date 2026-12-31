@@ -10,7 +10,6 @@ from unittest import TestCase
 
 import pytest
 
-from factory.dependency_graph import run_program
 from factory.graphs.definition import load
 from factory.graphs.program import compile_program
 from factory.paths import FACTORY_ROOT
@@ -59,8 +58,12 @@ if mode.endswith("obs"):
     print("FACTORY_MUTATION_ACTIVATION " + json.dumps(
         {"scenario_id": scenario, "observed": str(actual)}))
     sys.exit(0)
+tests = [mode]
+if mode == "balance-e2e":
+    assert product.quote(999) == 999
+    tests.append("neighbor")
 print("FACTORY_TEST_SELECTION " + json.dumps(
-    {"mode": "full", "selected": 1, "completed": 1, "tests": [mode]}))
+    {"mode": "full", "selected": len(tests), "completed": len(tests), "tests": tests}))
 if actual != expected:
     print("FACTORY_MUTATION_ASSERTION " + json.dumps({
         "scenario_id": scenario, "test": mode, "assertion": mode + " assertion",
@@ -292,10 +295,8 @@ class MutationTests(TestCase):
 
     def offer(self) -> Offer:
         definitions = load(FACTORY_ROOT / "graphs", "mutation-testing")
-        graph = compile_program(
-            "mutation-testing", definitions, mutations.operations(), batch=False
-        )
-        offered = run_program(graph, inputs=self.process)
+        graph = compile_program("mutation-testing", definitions, mutations.operations())
+        offered = graph.run(self.process)
         assert isinstance(offered, Offer)
         return offered
 
@@ -434,6 +435,182 @@ class MutationTests(TestCase):
         result = self.execute("S1", self.claim("S1"))
         self.assertEqual(result["mutant"][0]["activation"]["observed"], "100")
         self.assertEqual(self.record("result", result=result)["scenarios"]["S1"]["outcome"], "open")
+
+    def _threshold_receipt(self) -> dict[str, Any]:
+        state = self.prepare([scenario("S2", "threshold", "900", "1000")], {"S2": answer(1.0)})
+        self.patches(
+            state["batch"],
+            {
+                "S2": fault(
+                    "    return price - 100 if price >= 1000 else price",
+                    "    return price - 100 if price > 1000 else price",
+                )
+            },
+        )
+        return self.execute("S2", self.claim("S2"))
+
+    @pytest.mark.level("integration")
+    def test_target_failure_must_be_the_only_reason_for_a_nonzero_exit(self) -> None:
+        receipt = self._threshold_receipt()
+        self.assertEqual(receipt["mutant"][-1]["status"], "FAIL")
+        for case in ("green", "mixed", "unexecuted", "baseline"):
+            with self.subTest(case=case):
+                invalid = deepcopy(receipt)
+                last = invalid["mutant"][-1]
+                failures = last["target_failures"]
+                if case == "green":
+                    last.update(status="PASS", exit_code=0)
+                elif case == "mixed":
+                    failures.append({**failures[0], "assertion": "an unrelated assertion"})
+                elif case == "unexecuted":
+                    last["selection"]["tests"] = ["unrelated"]
+                else:
+                    invalid["baseline"][-1]["target_failures"] = failures
+                with self.assertRaisesRegex(ValueError, "stop"):
+                    mutations.record(
+                        deepcopy(self.process),
+                        self.manifest,
+                        {"action": "result", "result": invalid},
+                    )
+        status = self.record("result", result=receipt)
+        self.assertEqual(status["scenarios"]["S2"]["outcome"], "detected")
+
+    @pytest.mark.level("integration")
+    def test_one_failing_test_does_not_fail_every_test_in_its_stage(self) -> None:
+        s1 = scenario("S1", "balance", "100", "200", "e2e")
+        s1["tests"].append(
+            {**s1["tests"][0], "test": "neighbor", "assertion": "neighbor ref", "level": "unit"}
+        )
+        s1["required_level"] = "unit"
+        state = self.prepare([s1], {"S1": answer(1.0)})
+        self.patches(state["batch"], {"S1": fault(INSERT, DOUBLE)})
+        receipt = self.execute("S1", self.claim("S1"))
+        self.assertEqual(receipt["mutant"][-1]["selection"]["tests"], ["balance-e2e", "neighbor"])
+        status = self.record("result", result=receipt)
+        self.assertEqual(status["scenarios"]["S1"]["outcome"], "level_missing")
+
+    def _update_threshold_check(self, **execution: Any) -> None:
+        spec = next(check for check in self.manifest["checks"] if check["id"] == "threshold-unit")
+        spec["execution"].update(execution)
+        with command_execution.project_checks(
+            self.root, self.manifest, "threshold-unit", "declared"
+        ) as marker:
+            check = command_execution.run_check(
+                self.root, self.manifest, "threshold-unit", "declared", marker=marker
+            )
+        self.assertEqual(check["status"], "PASS")
+        self.process.state.facts["checks"]["threshold-unit"] = [check]
+
+    @pytest.mark.level("integration")
+    def test_malformed_marker_cannot_erase_an_assertion_and_prove_survival(self) -> None:
+        script = CHECKS.replace(
+            "sys.exit(1)", "print('FACTORY_MUTATION_ASSERTION {}', file=sys.stderr)"
+        )
+        self._update_threshold_check(argv=[sys.executable, "-B", "-c", script, "threshold-unit"])
+        receipt = self._threshold_receipt()
+        stage = receipt["mutant"][-1]
+        self.assertEqual(stage["exit_code"], 0)
+        self.assertEqual(stage["status"], "BLOCKED")
+        self.assertIn("marker", stage["error"])
+        self.assertEqual(stage["target_failures"][0]["test"], "threshold-unit")
+        self.assertEqual(
+            self.record("result", result=receipt)["scenarios"]["S2"]["outcome"], "open"
+        )
+
+    @pytest.mark.level("integration")
+    def test_missing_declared_copy_input_prevents_the_first_launch(self) -> None:
+        (self.root / ".git/info/exclude").write_text("ignored.txt\n")
+        (self.root / "ignored.txt").write_text("Nominally available to the original command")
+        self._update_threshold_check(inputs=["ignored.txt"])
+        receipt = self._threshold_receipt()
+        self.assertIn("ignored.txt", receipt["error"] or "")
+        self.assertEqual((receipt["baseline"], receipt["mutant"]), ([], []))
+        self.assertEqual(
+            self.record("result", result=receipt)["scenarios"]["S2"]["outcome"], "open"
+        )
+
+    @pytest.mark.level("integration")
+    def test_mutation_requires_its_own_supported_plan_before_launch(self) -> None:
+        from unittest.mock import patch
+
+        from factory.review.mutations import worker
+
+        item = scenario("S2", "threshold", "900", "1000")
+        question = command("by-question")
+        self.manifest["followup_checks"] = [question]
+        other = deepcopy(item)
+        other["tests"][0].update(tool_id="by-question", stage_id="by-question")
+        with self.assertRaisesRegex(ValueError, "pinned Review plan"):
+            self.prepare([other], {"S2": answer(1.0)})
+
+        state = self.prepare([item], {"S2": answer(1.0)})
+        self.patches(
+            state["batch"],
+            {
+                "S2": fault(
+                    "    return price - 100 if price >= 1000 else price",
+                    "    return price - 100 if price > 1000 else price",
+                )
+            },
+        )
+        spec = next(check for check in self.manifest["checks"] if check["id"] == "threshold-unit")
+        for index, update in enumerate(
+            (
+                {"argv": ["make", "test", "TARGET=test.py"], "mode": "filtered"},
+                {"argv": ["make", "all"], "runner": "factory-check"},
+            )
+        ):
+            with (
+                self.subTest(update=update),
+                patch.dict(spec["execution"], update),
+                patch.object(worker, "run_command", side_effect=AssertionError("generic launch")),
+            ):
+                attempt = self.record(
+                    "claim",
+                    scenario_id="S2",
+                    request=f"controller-{index}",
+                    repeat_reason="Check a distinct controller contract",
+                )["attempt"]["id"]
+                result = self.execute("S2", attempt)
+                self.assertIn("verified checker report", result["error"])
+                self.assertEqual(result["baseline"], [])
+                self.assertEqual(result["mutant"], [])
+                self.assertEqual(
+                    self.record("result", result=result)["scenarios"]["S2"]["outcome"], "open"
+                )
+
+    @pytest.mark.level("integration")
+    def test_repeated_legacy_receipt_keeps_its_original_shape(self) -> None:
+        receipt = self._threshold_receipt()
+        self.assertEqual(receipt["mutant"][-1]["status"], "FAIL")
+        self.record("result", result=receipt)
+        saved = self.process.state.facts[mutations.KEY]["attempts"]["S2"][0]["result"]
+        for command in [*saved["baseline"], *saved["mutant"]]:
+            self.assertFalse(command.pop("observations", []))
+        legacy = deepcopy(saved)
+        self.record("result", result=legacy)
+        self.assertEqual(
+            self.process.state.facts[mutations.KEY]["attempts"]["S2"][0]["result"], legacy
+        )
+
+    @pytest.mark.level("integration")
+    def test_blocked_activation_cannot_prove_a_completed_mutation(self) -> None:
+        s1 = scenario("S1", "balance", "100", "200", "unit", "e2e")
+        state = self.prepare([s1], {"S1": answer(1.0)})
+        self.patches(state["batch"], {"S1": fault(INSERT, DOUBLE)})
+        original = self.execute("S1", self.claim("S1"))
+        for lane in ("baseline", "mutant"):
+            stopped = deepcopy(original)
+            stopped[lane][0].update(status="BLOCKED", exit_code=-9)
+            with self.assertRaisesRegex(ValueError, "stop"):
+                self.record("result", result=stopped)
+        invalid = deepcopy(original)
+        invalid["mutant"][-1]["selection"]["tests"].append("unexecuted")
+        with self.assertRaisesRegex(ValueError, "contradicts"):
+            self.record("result", result=invalid)
+        self.assertEqual(
+            self.record("result", result=original)["scenarios"]["S1"]["outcome"], "detected"
+        )
 
     @pytest.mark.level("integration")
     def test_observed_intermittence_and_baseline_failure_are_distinguished(self) -> None:

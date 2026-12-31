@@ -13,7 +13,7 @@ from factory.database.provider import current_database
 from factory.database.sqlite import artifacts, isolated_run_history, workflow_db
 from factory.database.sqlite.adapter import artifact_file, artifact_source_path
 from factory.isolated_runs import git_archive, receiver_read
-from factory.isolated_runs.binding import Binding, programmatic, read_binding, runtime_fingerprint
+from factory.isolated_runs.binding import Binding, programmatic, read_binding
 from factory.isolated_runs.contracts import (
     CLOSED_JOURNAL_BYTES,
     CLOSED_JOURNAL_DEPTH,
@@ -30,6 +30,7 @@ from factory.isolated_runs.contracts import (
 )
 from factory.isolated_runs.receiver_records import Process
 from factory.isolated_runs.service import protected_directory
+from factory.runtime.contracts import runtime_fingerprint
 from factory.runtime.history.artifact_ref import ArtifactDeferred, ArtifactPage
 from factory.runtime.workflow_core import lock, require
 

@@ -18,7 +18,7 @@ root for the node syntax, process entry points and persistence contract.
 3. Edit the YAML to reuse registered outcomes and operations. Add a predicate or
    handler in the owning process when the route needs a new fact or action.
    For changes to the graph language itself, follow the [definition loader](../factory/graphs/definition.py)
-   and [Pydantic Graph compiler](../factory/graphs/program.py).
+   and [route compiler](../factory/graphs/program.py).
 
 ## Verify the change
 
@@ -37,5 +37,10 @@ regression file relative to that root.
 make test TARGET=src/.factory/tooling/tests/factory/runtime/scheduling/test_declarative_graphs.py
 ```
 
-For builder steps and decisions, see [Pydantic Graph](https://pydantic.dev/docs/ai/graph/graph/).
+Use `workflow diagram --view orchestrator` for the definition pinned by a run.
+Each call site has its own qualified path. Edge labels show required facts and
+priority. The diagram covers possible routes. Use `workflow explain` for the
+path actually taken. The separate `--view pydantic` option keeps its CLI name.
+It renders the task DAG directly. A fork starts parallel branches and a join
+waits for every incoming dependency.
 For a worked example of calling a child workflow and inspecting its results, see [Fabro sub-workflows](https://docs.fabro.sh/tutorials/sub-workflow).

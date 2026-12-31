@@ -136,6 +136,7 @@ def ask(root: Path, text: str, *, final_failure: bool = False) -> Question:
                 "A question is already open for this run",
             )
             return Question.model_validate(previous)
+        require(not state.get("pause_reason"), "Resume the manual pause before asking the owner")
         require(
             all(
                 attempt["status"] not in {"reserved", "running", "unknown"}

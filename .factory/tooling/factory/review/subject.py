@@ -18,7 +18,7 @@ from factory.checks import factory_check
 from factory.git_environment import checkout_environment
 from factory.graphs.definition import closure, load
 from factory.isolated_runs.binding import overlay_path
-from factory.paths import DOCKER_REVIEW_TOOLS, TOOLS
+from factory.paths import DOCKER_REVIEW_TOOLS, TOOLS, engine_files
 from factory.project.profile_io import (
     detached_config_project,
     filter_review_snapshot,
@@ -29,7 +29,7 @@ from factory.project.profile_rules import relative
 from factory.project.project import review_snapshot
 from factory.review import local_snapshot, revision_selection, rule_package, selection
 from factory.review.check_receipt_contract import PreparedProvenance
-from factory.review.command_plan import command_inputs
+from factory.review.command_plan import resolve_command
 from factory.review.path_policy import PathPolicy, load_policy
 from factory.review.protocol.artifact_io import Document, load_object
 from factory.review.protocol.contracts import validate_manifest
@@ -724,7 +724,7 @@ def capture(
     if manifest["mode"] != "local" and "selection" not in manifest:
         paths.extend(manifest["scope_files"])
     for c in manifest["checks"]:
-        for p in command_inputs(manifest, c["id"]):
+        for p in resolve_command(manifest, c["id"]).inputs:
             if not Path(p).is_file():
                 raise ValueError(f"missing check input: {p}")
             paths.append(p)
@@ -750,8 +750,7 @@ def capture(
             "skills/factory-code-review/SKILL.md",
         ]
     ]
-    paths += [str(p.resolve()) for p in (engine / "factory").rglob("*.py")]
-    paths.extend(str(engine / path) for path in ("bootstrap.py", "bin/cli", "bin/cli.cmd"))
+    paths.extend(str(p) for p in engine_files(engine.resolve()))
     paths.extend([str(factory_root / "factory.yaml")] if pinned_method is None else [])
     if selected is not None:
         paths.append(str(engine / "factory/ocr-release.json"))

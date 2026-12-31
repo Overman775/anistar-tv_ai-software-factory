@@ -34,33 +34,12 @@ def test_initial_judge_packet_explains_strict_finding_fields(
         )
     )
     instructions = packet["instructions"]
-    judge = next(
-        item["content"] for item in instructions if item["path"].endswith("/contracts/judge.md")
-    )
-    guidance = (
-        "For each new open finding, including a blocking finding, put severity, file/line "
-        "location, violated rule and concrete impact in `summary`. Put supporting source "
-        "evidence and bounded fix in `evidence`. Do not add `severity` or `fix` properties."
-    )
-    assert guidance in " ".join(judge.split())
-    assert guidance.encode() in b" ".join(render(packet).split())
-
+    assert any(item["path"].endswith("/contracts/judge.md") for item in instructions)
     shared = next(
         item["content"]
         for item in instructions
         if item["path"].endswith("/contracts/common/review-findings.md")
     )
-    examples = [json.loads(block.split("```")[0]) for block in shared.split("```json")[1:]]
-    (local,) = (item for item in examples if item["status"] == "open" and "task_id" not in item)
-    (predecessor,) = (item for item in examples if "task_id" in item and "owner_node_id" in item)
-    finding = {
-        "id": "REV-1",
-        "status": "open",
-        "blocking": True,
-        "owner_role": "implementer",
-        "summary": "Major: label.py:1 violates AC-01. The wrong label misleads readers.",
-        "evidence": "The old label remains in label.py:1. Replace it with the requested label.",
-    }
     draft: dict[str, Any] = {
         "run_id": "run-1",
         "dispatch_id": "dispatch-1",
@@ -71,11 +50,28 @@ def test_initial_judge_packet_explains_strict_finding_fields(
         "summary": "The label is incorrect.",
         "stage_result": "NEEDS_WORK",
         "verdict": "NEEDS_WORK",
-        "findings": [finding],
     }
-    assert set(local) == set(finding)
-    for example in (finding, local, predecessor):
-        assert DRAFT.validate_python({**draft, "findings": [example]})["findings"] == [example]
+    rendered = b" ".join(render(packet).split())
+    fragments = [block.split("```")[0] for block in shared.split("```json")[1:]]
+    examples = []
+    for fragment in fragments:
+        assert b" ".join(fragment.encode().split()) in rendered
+        examples.append(DRAFT.validate_python({**draft, **json.loads(fragment)}))
+
+    findings = [item for part in examples for item in part.get("findings", [])]
+    (finding,) = (item for item in findings if "task_id" not in item)
+    (predecessor,) = (item for item in findings if "task_id" in item)
+    assert {"id", "status", "blocking", "owner_role", "summary", "evidence"} == set(finding)
+    assert finding["status"] == predecessor["status"] == "open"
+    assert finding["blocking"] and predecessor["blocking"]
+    assert finding["owner_role"] == predecessor["owner_role"] == "implementer"
+    assert predecessor["owner_node_id"]
+    (update,) = (item for part in examples for item in part.get("finding_updates", []))
+    assert update["id"] == finding["id"] and update["status"] == "ready"
+
+    with pytest.raises(ValidationError) as registry:
+        DRAFT.validate_python({**draft, "review_findings": []})
+    assert registry.value.errors()[0]["type"] == "extra_forbidden"
     for extras in (
         {"severity": "major"},
         {"fix": "replace"},

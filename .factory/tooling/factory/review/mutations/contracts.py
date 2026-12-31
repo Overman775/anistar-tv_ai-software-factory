@@ -6,7 +6,7 @@ from pydantic import Field
 
 from factory.processes.records import Record
 from factory.project.contracts import Hash, Nonblank
-from factory.review.check_receipt_contract import CheckSelection
+from factory.review.check_receipt_contract import CheckSelection, ReportedStage
 from factory.review.decisions import Unresolved
 from factory.review.protocol.shapes import Evidence
 from factory.runtime.observability.usage import Measurement
@@ -169,6 +169,7 @@ class CommandReceipt(CommandRef):
     exit_code: int | None
     error: str | None = None
     selection: CheckSelection | None = None
+    observations: list[ReportedStage] = Field(default_factory=list)
     activation: Activation | None = None
     target_failures: list[Assertion] = Field(default_factory=list)
     stdout_sha256: Hash

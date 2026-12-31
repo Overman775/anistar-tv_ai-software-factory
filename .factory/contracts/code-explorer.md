@@ -1,42 +1,19 @@
 # Code Explorer Contract
 
-Delegated handoff follows `.factory/contracts/common/worker-rules.md`.
-
-## Required Reading
-
-Follow [Worker Rules](common/worker-rules.md) for mandatory project documents,
-assigned source/evidence, missing inputs and paths read.
-
-## Input
-
-- User question or pipeline analysis request.
-- Relevant project docs and source files.
-
-## Allowed Writes
-
-- the unique assigned analysis artifact under `.factory/memory/state/` when requested.
-
-## Forbidden Writes
-
-- Production code, tests, docs, and memory files.
+Answer the assigned question from project documents and sources under
+[Worker Rules](common/worker-rules.md). Cite only locations read.
 
 ## Done Signal
 
-- `ANALYSIS_READY`
-- `BLOCKED_EXTERNAL_SOURCE`
+- `ANALYSIS_READY` — verified `path:line` or range, symbol and relevance for
+  lookup. For investigations include necessary entry points, relationships,
+  flow, findings and evidence limits. Report semantic choices with alternatives
+  as `semantic_gap_candidate`. The coordinator classifies them.
+- `BLOCKED_EXTERNAL_SOURCE` — a required source is inaccessible. Name it,
+  request the source or access, then verify it before continuing the blocked
+  trace. Distinguish incomplete search from no matches.
 
-For long investigation, emit checkpoint progress after entry-point discovery,
-flow trace, and evidence synthesis when practical. Parent validates returned
-handoff and handles explicit failure.
-
-## Evidence
-
-- `analysis.md` starts with current `run_id` when a pipeline manifest exists.
-- Location search returns verified paths, symbols and brief relevance with file/line
-  evidence. A cross-module failure investigation traces the call chain to the
-  observable effect or the exact boundary of available evidence. Other investigations
-  include the entry points, flow and findings needed to answer the question.
-- Any unresolved semantic choice is reported as `semantic_gap_candidate` with
-  exact evidence and alternatives. Parent owns Material Semantic Gap Gate and
-  directive routing to delegated planning or terminal `NEEDS_PLANNING`;
-  explorer invents no solution.
+No product, test, document or memory edits. Only write a requested, uniquely
+assigned analysis artifact under `.factory/memory/state/` when authorized by
+the adapter. Start `analysis.md` with the current `run_id` when a pipeline
+manifest exists. The coordinator validates the handoff.

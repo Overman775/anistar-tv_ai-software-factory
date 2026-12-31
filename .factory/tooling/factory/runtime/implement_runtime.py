@@ -47,6 +47,7 @@ from factory.runtime.contracts import (
     ReportDraft,
     State,
     agent_key,
+    runtime_fingerprint,
 )
 from factory.runtime.history import report_history
 from factory.runtime.packets.content import packet_confirmed
@@ -58,7 +59,6 @@ from factory.runtime.scheduling.run_sessions import RunSessions, same_question_s
 from factory.runtime.scheduling.run_sessions import question_is_current as question_is_current
 from factory.runtime.state_io import parse_report
 from factory.runtime.transitions import packets
-from factory.runtime.transitions.checks import run_check
 from factory.runtime.transport.evidence import accepted_prompt
 from factory.runtime.workflow import Ledger
 from factory.runtime.workflow_core import Invalid, graph_identity, lock, require, snapshot
@@ -1523,18 +1523,6 @@ _NATIVE_REPORT_PREFLIGHT_SECONDS = _WORKER_REPORT_TIMEOUT - 5
 
 
 @with_config(ConfigDict(strict=True, extra="forbid"))
-class PilotCheckRequest(TypedDict):
-    action: Literal["run-check"]
-    node_id: Nonblank
-    dispatch_id: Nonblank
-    check_id: Nonblank
-    request_id: Nonblank
-
-
-PILOT_CHECK_REQUEST = TypeAdapter[PilotCheckRequest](PilotCheckRequest)
-
-
-@with_config(ConfigDict(strict=True, extra="forbid"))
 class WorkerQuestionTarget(TypedDict):
     node_id: Nonblank
     dispatch_id: Nonblank
@@ -1586,14 +1574,18 @@ _WORKER_REJECTIONS = {
     "decision_reply": (
         "Invalid Decision submission. Follow submission_schema and resubmit on this assignment."
     ),
+    "qa_effect_evidence": (
+        "Check effects against the accepted requirement_id and primary evidence. "
+        "Match each quote to the exact line on the pinned side. Resubmit on this ticket."
+    ),
     "qa_resolution_evidence": (
         "Invalid QA resolution source evidence: use the exact changed path, side and line "
         "in source_evidence_locations, then resubmit on this ticket."
     ),
     "qa_reply": "Invalid QA reply: check the assigned QA contract and resubmit on this ticket.",
     "review_evidence": (
-        "Invalid Review evidence: use only fields in evidence_schema; snapshot_id belongs "
-        "to the direction result, not an evidence object. Correct and resubmit on this ticket."
+        "Invalid Review evidence. Follow submission_schema.$defs.Evidence. Put snapshot_id "
+        "only on the direction result. Correct and resubmit on this ticket."
     ),
     "review_test_context": (
         "Invalid Review test context: alongside reports, submit a top-level test_context "
@@ -1601,9 +1593,8 @@ _WORKER_REJECTIONS = {
         "relation (explained or unclear) and a nonempty reason. Correct and resubmit on this ticket."
     ),
     "review_test_reading": (
-        "Missing Review test reading receipts: this reply needs protected receipts for changed "
-        "test fragments or the full old source of a deleted test. Report the missing receipt "
-        "if it cannot be obtained in the current assignment."
+        "Missing Review test reading receipts. Use group-read for changed test fragments "
+        "or the full old source of a deleted test, then resubmit on this ticket."
     ),
     "review_reply": (
         "Invalid Review reply: check direction identities, gates and evidence against the "
@@ -1612,6 +1603,10 @@ _WORKER_REJECTIONS = {
     "invalid_assessment": (
         "Invalid workflow report draft: check the assigned assessment keys, sources, "
         "evidence and outcome."
+    ),
+    "invalid_attempt": (
+        "Invalid workflow report draft: only FAIL_CODE or FAIL_TEST can use unsuccessful_attempt. "
+        "For blockers give evidence as a string."
     ),
     "review_criteria": (
         "Invalid workflow report draft: answer each selected project review criterion in review_checks."
@@ -1625,7 +1620,7 @@ _WORKER_REJECTIONS = {
 }
 
 
-def _worker_exchange(path: Path, request: object, *, timeout: int | None) -> object:
+def _worker_exchange(path: Path, request: object, *, timeout: int) -> object:
     payload = json.dumps(request).encode("utf-8") + b"\n"
     require(len(payload) <= _REPORT_LIMIT, "Worker request is too large")
     with socket.socket(socket.AF_UNIX) as connection:
@@ -1649,20 +1644,6 @@ def submit_worker_draft(path: Path, draft: object, receipt_ids: list[str]) -> ob
     return _worker_exchange(
         path, {"draft": draft, "receipt_ids": receipt_ids}, timeout=_WORKER_REPORT_TIMEOUT
     )
-
-
-def execute_worker_check(
-    path: Path, node_id: str, dispatch_id: str, check_id: str, request_id: str
-) -> object:
-    """Wait for the existing command controller's receipt."""
-    request: PilotCheckRequest = {
-        "action": "run-check",
-        "node_id": node_id,
-        "dispatch_id": dispatch_id,
-        "check_id": check_id,
-        "request_id": request_id,
-    }
-    return _worker_exchange(path, request, timeout=None)
 
 
 def ask_worker_question(
@@ -1838,13 +1819,24 @@ def _worker_packet(
             return {"dispatch": address.dispatch_id, "status": "acknowledged"}
 
 
-def submit_worker_review(path: Path, submission: dict[str, object]) -> object:
-    return _worker_exchange(path, {"action": "review-submit", **submission}, timeout=30)
+def worker_response(result: object) -> bytes:
+    response = json.dumps({"ok": True, "result": result}).encode() + b"\n"
+    require(len(response) <= _REPORT_LIMIT, "Worker response is too large")
+    return response
+
+
+def submit_worker_review(
+    path: Path, submission: dict[str, object], *, read_test: bool = False
+) -> object:
+    action = "review-read-test" if read_test else "review-submit"
+    return _worker_exchange(path, {**submission, "action": action}, timeout=30)
 
 
 def _report_rejection(error: ValueError) -> str | None:
     """Return only fixed public categories, never validator or host details."""
     message = str(error)
+    if message.startswith("unsuccessful_attempt requires "):
+        return "invalid_attempt"
     if message.startswith(
         (
             "Missing required review criteria",
@@ -1961,12 +1953,15 @@ def _check_error_field(error_type: str, field: tuple[str | int, ...]) -> str | N
         or not 0 <= field[1] <= 9999
     ):
         return None
-    if field[0] == "checks" and field[-1] == "evidence" and error_type == "string_type":
-        return f"checks:{field[1]}:evidence"
+    if field[0] == "checks":
+        if field[-1] == "evidence" and error_type == "string_type":
+            return f"checks:{field[1]}:evidence"
+        if len(field) == 4 and field[-1] == "status" and error_type == "extra_forbidden":
+            return f"checks:{field[1]}:status"
     if field[0] == "review_checks":
         if field[-1] == "evidence" and error_type in {"string_type", "string_pattern_mismatch"}:
             return f"review_checks:{field[1]}:evidence"
-        if len(field) == 2 and error_type == "union_tag_invalid":
+        if len(field) == 2 and error_type in {"union_tag_invalid", "union_tag_not_found"}:
             return f"review_checks:{field[1]}:result"
     return None
 
@@ -2001,14 +1996,17 @@ def _reject_draft_validation(exc: ValidationError) -> NoReturn:
 
 
 def _parse_macos_draft(draft: dict[str, object]) -> ReportDraft | ValidationError:
+    from factory.runtime.reports.review_findings import validate_attempt
     from factory.runtime.state_io import DRAFT
 
     try:
-        return DRAFT.validate_python(draft)
+        parsed = DRAFT.validate_python(draft)
     except ValidationError as exc:
         if not verifier.has_forbidden_verdict(draft):
             _reject_draft_validation(exc)
         return exc
+    validate_attempt(parsed)
+    return parsed
 
 
 def _admit_macos_draft(
@@ -2308,8 +2306,9 @@ def worker_report_ingress(
                 request: Any = json.loads(payload)
                 if review_delivery is not None:
                     require(
-                        isinstance(request, dict) and request.get("action") == "review-submit",
-                        "Review ingress only accepts the assigned semantic reply",
+                        isinstance(request, dict)
+                        and request.get("action") in ("review-submit", "review-read-test"),
+                        "Expected a bound Review request",
                     )
                     try:
                         with use_environment(environment):
@@ -2322,6 +2321,7 @@ def worker_report_ingress(
                             "Invalid managed Review test context": "review_test_context",
                             "Missing managed Review test reading receipts": "review_test_reading",
                             "Invalid managed Review reply": "review_reply",
+                            "Invalid managed QA effect evidence": "qa_effect_evidence",
                             "Invalid managed QA resolution evidence": "qa_resolution_evidence",
                             "Invalid managed QA reply": "qa_reply",
                         }.get(str(exc))
@@ -2329,31 +2329,7 @@ def worker_report_ingress(
                             raise
                         self.wfile.write(json.dumps({"ok": False, "code": code}).encode() + b"\n")
                         return
-                    self.wfile.write(json.dumps({"ok": True, "result": result}).encode() + b"\n")
-                    return
-                if isinstance(request, dict) and request.get("action") == "run-check":
-                    check = PILOT_CHECK_REQUEST.validate_python(request)
-                    require(
-                        check["node_id"] == address.node_id
-                        and check["dispatch_id"] == address.dispatch_id
-                        and address.handle is not None,
-                        "Check belongs to another attempt",
-                    )
-                    assert address.handle is not None
-                    with use_environment(environment):
-                        result = run_check(
-                            ledger,
-                            address.node_id,
-                            check["check_id"],
-                            check["request_id"],
-                            expected_dispatch=address.dispatch_id,
-                            pilot_prompt={
-                                "operation_key": address.operation_key,
-                                "handle": address.handle,
-                                "generation": address.generation,
-                            },
-                        )
-                    self.wfile.write(json.dumps({"ok": True, "result": result}).encode() + b"\n")
+                    self.wfile.write(worker_response(result))
                     return
                 if isinstance(request, dict) and request.get("action") in {
                     "read-packet",
@@ -2496,7 +2472,7 @@ def _reconcile_pilot_attempt(
     release: Callable[[State, AttemptAddress], bool] | None = None,
 ) -> bool:
     """Record an injected trusted adapter's attempt-bound positive observation once."""
-    from factory.isolated_runs.binding import control_directory, read_binding, runtime_fingerprint
+    from factory.isolated_runs.binding import control_directory, read_binding
 
     control = control_directory()
     require(control is not None, "Pilot observation requires a bound Runtime")

@@ -1,15 +1,15 @@
 """Validate the returned Done Signal against the exact staged task files."""
 
-import json
-import re
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Annotated, Literal, NotRequired
 
 from pydantic import ConfigDict, Field, StringConstraints, TypeAdapter, with_config
 from typing_extensions import TypedDict
 
 from factory import file_reader
-from factory.decompose.contracts import Text
+from factory.decompose.contracts import LoadResult, Text
+from factory.decompose.graph.task_data import load_tasks
+from factory.decompose.staging.files import staged_files
 from factory.project.profile_io import sha
 
 Sha256 = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
@@ -34,33 +34,31 @@ class DoneSignal(TypedDict):
 DONE_SIGNAL = TypeAdapter[DoneSignal](DoneSignal)
 
 
+def staged_hashes(root: Path) -> dict[str, str]:
+    return {
+        path.relative_to(root).as_posix(): sha(file_reader.read_bytes(path))
+        for path in staged_files(root)
+    }
+
+
+def inspect_delivery(root: Path) -> tuple[dict[str, str], LoadResult]:
+    """The manifest and the published tasks must describe the very same file set."""
+    hashes = staged_hashes(root)
+    loaded = load_tasks(root)
+    cards = [Path(path) for task in loaded["tasks"].values() if (path := task["markdown_file"])]
+    names = [entry["relative_file"] for entry in loaded["envelopes"]]
+    names.extend(str(path.relative_to(root)) for path in cards)
+    if {Path(name).as_posix() for name in names} != hashes.keys():
+        loaded["errors"].append(
+            "Staging must contain exactly the task envelopes and referenced Markdown"
+        )
+    if len({path.name for path in cards}) != len(cards):
+        loaded["errors"].append("Duplicate published task filename")
+    return hashes, loaded
+
+
 def staged_manifest(root: Path) -> tuple[dict[str, str], int]:
-    expected: dict[str, str] = {}
-    count = 0
-    paths = sorted(root.rglob("*"))
-    if any(path.is_symlink() or not (path.is_dir() or path.is_file()) for path in paths):
-        raise ValueError("Staging contains an unsafe entry")
-    actual = {path.relative_to(root).as_posix() for path in paths if path.is_file()}
-    for envelope in sorted(root.rglob("task_result.json")):
-        raw = file_reader.read_bytes(envelope)
-        document = json.loads(raw)
-        if not isinstance(document, dict) or not isinstance(tasks := document.get("tasks"), list):
-            raise ValueError("Done Signal references an invalid task list")
-        count += len(tasks)
-        expected[envelope.relative_to(root).as_posix()] = sha(raw)
-        for task in tasks:
-            name = task.get("filename") if isinstance(task, dict) else None
-            if not isinstance(name, str) or not valid_markdown_name(name):
-                raise ValueError("Done Signal references an unsafe task filename")
-            path = envelope.with_name(name)
-            relative = path.relative_to(root).as_posix()
-            if relative in expected:
-                raise ValueError("Multiple tasks reference the same staged Markdown")
-            expected[relative] = sha(file_reader.read_bytes(path))
-    if expected.keys() != actual or not count:
-        raise ValueError("Staging must contain exactly the task envelopes and referenced Markdown")
-    return expected, count
-
-
-def valid_markdown_name(name: str) -> bool:
-    return re.fullmatch(r"[^/\\\x00]+\.md", name) is not None and not PureWindowsPath(name).drive
+    hashes, loaded = inspect_delivery(root)
+    if loaded["errors"]:
+        raise ValueError("; ".join(loaded["errors"]))
+    return hashes, len(loaded["tasks"])

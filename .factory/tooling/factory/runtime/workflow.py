@@ -26,7 +26,6 @@ from factory.isolated_runs.binding import (
     read_terminal_intent,
     request_worker,
     require_copy_grant,
-    runtime_fingerprint,
 )
 from factory.isolated_runs.contracts import owned_outputs
 from factory.maintenance import identity, reservation
@@ -37,7 +36,6 @@ from factory.project.profile_rules import project_checks as project_checks
 from factory.review.local_snapshot import matches_git_start
 from factory.review.protocol.shapes import ImprovementStart
 from factory.runtime import final_review, teacher, verification, verifier, workflow_query
-from factory.runtime.commands import evidence as check_evidence
 from factory.runtime.commands.evidence import check_generated, check_receipts
 from factory.runtime.commands.process import execute_check as execute_check
 from factory.runtime.contracts import (
@@ -54,6 +52,8 @@ from factory.runtime.contracts import (
     RetroNote,
     ReviewBinding,
     VerifierOwnerRecord,
+    active_commands,
+    runtime_fingerprint,
 )
 from factory.runtime.contracts import Config as Config
 from factory.runtime.contracts import Dispatch as Dispatch
@@ -75,13 +75,13 @@ from factory.runtime.scheduling import dispatch, intake, lifecycle_graph, recove
 from factory.runtime.scheduling import escalation as escalation
 from factory.runtime.scheduling.assignment import implement_packet as implement_packet
 from factory.runtime.scheduling.attempt_graph import advance, invalidate
+from factory.runtime.scheduling.claim_policy import next_ticket
 from factory.runtime.scheduling.orchestrator_graph import (
     Accept,
     Assign,
     Checkpoint,
     Hold,
     Verify,
-    assignment_ticket,
     orchestrator_graph,
 )
 from factory.runtime.scheduling.run_sessions import RunSessions
@@ -385,8 +385,7 @@ class Ledger(RunJournal):
             if attempt["status"] == "pending":
                 number = attempt["attempt"] + 1
                 require(
-                    ticket
-                    == assignment_ticket(state["run_id"], state["revision"], node_id, number),
+                    ticket == next_ticket(state, node_id),
                     "Missing or stale verification ticket; read workflow status",
                 )
                 state["nodes"][node_id] = {
@@ -397,31 +396,24 @@ class Ledger(RunJournal):
                 self.save(state, "verification_started", node=node_id, dispatch_id=ticket)
             else:
                 require(attempt.get("dispatch_id") == ticket, "Verification attempt changed")
-            obligations = finish_requirements.for_node(state, node, engine=True)
-            profile = state["config"]["_project"]["data"]
-            order = finish_requirements.ordered_commands(
-                profile,
-                [
-                    check
-                    for check in obligations["allowed_checks"]
-                    if check["kind"] != "observation"
-                ],
-            )
+            obligations, plan = finish_requirements.plan_for_node(state, node, engine=True)
         blockers: dict[str, str] = {}
         stopped_by: tuple[int, str] | None = None
-        for spec in order:
-            cid = spec["id"]
-            cost = finish_requirements.command_priority(profile, spec)
-            current = self.read()
-            known = any(
-                rec["node_id"] == node_id
-                and rec["dispatch_id"] == ticket
-                and rec["spec"]["id"] == cid
-                for rec in current.get("executions", {}).values()
-            )
-            if stopped_by is not None and cost > stopped_by[0] and not known:
-                blockers[cid] = f"Not run after unsuccessful check {stopped_by[1]}"
+        policies = obligations.get("approval_policies", {})
+        for cid, step in plan.items():
+            if cid in blockers:
                 continue
+            cost = step.priority
+            if stopped_by is not None and cost > stopped_by[0]:
+                # A resumed attempt must still reconcile previously started commands.
+                if not any(
+                    rec["node_id"] == node_id
+                    and rec["dispatch_id"] == ticket
+                    and rec["spec"]["id"] == cid
+                    for rec in self.read().get("executions", {}).values()
+                ):
+                    blockers[cid] = f"Not run after unsuccessful check {stopped_by[1]}"
+                    continue
             try:
                 op = verification.prepare(self, node_id, cid)
                 require(op.dispatch_id == ticket, "Verification attempt changed")
@@ -435,7 +427,23 @@ class Ledger(RunJournal):
                 continue
             if command["result"] == "RUNNING":
                 return command
-            if command["result"] != "PASS" and cid not in obligations.get("approval_policies", {}):
+            if command["result"] == "PASS":
+                continue
+            if command["result"] == "FAIL" and (
+                cid in policies
+                or (
+                    not policies.keys().isdisjoint(step.stages)
+                    and any(
+                        stage["id"] in policies and stage["result"] == "FAIL"
+                        for stage in self.check_results(command["execution_id"])
+                    )
+                )
+            ):
+                # Independent checks still owe their own evidence before owner approval.
+                dependent = finish_requirements.deferred_checks(plan, cid) - {cid, *step.stages}
+                for pending_id in dependent:
+                    blockers[pending_id] = f"Waiting for approval of {cid}"
+            else:
                 stopped_by = min(stopped_by, (cost, cid)) if stopped_by else (cost, cid)
         with mutation(self.root), self.locked(wait=True):
             state = self.read()
@@ -559,9 +567,7 @@ class Ledger(RunJournal):
             if not isinstance(permit, Assign):
                 raise Invalid("Already dispatched or unresolved; never redispatch blindly")
             p, profile_id = permit.pool, permit.profile
-            expected = assignment_ticket(
-                s["run_id"], s["revision"], node_id, current["attempt"] + 1
-            )
+            expected = next_ticket(s, node_id)
             require(
                 (dry_run and ticket is None) or expected == ticket,
                 "Missing or stale assignment ticket; read workflow status",
@@ -711,7 +717,7 @@ class Ledger(RunJournal):
 
     @staticmethod
     def active_commands(state: State) -> dict[str, ExecutionReceipt]:
-        return check_evidence.active_commands(state)
+        return active_commands(state)
 
     def reconcile_check(
         self, rid: str, abandon_unstarted: bool = False
@@ -870,19 +876,15 @@ class Ledger(RunJournal):
         self,
         graph: Graph | LockedGraph,
         reason: str,
-        *,
-        retry_tests: tuple[str, str, str, str] | None = None,
     ) -> None:
-        revisions.revise(self, graph, reason, retry_tests=retry_tests)
+        revisions.revise(self, graph, reason)
 
     def _revise_managed_correction(
         self,
         graph: Graph | LockedGraph,
         reason: str,
-        *,
-        retry_tests: tuple[str, str, str, str] | None = None,
     ) -> None:
-        revisions.revise(self, graph, reason, retry_tests=retry_tests, managed_correction=True)
+        revisions.revise(self, graph, reason, managed_correction=True)
 
     def reintake(
         self,
@@ -904,10 +906,9 @@ class Ledger(RunJournal):
         dry_run: bool = False,
         expected_dispatch: str | None = None,
         evidence_dispatch: str | None = None,
-        readiness_dispatch: str | None = None,
     ) -> dict[str, object] | None:
         with nullcontext() if dry_run else self.locked():
-            return recovery_graph.execute(
+            return recovery_graph.retry(
                 self,
                 self.read(),
                 recovery_graph.Retry(
@@ -918,7 +919,6 @@ class Ledger(RunJournal):
                     dry_run,
                     expected_dispatch,
                     evidence_dispatch,
-                    readiness_dispatch,
                 ),
             )
 
@@ -938,9 +938,7 @@ class Ledger(RunJournal):
 
     def resume_task(self, task_id: str, evidence: str, *, stop_id: str | None = None) -> None:
         with reservation(self.root), self.locked():
-            recovery_graph.execute(
-                self, self.read(), recovery_graph.ResumeTask(task_id, evidence, stop_id)
-            )
+            recovery_graph.resume_task(self, self.read(), task_id, evidence, stop_id)
 
     def request_approval(self, node_id: str, dispatch_id: str, raw: object) -> ApprovalRequest:
         with reservation(self.root), mutation(self.root), self.locked(wait=True):
@@ -979,6 +977,7 @@ class Ledger(RunJournal):
             self.save(
                 state,
                 "approval_requested",
+                approval=request,
                 node=node_id,
                 dispatch_id=dispatch_id,
                 request_id=request["id"],
@@ -987,9 +986,7 @@ class Ledger(RunJournal):
 
     def resume_approved(self, node_id: str, request_id: str, evidence: str) -> None:
         with reservation(self.root), mutation(self.root), self.locked():
-            recovery_graph.execute(
-                self, self.read(), recovery_graph.ResumeApproval(node_id, request_id, evidence)
-            )
+            recovery_graph.resume_approval(self, self.read(), node_id, request_id, evidence)
 
     def _verified_review_checks(
         self, state: State, nodes: dict[str, Node], node: Node

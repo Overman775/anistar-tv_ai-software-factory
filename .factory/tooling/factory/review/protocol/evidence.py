@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from pydantic import TypeAdapter, ValidationError
 
-from factory.review.command_plan import receipt_errors
+from factory.review.check_receipts import receipt_errors
 from factory.review.protocol.artifact_io import Document, load_object
 from factory.review.protocol.contracts import (
     feature_bytes,

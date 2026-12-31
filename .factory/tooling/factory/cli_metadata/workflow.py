@@ -421,7 +421,7 @@ WORKFLOW_HELP = (
         "Run an assigned check and record its execution.",
         RUN
         + " Use the assigned check ID and exact dispatch ID. The node needs a bound session, its project-checks reservation, and confirmed native packet delivery when applicable. --request is a stable string for this logical request.",
-        "Starts the registered project command and records its execution. For the same node, dispatch and request ID, an identical call returns or reconciles the existing execution. Reuse the same request ID if stdout was lost. A check may return ok: true with result.result set to RUNNING, PASS, FAIL or BLOCKED. When finished, get evidence and composite stage results from checks results EXECUTION_ID.",
+        "Starts the registered project command and records its execution. For the same node, dispatch and request ID, an identical call returns or reconciles the existing execution. Reuse the same request ID if stdout was lost. A check may return ok: true with result.result set to RUNNING, PASS, FAIL or BLOCKED. BLOCKED includes the runner's reason. When finished, get evidence and composite stage results from checks results EXECUTION_ID.",
         "NODE CHECK --request REQUEST_ID --dispatch DISPATCH",
         "NODE CHECK --request REQUEST_ID --dispatch DISPATCH --dry-run",
         writes=("workflow-state", "output-files"),
@@ -431,7 +431,7 @@ WORKFLOW_HELP = (
         "checks results",
         "Read a check's durable results and receipts.",
         "The execution ID from checks run, its dry run, or the matching assignment evidence. Results require a finished execution.",
-        "Prints the finished check and its composite stage receipts. An unknown or unfinished execution is rejected.",
+        "Prints the finished check and its composite stage receipts, including any recorded reason for BLOCKED. An unknown or unfinished execution is rejected.",
         "EXECUTION",
     ),
     details(

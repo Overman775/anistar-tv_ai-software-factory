@@ -2,52 +2,42 @@
 
 ## Artifact
 
-The Planning run retains the working evidence, cited questions, owner answers, draft and review in SQLite. Resume by run ID. Read its bound worker packet to continue an assignment. Published plans are ordinary Markdown in the agreed project location.
+Resume by run ID. Use SQLite evidence, cited questions, owner answers,
+draft and review. Continue assignments from their bound packet.
 
 ## Minimum Working Map
 
-Keep only information needed to continue honest reasoning:
-
-- stable source snapshot/reference and desired outcome;
-- confirmed facts with evidence level and source;
-- user-confirmed and AI-delegated decisions;
-- open decision branches and their dependencies;
-- contradictions between source, repository facts, and answers;
-- external/research/out-of-scope handling;
-- impact of the latest answer on scope, behavior, solution boundary, contracts,
-  readiness, QA, and likely handoff.
-- exact user directive mode: normal, explicit no-plan, or delegated planning;
-- requested continuation: plan only, direct implementation, or decomposition.
-
-This is a decision ledger, not a seven-section plan. Do not assign revision,
-approval status, estimates, task IDs, or decomposition metadata.
+Record outcome, fixed source, exact directive and requested continuation.
+Track facts with evidence level and location, choices and authority,
+dependencies, contradictions, exclusions, research and external handling.
+Keep `USER_DECISION` open against a stable question ID. No revision,
+approval or task metadata here.
 
 ## Recursive Question Loop
 
-Build an internal v0 before asking. Look up facts in the environment instead of
-asking the user. Batch Reality Check by semantic surface or owning
-module/contract, reuse evidence across the session, and ask only decisions that
-materially change the plan. Allow one narrow lookup follow-up for an unresolved
-critical contradiction or blocker; never search repeatedly for harmless
-uncertainty, wording, or individual symbols.
+Before asking, build a working map. Batch project and external research
+by contract and reuse evidence across the session. Verify authoritative
+source and version. Allow one narrow lookup follow-up for a
+critical contradiction or blocker.
 
-- Ask dependent decisions one at a time, with recommended answer and impact.
-- A small batch is allowed only for genuinely independent decisions.
-- Under delegated planning, do not ask `ASK` questions. Select the recommended
-  evidence-backed option, record exact rationale and AI-delegated provenance,
-  then run the same impact scan. `BLOCK` facts remain blockers.
-- After every answer, update the working map and run an impact scan:
-  compare with source/repository facts and earlier decisions; trace affected
-  capabilities, flow, ownership, contracts, readiness, QA, and handoff; then
-  resolve, ask, or bound every newly revealed branch.
-- A contradiction is a new decision point, not permission to guess or silently
-  prefer the newest statement.
+- Ask only material choices. Explain alternatives, impact and recommendation.
+  Ask dependent questions one at a time. Batch only independent decisions.
+- Under explicit delegation settle `ASK` choices with rationale and provenance.
+  A missing required fact remains `BLOCK`.
+- After every answer or delegated choice append it with its source.
+  Check against code and prior decisions. Keep conflicting answers.
+  Reopen affected branches across capabilities, flows, ownership,
+  contracts, readiness, QA and handoff.
 
-No question-count exit exists. Stop discovery only when every material branch
-is resolved or explicitly handled as `EXTERNAL`, `RESEARCH`, or `OUT_OF_SCOPE`,
-and no unresolved contradiction prevents an honest ready plan. An unresolved
-required fact remains `BLOCKED_REQUIREMENTS` at session level.
+Before any candidate resolve every material branch or explicitly bound it
+as `EXTERNAL`, `RESEARCH` or `OUT_OF_SCOPE`. An unresolved required fact
+means `BLOCKED_REQUIREMENTS` regardless of question count.
 
 ## Candidate and Preflight Loop
 
-Architect returns the complete draft and any execution sketch through its dispatch. Validate machine structure with `cli planning validate --phase draft --plan CANDIDATE --json`. The coordinator independently checks scope, behavior, architecture, coverage, external handling, QA and the source of each decision. Resolve semantic gaps with the owner or delegated authority. Preserve the current public revision until approval and publication. Version semantics and the canonical template are in the [plan contract](plan-contract.md).
+Require Architect's full draft and any sketch on the dispatch.
+Independently check meaning, coverage, architecture, external handling,
+QA and decision sources. Resolve semantic gaps with the owner or
+delegated authority before validation. Then run
+`cli planning validate --phase draft --plan CANDIDATE --json` and follow
+[draft recording and approval](plan-contract.md#transactional-persistence-and-approval).

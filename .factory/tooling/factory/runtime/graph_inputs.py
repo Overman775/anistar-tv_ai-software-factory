@@ -333,16 +333,15 @@ def approved_plan_graph(
     directive: str | None = None,
 ) -> ProposedGraph:
     graph = deepcopy(execution)
-    source = upstream.approved_plan(root, plan, scope)
+    text = file_reader.read_bytes(relative(root, plan)).decode("utf-8")
+    source = upstream.plan_identity(text, plan, scope)
     if selected_acceptance_ids is not None:
         source["selected_acceptance_ids"] = selected_acceptance_ids
     if directive is not None:
         source["directive"] = directive
     graph["sources"][source_id] = source
     if decomposition_run is not None:
-        inherited = upstream.decomposition(
-            root, file_reader.read_text(relative(root, plan), encoding="utf-8"), decomposition_run
-        )
+        inherited = upstream.decomposition(root, text, decomposition_run)
         source["decomposition_run"], source["upstream_tasks"] = decomposition_run, inherited
         accepts = {node["task"]: node["id"] for node in graph["nodes"] if node["stage"] == "accept"}
         missing = inherited.keys() - graph["tasks"].keys()

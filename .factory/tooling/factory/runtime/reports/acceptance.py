@@ -11,22 +11,18 @@ from factory.tasks.criteria import criteria_map as criteria_map
 from factory.tasks.criteria import ensure as ensure
 from factory.tasks.criteria import ids as ids
 from factory.tasks.criteria import plan_criteria as plan_criteria
+from factory.tasks.criteria import task_criteria
 
 
 def check_plan(task: Task, available: dict[str, Criterion]) -> None:
-    selected = ids(task.get("acceptance_ids"), "task acceptance_ids", empty=True)
-    contributions = ids(
-        task.get("contributes_to_acceptance_ids", []), "contributes_to_acceptance_ids", empty=True
+    selected, contributions, local_ids = task_criteria(
+        task.get("acceptance_ids"),
+        task.get("contributes_to_acceptance_ids", []),
+        task.get("local_acceptance_criteria", []),
     )
     ensure(
         selected <= set(available) and contributions <= set(available),
         "Unknown task acceptance criterion",
-    )
-    local = task.get("local_acceptance_criteria", [])
-    local_ids = {"local:" + cid for cid in criteria_map(local)} if local else set()
-    ensure(
-        selected or (contributions and local_ids),
-        "Missing task acceptance_ids or local contribution acceptance",
     )
     if contributions:
         if not (isinstance(task.get("parent_plan_ref"), str) and task["parent_plan_ref"].strip()):
@@ -46,16 +42,6 @@ def check_plan(task: Task, available: dict[str, Criterion]) -> None:
         known.add(cid)
         covered |= refs
     ensure(covered == selected, "Acceptance criterion has no required check")
-
-
-def has_failed_observation(specifications: list[CheckSpec], checks: list[CheckResult]) -> bool:
-    observed = {spec["id"] for spec in specifications if spec["kind"] == "observation"}
-    return any(
-        check["id"] in observed
-        and check.get("result") == "FAIL"
-        and bool(check.get("evidence", "").strip())
-        for check in checks
-    )
 
 
 def duplicate_check_ids(checks: list[CheckResult]) -> set[str]:

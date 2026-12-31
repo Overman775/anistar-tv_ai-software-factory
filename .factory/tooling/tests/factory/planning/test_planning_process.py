@@ -170,6 +170,26 @@ class PlanningProcessTests(unittest.TestCase):
         assert repository.history(self.root, run_id) == history
         assert repository.get(self.root, run_id) == before
 
+    @pytest.mark.level("integration")
+    def test_claim_checks_the_actual_context_handler_before_reserving(self) -> None:
+        self.in_process = True
+        package = self.config.parent / "tooling/factory"
+        with patch.object(engine, "PACKAGE", package):
+            self.intake()
+            history = current_database().processes.history(self.root, self.run_id)
+            context = package / "context/context.py"
+            original = context.read_bytes()
+            context.write_bytes(original + b"\n# changed context handler\n")
+            status = self.call("status")
+            self.assertEqual("restore_handlers", status["action"])
+            self.assertFalse(status["handlers_match"])
+            error = self.call("claim", ok=False, request="same")["error"]["message"]
+            self.assertIn("handlers changed", error)
+            self.assertEqual(history, current_database().processes.history(self.root, self.run_id))
+            context.write_bytes(original)
+            (package / "notes.md").write_text("Not an executable module.")
+            self.assertEqual("spawn", self.call("claim", request="same")["action"])
+
     def intake(self, *extra: str) -> None:
         self.run_id = self.call(
             "init",

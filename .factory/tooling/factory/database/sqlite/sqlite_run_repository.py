@@ -66,9 +66,10 @@ def has_current(root: Path) -> bool:
         raise Invalid(f"Workflow database: {exc}") from exc
 
 
-def worker_pool_available(root: Path, pool: str, profile_limit: int) -> bool:
+def worker_pool_available(root: Path, pool: str, profile_limit: int, dispatch: str) -> bool:
     with workflow_db.read_only(), workflow_db.database(root) as db:
-        return workflow_db.shared_pool_available(db, root, pool, profile_limit)
+        db.execute("BEGIN")
+        return workflow_db.shared_pool_available(db, root, pool, profile_limit, dispatch)
 
 
 def create_run(root: Path, state: State, evidence: tuple[artifacts.Artifact, ...]) -> None:
@@ -255,6 +256,7 @@ def commit_archive(
             state["teacher_seed_id"] = graph_documents.write(
                 db, "teacher-seed", review.model_dump(mode="json")
             )
+        workflow_db.retire_shared_requests(db, state["run_id"])
         sqlite_history_repository.seal_run(db, root, state, usage, pending)
         if review is not None and state["origin"] == "direct":
             sqlite_teacher_job_repository.insert_event(db, review)

@@ -10,7 +10,7 @@ import pytest
 from factory.project.contracts import Policy
 from factory.project.profile_io import load_profile, snapshot, validate_snapshot
 from factory.project.profile_rules import required_checks
-from factory.project.skill_gates import run_decomposition_gates
+from factory.project.skill_gates import check_decomposition_gates
 
 
 @pytest.mark.level("integration")
@@ -46,7 +46,7 @@ gates:
 """)
 
     def run_gate(self, policy: Policy | None = None) -> list[str]:
-        return run_decomposition_gates(
+        gates = check_decomposition_gates(
             policy or load_profile(self.manifest),
             {"t": {}},
             [],
@@ -54,11 +54,12 @@ gates:
             self.lock,
             self.root / "output",
         )
+        return [check["status"] for gate in gates for check in gate["checks"]]
 
     def test_success_and_no_implement_leak(self) -> None:
         policy = load_profile(self.manifest)
         self.assertEqual([], required_checks(policy["data"], {"scope": ["app.py"]}))
-        self.assertEqual([], self.run_gate(policy))
+        self.assertEqual(["PASS"], self.run_gate(policy))
         receipt = json.loads((self.root / "output/decomposition-gates.json").read_text())
         self.assertEqual("PASS", receipt["status"])
         self.assertTrue(receipt["artifact_hash"])
@@ -69,7 +70,7 @@ gates:
         self.script.write_text(
             'import json\nprint(json.dumps({"status":"FAIL","message":"invalid task","evidence":["stdin"]}))\nraise SystemExit(1)'
         )
-        self.assertTrue(self.run_gate())
+        self.assertEqual(["FAIL"], self.run_gate())
         receipt = json.loads((self.root / "output/decomposition-gates.json").read_text())
         self.assertEqual("FAIL", receipt["status"])
 
@@ -78,7 +79,7 @@ gates:
         pinned = snapshot(policy, source="test")
         validate_snapshot(pinned)
         self.script.write_text("raise SystemExit(0)")
-        self.assertTrue(self.run_gate(policy))
+        self.assertEqual(["BLOCKED"], self.run_gate(policy))
         from factory.project.profile_io import fingerprint
 
         del pinned["files"]["check.py"]
@@ -89,11 +90,11 @@ gates:
 
     def test_timeout_and_artifact_mutation(self) -> None:
         self.script.write_text("import time\ntime.sleep(3)")
-        self.assertTrue(self.run_gate())
+        self.assertEqual(["BLOCKED"], self.run_gate())
         self.script.write_text(
             'from pathlib import Path\nPath("tasks/task.json").write_text("changed")'
         )
-        self.assertTrue(self.run_gate())
+        self.assertEqual(["BLOCKED"], self.run_gate())
 
     def test_nested_profile_uses_project_root_and_pins_script(self) -> None:
         folder = self.root / ".factory/custom/policy"
@@ -108,16 +109,16 @@ gates:
         profile.write_text(self.manifest.read_text().replace("check.py", relative))
         policy = load_profile(profile)
         self.assertEqual(str(self.root.resolve()), policy["workspace"])
-        self.assertEqual([], self.run_gate(policy))
+        self.assertEqual(["PASS"], self.run_gate(policy))
         pinned = snapshot(policy, source="test")
         self.assertEqual(".factory/custom/policy", pinned["profile_root"])
         validate_snapshot(pinned)
         script.write_text("raise SystemExit(0)")
-        self.assertTrue(self.run_gate(policy))
+        self.assertEqual(["BLOCKED"], self.run_gate(policy))
 
     def test_crash_is_blocked_not_violation(self) -> None:
         self.script.write_text('raise RuntimeError("broken validator")')
-        self.assertTrue(self.run_gate())
+        self.assertEqual(["BLOCKED"], self.run_gate())
         receipt = json.loads((self.root / "output/decomposition-gates.json").read_text())
         self.assertEqual("BLOCKED", receipt["status"])
 
@@ -136,7 +137,7 @@ gates:
         second["execution"]["inputs"] = ["broken.py"]
         data["gates"][0]["checks"].append(second)
         self.manifest.write_text(yaml.safe_dump(data))
-        self.assertTrue(self.run_gate())
+        self.assertEqual(["FAIL", "BLOCKED"], self.run_gate())
         receipt = json.loads((self.root / "output/decomposition-gates.json").read_text())
         self.assertEqual("FAIL", receipt["status"])
         self.assertEqual(["FAIL", "BLOCKED"], [c["status"] for c in receipt["gates"][0]["checks"]])

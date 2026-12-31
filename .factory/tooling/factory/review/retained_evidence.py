@@ -15,7 +15,8 @@ from factory.review.check_receipt_contract import (
     CheckStageResult,
     CommandProvenance,
 )
-from factory.review.command_plan import mode_for, receipt_errors, stage_execution_id, stages_for
+from factory.review.check_receipts import mode_for, receipt_errors, stage_execution_id
+from factory.review.command_plan import resolve_command
 from factory.review.protocol.contracts import wire_identity
 from factory.review.protocol.shapes import CommandResult, CompletedTool, GitHash
 from factory.review.report_versions import versioned_report
@@ -254,7 +255,7 @@ def _diagnosis_primary(
             "argv": original["argv"],
             "cwd": original["cwd"],
             "timeout_seconds": original["timeout_seconds"],
-            "mode": mode_for(stages_for(manifest, key)[index]),
+            "mode": mode_for(resolve_command(manifest, key).stages[index]),
             "plan_hash": candidate[0].get("plan_hash"),
             "candidate_input_hash": candidate[0].get("input_hash"),
         }

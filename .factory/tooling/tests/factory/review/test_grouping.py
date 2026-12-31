@@ -15,7 +15,14 @@ import yaml
 
 from factory.processes import engine
 from factory.processes.records import ProcessRun, ProcessState
-from factory.review import group_actions, group_diff, group_reading, grouping, grouping_owner
+from factory.review import (
+    cycle_runtime,
+    group_actions,
+    group_diff,
+    group_reading,
+    grouping,
+    grouping_owner,
+)
 from factory.review.grouping_records import Group, Operation, Side
 from factory.runtime.contracts import ReviewGrouping
 from factory.runtime.workflow_config import review_grouping
@@ -347,7 +354,12 @@ class GroupActionTests(unittest.TestCase):
         lost.status = "failed"
         engine.claim(run, offer)
         helper = run.state.attempts[node][-1]
+        old = group_actions.packet(run, lost, {})
+        issued = group_actions.packet(run, helper, {})
+        self.assertIsNone(cycle_runtime.reserved_worker(run, node, old))
+        self.assertIs(cycle_runtime.reserved_worker(run, node, issued), helper)
         helper.handle, helper.status = "helper-session", "running"
+        self.assertIsNone(cycle_runtime.reserved_worker(run, node, issued))
         ticket = ["--id", node, "--dispatch", helper.dispatch, "--handle", helper.handle]
         with self.assertRaisesRegex(Invalid, "cannot read a different group"):
             apply(

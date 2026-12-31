@@ -1,22 +1,14 @@
 # Reviewer completion gates
 
-## Main ticket
-
-Account for every applicable gate across the three directions. Ground each
-assessment in the pin for the current snapshot, and each requirement claim in
-its source and applicable receipt. Challenge weak PASS and
-`NOT_APPLICABLE` assessments using primary evidence. A confirmed additional
-finding may use `gate_id: null`.
-
-Submit three [direction results](../../skills/factory-code-review/references/lens-result.md)
-on the single `reviewer-main` ticket. Each direction uses
-`"done_signal": "COMPLETE"` after accounting for its gates and
-`"done_signal": "FAILED"` for an explicit failed handoff. QA supplies the verdict.
-
-## Follow-up
-
-Answer the exact question and criterion on the pinned snapshot. A targeted
-answer continues the main session and preserves prior finding IDs. An
-independent answer comes from a fresh isolated session and states its own
-evidence. A `cross-check` needs an independent reference and the observed
-result. Record any remaining evidence gap.
+- Main ticket — cover each assigned gate once in its own direction.
+  `PASS` and `FINDING` need current evidence. Link each `FINDING` to a valid
+  finding. Use `gate_id: null` for an additional discovery.
+- All `core_criteria` are universal. Never return `NOT_APPLICABLE` for them.
+  If the change preserves a boundary, show why with evidence for `PASS`.
+  Reserve `NOT_APPLICABLE` with a reason for conditional gates.
+- Use `NOT_RUN` with a reason for missing evidence, including ungrounded
+  `SYS-INTENT`. That leaves Review incomplete. Preserve supported results.
+- Use `done_signal: COMPLETE` on each direction to submit the assessment.
+  QA determines the verdict.
+- Follow-up — match question, criterion and snapshot. Show the independent
+  expectation and actual result for a cross-check, or state what is missing.

@@ -8,7 +8,7 @@ from factory.decompose.graph.task_data import normalized_plan_hash
 from factory.dependency_graph import compile_dependencies
 from factory.graphs.program import Operations
 from factory.planning.plan_revision import PlanRevision
-from factory.planning.validate_plan import validate
+from factory.planning.plan_rules import validate
 from factory.processes import publication
 from factory.processes.engine import Offer, active, offer, register
 from factory.processes.records import PlanningPredecessor, ProcessRun

@@ -51,7 +51,7 @@ from factory.runtime.lessons import (
     lookup,
     publish,
 )
-from factory.runtime.workflow_core import digest, graph_identity, relative, require
+from factory.runtime.workflow_core import digest, graph_identity, handler_version, relative, require
 from factory.runtime.workspace import checkout_ref
 
 Event = TeacherJob
@@ -80,19 +80,8 @@ def read_event(root: Path, key: str, *, jobs: TeacherJobRepository | None = None
     return jobs.read(root, key)
 
 
-HANDLER_FILES = (
-    "graphs/definition.py",
-    "graphs/program.py",
-    "dependency_graph.py",
-    "runtime/workflow_core.py",
-    "runtime/teacher.py",
-    "runtime/knowledge/teacher_models.py",
-    "runtime/scheduling/teacher_dispatch.py",
-)
-
-
 def handler_hashes() -> dict[str, str]:
-    return {path: digest((PACKAGE / path).read_bytes()) for path in HANDLER_FILES}
+    return handler_version(PACKAGE.parent)
 
 
 def require_checkout(root: Path, event: TeacherJob) -> None:
@@ -297,7 +286,7 @@ def run_review_event(state: State) -> TeacherJob:
     return TeacherJob(
         graph_entry=name,
         definitions=teacher_definitions(state["definitions"], name),
-        handlers={path: config["_files"][str(engine / "factory" / path)] for path in HANDLER_FILES},
+        handlers=handler_version(engine, captured=config["_files"]),
         kind="accept",
         operation="capture",
         incident=state["run_id"],

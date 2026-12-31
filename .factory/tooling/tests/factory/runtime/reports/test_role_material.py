@@ -171,6 +171,41 @@ class SpecialistTests(unittest.TestCase):
         self.assertNotIn("doc-writer", status["task_routes"]["label"]["roles"])
 
     @pytest.mark.level("integration")
+    def test_blocked_document_can_be_corrected_before_submission(self) -> None:
+        f = self.f
+        docs = ["guide.md"]
+        (f.root / "guide.md").write_text("Export settings")
+        f.g["tasks"]["label"].update(kind="docs", scope=docs, write_scope=docs)
+        node = "docs-label"
+        self.start(node)
+        report = f.report(
+            node,
+            "BLOCKED",
+            stage_result="BLOCKED_VERIFY",
+            evidence="The CLI help omits the timeout default",
+            unsuccessful_attempt={
+                "attempted_work": "Read CLI help",
+                "unmet_requirement": "Confirm timeout default",
+                "evidence": "No default listed",
+            },
+        )
+        before = f.ledger.read()
+        draft = dict(report)
+        del draft["files"]
+        for submit in (False, True):
+            with self.assertRaisesRegex(Invalid, "unsuccessful_attempt"):
+                f.ledger.prepare_report(node, draft, [], submit=submit)
+            self.assertEqual(before, f.ledger.read())
+        with self.assertRaisesRegex(Invalid, "unsuccessful_attempt"):
+            f.ledger.finish(node, report)
+        self.assertEqual(before, f.ledger.read())
+
+        del draft["unsuccessful_attempt"]
+        fixed = f.ledger.prepare_report(node, draft, [], submit=True)
+        f.ledger.finish(node, fixed)
+        self.assertEqual("blocked", f.ledger.read()["nodes"][node]["status"])
+
+    @pytest.mark.level("integration")
     def test_docs_resume_and_verify_both_documents_and_links(self) -> None:
         f = self.f
         docs = ["api.md", "guide.md"]

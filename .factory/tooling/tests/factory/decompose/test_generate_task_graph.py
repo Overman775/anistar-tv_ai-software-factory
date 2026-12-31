@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -10,10 +9,11 @@ from typing import Any
 
 import pytest
 
-from factory.decompose import generate_task_graph as graph
-from factory.decompose.graph.task_data import load_tasks
-from factory.decompose.graph.validation import validate_markdown_files
-from factory.decompose.staging.metadata import project
+from factory.decompose.graph.relations import check_deferred_cycles, check_mixed_relation_cycles
+from factory.decompose.graph.task_data import load_source_lock, load_tasks
+from factory.decompose.graph.validation import validate_dependencies, validate_markdown_files
+from factory.decompose.staging.manifest import staged_manifest
+from factory.tasks.criteria import plan_criteria
 from tests import CLI
 from tests.factory.decompose.fixture_task_graph import TaskGraphFixture
 from tests.fixture_bundle import ROOT as FIXTURE_ROOT
@@ -23,6 +23,91 @@ from tests.fixture_bundle import ROOT as FIXTURE_ROOT
 class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
     def setUp(self) -> None:
         TaskGraphFixture.__init__(self, self.addCleanup)
+
+    def test_complete_manifest_and_graph_include_the_same_nested_envelopes(self) -> None:
+        first, second = self.task(), self.task("orders-history-02")
+        self.write_tasks([first, second])
+        regular = self.tasks_dir / "generated"
+        other = self.tasks_dir / ".draft [orders]"
+        other.mkdir()
+        (regular / second["filename"]).rename(other / second["filename"])
+        data = json.loads((regular / "task_result.json").read_bytes())
+        # One producer covers a capability declared in the other envelope as well.
+        data["capability_coverage"][0]["task_ids"].append(second["id"])
+        card = other / second["filename"]
+        card.write_text(card.read_text().replace("CAP-02", "CAP-01, CAP-02"))
+        for directory, task, coverage in zip(
+            (regular, other), (first, second), data["capability_coverage"], strict=True
+        ):
+            part = dict(
+                data,
+                tasks=[task],
+                capability_coverage=[coverage],
+                total_min_hours=6,
+                total_max_hours=8,
+            )
+            (directory / "task_result.json").write_text(json.dumps(part))
+
+        hashes, count = staged_manifest(self.tasks_dir)
+        self.assertEqual((4, 2), (len(hashes), count))
+        loaded = load_tasks(self.tasks_dir)
+        self.assertEqual(set(loaded["tasks"]), {first["id"], second["id"]})
+        self.assertEqual([], loaded["errors"])
+        result = self.run_cli("--core-only", "--json")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(count, json.loads(result.stdout)["task_count"])
+
+    def test_malformed_coverage_is_a_graph_failure_with_diagnostics(self) -> None:
+        self.write_tasks([self.task()])
+        path = self.tasks_dir / "generated/task_result.json"
+        data = json.loads(path.read_bytes())
+        data["capability_coverage"][0]["coverage"] = []
+        path.write_text(json.dumps(data))
+        result = self.run_cli("--core-only", "--json")
+        self.assertEqual(1, result.returncode)
+        self.assertNotIn("Traceback", result.stderr)
+        proof = json.loads(result.stdout)
+        self.assertEqual("FAIL", proof["status"])
+        self.assertIn("coverage", str(proof["diagnostics"]))
+
+    def test_only_one_matching_task_header_can_cross_into_implementation(self) -> None:
+        task = self.task(blocked_by=["API access, including `sandbox`", "Artwork"])
+        tasks = self.write_tasks([task])
+        envelopes = load_tasks(self.tasks_dir)["envelopes"]
+        path = self.tasks_dir / "generated" / task["filename"]
+        card = path.read_text()
+        for old, replacement in (
+            ("orders-plan, revision 2", "other-orders-plan, revision 12"),
+            ("revision 2", "revision 20"),
+            ("- **ID:**", "## Example\n- **ID:**"),
+            ("- **ID:**", "- **ID:** orders-list-core-01\n- **ID:**"),
+            ("AC-01", "AC-01\n- **Acceptance criteria:** AC-05"),
+            ("AC-01", "AC-01, XAC-03"),
+            ("**Depends on:** —", "**Depends on:** orders-other-02"),
+            ("**Parent task:** —", "**Parent task:** orders-other-02"),
+            ("**Blocked by:** API access, including `sandbox`, Artwork", "**Blocked by:** —"),
+        ):
+            with self.subTest(replacement=replacement):
+                self.assertIn(old, card)
+                path.write_text(card.replace(old, replacement))
+                self.assertTrue(validate_markdown_files(tasks, envelopes))
+        path.write_text(
+            card.replace("orders-plan, revision 2", "`orders-plan`, revision `2` ([plan](plan.md))")
+            + "\n## Example\n- **ID:** unrelated\n"
+        )
+        self.assertEqual([], validate_markdown_files(tasks, envelopes))
+
+    def test_preparation_needs_an_executable_acceptance_contract(self) -> None:
+        producer, closer = self.contributor_pair()
+        producer.update(purpose="technical_preparation", consumers=[closer["id"]])
+        self.write_tasks([producer, closer])
+        self.assertEqual(0, self.run_cli("--core-only").returncode)
+        for field in ("contributes_to_acceptance_ids", "local_acceptance_criteria"):
+            with self.subTest(missing=field):
+                self.write_tasks([{**producer, field: []}, closer])
+                result = self.run_cli("--core-only")
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn("acceptance", result.stderr)
 
     def test_markdown_unreadable_after_load(self) -> None:
         for mutation in ("remove", "invalid encoding"):
@@ -43,104 +128,7 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
                     )
                 )
 
-    def test_metadata_projection_derives_totals_without_writing_inputs(self) -> None:
-        labels = (
-            "ID",
-            "Plan source",
-            "Covers capabilities",
-            "Acceptance criteria",
-            "Contribution to plan criteria",
-            "Purpose",
-            "Scope",
-            "Estimate",
-            "Parent task",
-            "Depends on",
-            "Blocked by",
-        )
-        prose = "\n## 1. Context\n\nUnchanged author prose.\n"
-        markdown = "# Author title\n" + "".join(f"- **{name}:** old\n" for name in labels) + prose
-        task = self.task()
-        self.write_tasks([task], markdown=markdown)
-        envelope_path = self.tasks_dir / "generated/task_result.json"
-        envelope = json.loads(envelope_path.read_text())
-        envelope["total_min_hours"] = 999
-        envelope_path.write_text(json.dumps(envelope))
-        result = project(self.tasks_dir, self.source_lock)
-        rendered = result["envelopes"]
-        self.assertIsInstance(rendered, dict)
-        self.assertEqual(
-            task["estimate"]["min_hours"], rendered[str(envelope_path)]["total_min_hours"]
-        )
-        self.assertEqual(999, json.loads(envelope_path.read_text())["total_min_hours"])
-        doc = self.tasks_dir / "generated" / task["filename"]
-        self.assertEqual(markdown, doc.read_text())
-        documents = result["documents"]
-        self.assertIsInstance(documents, dict)
-        self.assertTrue(documents[str(doc)].endswith(prose))
-        literal = self.root / "tasks [draft]"
-        shutil.copytree(self.tasks_dir, literal)
-        neighbor = self.root / "tasks d"
-        shutil.copytree(self.tasks_dir, neighbor)
-        (neighbor / "generated/task_result.json").write_text("{}", encoding="utf-8")
-        literal_result = project(literal, self.source_lock)
-        self.assertEqual(
-            list(result["documents"].values()), list(literal_result["documents"].values())
-        )
-        self.assertEqual(
-            list(result["envelopes"].values()), list(literal_result["envelopes"].values())
-        )
-
-    def test_projection_covers_cross_envelope_tasks_and_final_plan_link(self) -> None:
-        labels = (
-            "ID",
-            "Plan source",
-            "Covers capabilities",
-            "Acceptance criteria",
-            "Contribution to plan criteria",
-            "Purpose",
-            "Scope",
-            "Estimate",
-            "Parent task",
-            "Depends on",
-            "Blocked by",
-        )
-        markdown = (
-            "# Title\n"
-            + "".join(f"- **{name}:** old\n" for name in labels)
-            + "\n## Context\nProse\n"
-        )
-        first = self.task("orders-first-01")
-        second = self.task("orders-second-02")
-        self.write_tasks([first, second], markdown=markdown)
-        one_path = self.tasks_dir / "generated/task_result.json"
-        one = json.loads(one_path.read_text())
-        two = dict(one)
-        one["tasks"] = [first]
-        one["capability_coverage"] = [
-            {
-                "capability_id": "CAP-01",
-                "coverage": "complete",
-                "task_ids": [first["id"], second["id"]],
-            }
-        ]
-        two["tasks"] = [second]
-        two["capability_coverage"] = []
-        one_path.write_text(json.dumps(one))
-        second_dir = self.tasks_dir / "second"
-        second_dir.mkdir()
-        second_path = second_dir / second["filename"]
-        (self.tasks_dir / "generated" / second["filename"]).rename(second_path)
-        (second_dir / "task_result.json").write_text(json.dumps(two))
-        projected = project(self.tasks_dir, self.source_lock)
-        output = projected["documents"][str(second_path)]
-        self.assertIn("- **Covers capabilities:** CAP-01", output)
-        plan = Path(json.loads(self.source_lock.read_text())["plan_path"]).resolve()
-        link = output.split("[approved plan](<", 1)[1].split(">)", 1)[0]
-        self.assertEqual(plan, (Path.cwd() / "docs/tasks/bundle" / link).resolve())
-        self.assertIn(str(second_path), projected["input_sha256"])
-        self.assertIn(str(self.source_lock), projected["input_sha256"])
-
-    def test_projection_rejects_symlinked_staging_directory_before_loading(self) -> None:
+    def test_graph_rejects_symlinked_staging_directory_before_loading(self) -> None:
         external = self.root / "external"
         external.mkdir()
         (external / "task_result.json").write_text("{}")
@@ -149,10 +137,11 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
             link.symlink_to(external, target_is_directory=True)
         except OSError as exc:
             self.skipTest(f"symlink unavailable: {exc}")
-        with self.assertRaisesRegex(ValueError, "Symlink in staging"):
-            project(self.tasks_dir, self.source_lock)
+        result = self.run_cli("--core-only")
+        self.assertEqual(2, result.returncode)
+        self.assertIn("unsafe entry", result.stderr)
 
-    def test_projection_rejects_symlink_in_staging_or_source_ancestors(self) -> None:
+    def test_graph_rejects_symlink_in_staging_or_source_ancestors(self) -> None:
         external = self.root / "external-state"
         (external / "tasks").mkdir(parents=True)
         (external / "source.json").write_text("{}")
@@ -163,13 +152,13 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
             link.symlink_to(external, target_is_directory=True)
         except OSError as exc:
             self.skipTest(f"symlink unavailable: {exc}")
-        with self.assertRaisesRegex(ValueError, "Symlink in projection path"):
-            project(link / "tasks", link / "source.json")
-        with self.assertRaisesRegex(ValueError, "Symlink in projection path"):
-            project(self.tasks_dir, link / "source.json")
+        for option, name in (("--staging-dir", "tasks"), ("--source-lock", "source.json")):
+            result = self.run_cli("--core-only", option, str(link / name))
+            self.assertEqual(2, result.returncode)
+            self.assertIn("Symlink in projection path", result.stderr)
 
     def test_empty_capability_ids_source_lock_is_rejected(self) -> None:
-        _, messages = graph.load_source_lock(str(self.source_lock))
+        _, messages = load_source_lock(str(self.source_lock))
 
         self.assertTrue(any("capability_ids" in message for message in messages))
 
@@ -192,7 +181,7 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
             "acceptance_ids": ["AC-01"],
         }
         self.source_lock.write_text(json.dumps(lock))
-        self.assertEqual(graph.load_source_lock(self.source_lock)[1], [])  # no repository
+        self.assertEqual(load_source_lock(self.source_lock)[1], [])  # no repository
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         subprocess.run(["git", "-C", str(self.root), "add", "plan.md"], check=True)
         subprocess.run(
@@ -217,17 +206,17 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
         commit = subprocess.check_output(
             ["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True
         ).strip()
-        self.assertEqual(graph.load_source_lock(self.source_lock)[1], [])
+        self.assertEqual(load_source_lock(self.source_lock)[1], [])
         lock["plan_commit"] = commit
         self.source_lock.write_text(json.dumps(lock))
-        self.assertEqual(graph.load_source_lock(self.source_lock)[1], [])
+        self.assertEqual(load_source_lock(self.source_lock)[1], [])
         plan.write_bytes(content.replace("\n", "\r\n").encode())
         lock["plan_content_hash"] = "sha256:" + hashlib.sha256(plan.read_bytes()).hexdigest()
         self.source_lock.write_text(json.dumps(lock))
-        self.assertEqual(graph.load_source_lock(self.source_lock)[1], [])
+        self.assertEqual(load_source_lock(self.source_lock)[1], [])
         del lock["plan_commit"]
         self.source_lock.write_text(json.dumps(lock))
-        self.assertEqual(graph.load_source_lock(self.source_lock)[1], [])
+        self.assertEqual(load_source_lock(self.source_lock)[1], [])
         lock["plan_commit"] = commit
         tree = subprocess.check_output(
             ["git", "-C", str(self.root), "rev-parse", "HEAD^{tree}"], text=True
@@ -236,17 +225,13 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
         self.source_lock.write_text(json.dumps(lock))
         self.assertTrue(
             any(
-                "does not identify a Git commit" in m
-                for m in graph.load_source_lock(self.source_lock)[1]
+                "does not identify a Git commit" in m for m in load_source_lock(self.source_lock)[1]
             )
         )
         lock["plan_commit"] = "0" * 40
         self.source_lock.write_text(json.dumps(lock))
         self.assertTrue(
-            any(
-                "plan_commit does not identify" in m
-                for m in graph.load_source_lock(self.source_lock)[1]
-            )
+            any("plan_commit does not identify" in m for m in load_source_lock(self.source_lock)[1])
         )
         changed = content + "\nUncommitted change.\n"
         plan.write_text(changed)
@@ -255,14 +240,11 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
         lock["plan_commit"] = commit
         self.source_lock.write_text(json.dumps(lock))
         self.assertTrue(
-            any(
-                "plan_commit does not identify" in m
-                for m in graph.load_source_lock(self.source_lock)[1]
-            )
+            any("plan_commit does not identify" in m for m in load_source_lock(self.source_lock)[1])
         )
         del lock["plan_commit"]
         self.source_lock.write_text(json.dumps(lock))
-        self.assertEqual(graph.load_source_lock(self.source_lock)[1], [])
+        self.assertEqual(load_source_lock(self.source_lock)[1], [])
 
     def run_cli(self, *options: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -354,7 +336,7 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
         lock = json.loads(self.source_lock.read_text())
         plan = Path(lock["plan_path"])
         plan.write_bytes(plan.read_bytes() + b"  ")
-        _, messages = graph.load_source_lock(str(self.source_lock))
+        _, messages = load_source_lock(str(self.source_lock))
         self.assertTrue(any("plan_content_hash differs" in message for message in messages))
         result = self.run_cli()
         self.assertEqual(2, result.returncode, result.stderr)
@@ -377,7 +359,7 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
         source = json.loads(self.source_lock.read_text())
         source["acceptance_ids"] = ["AC-99"]
         self.source_lock.write_text(json.dumps(source))
-        _, messages = graph.load_source_lock(str(self.source_lock))
+        _, messages = load_source_lock(str(self.source_lock))
         self.assertTrue(any("differs from plan" in message for message in messages))
 
     def test_escaped_pipes_survive_plan_criteria_handoff(self) -> None:
@@ -392,7 +374,7 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
         source["plan_content_hash"] = "sha256:" + hashlib.sha256(plan_path.read_bytes()).hexdigest()
         source["plan_hash"] = "sha256:" + hashlib.sha256(plan.rstrip().encode()).hexdigest()
         self.source_lock.write_text(json.dumps(source))
-        _, messages = graph.load_source_lock(str(self.source_lock))
+        _, messages = load_source_lock(str(self.source_lock))
         self.assertEqual([], messages)
         self.assertEqual(
             [
@@ -403,7 +385,7 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
                     "verification": r"Check type A\|B",
                 }
             ],
-            graph.plan_criteria(plan_path.read_text(encoding="utf-8")),
+            plan_criteria(plan_path.read_text(encoding="utf-8")),
         )
 
     def test_acceptance_visible_handoff_cannot_drop_id(self) -> None:
@@ -446,9 +428,7 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
         self.assertEqual(diagnostics, value["diagnostics"])
         self.assertFalse((self.root / "graph.md").exists())
 
-    def test_unknown_fields_are_rejected_without_graph_or_projection(self) -> None:
-        from factory.decompose.staging.metadata import project
-
+    def test_unknown_fields_are_rejected_without_graph(self) -> None:
         for location in ("envelope", "task"):
             with self.subTest(location=location):
                 task = self.task()
@@ -470,8 +450,6 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
                     )
                 )
                 self.assertFalse((self.root / "graph.md").exists())
-                with self.assertRaisesRegex(ValueError, "Extra inputs are not permitted"):
-                    project(self.tasks_dir, self.source_lock)
 
     def test_empty_envelope_is_rejected_without_graph(self) -> None:
         self.write_payload({"tasks": []})
@@ -577,7 +555,7 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
         self.assertTrue((self.root / "graph.md").is_file())
         self.assertFalse((self.root / "violations.json").exists())
 
-    def test_cli_renders_pydantic_graph_after_validation(self) -> None:
+    def test_cli_renders_dependency_graph_after_validation(self) -> None:
         self.write_tasks([self.task()])
         result = self.run_cli("--view", "pydantic", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -634,7 +612,7 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
     def test_common_validator_does_not_require_project_layers(self) -> None:
         task = self.task(affected_layers=["custom-layer"])
         tasks = self.write_tasks([task])
-        self.assertEqual([], graph.validate_dependencies(tasks))
+        self.assertEqual([], validate_dependencies(tasks))
 
     def test_cli_duplicate_task_id_is_hard_failure(self) -> None:
         self.write_tasks([self.task(), self.task()])
@@ -768,7 +746,7 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
         task = self.task(affected_layers=["data", "presentation"], contract_type="storage")
         tasks = self.write_tasks([task])
 
-        self.assertEqual([], graph.validate_dependencies(tasks))
+        self.assertEqual([], validate_dependencies(tasks))
         result = self.run_cli("--json")
         self.assertEqual(0, result.returncode, result.stderr)
         gates = json.loads(result.stdout)["project_gates"]
@@ -799,9 +777,9 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
             }
         ]
         self.write_tasks([first, second])
-        tasks = graph.load_tasks(str(self.tasks_dir))["tasks"]
+        tasks = load_tasks(str(self.tasks_dir))["tasks"]
 
-        self.assertTrue(graph.check_deferred_cycles(tasks))
+        self.assertTrue(check_deferred_cycles(tasks))
 
         result = self.run_cli()
 
@@ -818,9 +796,9 @@ class GenerateTaskGraphTest(unittest.TestCase, TaskGraphFixture):
             depends_on=[first["id"]],
         )
         self.write_tasks([first, second])
-        tasks = graph.load_tasks(str(self.tasks_dir))["tasks"]
+        tasks = load_tasks(str(self.tasks_dir))["tasks"]
 
-        self.assertTrue(graph.check_mixed_relation_cycles(tasks))
+        self.assertTrue(check_mixed_relation_cycles(tasks))
 
         result = subprocess.run(
             [

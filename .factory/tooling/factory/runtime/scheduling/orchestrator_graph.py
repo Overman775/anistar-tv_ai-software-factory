@@ -5,34 +5,32 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, cast
+from typing import Literal, Protocol, cast
 
-from pydantic_graph import Graph, StepContext
-from pydantic_graph.step import StepFunction
 from typing_extensions import TypedDict
 
-from factory.dependency_graph import run_program
 from factory.graphs.definition import parse
-from factory.graphs.program import Operations, compile_program
+from factory.graphs.program import Handler, Operations, Program, compile_program
 from factory.review import graph as review_graph
 from factory.runtime import upstream, verifier
 from factory.runtime.commands.evidence import check_generated
 from factory.runtime.contracts import (
+    CommandResult,
     Dispatch,
-    ExecutionReceipt,
     Node,
     Report,
     ReportRef,
     ReviewLaunch,
     State,
     WorkerRunner,
+    active_commands,
     agent_key,
 )
 from factory.runtime.packets.content import pending_packet_confirmations
 from factory.runtime.reports import finish_requirements, review_findings
 from factory.runtime.scheduling import dispatch, escalation
 from factory.runtime.scheduling.claim_policy import assignment_ticket as assignment_ticket
-from factory.runtime.scheduling.claim_policy import check_contention, waiting_tasks
+from factory.runtime.scheduling.claim_policy import check_contention, next_ticket, waiting_tasks
 from factory.runtime.workflow_config import check_capabilities, pool
 from factory.runtime.workflow_core import (
     Invalid,
@@ -49,8 +47,7 @@ from factory.tasks.contracts import Task
 class GateEvidence(Protocol):
     root: Path
 
-    def active_commands(self, state: State) -> dict[str, ExecutionReceipt]: ...
-    def worker_pool_available(self, pool: str, profile_limit: int) -> bool: ...
+    def worker_pool_available(self, pool: str, profile_limit: int, dispatch: str) -> bool: ...
     def check_sources(self, state: State, task: Task) -> None: ...
     def check_engine_verification(self, state: State, node: Node) -> None: ...
     def check_current_verification(
@@ -112,6 +109,12 @@ class Hold:
     targets: tuple[RepairTarget, ...] = ()
     required: str | None = None
     next_role: str | None = None
+
+
+@dataclass(frozen=True)
+class VerificationHold(Hold):
+    repair: tuple[str, escalation.CorrectionRequest] | None = None
+    approval: CommandResult | None = None
 
 
 class RepairTarget(TypedDict):
@@ -194,7 +197,7 @@ class Checkpoint:
             for task in self.run["graph"]["tasks"]
             if (holds := upstream.pending_prerequisites(self.run, task))
         }
-        self.commands = bool(self.evidence.active_commands(self.run))
+        self.commands = bool(active_commands(self.run))
         self.active = any(d["status"] in escalation.ACTIVE for d in self.run["nodes"].values())
         self.complete = completed_nodes(self.run)
         self.ready = execution_graph(self.nodes).ready(self.complete)
@@ -214,38 +217,19 @@ class Checkpoint:
         require(task not in self.task_waits, "Task is waiting for its owner answer")
 
     def evaluate(self, keys: list[str]) -> dict[str, Outcome]:
-        candidates = [
-            Candidate(
+        if not keys:
+            return {}
+        program = orchestrator_graph(self.run["definitions"])
+        result = {}
+        for key in keys:
+            candidate = Candidate(
                 self.nodes[key],
                 self.run["nodes"][key],
                 tuple(self.source_stops.get(self.nodes[key]["task"], {}).values()),
                 verifier.is_verifier(self.run, self.nodes[key]),
             )
-            for key in keys
-        ]
-        if not candidates:
-            return {}
-        outcomes = cast(
-            list[Outcome],
-            run_program(orchestrator_graph(self.run["definitions"]), state=self, inputs=candidates),
-        )
-        # Independent branches can join in any order. The public schedule follows intake order.
-        return {result.node_id: result for result in outcomes}
-
-
-if TYPE_CHECKING:
-    # The pinned SDK uses infer_variance TypeVars that mypy cannot specialize.
-    class Context(Protocol):
-        @property
-        def state(self) -> Checkpoint: ...
-        @property
-        def inputs(self) -> Candidate: ...
-else:
-    type Context = StepContext[Checkpoint, None, Candidate]
-
-
-async def assignment_gate(ctx: Context) -> Eligible | Hold:
-    return authorize_assignment(ctx.state, ctx.inputs)
+            result[key] = cast(Outcome, program.run(candidate, state=self))
+        return result
 
 
 @dataclass(frozen=True)
@@ -254,17 +238,13 @@ class ReviewRoute:
     permit: Eligible | Hold
 
 
-async def prepare_final_review(ctx: Context) -> ReviewRoute:
-    return ReviewRoute(
-        ctx.state.run["final_review"]["launch"], authorize_assignment(ctx.state, ctx.inputs)
-    )
+def prepare_final_review(candidate: Candidate, cp: Checkpoint) -> ReviewRoute:
+    return ReviewRoute(cp.run["final_review"]["launch"], assignment_gate(candidate, cp))
 
 
-async def embedded_review(ctx: StepContext) -> ReviewRoute:
-    route = cast(ReviewRoute, ctx.inputs)
+def embedded_review(route: ReviewRoute, checkpoint: Checkpoint) -> ReviewRoute:
     if isinstance(route.permit, Hold):
         return route
-    checkpoint = cast(Checkpoint, ctx.state)
     node_id = route.permit.node_id
     try:
         verifier.accepted_review(checkpoint.evidence.root, checkpoint.run, node_id)
@@ -273,11 +253,11 @@ async def embedded_review(ctx: StepContext) -> ReviewRoute:
     return route
 
 
-async def final_review_delivery(ctx: StepContext) -> Eligible | Hold:
-    return cast(ReviewRoute, ctx.inputs).permit
+def final_review_delivery(route: ReviewRoute, _: object) -> Eligible | Hold:
+    return route.permit
 
 
-def authorize_assignment(cp: Checkpoint, candidate: Candidate) -> Eligible | Hold:
+def assignment_gate(candidate: Candidate, cp: Checkpoint) -> Eligible | Hold:
     node = candidate.node
     state, key = cp.run, node["id"]
     try:
@@ -310,7 +290,7 @@ def authorize_assignment(cp: Checkpoint, candidate: Candidate) -> Eligible | Hol
         check_contention(state, cp.nodes, node, has_active_commands=cp.commands)
         if not state.get("isolated_workers"):
             available = cp.evidence.worker_pool_available(
-                resource_pool, state["config"]["_limits"][resource_pool]
+                resource_pool, state["config"]["_limits"][resource_pool], next_ticket(state, key)
             )
             require(available or cp.enqueue_assignment, "QUEUED_CAPACITY")
         session = state["sessions"].get(agent_key(node))
@@ -325,8 +305,7 @@ def authorize_assignment(cp: Checkpoint, candidate: Candidate) -> Eligible | Hol
         return Hold(key, str(exc))
 
 
-async def verification_gate(ctx: Context) -> Verify | Hold | Observe:
-    cp, candidate = ctx.state, ctx.inputs
+def verification_gate(candidate: Candidate, cp: Checkpoint) -> Verify | Hold | Observe:
     node = candidate.node
     key = node["id"]
     status = candidate.dispatch["status"]
@@ -334,18 +313,23 @@ async def verification_gate(ctx: Context) -> Verify | Hold | Observe:
         return Observe(key)
     if status != "pending" and status != "running":
         result = candidate.dispatch.get("engine_verification")
-        required = "resolve_graph"
+        reason = candidate.dispatch.get("reason", "Verification requires reconciliation")
         if result is not None and result["outcome"] == "BLOCKED":
-            required = "retry"
-        elif escalation.engine_repair(cp.run, node) is not None:
-            required = "correct"
-        elif finish_requirements.controlled_failures(cp.run, node):
-            required = "resume-approved"
-        return Hold(
-            key,
-            candidate.dispatch.get("reason", "Verification requires reconciliation"),
-            required=required,
-        )
+            return VerificationHold(key, reason, required="retry")
+        if repair := escalation.engine_repair(cp.run, node):
+            return VerificationHold(key, reason, required="correct", repair=repair)
+        failures = finish_requirements.controlled_failures(cp.run, node)
+        if len(failures) > 1:
+            reason = (
+                "Multiple approval-controlled failures require separate resolution: "
+                + ", ".join(sorted(failures))
+            )
+        elif failures and escalation.engine_defect(cp.run, node) is None:
+            receipt = next(iter(failures.values()))
+            return VerificationHold(
+                key, reason, required="resume-approved", approval=receipt["result"]
+            )
+        return Hold(key, reason, required="resolve_graph")
     try:
         cp.authorize_task(node["task"])
         pending = pending_packet_confirmations(cp.run)
@@ -364,9 +348,8 @@ async def verification_gate(ctx: Context) -> Verify | Hold | Observe:
         return Hold(key, str(exc))
 
 
-def deliver(action: Literal["spawn", "continue", "prepare_acp", "run_pydantic"]) -> StepFunction:
-    async def select(ctx: StepContext) -> Assign | Hold:
-        e = ctx.inputs
+def deliver(action: Literal["spawn", "continue", "prepare_acp", "run_pydantic"]) -> Handler:
+    def select(e: Eligible | Hold, _: object) -> Assign | Hold:
         if isinstance(e, Hold):
             return e
         if not isinstance(e, Eligible):
@@ -390,16 +373,16 @@ def deliver(action: Literal["spawn", "continue", "prepare_acp", "run_pydantic"])
     return select
 
 
-async def acceptance_gate(ctx: Context) -> Accept | Hold:
-    cp, node = ctx.state, ctx.inputs.node
+def acceptance_gate(candidate: Candidate, cp: Checkpoint) -> Accept | Hold:
+    node = candidate.node
     state, key = cp.run, node["id"]
     try:
         cp.authorize_task(node["task"])
         require(
-            ctx.inputs.dispatch["status"] == "pending" and node["stage"] == "accept",
+            candidate.dispatch["status"] == "pending" and node["stage"] == "accept",
             "Invalid acceptance attempt",
         )
-        require(not ctx.inputs.source_holds, "External prerequisites are not resolved")
+        require(not candidate.source_holds, "External prerequisites are not resolved")
         acceptance_guard(escalation.guard, state, node["task"])
         require(not cp.commands, "Unresolved project commands")
         check_contention(state, cp.nodes, node, has_active_commands=cp.commands)
@@ -449,8 +432,8 @@ async def acceptance_gate(ctx: Context) -> Accept | Hold:
         return Hold(key, str(exc))
 
 
-async def reconcile_transport(ctx: Context) -> Hold:
-    return Hold(ctx.inputs.node["id"], "Reconcile actual transport ownership before retry")
+def reconcile_transport(candidate: Candidate, cp: Checkpoint) -> Hold:
+    return Hold(candidate.node["id"], "Reconcile actual transport ownership before retry")
 
 
 @dataclass(frozen=True)
@@ -465,8 +448,8 @@ class BlockedAttempt:
     unresolved_symptom: bool
 
 
-async def correction_gate(ctx: Context) -> BlockedAttempt:
-    cp, node, dispatch = ctx.state, ctx.inputs.node, ctx.inputs.dispatch
+def correction_gate(candidate: Candidate, cp: Checkpoint) -> BlockedAttempt:
+    node, dispatch = candidate.node, candidate.dispatch
     report = dispatch.get("report")
     return BlockedAttempt(
         node,
@@ -480,9 +463,8 @@ async def correction_gate(ctx: Context) -> BlockedAttempt:
     )
 
 
-def correction_action(action: str, next_role: str | None = None) -> StepFunction:
-    async def offer(ctx: StepContext) -> Hold:
-        item = cast(BlockedAttempt, ctx.inputs)
+def correction_action(action: str, next_role: str | None = None) -> Handler:
+    def offer(item: BlockedAttempt, _: object) -> Hold:
         report = item.report
         allowed = {
             "resume-task": item.stopped,
@@ -515,12 +497,7 @@ def correction_action(action: str, next_role: str | None = None) -> StepFunction
     return offer
 
 
-async def direct_diagnosis(ctx: StepContext) -> Hold:
-    item = cast(BlockedAttempt, ctx.inputs)
-    return symptom_hold(item)
-
-
-def symptom_hold(item: BlockedAttempt) -> Hold:
+def symptom_hold(item: BlockedAttempt, _: object) -> Hold:
     return Hold(
         item.node["id"],
         "The witnessed symptom needs its bound BugHunter diagnosis",
@@ -528,10 +505,9 @@ def symptom_hold(item: BlockedAttempt) -> Hold:
     )
 
 
-async def diagnose_failed_attempt(ctx: StepContext) -> Hold:
-    item = cast(BlockedAttempt, ctx.inputs)
+def diagnose_failed_attempt(item: BlockedAttempt, state: Checkpoint) -> Hold:
     if item.unresolved_symptom:
-        return symptom_hold(item)
+        return symptom_hold(item, state)
     if item.dispatch.get("role") == "verifier" and item.report is not None:
         if item.report["outcome"] == "BLOCKED":
             return Hold(item.node["id"], item.reason, required="verifier_evidence")
@@ -547,25 +523,25 @@ async def diagnose_failed_attempt(ctx: StepContext) -> Hold:
     )
 
 
-async def wait_source_prerequisite(ctx: Context) -> Hold:
+def wait_source_prerequisite(candidate: Candidate, cp: Checkpoint) -> Hold:
     try:
-        ctx.state.authorize()
+        cp.authorize()
     except Invalid as exc:
-        return Hold(ctx.inputs.node["id"], str(exc))
+        return Hold(candidate.node["id"], str(exc))
     return Hold(
-        ctx.inputs.node["id"],
-        "External prerequisite: " + ", ".join(ctx.inputs.source_holds),
+        candidate.node["id"],
+        "External prerequisite: " + ", ".join(candidate.source_holds),
         ("resume-task",),
         required="resume-task",
     )
 
 
-async def observe_attempt(ctx: Context) -> Observe:
-    return Observe(ctx.inputs.node["id"])
+def observe_attempt(candidate: Candidate, cp: Checkpoint) -> Observe:
+    return Observe(candidate.node["id"])
 
 
-async def wait(ctx: StepContext) -> Hold:
-    return cast(Hold, ctx.inputs)
+def wait(item: Hold, _: object) -> Hold:
+    return item
 
 
 def requested_checks(b: BlockedAttempt) -> bool:
@@ -606,7 +582,7 @@ def routing_operations() -> Operations:
             "request_checks": correction_action("revise", "engine"),
             "retry": correction_action("retry"),
             "diagnose_failure": diagnose_failed_attempt,
-            "request_diagnosis": direct_diagnosis,
+            "request_diagnosis": symptom_hold,
         },
         decisions={
             **review.decisions,
@@ -701,7 +677,7 @@ def routing_operations() -> Operations:
 
 
 @lru_cache(maxsize=16)
-def _compile(documents: tuple[tuple[str, str], ...]) -> Graph:
+def _compile(documents: tuple[tuple[str, str], ...]) -> Program:
     definitions = dict(documents)
     operations = routing_operations()
     if "prepare_review" not in parse("implement", definitions["implement"]).nodes:
@@ -714,8 +690,8 @@ def _compile(documents: tuple[tuple[str, str], ...]) -> Graph:
                 },
             },
         )
-    return compile_program("implement", definitions, operations, batch=True)
+    return compile_program("implement", definitions, operations)
 
 
-def orchestrator_graph(documents: dict[str, str]) -> Graph:
+def orchestrator_graph(documents: dict[str, str]) -> Program:
     return _compile(tuple(sorted(documents.items())))

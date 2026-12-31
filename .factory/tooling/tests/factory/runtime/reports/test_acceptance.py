@@ -97,6 +97,36 @@ class AcceptanceTests(unittest.TestCase):
             lock_source(f.root, src)
 
     @pytest.mark.level("integration")
+    def test_approval_validates_the_captured_plan_even_if_the_disk_copy_is_valid(self) -> None:
+        from factory import file_reader
+        from tests.factory.planning.fixture_plan import PLAN
+
+        plan = PLAN.replace("status: draft", "status: approved").replace(
+            "approved_revision: none", "approved_revision: 1"
+        )
+        root = self.fixture.root
+        path = root / "plan.md"
+        path.write_text(plan)
+        source = dict(
+            path="plan.md",
+            kind="approved_plan",
+            selected_scope="all",
+            acceptance=plan_criteria(plan),
+        )
+
+        class Snapshot(file_reader.LocalFileReader):
+            def read_bytes(self, target: Path) -> bytes:
+                if target == path:
+                    return plan.replace("## How it works", "## Incomplete").encode()
+                return super().read_bytes(target)
+
+        with (
+            file_reader.use_reader(Snapshot()),
+            self.assertRaisesRegex(Invalid, "BLOCKED_NO_APPROVED_PLAN"),
+        ):
+            lock_source(root, source)
+
+    @pytest.mark.level("integration")
     def test_cli_imports_decomposition_and_rejects_lost_source_edges(self) -> None:
         import json
         import subprocess
@@ -117,7 +147,9 @@ class AcceptanceTests(unittest.TestCase):
         plan = PLAN.replace("status: draft", "status: approved").replace(
             "approved_revision: none", "approved_revision: 1"
         )
-        (f.root / "plan.md").write_text(plan)
+        # Preserve the exact approved bytes across proposal, locking and publication.
+        plan = plan.replace("\n", "\r\n")
+        (f.root / "plan.md").write_bytes(plan.encode())
         tasks = {}
         published = f.root / "checked-tasks"
         published.mkdir()
@@ -292,6 +324,28 @@ class AcceptanceTests(unittest.TestCase):
         task["acceptance_ids"].append("other:AC-01")
         task["required_checks"][0]["criteria"].append("other:AC-01")
         validate_graph(f.g, f.config)
+
+    @pytest.mark.level("integration")
+    def test_decomposed_task_acceptance_is_a_single_header_field(self) -> None:
+        f = self.fixture
+        source = dict(
+            path="task.md",
+            kind="factory_decompose_task",
+            acceptance=f.g["sources"]["request"]["acceptance"],
+        )
+        line = "- **Acceptance criteria:** AC-01\n"
+        path = f.root / "task.md"
+        path.write_text(line + "\n## Notes\n" + line)
+        self.assertEqual(path.read_text(), lock_source(f.root, source)["snapshot"])
+        for value in (
+            "## Notes\n" + line,
+            line + line,
+            line.replace("AC-01", "XAC-01"),
+            line.replace("AC-01", "AC-01Z"),
+        ):
+            path.write_text(value)
+            with self.subTest(value=value), self.assertRaises(Invalid):
+                lock_source(f.root, source)
 
     @pytest.mark.level("integration")
     def test_preparatory_task_keeps_local_and_parent_acceptance_distinct(self) -> None:

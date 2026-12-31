@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Callable
-from contextlib import chdir, closing
+from contextlib import chdir, closing, nullcontext
 from copy import deepcopy
 from functools import partial
 from io import StringIO
@@ -26,6 +26,7 @@ import yaml
 from factory.project.profile_io import load_profile, snapshot
 from factory.review.protocol.contracts import validate_manifest
 from factory.review.protocol.plan import prepare, validate_plan
+from factory.review.review_run import ManagedReviewJob
 from tests import CLI
 from tests.factory.cli_invocation import invoke_cli
 from tests.factory.review.cycle_fixture import ReviewCommandProbe
@@ -36,6 +37,87 @@ MAIN = "reviewer-main"
 
 
 class ReviewRunTests(unittest.TestCase):
+    @pytest.mark.level("integration")
+    def test_review_replay_never_acquires_a_replacement_worker_slot(self) -> None:
+        from factory.review import review_run
+        from factory.runtime.workflow_core import Invalid
+
+        fixture = self.fixture()
+        parser = review_run.build_parser()
+        parent = "run-111111111111"
+        config = {"_defaults": {"reviewer": "local"}, "profiles": {"local": {"runner": "native"}}}
+        with chdir(fixture.root):
+            run_id = review_run.initialize_request(fixture.manifest, "lease-retry")["run_id"]
+
+            def call(action: str, *args: str) -> dict[str, Any]:
+                return review_run.operate(parser.parse_args([action, "--run", run_id, *args]))
+
+            self.prepare_reading(fixture, call)
+            with (
+                patch.object(review_run, "mutation", side_effect=lambda _: nullcontext(parent)),
+                patch.object(review_run, "control_directory", return_value=fixture.root),
+                patch.object(review_run, "read_binding") as binding,
+                patch.object(review_run, "binding_config"),
+                patch.object(review_run, "load_config", return_value=config),
+                patch.object(review_run, "request_worker") as acquire,
+            ):
+                binding.return_value.local_generation = None
+                assignment = ("assignment", "--id", MAIN, "--request", "first")
+                before = review_run.record(run_id)
+                with (
+                    patch.object(review_run, "mutation", side_effect=Invalid("Stop was recorded")),
+                    self.assertRaisesRegex(Invalid, "Stop was recorded"),
+                ):
+                    call(*assignment)
+                self.assertEqual(review_run.record(run_id), before)
+                with (
+                    patch.object(
+                        review_run, "_require_managed_parent", side_effect=Invalid("wrong parent")
+                    ),
+                    self.assertRaisesRegex(Invalid, "wrong parent"),
+                ):
+                    call(*assignment)
+                self.assertEqual(review_run.record(run_id), before)
+                acquire.assert_not_called()
+                acquire.side_effect = Invalid("QUEUED_CAPACITY")
+                with self.assertRaisesRegex(Invalid, "QUEUED_CAPACITY"):
+                    call(*assignment)
+                dispatch = acquire.call_args.args[1]
+                acquire.side_effect = None
+                acquire.reset_mock()
+                packet = call(*assignment)
+                self.assertEqual(dispatch, packet["dispatch"])
+                acquire.assert_called_once_with(parent, dispatch, "native", review_id=run_id)
+                worker = ("--id", MAIN, "--dispatch", dispatch, "--handle", "main-worker")
+                bind = ("bind", *worker, "--request", "first-bind")
+                acquire.side_effect = Invalid("QUEUED_CAPACITY")
+                with self.assertRaisesRegex(Invalid, "QUEUED_CAPACITY"):
+                    call(*bind)
+                self.assertEqual(
+                    "reserved", review_run.record(run_id).state.attempts[MAIN][-1].status
+                )
+                acquire.side_effect = None
+                bound = call(*bind)
+                acquire.reset_mock()
+                self.assertEqual(packet, call(*assignment))
+                self.assertEqual(bound, call(*bind))
+                acquire.assert_not_called()
+                call("stopped", *worker, "--evidence", "Confirmed worker exit")
+                acquire.reset_mock()
+                second = call("assignment", "--id", MAIN, "--request", "second")
+                self.assertNotEqual(dispatch, second["dispatch"])
+                acquire.assert_called_once_with(
+                    parent, second["dispatch"], "native", review_id=run_id
+                )
+                acquire.reset_mock()
+                self.assertEqual(packet, call(*assignment))
+                acquire.assert_not_called()
+                self.assertEqual(bound, call(*bind))
+                acquire.assert_not_called()
+                with self.assertRaises(Invalid):
+                    call("bind", *worker, "--request", "unrelated")
+                acquire.assert_not_called()
+
     @pytest.mark.level("integration")
     def test_managed_cancellation_checks_parent_and_preserves_pending_child_history(self) -> None:
         from factory.database.sqlite import graph_documents, review_db
@@ -272,6 +354,75 @@ class ReviewRunTests(unittest.TestCase):
             self.assertTrue(quote_matches(texts["test/test_refund.py"], 4, "assert amount == 27"))
             self.assertFalse(quote_matches(texts["test/test_refund.py"], 5, "assert amount == 27"))
 
+    def check_read_clients(self, root: Path, job: ManagedReviewJob, number: int) -> dict[str, Any]:
+        from factory.isolated_runs.linux_supervisor import ReviewToolBinding, _pilot_mcp_request
+        from factory.isolated_runs.macos_worker import _mcp_tool_request, _mcp_tool_result
+        from factory.review import review_run
+        from factory.runtime.implement_runtime import AttemptAddress, worker_report_ingress
+        from factory.runtime.workflow import Ledger
+
+        channel = root.parent / "r"
+        address = AttemptAddress(
+            job.parent,
+            job.transport_node,
+            job.dispatch,
+            job.operation("prompt"),
+            job.handle,
+            job.generation,
+        )
+        ticket = {
+            "review_id": job.review_id,
+            "node": job.node,
+            "dispatch": job.dispatch,
+            "handle": job.handle,
+            "submission": "submit",
+        }
+        args = {"action": "read_test", "value": {"operation": number, "side": "old"}}
+        binding = ReviewToolBinding(job.review_id, job.node, job.role, job.dispatch, job.handle)
+        with worker_report_ingress(
+            Ledger(root),
+            address,
+            channel,
+            worker_uid=os.geteuid(),
+            worker_gid=os.getegid(),
+            review_delivery=partial(review_run.managed_review_reply, root, job),
+            local=True,
+        ):
+            mac = _mcp_tool_request(args, job.transport_node, job.dispatch, ticket)
+            response = _mcp_tool_result(str(channel), mac)
+            self.assertFalse(response.get("isError"), response)
+            page = json.loads(cast(Any, response["content"])[0]["text"])
+            linux = _pilot_mcp_request(
+                str(channel), job.transport_node, job.dispatch, args, review=binding
+            )
+            self.assertEqual(linux, page)
+            packet = review_run.managed_review_packet(root, job, tool_enabled=False)
+            self.assertIn("group-read", packet["test_reading"])
+            with patch.dict(os.environ, FACTORY_PILOT_REPORT_SOCKET=str(channel)):
+                cli = invoke_cli(
+                    [
+                        "review",
+                        "run",
+                        "group-read",
+                        "--run",
+                        job.review_id,
+                        "--id",
+                        job.node,
+                        "--dispatch",
+                        job.dispatch,
+                        "--handle",
+                        job.handle,
+                        "--operation",
+                        str(number),
+                        "--side",
+                        "old",
+                    ],
+                    cwd=root,
+                )
+            self.assertEqual(cli.returncode, 0, cli.stderr)
+            self.assertEqual(json.loads(cli.stdout), page)
+            return dict(page)
+
     @pytest.mark.level("integration")
     def test_managed_test_context_can_be_corrected_on_the_same_ticket_and_read_in_qa(self) -> None:
         from factory.database.provider import current_database
@@ -287,11 +438,14 @@ class ReviewRunTests(unittest.TestCase):
         profile.parent.mkdir(parents=True)
         profile.write_text("id: managed-context-fixture\n", encoding="utf-8")
         (root / "AGENTS.md").write_text("Fixture policy.\n", encoding="utf-8")
-        fixture = ReviewCycleFixture(
-            root, baseline_paths=[profile.relative_to(root).as_posix(), "AGENTS.md"]
-        )
-        test_path = "tests/test_history.py"
+        removed = "tests/test_removed.py"
         (root / "tests").mkdir()
+        (root / removed).write_text("# coverage\n" * 500 + "assert previous()\n", encoding="utf-8")
+        fixture = ReviewCycleFixture(
+            root, baseline_paths=[profile.relative_to(root).as_posix(), "AGENTS.md", removed]
+        )
+        (root / removed).unlink()
+        test_path = "tests/test_history.py"
         (root / test_path).write_text("def test_history():\n    assert 1 == 1\n", encoding="utf-8")
         checks = ReviewCommandProbe(root)
         parent = "run-" + "a" * 12
@@ -300,7 +454,7 @@ class ReviewRunTests(unittest.TestCase):
                 "mode": "local",
                 "target": "Scope the test context with the managed Review",
                 "base_sha": fixture.base_sha,
-                "scope_files": [*fixture.scope, test_path],
+                "scope_files": [*fixture.scope, test_path, removed],
                 "context": {
                     "sources": [
                         {
@@ -388,47 +542,139 @@ class ReviewRunTests(unittest.TestCase):
             seal(decision)
 
             reviewer, packet = start_job(MAIN)
+            self.assertIn("read_test", packet["test_reading"])
+            self.assertIn("next_start", packet["test_reading"])
             [operation] = packet["test_context_submission"]["operations"]
-            self.assertEqual(packet["reading"]["context_tests"][0]["new"], test_path)
+            tests = packet["reading"]["context_tests"]
+            self.assertEqual(
+                next(row["new"] for row in tests if row["number"] == operation), test_path
+            )
+            deleted = next(row["number"] for row in tests if row["old"] == removed)
             reports = lens_results(packet, fixture.deleted_path)
             with self.assertRaisesRegex(ValueError, "Invalid managed Review test context"):
                 submit(reviewer, "submit", reports)
-            with self.assertRaisesRegex(ValueError, "Missing managed Review test reading receipts"):
-                submit(
-                    reviewer,
-                    "submit",
-                    {
-                        **reports,
-                        "test_context": {
-                            str(operation): {
-                                "relation": "unclear",
-                                "reason": "Needs changed fragments",
-                            }
-                        },
-                    },
-                )
+            unclear = {"relation": "unclear", "reason": "Needs changed fragments"}
+            value = {**reports, "test_context": {str(operation): unclear}}
+            missing = "Missing managed Review test reading receipts"
+            with self.assertRaisesRegex(ValueError, missing):
+                submit(reviewer, "submit", value)
             attempt = review_run.managed_review_state(root, reviewer)
             self.assertEqual((attempt.dispatch, attempt.status), (reviewer.dispatch, "running"))
             self.assertFalse(any("managed_reply" in row for row in attempt.evidence))
-            explained = {"relation": "explained", "reason": "The test exercises return history"}
-            submit(
-                reviewer,
-                "submit",
-                {**reports, "test_context": {str(operation): explained, "99": explained}},
+
+            def read(**fields: Any) -> dict[str, Any]:
+                result = review_run.managed_review_reply(
+                    root,
+                    reviewer,
+                    {
+                        "action": "review-read-test",
+                        "review_id": review_id,
+                        "node": reviewer.node,
+                        "dispatch": reviewer.dispatch,
+                        "handle": reviewer.handle,
+                        "submission": "submit",
+                        "value": {"operation": deleted, "side": "old", **fields},
+                    },
+                )
+                assert isinstance(result, dict)
+                return result
+
+            previous = repository.get(root, review_id)
+            for bad in (
+                {"operation": True},
+                {"operation": 1},
+                {"path": test_path},
+                {"side": "new"},
+                {"start": 0},
+                {"limit": 501},
+            ):
+                with self.assertRaises(ValueError):
+                    read(**bad)
+            with patch("factory.runtime.implement_runtime._REPORT_LIMIT", 100):
+                with self.assertRaisesRegex(ValueError, "response is too large"):
+                    read()
+            self.assertEqual(previous, repository.get(root, review_id))
+            page = (
+                self.check_read_clients(root, reviewer, deleted)
+                if sys.platform in {"darwin", "linux"} and os.geteuid() != 0
+                else read()
             )
+            self.assertEqual(
+                (page["next_start"], page["text"].splitlines()), (501, ["# coverage"] * 500)
+            )
+            previous = repository.get(root, review_id)
+            self.assertEqual(read(), page)
+            self.assertEqual(previous, repository.get(root, review_id))
+            explained = {"relation": "explained", "reason": "The test exercises return history"}
+            with self.assertRaisesRegex(ValueError, missing):
+                submit(reviewer, "submit", {**reports, "test_context": {str(operation): explained}})
+            last = read(start=page["next_start"])
+            self.assertEqual((last["next_start"], last["text"]), (None, "assert previous()"))
+            with self.assertRaisesRegex(ValueError, missing):
+                submit(reviewer, "submit", value)
+            self.assertIn("test_history", read(operation=operation, side="new")["text"])
+            for invalid in (
+                {str(operation): explained, "99": explained},
+                {str(operation): {**explained, "reason": 1}},
+                {str(operation): {**explained, "extra": True}},
+            ):
+                with self.assertRaisesRegex(ValueError, "Invalid managed Review test context"):
+                    submit(reviewer, "submit", {**reports, "test_context": invalid})
+            submit(reviewer, "submit", value)
+            with self.assertRaises(ValueError):
+                read()
             seal(reviewer)
 
             qa, packet = start_job("managed-review-qa")
             self.assertEqual(
                 packet["reviewer_test_context"],
-                [{"operation": operation, "path": test_path, **explained}],
+                [{"operation": operation, "path": test_path, **unclear}],
             )
             decision_body = {**wire_identity(packet), "code_verdict": "APPROVE"}
             with self.assertRaisesRegex(ValueError, "Invalid managed QA reply"):
                 submit(qa, "finish", {**decision_body, "test_context": {str(operation): explained}})
+            citation = {
+                "kind": "inspection",
+                "path": test_path,
+                "line": 1,
+                "quote": "assert 1 == 1",
+            }
+            effect = {
+                "requirement_id": "AC1",
+                "description": "Record the return",
+                "evidence": [citation],
+            }
+            decision_body["effects"] = [effect]
+            previous = repository.get(root, review_id)
+            with self.assertRaisesRegex(ValueError, "Invalid managed QA effect evidence"):
+                submit(qa, "finish", decision_body)
+            self.assertEqual(previous, repository.get(root, review_id))
+            self.assertEqual(qa, review_run.managed_review_job(root, parent, review_id))
+            citation["line"] = 2
+            decision_body["added_findings"] = [
+                {
+                    "finding_id": "QA-1",
+                    "path": test_path,
+                    "line": 2,
+                    "rule": "Assert the required behavior",
+                    "description": "The new assertion passes without recording a return.",
+                    "fix": "Assert the stored return history.",
+                    "severity": "high",
+                    "confidence": "high",
+                    "evidence": [{"kind": "source", "path": test_path, "line": 2, "side": "new"}],
+                }
+            ]
+            with self.assertRaisesRegex(ValueError, "Invalid managed QA reply"):
+                submit(qa, "finish", decision_body)
+            self.assertEqual(previous, repository.get(root, review_id))
+            self.assertEqual(qa, review_run.managed_review_job(root, parent, review_id))
+            decision_body["code_verdict"] = "NEEDS_WORK"
             submit(qa, "finish", decision_body)
             seal(qa)
-            self.assertEqual(review_run.record(review_id).state.terminal, "completed")
+            state = review_run.record(review_id).state
+            self.assertEqual(state.terminal, "completed")
+            self.assertEqual(state.facts["final"][0]["result"]["behavior_effects"], [effect])
+            self.assertEqual(state.facts["final"][0]["result"]["code_verdict"], "NEEDS_WORK")
 
     @pytest.mark.level("integration")
     def test_status_does_not_create_uninitialized_run(self) -> None:
@@ -1650,8 +1896,9 @@ gates:
         f.manifest["core_criteria"][0][2] = "Weakened question"
         with self.assertRaisesRegex(ValueError, "core criteria"):
             validate_plan(f.manifest)
-        f.manifest["additional_checks"][0]["after"] = ["not-selected"]
-        with self.assertRaisesRegex(ValueError, "dependency"):
+        check = f.manifest["additional_checks"][0]
+        check["after"] = ["not-selected"]
+        with self.assertRaisesRegex(ValueError, f"dependency for {check['id']}: not-selected"):
             prepare(f.manifest)
 
     @pytest.mark.level("integration")

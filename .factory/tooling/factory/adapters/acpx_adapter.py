@@ -30,7 +30,6 @@ from factory.isolated_runs.binding import (
     control_directory,
     mutation,
     require_worker_confirmation,
-    runtime_fingerprint,
 )
 from factory.isolated_runs.linux_supervisor import __file__ as mcp_bridge
 from factory.isolated_runs.linux_supervisor import supervised_effort_option
@@ -49,6 +48,7 @@ from factory.runtime.contracts import (
     State,
     WorkerTransportCapabilities,
     agent_key,
+    runtime_fingerprint,
 )
 from factory.runtime.history.artifact_ref import Artifact
 from factory.runtime.packets.content import (

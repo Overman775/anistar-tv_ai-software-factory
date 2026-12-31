@@ -93,12 +93,12 @@ checkpoint contract. These commands never release workflow ownership by
 themselves. Local PID/session status is not definitive proof of backend
 termination. Confirm terminal protocol result plus workspace/artifact state.
 
-A nonzero create/prompt exit or interruption becomes `unknown`; slots and writes
-stay reserved. Do not auto-send a second prompt or create a replacement agent.
-Reconcile state/diff/backend; then accept actual evidence or use the bounded
-recovery path. Request IDs are not an exactly-once guarantee. Silence is not
-failure; one session has one active turn. Distinguish provider capacity feedback
-from authentication/balance/model/tool failures; do not retry every HTTP 429.
+Nonzero create/prompt exit or interruption leaves slots and writes reserved.
+Follow [unknown delivery](../workflow/orchestration.md#unknown-delivery).
+Never auto-resend or launch a replacement. Request IDs cannot ensure
+exactly-once delivery. Silence is not failure. Allow one active turn per
+session. Diagnose capacity, authentication, balance, model and tool errors
+before retrying a 429.
 
 Provider quotas may be below the configured limit. Nested ZCode workflow calls and aliases to
 one account do not multiply available capacity. Multiple independent checkouts

@@ -12,7 +12,7 @@ from factory.isolated_runs.binding import mutation
 from factory.processes import engine
 from factory.processes.records import ProcessRun
 from factory.review import command_execution, subject
-from factory.review.command_plan import command_inputs, registered_check
+from factory.review.command_plan import registered_check, resolve_command
 from factory.review.receipt_view import receipt_metadata
 from factory.runtime.workflow_core import graph_identity, relative, require
 
@@ -115,7 +115,10 @@ def execute(
                 raise FollowupOutcomeUnknown("No original Review follow-up reservation")
             require(not stopped, "Only a reserved Review check can be reconciled")
             require(
-                all(relative(root, path).is_file() for path in command_inputs(manifest, check)),
+                all(
+                    relative(root, path).is_file()
+                    for path in resolve_command(manifest, check).inputs
+                ),
                 "A registered Review command input is unavailable",
             )
             with command_execution.project_checks(root, manifest, check, namespace) as marker:

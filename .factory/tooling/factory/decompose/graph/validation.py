@@ -20,7 +20,8 @@ from factory.decompose.graph.task_data import (
     _relation_ids,
     capabilities_by_task,
 )
-from factory.tasks.criteria import criteria_map, plan_criteria
+from factory.tasks.card import identifiers, task_header
+from factory.tasks.criteria import criteria_map, plan_criteria, task_criteria
 from factory.tasks.criteria import ids as acceptance_ids
 
 
@@ -132,21 +133,13 @@ def _validate_acceptance_coverage(
     closers: dict[str, set[str]] = {}
     contributors: dict[str, set[str]] = {}
     for task_id, task in tasks.items():
-        closing = acceptance_ids(task.get("acceptance_ids"), "task acceptance_ids", empty=True)
-        contribution = acceptance_ids(
+        closing, contribution, _ = task_criteria(
+            task.get("acceptance_ids"),
             task.get("contributes_to_acceptance_ids", []),
-            "task contributes_to_acceptance_ids",
-            empty=True,
+            task.get("local_acceptance_criteria", []),
         )
         if not (closing | contribution) <= expected:
             raise ValueError("Unknown parent acceptance criterion")
-        if task.get("purpose") == "functionality" and not (closing | contribution):
-            raise ValueError("Functional task needs parent acceptance closure or contribution")
-        local = task.get("local_acceptance_criteria", [])
-        if local or (not closing and task.get("purpose") == "functionality"):
-            criteria_map(local)
-        if not isinstance(local, list):
-            raise ValueError("Invalid local_acceptance_criteria")
         assigned |= closing
         for cid in closing:
             closers.setdefault(cid, set()).add(task_id)
@@ -189,9 +182,10 @@ def _validate_coverage(
         if capability_id in coverage_by_capability:
             messages.append(f"🚨 Capability '{capability_id}' has more than one disposition.")
             continue
-        coverage_by_capability[capability_id] = disposition
-        if disposition not in VALID_COVERAGE:
+        if not isinstance(disposition, str) or disposition not in VALID_COVERAGE:
             messages.append(f"🚨 Capability '{capability_id}': unknown coverage '{disposition}'.")
+            continue
+        coverage_by_capability[capability_id] = disposition
         if not isinstance(task_ids, list):
             messages.append(f"🚨 Capability '{capability_id}': task_ids must be a list.")
             continue
@@ -220,7 +214,7 @@ def validate_envelopes(
     try:
         _validate_acceptance_coverage(tasks, source_lock)
     except ValueError as error:
-        messages.append(f"🚨 {error}")
+        messages.append(f"🚨 Task acceptance criteria: {error}")
 
     expected_source = None
     expected_capabilities = set()
@@ -290,14 +284,8 @@ def validate_envelopes(
     return messages
 
 
-def _markdown_field(text: str, label: str) -> str | None:
-    pattern = re.compile(rf"(?m)^-[^\S\n]+\*\*{re.escape(label)}:\*\*[^\S\n]*(.*?)[^\S\n]*$")
-    match = pattern.search(text)
-    return match.group(1).strip() if match else None
-
-
-def _plain_markdown_value(value: str | None) -> str | None:
-    return value.replace("`", "").strip().rstrip(".") if isinstance(value, str) else value
+def _plain_markdown_value(value: str) -> str:
+    return value.replace("`", "").strip().rstrip(".")
 
 
 def validate_markdown_files(tasks: dict[str, LoadedTask], envelopes: list[Envelope]) -> list[str]:
@@ -314,43 +302,59 @@ def validate_markdown_files(tasks: dict[str, LoadedTask], envelopes: list[Envelo
             messages.append(f"🚨 Task '{task_id}': Markdown cannot be read: {error}")
             continue
 
-        visible_id = _plain_markdown_value(_markdown_field(content, "ID"))
+        try:
+            fields = task_header(content)
+        except ValueError as exc:
+            messages.append(f"🚨 Task '{task_id}': {exc}")
+            continue
+        visible_id = fields.get("ID", "").strip("`")
         if visible_id != task_id:
             messages.append(
                 f"🚨 Task '{task_id}': visible ID '{visible_id}' does not match the envelope."
             )
-        visible_scope = _plain_markdown_value(_markdown_field(content, "Scope"))
+        visible_scope = _plain_markdown_value(fields.get("Scope", ""))
         if visible_scope != task.get("scope"):
             messages.append(
                 f"🚨 Task '{task_id}': visible scope '{visible_scope}' does not match the envelope."
             )
-        visible_purpose = _plain_markdown_value(_markdown_field(content, "Purpose"))
+        visible_purpose = _plain_markdown_value(fields.get("Purpose", ""))
         expected_purpose = PURPOSE_LABELS.get(str(task.get("purpose")))
         if visible_purpose != expected_purpose:
             messages.append(
                 f"🚨 Task '{task_id}': visible purpose '{visible_purpose}' does not match envelope."
             )
-        visible_estimate = _plain_markdown_value(_markdown_field(content, "Estimate"))
+        visible_estimate = _plain_markdown_value(fields.get("Estimate", ""))
         if visible_estimate != task.get("estimate"):
             messages.append(
                 f"🚨 Task '{task_id}': visible estimate '{visible_estimate}' does not "
                 f"match '{task.get('estimate')}'."
             )
 
-        visible_acceptance = set(
-            re.findall(r"\bAC-\d{2,}\b", _markdown_field(content, "Acceptance criteria") or "")
-        )
-        if visible_acceptance != set(_relation_ids(task.get("acceptance_ids"))):
-            messages.append(f"🚨 Task '{task_id}': visible AC-* do not match envelope.")
-        visible_contributions = set(
-            re.findall(
-                r"\bAC-\d{2,}\b", _markdown_field(content, "Contribution to plan criteria") or ""
-            )
-        )
-        if visible_contributions != set(_relation_ids(task.get("contributes_to_acceptance_ids"))):
+        for label, key, description in (
+            ("Acceptance criteria", "acceptance_ids", "AC-*"),
+            (
+                "Contribution to plan criteria",
+                "contributes_to_acceptance_ids",
+                "contribution to AC-*",
+            ),
+            ("Depends on", "depends_on", "Depends on"),
+        ):
+            value = fields.get(label, "—" if label == "Contribution to plan criteria" else "")
+            if sorted(identifiers(value)) != sorted(_relation_ids(task.get(key))):
+                messages.append(
+                    f"🚨 Task '{task_id}': visible {description} differs from the envelope."
+                )
+        parent = task.get("parent_task")
+        if identifiers(fields.get("Parent task", "—")) != ([parent] if parent else []):
             messages.append(
-                f"🚨 Task '{task_id}': visible contribution to AC-* does not match envelope."
+                f"🚨 Task '{task_id}': visible Parent task does not match the envelope."
             )
+        # A blocker is free text and can itself contain a comma. Compare the rendered list.
+        blockers = _relation_ids(task.get("blocked_by"))
+        visible = fields.get("Blocked by", "—")
+        matches = visible == ", ".join(blockers) if blockers else not identifiers(visible)
+        if not matches:
+            messages.append(f"🚨 Task '{task_id}': visible Blocked by does not match the envelope.")
         local = task.get("local_acceptance_criteria", [])
         if local:
             try:
@@ -361,17 +365,19 @@ def validate_markdown_files(tasks: dict[str, LoadedTask], envelopes: list[Envelo
                     raise ValueError("Local acceptance Markdown differs from envelope")
             except (ValueError, IndexError) as error:
                 messages.append(f"🚨 Task '{task_id}': local_acceptance_criteria: {error}")
-        visible_capabilities = _markdown_field(content, "Covers capabilities")
-        visible_capability_ids = set(re.findall(r"\bCAP-\d{2,}\b", visible_capabilities or ""))
-        if visible_capability_ids != task_capabilities[task_id]:
+        capabilities = identifiers(fields.get("Covers capabilities", "—"))
+        if sorted(capabilities) != sorted(task_capabilities[task_id]):
             messages.append(f"🚨 Task '{task_id}': visible CAP-* do not match envelope.")
 
         source_plan = source_by_file.get(task["file"])
-        visible_source = _markdown_field(content, "Plan source") or ""
         if isinstance(source_plan, dict):
-            plan_id = source_plan.get("plan_id")
-            revision = source_plan.get("revision")
-            if str(plan_id) not in visible_source or str(revision) not in visible_source:
+            plan_id = re.escape(str(source_plan.get("plan_id")))
+            revision = re.escape(str(source_plan.get("revision")))
+            visible = _plain_markdown_value(fields.get("Plan source", ""))
+            if not (
+                re.search(rf"(?<![\w-]){plan_id}(?![\w-])", visible)
+                and re.search(rf"\brevision\s+{revision}\b", visible)
+            ):
                 messages.append(
                     f"🚨 Task '{task_id}': visible plan source does not match the envelope."
                 )

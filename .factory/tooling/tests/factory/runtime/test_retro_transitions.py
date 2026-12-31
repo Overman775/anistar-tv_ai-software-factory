@@ -23,6 +23,7 @@ from factory.project.profile_io import load_profile
 from factory.runtime import command_worker, verification
 from factory.runtime.contracts import CommandResult, EngineVerification, PendingCheck, State
 from factory.runtime.history import report_history
+from factory.runtime.scheduling import escalation
 from factory.runtime.transitions import checks
 from factory.runtime.workflow import Ledger
 from factory.runtime.workflow_core import Invalid
@@ -516,6 +517,16 @@ class RetroTransitionsTests(TestCase):
         original = f.ledger.read()
         node = next(n for n in original["graph"]["nodes"] if n["id"] == "verify-label")
         self.assertEqual(result, f.ledger.check_engine_failure(original, node))
+        engine = original["nodes"]["verify-label"]["engine_verification"]
+        for order in (("aggregate", "actual-tests"), ("actual-tests", "aggregate")):
+            with self.subTest(order=order):
+                first = {key: result["receipts"][key] for key in order}
+                engine["receipts"] = {**first, **result["receipts"]}
+                route = escalation.engine_repair(original, node)
+                assert route is not None
+                self.assertIn("actual-tests", route[1]["handoff"])
+                self.assertIn(child["evidence"], route[1]["handoff"])
+        engine["receipts"] = result["receipts"]
         for field in ("dispatch_id", "composite_parent"):
             altered = deepcopy(original)
             altered["executions"][child["execution_id"]][field] = "foreign"
@@ -677,16 +688,44 @@ class RetroTransitionsTests(TestCase):
             self.f.ledger.read()["executions"][result["execution_id"]]["input_scope"],
         )
 
+    def test_protected_packets_cannot_promise_a_writer_command(self) -> None:
+        from factory.runtime.packets.content import freeze_packet
+
+        self.generator_setup(False)
+        f = self.f
+        for pilot in (True, False):
+            state = f.ledger.read()
+            node = next(n for n in state["graph"]["nodes"] if n["id"] == "write-label")
+            writer = state["nodes"]["write-label"]
+            with (
+                self.subTest(pilot=pilot),
+                self.assertRaisesRegex(Invalid, "CHECK_CAPABILITY_UNAVAILABLE: generate"),
+            ):
+                freeze_packet(
+                    f.root, state, node, writer, pilot_tool=pilot, managed_linux=not pilot
+                )
+            self.assertNotIn("packet_file", writer)
+        self.assertEqual((f.root / "generated.txt").read_text(), "before")
+
     def test_codegen_mutates_only_exact_outputs_and_verifies_new_snapshot(self) -> None:
         self.generator_setup(False)
         f = self.f
+        packet = f.ledger.packet("write-label")
+        self.assertEqual(["generate"], [c["id"] for c in packet["task"]["required_checks"]])
+        self.assertEqual(
+            packet["finish_requirements"]["allowed_checks"], packet["task"]["required_checks"]
+        )
+        self.assertEqual(["behavior"], packet["regression_check_ids"])
         result = f.ledger.run_check("write-label", "generate")
         self.assertEqual("PASS", result["result"])
         record = f.ledger.read()["executions"][result["execution_id"]]
         self.assertNotEqual(record["output_before"], record["output_after"])
-        f.ledger.finish(
-            "write-label", f.report("write-label", checks=[result], stage_result="VERIFIED")
-        )
+        report = f.report("write-label", checks=[result], stage_result="VERIFIED")
+        report["write_result"]["tests"] = ["generate"]
+        with self.assertRaisesRegex(Invalid, "Regression evidence"):
+            f.ledger.finish("write-label", report)
+        report["write_result"]["tests"] = packet["regression_check_ids"]
+        f.ledger.finish("write-label", report)
         self.assertEqual("PASS", f.verify()["outcome"])
         f.ledger.accept("accept-label")
         self.assertTrue(f.ledger.next_actions()["completion_eligible"])

@@ -19,7 +19,7 @@ from factory.processes.records import ProcessRun
 from factory.project.contracts import Nonblank
 from factory.review import selection
 from factory.review.materials import CandidateMaterial
-from factory.review.protocol.contracts import wire_identity
+from factory.review.protocol.contracts import PacketSchema, wire_identity
 from factory.review.protocol.diff import load_diff_context, patch_text
 from factory.review.protocol.evidence import validate_evidence, validate_tool_results
 from factory.review.protocol.shapes import Evidence, EvidenceList
@@ -257,12 +257,19 @@ def review_materials(manifest: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _pending(history: DecisionHistory) -> list[DecisionId]:
+    accepted = history["rounds"][-1]["accepted"]
+    return [key for key in history["definitions"] if key not in accepted]
+
+
 def decision_packet(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
     require_manifest(run, manifest)
     history = _history(run)
     current = history["rounds"][-1]
-    schema = SUBMISSION.json_schema()
-    schema["properties"]["answers"]["additionalProperties"] = CHOICE.json_schema()
+    schema = SUBMISSION.json_schema(schema_generator=PacketSchema)
+    schema["properties"]["answers"]["additionalProperties"] = CHOICE.json_schema(
+        schema_generator=PacketSchema
+    )
     return deepcopy(
         {
             **review_materials(manifest),
@@ -275,13 +282,13 @@ def decision_packet(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]
             "submission_schema": schema,
             "submission_instructions": (
                 "Submit only revision, answers, unresolved and errors as defined by "
-                "submission_schema. Use route.revision. Key each outcome by its Decision ID; "
-                "submit each ID at most once and at least one outcome. For each answer, "
+                "submission_schema. Use route.revision. Submit one outcome for every pending "
+                "Decision ID, keyed by that ID. For each answer, "
                 "provide all option probabilities summing to one and choose the unique maximum. "
                 "If evidence is insufficient, use unresolved; report evaluator failures in errors. "
                 "On rejection correct the body and resubmit on the same dispatch."
             ),
-            "pending": [key for key in history["definitions"] if key not in current["accepted"]],
+            "pending": _pending(history),
             "route": _route(run, history),
             "reintake": current["reintake"],
             "check_receipts": receipt_history(run.state.facts.get("checks", {})),
@@ -319,7 +326,9 @@ def _apply_answer(history: DecisionHistory, key: DecisionId, answer: object) -> 
     current["errors"].pop(key, None)
 
 
-def record_decisions(run: ProcessRun, manifest: dict[str, Any], value: object) -> DecisionRoute:
+def record_decisions(
+    run: ProcessRun, manifest: dict[str, Any], value: object, *, managed: bool = False
+) -> DecisionRoute:
     require_manifest(run, manifest)
     submission = SUBMISSION.validate_python(value)
     answers = submission.get("answers", {})
@@ -333,6 +342,8 @@ def record_decisions(run: ProcessRun, manifest: dict[str, Any], value: object) -
         submission.get("revision", current["revision"]) == current["revision"],
         "Review Decision submission refers to a superseded intake revision",
     )
+    if managed:
+        require(set(ids) == set(_pending(history)), "Managed Decisions must cover every pending ID")
     if submission in current["submissions"]:
         return decision_route(run)
     require(
@@ -341,6 +352,8 @@ def record_decisions(run: ProcessRun, manifest: dict[str, Any], value: object) -
     )
     for key, answer in answers.items():
         _apply_answer(history, key, answer)
+    if managed:
+        require(not (answers.keys() & current["errors"].keys()), "Invalid submitted Choice answer")
     for key, problem in unresolved.items():
         current["unresolved"][key] = problem
         current["errors"].pop(key, None)
@@ -349,17 +362,6 @@ def record_decisions(run: ProcessRun, manifest: dict[str, Any], value: object) -
         current["unresolved"].pop(key, None)
     current["submissions"].append(deepcopy(submission))
     return _store(run, history)
-
-
-def validate_managed_submission(run: ProcessRun, manifest: dict[str, Any], value: object) -> None:
-    """Check the canonical transition without applying it to the live run."""
-    preview = deepcopy(run)
-    route = record_decisions(preview, manifest, value)
-    submission = SUBMISSION.validate_python(value)
-    require(
-        not (submission.get("answers", {}).keys() & route["errors"].keys()),
-        "Invalid submitted Choice answer",
-    )
 
 
 def criterion_ids(manifest: dict[str, Any]) -> set[str]:

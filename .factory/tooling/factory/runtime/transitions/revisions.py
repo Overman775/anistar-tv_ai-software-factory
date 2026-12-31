@@ -14,7 +14,7 @@ from factory.decisions.decision_contract import preserve_obligations
 from factory.project.profile_io import load_profile
 from factory.review.report_versions import read_report, required_repair_paths
 from factory.runtime import verifier
-from factory.runtime.commands.evidence import active_commands, check_receipts
+from factory.runtime.commands.evidence import check_receipts
 from factory.runtime.contracts import (
     Config,
     Dispatch,
@@ -23,13 +23,13 @@ from factory.runtime.contracts import (
     LockedGraph,
     Node,
     State,
+    active_commands,
     agent_key,
 )
 from factory.runtime.reports import approval, review_findings
 from factory.runtime.reports.finish_requirements import supplemental_nodes
 from factory.runtime.run_journal import RunJournal
 from factory.runtime.scheduling import escalation
-from factory.runtime.scheduling.assignment import worker_node
 from factory.runtime.scheduling.dispatch import invalidate_for_revision
 from factory.runtime.scheduling.escalation_policy import RecoveryBudget
 from factory.runtime.workflow_config import (
@@ -42,8 +42,10 @@ from factory.runtime.workflow_core import acceptance_guard, digest, relative, re
 from factory.runtime.workflow_graph import (
     ancestors,
     execution_graph,
+    extend_verification_scope,
     overlaps,
     parse_graph,
+    replace_graph,
     settled_investigations,
     validate_assignment_lineage,
     validate_graph,
@@ -140,16 +142,9 @@ def expand_scope(journal: RunJournal, task_id: str, paths: list[str], reason: st
         state = journal.read()
         require(task_id in state["graph"]["tasks"], "Unknown task")
         require(paths and reason.strip(), "Need added verification paths and reason")
-        graph = deepcopy(state["graph"])
         for path in paths:
             relative(journal.root, path)
-        task = graph["tasks"][task_id]
-        task["scope"] = list(dict.fromkeys([*task["scope"], *paths]))
-        for integration in graph["tasks"].values():
-            if integration["kind"] == "integration" and task_id in integration.get(
-                "depends_on", []
-            ):
-                integration["scope"] = list(dict.fromkeys([*integration["scope"], *paths]))
+        graph = extend_verification_scope(state["graph"], task_id, paths)
         _revise(journal, state, graph, reason)
 
 
@@ -158,11 +153,9 @@ def revise(
     graph: Graph | LockedGraph,
     reason: str,
     *,
-    retry_tests: tuple[str, str, str, str] | None = None,
     managed_correction: bool = False,
 ) -> None:
     with journal.locked():
-        require(retry_tests is None, "Tester retries are retired; use registered verification")
         _revise(
             journal,
             journal.read(),
@@ -329,7 +322,7 @@ def _revise(
             n["task"] == new_nodes[n["id"]]["task"] and n["stage"] == new_nodes[n["id"]]["stage"],
             "Keep task/stage identity for existing nodes",
         )
-        if worker_node(n) != worker_node(new_nodes[n["id"]]) or (
+        if n != new_nodes[n["id"]] or (
             n["task"] in strengthened and n["stage"] in {"verify", "review", "accept"}
         ):
             invalidate.add(n["id"])
@@ -343,8 +336,7 @@ def _revise(
                 "Replace physical session before changing role/profile",
             )
     s["config"] = freeze_project(s["config"], graph, journal.root)
-    s["graph"] = {**graph, "sources": old["sources"]}
-    s["revision"] += 1
+    replace_graph(s, {**graph, "sources": old["sources"]}, correction=managed_correction)
     old_focus = supplemental_nodes(old)
     changed_focus = {
         key for key, node in supplemental_nodes(graph).items() if old_focus.get(key) != node
@@ -394,8 +386,6 @@ def _revise(
                         }
                     )
                     s["nodes"][n["id"]] = updated
-    if managed_correction:
-        s["events"].append(dict(at=time.time(), event="correction_graph", previous_graph=old))
     journal.save(s, "revised", reason=reason, previous_graph=old)
 
 
@@ -605,7 +595,7 @@ def reintake(
             )
         previous, previous_nodes = s["graph"], s["nodes"]
         settled = settled_investigations(s)
-        s["graph"], s["revision"] = locked_graph, s["revision"] + 1
+        replace_graph(s, locked_graph)
         prior_state: State = {**s, "graph": previous, "config": old_config}
         obsolete_questions = {
             node["id"]

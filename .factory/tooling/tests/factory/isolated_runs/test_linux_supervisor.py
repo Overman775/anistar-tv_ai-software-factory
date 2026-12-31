@@ -67,7 +67,6 @@ from factory.runtime.implement_runtime import (
     _attempt_address,
     acknowledge_worker_answer,
     ask_worker_question,
-    execute_worker_check,
     issue_pilot_answer,
     record_pilot_answer,
     submit_worker_draft,
@@ -604,6 +603,7 @@ class PilotProfileTests(unittest.TestCase):
                 {"action": "submit_report", "draft": {}, "receipt_ids": []},
                 {"action": "run_check", "check_id": "checks", "request_id": "id"},
                 {"action": "submit_review", "value": {}, "handle": "other"},
+                {"action": "read_test", "value": {"operation": 1, "side": "old"}},
             ):
                 with self.assertRaisesRegex(ValueError, "Invalid Review tool request"):
                     _pilot_mcp_request(
@@ -1100,6 +1100,7 @@ class LinuxWorkerFilterTests(unittest.TestCase):
                         "invalid_report_draft",
                     ),
                     (ValueError("Missing required review criteria"), "invalid_report_draft"),
+                    (ValueError("unsuccessful_attempt requires private"), "invalid_report_draft"),
                     (OSError("/private/path"), "invalid_operation"),
                 )
                 for failure, code in failures:
@@ -1125,6 +1126,7 @@ class LinuxWorkerFilterTests(unittest.TestCase):
             side_effect=[
                 ValueError("Invalid managed Review test context"),
                 ValueError("Missing managed Review test reading receipts"),
+                ValueError("Invalid managed QA effect evidence"),
             ]
         )
         with worker_report_ingress(
@@ -1138,6 +1140,8 @@ class LinuxWorkerFilterTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "top-level test_context.*operation numbers"):
                 submit_worker_review(path, {})
             with self.assertRaisesRegex(ValueError, "Missing Review test reading receipts"):
+                submit_worker_review(path, {})
+            with self.assertRaisesRegex(ValueError, "effects.*requirement_id.*evidence.*quote"):
                 submit_worker_review(path, {})
 
     @unittest.skipIf(
@@ -1205,44 +1209,6 @@ class LinuxWorkerFilterTests(unittest.TestCase):
                     )
                     self.assertEqual(action, review.submission)
                     checkpoint.assert_called_once_with(directory, job, "reply", value)
-
-    @unittest.skipIf(
-        sys.platform == "linux" and os.getuid() == 0, "A non-root worker UID is required"
-    )
-    def test_ingress_forwards_only_the_bound_check_identity(self) -> None:
-        address = AttemptAddress("run-" + "a" * 12, "verify", "b" * 32, "c" * 64, "session", 3)
-        ledger = MagicMock()
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch("factory.runtime.implement_runtime.run_check") as execute,
-        ):
-            Path(directory).chmod(0o710)
-            path = Path(directory) / "checks.sock"
-            execute.return_value = {"execution_id": "fixture-receipt", "result": "PASS"}
-            with worker_report_ingress(
-                ledger, address, path, worker_uid=os.getuid(), worker_gid=os.getgid()
-            ):
-                with self.assertRaisesRegex(ValueError, "rejected"):
-                    execute_worker_check(path, address.node_id, "d" * 32, "unit", "request")
-                execute.assert_not_called()
-                self.assertEqual(
-                    execute.return_value,
-                    execute_worker_check(
-                        path, address.node_id, address.dispatch_id, "unit", "request"
-                    ),
-                )
-            execute.assert_called_once_with(
-                ledger,
-                address.node_id,
-                "unit",
-                "request",
-                expected_dispatch=address.dispatch_id,
-                pilot_prompt={
-                    "operation_key": address.operation_key,
-                    "handle": address.handle,
-                    "generation": address.generation,
-                },
-            )
 
     @patch("factory.isolated_runs.linux_supervisor._is_cgroup_v2", return_value=True)
     def test_receipt_replay_is_bound_to_attempt_and_group(self, _filesystem: object) -> None:

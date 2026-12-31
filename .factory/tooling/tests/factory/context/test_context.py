@@ -196,7 +196,13 @@ class ContextTests(unittest.TestCase):
                         len({i["path"] for i in packet["instructions"]}),
                     )
                     self.assertIn("adapters/worker/codex.md", names)
-                    self.assertIn("adapters/worker/common.md", names)
+                    (rules,) = (
+                        entry["content"]
+                        for entry in packet["instructions"]
+                        if entry["path"].endswith("/contracts/common/worker-rules.md")
+                    )
+                    self.assertIn("commands: false", rules)
+                    self.assertIn("enforcement: instructions", rules)
                     self.assertEqual(
                         process == "implement", "adapters/worker/native-packet.md" in names
                     )
@@ -235,6 +241,16 @@ class ContextTests(unittest.TestCase):
         self.assertIn("contracts/common/implement-write-result.md", writing)
         self.assertNotIn("contracts/common/implement-result.md", writing)
         self.assertIn("contracts/common/implement-result.md", checking)
+        generating = self.names(self.packet(stage="work", resources=["project-checks"]))
+        self.assertIn("contracts/common/implement-write-result.md", generating)
+        self.assertIn("contracts/common/implement-result.md", generating)
+
+    def test_doc_writer_gets_document_evidence_without_code_handoff(self) -> None:
+        docs = self.names(self.packet("doc-writer", stage="docs"))
+        self.assertIn("contracts/doc-writer.md", docs)
+        self.assertIn("contracts/common/implement-handoff.md", docs)
+        self.assertNotIn("contracts/common/implement-write-result.md", docs)
+        self.assertNotIn("contracts/common/implement-result.md", docs)
 
     def test_initial_native_writer_packet_explains_documentation_handoff(self) -> None:
         self.f.init()
@@ -371,12 +387,14 @@ class ContextTests(unittest.TestCase):
         repair = self.names(self.packet("task-reviewer", "decompose", decompose_mode="repair"))
         generation = "skills/factory-decompose/references/generation-contract.md"
         staging = "skills/factory-decompose/references/staging-contract.md"
+        template = "skills/factory-decompose/references/task-template.md"
         self.assertIn("gates/skills/decompose/review-contract.md", review)
         self.assertNotIn(generation, review | repair)
         self.assertEqual({staging}, repair - review)
         self.assertLessEqual(review, repair)
         author = self.names(self.packet("task-decomposer", "decompose"))
         self.assertLessEqual({generation, staging}, author)
+        self.assertIn(template, author & review & repair)
         architect = self.names(self.packet("architect", "planning"))
         self.assertIn("skills/factory-planning/references/plan-content.md", architect)
 
@@ -414,7 +432,8 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(render(expected), path.read_bytes())
         self.assertIn("adapters/worker/native-packet.md", self.names(native))
         self.assertNotIn("adapters/worker/native-packet.md", self.names(expected))
-        self.assertIn("adapters/worker/common.md", self.names(expected))
+        for packet in (native, expected):
+            self.assertIn("contracts/common/worker-rules.md", self.names(packet))
         self.assertEqual(native["source"], expected["source"])
         self.assertEqual(native["task"], expected["task"])
 
@@ -753,7 +772,10 @@ class ContextTests(unittest.TestCase):
         second = f.ledger.packet("review-label")
         self.assertNotEqual(first["dispatch_id"], second["dispatch_id"])
         self.assertEqual(first["source"], second["source"])
-        self.assertEqual(first["task"], second["task"])
+        task = f.ledger.read()["graph"]["tasks"]["label"]
+        self.assertTrue(task["required_checks"])
+        self.assertEqual(first["task"], {**task, "required_checks": []})
+        self.assertEqual(second["task"], task)
         self.assertIn("roles/implementer.md", self.names(first))
         self.assertIn("roles/judge.md", self.names(second))
         self.assertNotIn("roles/implementer.md", self.names(second))

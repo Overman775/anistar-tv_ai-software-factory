@@ -5,111 +5,104 @@ description: "Review runs and verify a selected factory fix or an authorized ser
 
 # Factory self-improvement
 
-Act as the orchestrator. Use the installed CLI from the permanent controller checkout and keep its run ID. Take the owner's scope, question and publication authority from the request.
+Coordinate from the permanent controller checkout. Use the installed CLI.
+Keep the run ID, owner's question, scope and authority.
 
 ## Authorized series
 
-Before starting children, establish the owner's authority, sources, scope and bounded
-acceptance for the whole series. Use available Retro reports directly. For new
-analyses run `--analysis-only` for each requested source and collect its report.
-Analysis-only ends before selection and preserves the general cursor. It grants no
-authority to select, change finding state or implement. Normal selecting runs retain
-their independent Judge and per-run gates.
+Use completed Retro reports directly. For new analyses request
+`--analysis-only` per source. This stops before selection and preserves the
+general cursor. It grants no authority to select, change findings or implement.
+Normal selection still needs its own independent Judge.
 
-Compare the reports and primary evidence. Deduplicate compatible findings while
-retaining every source and distinct effect. Check existing work and live reservations.
-Do not duplicate an active child or consume findings silently. Resolve conflicting
-scope, missing authority or evidence before dependent work. Separate genuinely
-incompatible requirements or scopes.
-
-Pin one shared base and preserve prior authorized changes. Give the combined bounded
-source to ordinary [Factory Implement](../factory-implement/SKILL.md) as one
-`single_task`. For each defect, reproduce the failure on the base and require the
-same check to pass on the candidate. The neighboring allowed case must pass on both.
-Follow normal reservations, incident rules, correction budgets and acceptance. On the
-ordinary path the engine runs one registered full checker and one independent Review
-covers the complete final diff on that same version. If the candidate changes,
-refresh both and any other affected evidence under the normal gates. Return one
-combined local result. Do not publish or install without the owner's authority.
+1. Establish authority, sources, scope and acceptance for the series. Compare
+   primary evidence. Merge duplicate defects retaining every source and effect.
+   Check active children, reservations and prior work. Never silently consume
+   findings. Resolve evidence or authority gaps. Separate incompatible bases,
+   requirements or scopes.
+2. Preserve prior authorized changes on one shared base. Give all compatible
+   fixes to one ordinary [Implement](../factory-implement/SKILL.md)
+   `single_task`. For **each** defect record a failing check on the base
+   and rerun it successfully on the candidate. Its allowed neighbor must pass on both.
+3. Keep normal reservations, incident rules, budgets and acceptance. In the
+   ordinary pass the engine runs one registered full checker and one independent
+   Review covers the entire combined final diff on that version. After edits
+   refresh both and any affected evidence. Return one local result. Publication
+   and installation require explicit authority.
 
 ## Single selecting run
 
-1. Start `cli self-improvement run init --request KEY`. A manual overview selects
-   the next batch. A named run, file, previous Retro process or finding selects a
-   targeted review. Pass the tested repository, writable paths and target branch.
-   Supply the approved commit hash for `--base`. Use `--analysis-only` for analysis.
-   Pass `--allow-capture` or `--allow-pr` only with the corresponding permission.
-2. Follow `cli self-improvement run status --run RUN`. Give each transition its own
-   stable `--request KEY`. After a lost response reconcile the same dispatch and
-   observed session. Retry that operation with its original key. Report the
-   outstanding step if its worker or source is unavailable.
-3. For each new assignment, `claim` first. On `spawn` launch a fresh session with
-   the ticket's model, effort, adapter and instructions. Use
-   `bind --dispatch ID --handle SESSION --request KEY` before requesting
-   `packet --dispatch ID --handle SESSION`. Deliver the packet only to that worker.
-   Return Retro's report through the graph. For `--analysis-only`, stop before
-   selection. The independent selection Judge records a preliminary choice before
-   reading the recommendation. If a Judge session has stopped, record the stop
-   before binding a fresh session. The replacement makes its own preliminary choice.
-4. For a selected fix, follow ordinary [Factory Implement](../factory-implement/SKILL.md)
-   in the selected shared checkout. When editing the controller's code or pinned
-   instructions, use a separate accepted controller and point `--repository` at
-   the candidate. Use `cli self-improvement run child --run RUN --request KEY --payload FILE`
-   for each operation. Set the JSON `action` as follows.
+Use `cli self-improvement run` with these operations.
 
-   - `prepare` captures starting bytes including local edits. Supply the approved `files`,
-     `case_check`, `control_check` and `verification` (`command` or `behavior`).
-     Keep the exact scope. With automatic Review, Judge, Review and delivery compare
-     against these files, including absence and executable mode. A repair can return
-     a file exactly to HEAD. Manual Review requires the starting files to match Git.
-   - `start` takes the `proposal` ID from `factory.runtime.graph_inputs.propose(repository, graph)`.
-     Use `child.task` from `prepare` as the sole `local_task` in `single_task` mode
-     with the exact approved scope and independent review. Use `project_check_inputs: {}`
-     for registered checks or map their IDs to extra input paths. In `required_checks`,
-     cover each acceptance ID with a task-specific check. For example, use an
-     observation with its own ID and `assessor: judge` to compare both outcomes
-     before and after the fix. Place the Judge after Verify. Leave registered
-     command IDs out of `required_checks` during proposal.
-     Include `project-checks` in every Verify node's `resources`. For baseline
-     Verify, set `required_check_ids` to the case, control and all checks required
-     alongside them. Keep one full Verify after all writers.
-     The parent starts the workflow under its pinned policy. Do not submit a
-     second run.
-   - `predict` records the active Implementer's `dispatch`,
-     `handle` and `expectation` after the baseline pair and the edit, before
-     testing that candidate. Repeat for each changed candidate.
-   - Bind final Judge approval to the tested files. After acceptance and archive,
-     `collect` takes four receipt IDs
-     (`baseline`, `candidate`, `original_control`, `candidate_control`) for the
-     same checks and fixed inputs.
+1. `init --request KEY` takes the next batch or a targeted run, file, prior
+   Retro report or finding. Set tested repository, writable paths, approved
+   commit `--base` and target branch. Scope `--allow-capture` and `--allow-pr`
+   independently to actual permission.
+2. Follow `status --run RUN`. Use a distinct stable `--request KEY` per
+   transition. On lost response reconcile dispatch and observed session before
+   retrying with the same key. Report missing sources or workers.
+3. `claim` each assignment. On spawn use a fresh session with the ticket's
+   model, effort, adapter and instructions. `bind` before `packet`, both with
+   `--dispatch ID --handle SESSION`. Deliver only to that worker. Return
+   Retro through the graph. Stop here for analysis-only. Selection Judge
+   records a preliminary choice before reading the recommendation. Record
+   a stopped session before replacement. A fresh Judge chooses independently.
 
-   To cancel while Implement is active, stop the child through its normal workflow first. Parent cancellation releases its outstanding finding reservation.
+### Selected fix
 
-   If baseline Verify fails, keep the original receipt. Route a clear defect to its author and send only an unclear symptom to BugHunter. After the repair, rerun the registered checks under the child's limits.
+Use a separate accepted controller when changing its code or pinned
+instructions. Set `--repository` to the candidate. In the shared checkout
+follow [Implement](../factory-implement/SKILL.md). Supply JSON `action`
+through `child --run RUN --request KEY --payload FILE`.
 
-   For a confirmed defect before the first author, use `workflow revise` only
-   when justified within the task. Preserve every node's ID, task and stage,
-   including the failed Verify. Keep the original checks and receipts. Update
-   `depends_on` so the author precedes the original pair and full Verify.
-   Add a substantive obligation, such as an independent Judge observation comparing
-   the original failure and passing control with the same candidate checks.
-   Reordering alone does not unblock failed Verify. Before writing, verify that
-   status shows the affected verification invalidated. Retain the blocker if
-   revision is unavailable or unjustified. Never charge a later author for baseline
-   evidence. For an existing author, follow the engine's correction route.
+- `prepare` captures approved `files` including local edits, absence and mode.
+  Supply `case_check`, `control_check` and `verification` (`command` or
+  `behavior`). Compare against these files through Judge, automatic Review
+  and delivery, even for restoration to HEAD. Manual Review needs starting
+  files matching Git.
+- `start` takes `proposal` from `factory.runtime.graph_inputs.propose(repository, graph)`.
+  Use only `child.task` as `local_task` in `single_task` with exact scope and
+  independent review. Map registered check inputs in `project_check_inputs`
+  (empty `{}` if none extra). In `required_checks` cover each AC with a
+  task-specific check, excluding registered command IDs. Give every Verify
+  `project-checks` resources. Baseline `required_check_ids` includes case,
+  control and mandatory companions. Keep one full Verify after all writers and
+  Judge after Verify. The parent starts the sole workflow.
+- `predict` records active Implementer `dispatch`, `handle` and `expectation`
+  after baseline and edit, before testing each changed candidate.
+- Bind final Judge to tested files. After acceptance and archive `collect`
+  takes receipt IDs `baseline`, `candidate`, `original_control`,
+  `candidate_control` for identical checks and inputs.
 
-   For a behavioral check, have the assigned evaluation operator queue one pinned case before starting its executor. With the Lab runner, use `--queue-only` and put its report in the approved eval report directory and pass its exact path. Reserve the exact queued report through the parent's `child` action (`reserve-trial`). Supply the target `criterion` and, for a combined sample, a distinct `control_criterion`. Use the same case, criteria and runner settings on both editions, with a shared pair budget and per-attempt limit. Start only after the grant. Settle with `trial-result` and the same report file and identifiers. Match the runner's tested edition to the child's checked files. Count all executor and companion sessions and include the evaluator's measured use. When the target failure is absent, the environment is inconclusive or the remaining budget cannot cover the comparison, report the result and stop issuing attempts.
+Retain failed baseline receipts. Send clear defects to their author, unclear
+symptoms to BugHunter. For a confirmed baseline defect before any author, use
+`workflow revise` only if justified. Retain IDs, tasks, stages, checks and
+receipts. Put the author before
+the original pair and full Verify in `depends_on`. Add a substantive obligation
+such as Judge comparison of both pairs. Reordering alone never suffices.
+Confirm invalidation in status before writing. Otherwise keep the blocker.
+Never charge baseline failure to later authors. Use engine correction for
+existing authors. Stop an active child before parent cancellation releases
+its reservation.
 
-   A broader change needs an independent example in the additional area. If that evidence is unavailable, return to the scoped candidate. The delivery covers the files and behavior supported by the accepted receipts and final Judge.
+### Behavioral checks
 
-5. For a verified local handoff, run
-   `cli self-improvement run delivery --run RUN --request KEY --payload FILE`
-   with `{"action":"local"}`. Use `{"action":"publish"}` only with explicit
-   publication authority. Preserve the local handoff when publication is unavailable.
-   Return the outcome, coverage, exact diff, receipt IDs and any open owner
-   questions. Give the next action and run ID whenever evidence is still missing.
+Have the assigned operator queue one pinned case using `--queue-only` in
+the approved report directory. Request `reserve-trial` with `report_file`, `case_id`,
+`attempt_id`, `arm`, `sample`, `criterion`, `token_cap` and shared
+`pair_budget`. Combined samples need a distinct `control_criterion`.
+Start only after the grant. Settle with `trial-result` and the same
+identifiers and report. Match edition to checked files. Keep case, criteria and settings fixed. Count executor and
+companion sessions and evaluator use. Stop on absent target failure,
+inconclusive environment or insufficient comparison budget. Broader scope
+needs an independent example or a return to the supported candidate.
 
-When submitting a bound native worker's report, attach available
-[provider measurements](../../workflow/usage.md) with `--usage-file FILE`.
-Read cycle and Implement coverage from `status.usage` and paired trial usage
-from the child. State each scope and currency separately.
+### Delivery
+
+Use `delivery --run RUN --request KEY --payload FILE` with
+`{"action":"local"}`. Use `{"action":"publish"}` only when authorized. Preserve local
+handoff if blocked. Return outcome, coverage, exact diff, receipts, questions
+and next action. Supply [provider measurements](../../workflow/usage.md)
+via `--usage-file FILE` for bound native reports when available. Separate
+cycle and Implement coverage in `status.usage` from child trial usage.
+Report currencies separately.

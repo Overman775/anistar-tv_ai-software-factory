@@ -1,44 +1,36 @@
 # Gate result
 
-A gate controls one process transition. A script, validator or reviewer supplies
-checks; the transition owner validates evidence and derives the gate result.
-No gate-agent, automated/assessment gate taxonomy or extra review role exists.
+The transition owner validates checks against the accepted policy.
+Each gate governs one transition. Return the following fields.
 
-Canonical output fields:
+- `gate_id`, `boundary`, `subject` identifying the transition and work
+- `policy_hash`, `artifact_hash` for the rules and inputs
+- `checks` with unique required `id`, `status`, `message` and nonempty `evidence` references
+- `status` derived from all required checks
 
-- gate_id, boundary, subject: exact gate, transition and run/work identity;
-- policy_hash, artifact_hash: actual rules and inputs;
-- status: PASS, FAIL or BLOCKED;
-- checks: id, status, message, evidence (nonempty references).
+A confirmed violation gives FAIL. Otherwise missing, stale or unavailable
+evidence gives BLOCKED. Require all PASS for PASS. Preserve blockers even
+on failure. Unknown or duplicate IDs never satisfy requirements.
 
-A confirmed violation wins FAIL; otherwise missing/stale/unavailable evidence gives
-BLOCKED; only all required PASS gives PASS. Retain every reason, including blockers
-alongside failures. Unknown/duplicate check IDs cannot satisfy requirements.
-When inputs, assignment or policy change, reassess applicability against the
-accepted policy. Bind necessary fresh checks to that policy, current bytes and
-identity; retain old receipts and budgets. After all writes, run final applicable
-Implement verification. Immediately before transition recheck preconditions,
-policy and receipts.
-If an applicable limit prevents obtaining mandatory fresh evidence, hold the transition
-and refer the decision to the authorized owner under the configured exhaustion policy.
-Preserve counters, blockers, history and prior receipts; do not reset limits or waive
-the fresh gate. Verification itself does not spend a repair. An exhausted counter
-does not block unrelated checks, and a profile or task revision grants no reset.
-The shared implementation is tooling/factory/gates/gate_contract.py; it does not authenticate
-model output, assess semantic truth or grant execution permissions.
+Reassess applicability when policy, assignment or inputs change. After all
+writes verify the final candidate. Recheck identity, policy, prerequisites
+and current receipts immediately before transition. Retain old receipts
+and counters. Verification spends no repair. Revisions reset no limits.
+Where a limit prevents fresh evidence, hold that transition for the
+authorized owner per exhaustion policy. Continue unrelated checks.
 
-Generate the current core + project map (no commands are executed):
+## Authorized outcomes
 
-```bash
-.factory/tooling/bin/cli catalog
-```
+- Planning validator `ok=true` covers preflight only. Completion still
+  needs semantic review and approval of this revision.
+- Standalone Code Review `COMPLETE` closes the local report, including
+  `NEEDS_WORK`. It grants neither code acceptance nor publication.
+- Decompose opens local task assembly only after fresh checks and
+  independent approval. Implementation and external publication each
+  need separate user authority.
+- Implement requires the current source, identity and verification receipts.
 
-Core definitions come from the same catalog used by executors; project additions
-come from gate_files. Project IDs cannot use the reserved factory- prefix.
-
-Planning's validator without completion-review is machine preflight only: ok=true
-can coexist with a BLOCKED completion gate awaiting coordinator review/approval.
-Code Review's COMPLETE allows a finished local report even if code needs changes;
-it never grants code acceptance or publication. Implement derives results only
-after existing source/identity/receipt checks. Decompose's assembler alone opens
-local task assembly after current independent review and fresh checks.
+Inspect the map with `.factory/tooling/bin/cli catalog`. Project additions
+come from `gate_files`. The `factory-` prefix is reserved.
+[Gate validation](../tooling/factory/gates/gate_contract.py) checks structure
+and evidence bindings. It cannot authenticate model output, judge meaning or grant permission.

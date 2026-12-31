@@ -21,14 +21,19 @@ from factory import file_reader
 from factory.database.sqlite.adapter import storage_directory
 from factory.processes.records import ProcessRun
 from factory.review import local_snapshot, subject
-from factory.review.command_execution import _sample_selection
-from factory.review.command_plan import requires_selection, selection_error
+from factory.review.check_receipts import (
+    capture_evidence,
+    mode_for,
+    observed_status,
+    reported_ids,
+    reported_stages,
+)
+from factory.review.command_plan import CommandPlan
 from factory.review.materials import CandidateMaterial
 from factory.review.protocol.contracts import valid_scope_path
 from factory.review.protocol.shapes import LocalSnapshot
 from factory.review.run_tool_checks import run_command
 from factory.runtime.command_worker import group_live, project_check_resource
-from factory.runtime.commands import verification
 from factory.runtime.commands.boundary import command_conditions
 from factory.runtime.workflow_core import (
     atomic_json,
@@ -39,13 +44,20 @@ from factory.runtime.workflow_core import (
     require,
 )
 
-from . import KEY, command_plan, command_spec, execution_identity, execution_inputs
+from . import (
+    KEY,
+    MutationPlan,
+    command_plan,
+    execution_identity,
+    execution_inputs,
+    lane_stop,
+    require_mutation_runner,
+)
 from .contracts import (
     Activation,
     Assertion,
     CommandReceipt,
     CommandRef,
-    CommandStatus,
     MutationReceipt,
     MutationScenario,
     Patch,
@@ -246,31 +258,31 @@ def _tree_files(root: Path) -> set[str]:
 
 def _markers(
     paths: list[Path], scenario: MutationScenario, activation: bool
-) -> tuple[Activation | None, list[Assertion]]:
+) -> tuple[Activation | None, list[Assertion], str | None]:
     activations, assertions = [], []
+    error = None
     for path in paths:
         with file_reader.open_binary(path) as stream:
             for line in stream:
-                if activation and line.startswith(_ACTIVATION):
-                    try:
+                try:
+                    if activation and line.startswith(_ACTIVATION):
                         witness = Activation.model_validate_json(line[len(_ACTIVATION) :])
-                    except ValidationError:
-                        return None, []
-                    if witness.scenario_id == scenario.id:
-                        activations.append(witness)
-                elif line.startswith(_ASSERTION):
-                    try:
+                        if witness.scenario_id == scenario.id:
+                            activations.append(witness)
+                    elif line.startswith(_ASSERTION):
                         assertion = Assertion.model_validate_json(line[len(_ASSERTION) :])
-                    except ValidationError:
-                        return None, []
-                    if assertion.scenario_id == scenario.id:
-                        assertions.append(assertion)
-    return activations[0] if len(activations) == 1 else None, assertions
+                        if assertion.scenario_id == scenario.id:
+                            assertions.append(assertion)
+                except ValidationError:
+                    error = "Invalid mutation marker"
+    if len(activations) > 1:
+        error = "Duplicate mutation activation marker"
+    return activations[0] if len(activations) == 1 else None, assertions, error
 
 
 def _mutant_command(
     run: ProcessRun,
-    manifest: dict[str, Any],
+    plan: CommandPlan,
     copy: Path,
     log_dir: Path,
     journal: Path,
@@ -279,7 +291,7 @@ def _mutant_command(
     lane: str,
     state: dict[str, Any],
 ) -> CommandReceipt:
-    spec = command_spec(manifest, command)
+    spec = plan.stage(command.stage_id)
     execution = spec["execution"]
     argv, cwd = execution["argv"], execution["cwd"]
     directory = copy if cwd == "." else relative(copy, cwd)
@@ -292,7 +304,9 @@ def _mutant_command(
         state["child_pid"] = pid
         atomic_json(journal, state)
 
-    with subject.command_arguments(run.subject.get("tool_revision"), argv, cwd) as effective:
+    with subject.command_arguments(
+        run.subject.get("tool_revision"), argv, cwd, selection_mode=mode_for(spec)
+    ) as effective:
         result = run_command(
             [
                 sys.executable,
@@ -321,54 +335,41 @@ def _mutant_command(
         raise ValueError("Mutation command left an active process group")
     atomic_json(journal, state)
     paths = [Path(result[key]) for key in ("stdout_path", "stderr_path")]
-    observations = [
-        entry
-        for path in paths
-        for entry in verification.capture(
-            path,
-            directory,
-            start,
-            result["exit_code"],
-            result_format=execution.get("result_format"),
-        )
-    ]
-    selection = _sample_selection(paths, observations, spec)
-    activation, failures = _markers(
+    code = result["exit_code"]
+    stage_id = execution_identity(state["attempt_id"], lane, command)
+    selection, captured = capture_evidence(paths, directory, start, code, spec)
+    observations = reported_stages(
+        captured,
+        reported_ids(spec),
+        stage_id,
+        "command stopped before reported stage" if code else None,
+    )
+    activation, failures, marker_error = _markers(
         paths,
         scenario,
         (command.tool_id, command.stage_id)
         == (scenario.activation.tool_id, scenario.activation.stage_id),
     )
-    error = result.get("error")
-    code = result["exit_code"]
-    outcome: CommandStatus
-    if (
-        error
-        or code is None
-        or code < 0
-        or requires_selection(spec)
-        and selection_error(spec, selection)
-    ):
-        outcome = "BLOCKED"
-    elif code != 0:
-        outcome = "FAIL"
-    else:
-        outcome = "PASS"
+    scope = plan.sealed_scope()
+    outcome, reason = observed_status(
+        spec, scope, code, result.get("error") or marker_error, selection, observations
+    )
     hashes = []
     for path in paths:
         with file_reader.open_binary(path) as stream:
             hashes.append(file_digest(stream, "sha256").hexdigest())
     return CommandReceipt(
         **command.model_dump(),
-        execution_id=execution_identity(state["attempt_id"], lane, command),
+        execution_id=stage_id,
         argv=argv,
         cwd=cwd,
         timeout_seconds=execution["timeout_seconds"],
         duration_ms=(time.monotonic() - monotonic) * 1000,
         status=outcome,
         exit_code=code,
-        error=error,
+        error=reason if outcome == "BLOCKED" else None,
         selection=selection,
+        observations=observations,
         activation=activation,
         target_failures=failures,
         stdout_sha256=hashes[0],
@@ -380,7 +381,7 @@ def _mutant_command(
 
 def _lane(
     run: ProcessRun,
-    manifest: dict[str, Any],
+    plan: MutationPlan,
     workspace: Path,
     paths: list[str],
     journal: Path,
@@ -391,22 +392,15 @@ def _lane(
 ) -> None:
     copy = workspace / lane
     immutable = _identity(copy, paths)
-    for command in command_plan(manifest, scenario):
+    for (tool_id, stage_id), resolved in plan.items():
+        command = CommandRef(tool_id=tool_id, stage_id=stage_id)
         entry = _mutant_command(
-            run, manifest, copy, workspace / "logs", journal, command, scenario, lane, state
+            run, resolved, copy, workspace / "logs", journal, command, scenario, lane, state
         )
         receipts.append(entry)
         require(immutable == _identity(copy, paths), "A mutation check changed pinned files")
-        if entry.status == "BLOCKED" or entry.status == "FAIL" and lane == "baseline":
-            raise ValueError("Mutation baseline or test execution failed to complete")
-        if entry.status == "FAIL" and not any(
-            (test.tool_id, test.stage_id) == (entry.tool_id, entry.stage_id)
-            and (test.test, test.assertion) == (failure.test, failure.assertion)
-            and (failure.expected, failure.observed) == (scenario.expected, scenario.activated)
-            for failure in entry.target_failures
-            for test in scenario.tests
-        ):
-            raise ValueError("Mutant command failed outside the registered target assertion")
+        if reason := lane_stop(lane, entry, scenario):
+            raise ValueError(reason)
 
 
 def author_access(run: ProcessRun, root: Path) -> Callable[[str], bool] | None:
@@ -432,7 +426,15 @@ def _run(
     error = applied = base_content = None
     pinned = run.state.facts[KEY]
     try:
+        plan = command_plan(manifest, scenario)
+        for (_, stage_id), resolved in plan.items():
+            require_mutation_runner(resolved.stage(stage_id))
         paths, base_content = _copy(root, manifest, workspace / "baseline")
+        for name in sorted({path for resolved in plan.values() for path in resolved.inputs}):
+            require(
+                (workspace / "baseline" / name).is_file(),
+                f"Mutation copy lacks declared check input: {name}",
+            )
         known = {
             item["result"]["base_content"]
             for attempts in pinned["attempts"].values()
@@ -465,8 +467,8 @@ def _run(
         shutil.copytree(workspace / "baseline", workspace / "mutant", symlinks=True)
         _apply(workspace / "mutant", patch, paths)
         applied = patch.sha256
-        _lane(run, manifest, workspace, paths, journal, "baseline", scenario, state, baseline)
-        _lane(run, manifest, workspace, paths, journal, "mutant", scenario, state, mutant)
+        _lane(run, plan, workspace, paths, journal, "baseline", scenario, state, baseline)
+        _lane(run, plan, workspace, paths, journal, "mutant", scenario, state, mutant)
         require(
             _identity(root, paths) == _identity(workspace / "baseline", paths)
             and _files(root, manifest) == paths,

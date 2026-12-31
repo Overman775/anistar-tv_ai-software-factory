@@ -1,34 +1,39 @@
 ---
 name: factory-implement
-description: "Submit a bounded task, intent, or approved plan to Implement Runtime and follow its event stream through completion."
+description: "Submit a bounded task, intent or approved plan and follow Implement Runtime to completion."
 ---
 
 # Factory Implement
 
-Qualify the original request from the controlling checkout using the
-[execution source contract](references/execution-source-contract.md) and the
-[orchestration entry](../../workflow/orchestration.md#entry). Use Factory Planning
-for semantic planning and Factory Code Review for review-only work.
+Resolve links from the real skill directory. Route planning or review alone
+to its own skill. Check each request and follow-up against its
+[source](references/execution-source-contract.md) and
+[risk](../../workflow/router.md). The engine runs registered checks.
 
-For explicitly authorized manual work in a prepared factory source checkout,
-follow [source diagnostics](../../workflow/README.md#source-development) and
-[manual coordination](../../workflow/orchestration.md#operator-recovery-and-diagnostic-operations).
-Use the assigned host adapter and respect the owner's commit boundary.
+## Installed run
 
-For installed submissions, follow the [run commands](../../workflow/README.md#isolated-runs).
-For a write task or private Worktree start, obtain the owner's explicit authorization
-for the local commit before adding `--accept-local-commit`. For a private start,
-include the previewed paths and snapshot digest. For a read-only Shared task use
-`factory runs submit --key KEY --task PROPOSAL_ID`.
-Keep the key and exact inputs for retry, and retain the returned run address.
-Open `factory runs watch RUN` once and let it follow the run to a terminal outcome.
-On a lost connection resume with `factory runs watch RUN --after CURSOR`, using the
-last event you received. Surface a saved owner question and pass only the
-owner's explicit reply through `factory runs answer RUN QUESTION TEXT`. Check the
-addressed delivery evidence in the stream. The Runtime applies graph transitions
-and schedules workers while the observer waits.
+1. From the attached checkout use
+   `factory project context --process implement --audience coordinator --scope PATH`
+   for all affected paths. Apply [task guidance](references/task-pipeline.md),
+   [policy](../../contracts/common/project-policy.md),
+   [criteria](references/acceptance-data.md) and [commands](references/project-checks.md).
+2. Prepare ProposedGraph JSON outside the checkout. Copy the full request except
+   secrets. Keep exact directives, sources, outcome, scope, inquiry,
+   public surfaces and gates. Leave `nodes`
+   and `agents` empty for automatic scheduling. Use
+   `factory runs propose --file PATH --json`. For plans use `--plan PATH --source-id ID`
+   with applicable `--scope`, `--ac` and published `--decomposition RUN`.
+3. Use `factory runs submit --key KEY --task PROPOSAL_ID` for read-only Shared
+   work. Writes or a private Worktree start require owner authorization
+   for the local commit and `--accept-local-commit`. Bind private inputs to
+   previewed paths and digest. See [submission](../../workflow/README.md#propose-and-submit).
+4. Save address, key and exact retry inputs. Follow one `factory runs watch RUN`.
+   Resume with `--after CURSOR`. Show saved owner questions and IDs. Relay
+   explicit replies via `factory runs answer RUN QUESTION TEXT`. Verify delivery.
+   Report the recorded result or exact hold. Export only on demand.
 
-Report the terminal outcome, its evidence and any held work from the stream.
-Use the [run commands](../../workflow/README.md#isolated-runs) for explicit
-inspection, recovery, stop, and accepted-result verification. Export a
-portable copy only when needed; it is not created or retained for every run.
+Runtime owns scheduling through archive. Never drive parallel transitions. For recovery, or explicitly authorized
+direct work in a prepared source checkout, follow
+[orchestration](../../workflow/orchestration.md#operator-recovery-and-diagnostic-operations)
+in `.factory/workflow/orchestration.md` and the [gates](../../gates/skills/implement.md).
+Respect the commit boundary.

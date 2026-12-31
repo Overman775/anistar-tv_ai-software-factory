@@ -17,7 +17,6 @@ from factory.cli_output import emit_json
 from factory.database.port import process_work
 from factory.database.provider import current_database
 from factory.database.sqlite.adapter import storage_file
-from factory.dependency_graph import compile_dependencies
 from factory.gates.catalog import core_result
 from factory.gates.gate_contract import digest, evidence
 from factory.isolated_runs.binding import (
@@ -49,13 +48,13 @@ from factory.review import (
     rule_package,
     selection,
     subject,
+    test_context,
 )
 from factory.review.materials import CandidateMaterial
 from factory.review.protocol import submission
 from factory.review.protocol.artifact_io import load_object
-from factory.review.protocol.contracts import UNIVERSAL_GATES, wire_identity
+from factory.review.protocol.contracts import UNIVERSAL_GATES, PacketSchema, wire_identity
 from factory.review.protocol.diff import load_diff_context, patch_text
-from factory.review.protocol.evidence import EVIDENCE, validate_tool_results
 from factory.review.protocol.lenses import validate_lens
 from factory.review.protocol.shapes import LocalSnapshot, ReviewReportRef
 from factory.review.receipt_view import (
@@ -95,13 +94,13 @@ def record(name: str | Path) -> ProcessRun:
     return run
 
 
-def review_worker_slot(run: ProcessRun, node: str, parent: str, dispatch: str | None) -> None:
+def review_worker_slot(run: ProcessRun, node: str, parent: str, dispatch: str) -> None:
+    _require_managed_parent(run, parent)
+    attempt = engine.active(run, node, dispatch)
+    require(attempt.status in {"reserved", "running", "unknown"}, "Review assignment is closed")
     control = control_directory()
     assert control is not None
     binding = read_binding(control)
-    attempt = run.state.attempts[node][-1]
-    if dispatch is not None:
-        require(dispatch == attempt.dispatch, "Stale Review worker ticket")
     if binding.local_generation is not None:
         from factory.runtime.workflow import Ledger
 
@@ -165,7 +164,10 @@ def _managed_job(parent: str, run: ProcessRun, worker: Attempt) -> ManagedReview
 
 
 def managed_review_state(root: Path, job: ManagedReviewJob) -> Attempt:
-    run = current_database().processes.get(root, job.review_id)
+    return _managed_attempt(current_database().processes.get(root, job.review_id), job)
+
+
+def _managed_attempt(run: ProcessRun, job: ManagedReviewJob) -> Attempt:
     worker = engine.active(run, job.node, job.dispatch)
     require(
         _managed_job(job.parent, run, worker) == job
@@ -225,7 +227,7 @@ def managed_review_submission(job: ManagedReviewJob) -> str:
 def managed_review_reply(root: Path, job: ManagedReviewJob, request: dict[str, Any]) -> object:
     require(
         set(request) == {"action", "review_id", "node", "dispatch", "handle", "submission", "value"}
-        and request["action"] == "review-submit"
+        and request["action"] in ("review-submit", "review-read-test")
         and request["review_id"] == job.review_id
         and request["node"] == job.node
         and request["dispatch"] == job.dispatch
@@ -237,8 +239,52 @@ def managed_review_reply(root: Path, job: ManagedReviewJob, request: dict[str, A
     with chdir(root), mutation(root):
         if (control := control_directory()) is not None:
             require(read_binding(control).run_id == job.parent, "Review reply parent changed")
-        subject.fresh(record(job.review_id).subject)
+        run = record(job.review_id)
+        subject.fresh(run.subject)
+        if request["action"] == "review-read-test":
+            return _managed_test_read(root, run, job, request["value"])
         return managed_review_checkpoint(root, job, "reply", request["value"])
+
+
+def _managed_test_read(
+    root: Path, run: ProcessRun, job: ManagedReviewJob, value: dict[str, Any]
+) -> dict[str, Any]:
+    from factory.runtime.implement_runtime import worker_response
+
+    def require_reader(current: ProcessRun) -> None:
+        worker = _managed_attempt(current, job)
+        require(
+            job.node == reviewer_jobs.MAIN
+            and worker.status == "running"
+            and worker.handle == job.handle
+            and any("managed_prompt" in row for row in worker.evidence)
+            and not any("managed_reply" in row for row in worker.evidence),
+            "Read tests on the live main Review ticket before submitting",
+        )
+        cycle_runtime.require_green(current, current.subject["manifest"])
+
+    # Replays also need a live reader. Persist only the receipt of a deliverable page.
+    require_reader(run)
+    page = test_context.read_test(run, value)
+    worker_response(page)
+    key = page["receipt"]
+    receipt = grouping.state(run)["reads"][key]
+
+    def apply(current: ProcessRun, _: engine.Offer) -> dict[str, Any]:
+        require_reader(current)
+        grouping.state(current)["reads"][key] = receipt
+        return {"receipt": key}
+
+    engine.change(
+        root,
+        "code-review",
+        job.review_id,
+        job.operation(f"read-test-{key}"),
+        "worktree-read-test",
+        receipt,
+        apply,
+    )
+    return page
 
 
 def _managed_question_checks(
@@ -366,25 +412,29 @@ def managed_review_job(root: Path, parent: str, review_id: str) -> ManagedReview
                 if worker.status in {"reserved", "running", "unknown"}:
                     job = _managed_job(parent, run, worker)
                     managed_review_state(root, job)
+                    # Existing sessions must remain addressable for reconciliation.
+                    if (
+                        worker.status == "reserved"
+                        and not any("managed_create" in row for row in worker.evidence)
+                        and not cycle_runtime.checks_green(run, manifest)
+                    ):
+                        return None
                     return job
         if run.state.facts.get("executing"):
             if not _reconcile_managed_checks(root, run, manifest, parent):
                 return None
             return managed_review_job(root, parent, review_id)
         known = cycle_runtime.receipts(run)
+        progress = cycle_runtime.check_progress(run, manifest)
         for command in manifest["checks"]:
             key = command["id"]
-            if key in known:
-                continue
-            if not all(
-                known.get(dep, {}).get("status") == "PASS" for dep in command.get("after", [])
-            ):
+            if key in known or key not in progress.ready:
                 continue
             check(
                 review_id, key, "worktree-check-" + graph_identity([review_id, key]), managed=True
             )
             return managed_review_job(root, parent, review_id)
-        if not cycle_runtime.checks_green(run, manifest):
+        if not progress.green:
             return None
         if ensure_rule_stage(run)["status"] != "READY":
             return None
@@ -457,6 +507,54 @@ def _require_managed_main_reply(errors: list[str]) -> None:
     require(not errors, "Invalid managed Review reply")
 
 
+def _seal_managed_review(
+    run: ProcessRun, worker: Attempt, job: ManagedReviewJob, value: dict[str, Any]
+) -> None:
+    """Cessation is durable even when the reply has lost its authority."""
+    require(
+        isinstance(value.get("proof_id"), str)
+        and re.fullmatch(r"[0-9a-f]{64}", value["proof_id"]) is not None
+        and value.get("operation_key") in {job.operation("create"), job.operation("prompt")},
+        "Review worker cessation is unproved",
+    )
+    reply = next(
+        (fact["managed_reply"] for fact in worker.evidence if "managed_reply" in fact), None
+    )
+    blocker = None
+    if reply is None or value.get("stop"):
+        blocker = "Review stopped before a qualified reply was applied"
+    elif not cycle_runtime.checks_green(run, run.subject["manifest"]):
+        blocker = "Review command receipts changed before the reply could be applied"
+    if blocker:
+        worker.status, worker.outcome = "failed", "INCOMPLETE"
+        run.state.facts["managed_review_blocker"] = {
+            "dispatch": job.dispatch,
+            "reason": blocker,
+        }
+        return
+    assert reply is not None
+    manifest = subject.fresh(run.subject)
+    if job.node == "managed-review-decision":
+        decisions.record_decisions(run, manifest, reply, managed=True)
+        worker.status, worker.outcome = "done", "COMPLETE"
+    elif job.node == "managed-review-qa":
+        worker.status, worker.outcome = "done", "COMPLETE"
+        publish_qa(run, manifest, reply)
+    else:
+        cycle_runtime.worker_action(
+            run,
+            manifest,
+            argparse.Namespace(
+                action="submit",
+                id=job.node,
+                dispatch=job.dispatch,
+                handle=job.handle,
+            ),
+            reply,
+            managed=True,
+        )
+
+
 def managed_review_checkpoint(
     root: Path,
     job: ManagedReviewJob,
@@ -471,13 +569,10 @@ def managed_review_checkpoint(
     key = graph_identity([asdict(job), step])
 
     def apply(run: ProcessRun, _: engine.Offer) -> dict[str, Any]:
-        worker = engine.active(run, job.node, job.dispatch)
-        require(
-            _managed_job(job.parent, run, worker) == job
-            and {"managed_review": asdict(job)} in worker.evidence,
-            "Protected Review checkpoint changed",
-        )
-        if step == "bound":
+        worker = _managed_attempt(run, job)
+        if step in {"create", "prompt"}:
+            cycle_runtime.require_green(run, run.subject["manifest"])
+        elif step == "bound":
             require(
                 worker.status == "reserved" and value == {"handle": job.handle},
                 "Review bind differs",
@@ -508,8 +603,8 @@ def managed_review_checkpoint(
             if job.node == "managed-review-decision":
                 with chdir(root):
                     try:
-                        decisions.validate_managed_submission(
-                            run, subject.fresh(run.subject), value
+                        decisions.record_decisions(
+                            deepcopy(run), subject.fresh(run.subject), value, managed=True
                         )
                     except ValueError:
                         raise ValueError(
@@ -547,9 +642,10 @@ def managed_review_checkpoint(
                         if str(exc) == "source evidence does not resolve to changed diff line":
                             raise ValueError("Invalid managed QA resolution evidence") from exc
                         raise ValueError("Invalid managed QA reply") from exc
-                if any(
-                    error.startswith(("qa:", "Invalid qa")) for error in checked.get("errors", [])
-                ):
+                errors = checked.get("errors", [])
+                if any(error.startswith("qa: effects[") for error in errors):
+                    raise ValueError("Invalid managed QA effect evidence")
+                if any(error.startswith(("qa:", "Invalid qa", "verdict:")) for error in errors):
                     raise ValueError("Invalid managed QA reply")
         elif step == "unstarted":
             require(
@@ -563,43 +659,7 @@ def managed_review_checkpoint(
                 "reason": "Review stopped before its launch intent",
             }
         elif step == "sealed":
-            require(
-                isinstance(value.get("proof_id"), str)
-                and re.fullmatch(r"[0-9a-f]{64}", value["proof_id"]) is not None
-                and value.get("operation_key")
-                in {job.operation("create"), job.operation("prompt")},
-                "Review worker cessation is unproved",
-            )
-            reply = next(
-                (fact["managed_reply"] for fact in worker.evidence if "managed_reply" in fact), None
-            )
-            if reply is None or value.get("stop"):
-                worker.status, worker.outcome = "failed", "INCOMPLETE"
-                run.state.facts["managed_review_blocker"] = {
-                    "dispatch": job.dispatch,
-                    "reason": "Review stopped before a qualified reply was applied",
-                }
-            else:
-                manifest = subject.fresh(run.subject)
-                if job.node == "managed-review-decision":
-                    decisions.record_decisions(run, manifest, reply)
-                    worker.status, worker.outcome = "done", "COMPLETE"
-                elif job.node == "managed-review-qa":
-                    worker.status, worker.outcome = "done", "COMPLETE"
-                    publish_qa(run, manifest, reply)
-                else:
-                    cycle_runtime.worker_action(
-                        run,
-                        manifest,
-                        argparse.Namespace(
-                            action="submit",
-                            id=job.node,
-                            dispatch=job.dispatch,
-                            handle=job.handle,
-                        ),
-                        reply,
-                        managed=True,
-                    )
+            _seal_managed_review(run, worker, job, value)
         worker.evidence.append({f"managed_{step}": value})
         return {"dispatch": job.dispatch, "status": worker.status}
 
@@ -623,14 +683,6 @@ def _source_evidence_locations(diff: dict[str, Any], allowed: set[str]) -> list[
     return locations
 
 
-def _managed_context_tests(run: ProcessRun) -> list[dict[str, Any]]:
-    return [
-        row
-        for row in grouping.reading_catalog(run).get("context_tests", [])
-        if row["kind"] in {"add", "modify", "rename"} and row["new"]
-    ]
-
-
 def _accepted_test_context(run: ProcessRun) -> list[dict[str, Any]]:
     main = cycle_runtime.current_main(run)
     if main is None:
@@ -641,17 +693,19 @@ def _accepted_test_context(run: ProcessRun) -> list[dict[str, Any]]:
     decisions = reply.get("test_context", {})
     return [
         {
-            "operation": row["number"],
-            "path": row["new"],
+            "operation": number,
+            "path": path,
             "relation": decision["relation"],
             "reason": str(decision["reason"]),
         }
-        for row in _managed_context_tests(run)
-        if (decision := decisions.get(str(row["number"]))) is not None
+        for number, path in test_context.context_tests(run).items()
+        if (decision := decisions.get(str(number))) is not None
     ]
 
 
-def managed_review_packet(root: Path, job: ManagedReviewJob) -> dict[str, Any]:
+def managed_review_packet(
+    root: Path, job: ManagedReviewJob, *, tool_enabled: bool = True
+) -> dict[str, Any]:
     worker = managed_review_state(root, job)
     require(
         worker.status == "running" and worker.handle == job.handle,
@@ -660,11 +714,11 @@ def managed_review_packet(root: Path, job: ManagedReviewJob) -> dict[str, Any]:
     run = current_database().processes.get(root, job.review_id)
     with chdir(root):
         manifest = subject.fresh(run.subject)
+        cycle_runtime.require_green(run, manifest)
         packet = cycle_runtime.managed_packet(run, manifest, worker)
         if job.node == reviewer_jobs.MAIN:
-            packet["evidence_schema"] = EVIDENCE.json_schema()
             packet["evidence_instructions"] = (
-                "Evidence objects must use only fields in evidence_schema. "
+                "Use only fields from submission_schema.$defs.Evidence. "
                 "snapshot_id belongs to each direction result, never to an evidence object."
             )
             if manifest.get("followup_checks"):
@@ -673,18 +727,16 @@ def managed_review_packet(root: Path, job: ManagedReviewJob) -> dict[str, Any]:
                         {"id": row["id"], "method": row["method"]}
                         for row in manifest["followup_checks"]
                     ],
-                    "question_schema": reviewer_jobs.QUESTION.json_schema(),
-                    "assessment_schema": reviewer_jobs.ANSWER.json_schema(),
                     "instruction": (
-                        "If a specific test remains necessary, add a top-level questions list "
-                        "with one question and its assessment per entry. Use an open assessment "
+                        "For a necessary test use submission_schema.properties.questions. "
+                        "Pair each question with an open assessment "
                         "with need execution and bind test_subject to the original check, stage "
                         "and exact test, naming the applicable registered followup_check_id."
                     ),
                 }
-            if operations := _managed_context_tests(run):
+            if operations := list(test_context.context_tests(run)):
                 packet["test_context_submission"] = {
-                    "operations": [row["number"] for row in operations],
+                    "operations": operations,
                     "instruction": (
                         "Alongside reports, submit a top-level test_context object keyed by "
                         "each listed operation number as a JSON string. Each entry needs "
@@ -693,9 +745,8 @@ def managed_review_packet(root: Path, job: ManagedReviewJob) -> dict[str, Any]:
                         "relation also requires bound receipts for the changed test fragments."
                     ),
                 }
-            operations = _managed_context_tests(run)
             packet["submission_schema"] = submission.main_schema(
-                [row["number"] for row in operations],
+                operations,
                 questions=bool(manifest.get("followup_checks")),
             )
             packet["universal_gates"] = {
@@ -703,10 +754,9 @@ def managed_review_packet(root: Path, job: ManagedReviewJob) -> dict[str, Any]:
                 for lens, gates in packet["directions"].items()
             }
             packet["submission_instructions"] = (
-                'Submit {"reports": [...]} with exactly one result per assigned direction. '
-                "Each result copies schema_version, review_id, mode, base_sha, head_sha, "
-                "scope_hash and snapshot_id from this packet, and includes lens, "
-                "done_signal COMPLETE, gates and findings. Cover each assigned gate once; "
+                "Follow submission_schema. In reports submit one COMPLETE result per "
+                "assigned direction. Copy its identity fields from this packet. "
+                "Cover each assigned gate once. "
                 "PASS and FINDING require valid evidence, NOT_RUN and NOT_APPLICABLE require "
                 "a reason, and FINDING requires a corresponding finding. Universal gates listed by "
                 "direction cannot be NOT_APPLICABLE: completion requires evidence-backed PASS "
@@ -721,15 +771,33 @@ def managed_review_packet(root: Path, job: ManagedReviewJob) -> dict[str, Any]:
                 "source_evidence for that path. For an authorized pinned candidate file "
                 "outside source_evidence, include a quote matching the cited line on the "
                 "specified side. The side defaults to new. "
-                "For listed context test operations add test_context keyed by operation number "
-                "with relation explained or unclear and a nonempty reason. For unclear relations "
-                "read every changed test fragment using the bound reading interface; read the "
-                "entire old source of each deleted test. These reads need bound receipts before "
-                "submission. Add questions only when applicable. On rejection correct the body "
+                "Add questions only when applicable. On rejection correct the body "
                 "and resubmit on the same dispatch."
             )
+            catalog = packet.get("reading", {})
+            if operations or any(
+                row["role"] == "test" and row["kind"] == "delete"
+                for section in ("primary", "context_tests")
+                for row in catalog.get(section, [])
+            ):
+                command = (
+                    "Use factory_dispatch with action read_test and value like "
+                    '{"operation":1,"side":"old","start":1}. Set side to old or new.'
+                    if tool_enabled
+                    else f"Use .factory/tooling/bin/cli review run group-read --run {job.review_id} "
+                    f"--id {job.node} --dispatch {job.dispatch} --handle {job.handle} "
+                    "--operation NUMBER --side SIDE --start 1. Set SIDE to old or new."
+                )
+                packet["test_reading"] = (
+                    "Read every changed test fragment for unclear relations and the full old "
+                    "source of each deleted test before submission. "
+                    f"{command} Use the operation number in reading. Continue from next_start until null. "
+                    "Use end to bound a range or limit to request fewer lines."
+                )
         elif worker.role == "reviewer":
-            packet["answer_schema"] = reviewer_jobs.ANSWER.json_schema()
+            packet["answer_schema"] = reviewer_jobs.ANSWER.json_schema(
+                schema_generator=PacketSchema
+            )
         elif job.node == "managed-review-qa" and manifest.get("mode") != "feature":
             reader = (
                 CandidateMaterial(run, Path.cwd()).text if "rules_policy" in run.subject else None
@@ -750,23 +818,20 @@ def managed_review_packet(root: Path, job: ManagedReviewJob) -> dict[str, Any]:
             )
             packet["source_evidence_locations"] = _source_evidence_locations(diff, allowed)
             packet["source_evidence_instructions"] = (
-                "For source evidence use only the listed path and side and lines within its "
-                "inclusive [first, last] changed-line ranges. "
-                "Resolved findings require new-side source or another current-candidate evidence kind "
-                "per the QA contract. For unchanged lines use inspection evidence only where "
-                "pinned source evidence is available."
+                "For changed lines use kind=source with a listed path, side and line in its "
+                "inclusive ranges. For kind=inspection cite a line in source_evidence or "
+                "include a matching quote from the authorized pinned side (default new). "
+                "Resolutions need new-side source or other current-candidate evidence."
             )
         if job.node == "managed-review-qa":
             packet["submission_schema"] = submission.qa_schema()
             packet["submission_instructions"] = (
-                'Submit {"schema_version": ..., "review_id": ..., "mode": ..., '
-                '"base_sha": ..., "head_sha": ..., "scope_hash": ..., '
-                '"snapshot_id": ..., "code_verdict": ...}, copying identity from '
-                "this packet. Use APPROVE, NEEDS_WORK or RETHINK; RETHINK requires "
-                "semantic_gap. Include applicable findings, dismissals, resolutions, "
-                "overrides, merges and effects with their required evidence. Decision "
-                "definitions and route are context, not a Decision reply. On rejection "
-                "correct the body and resubmit on the same dispatch."
+                "Submit QA per submission_schema. Copy all required identity fields from "
+                "this packet. Set code_verdict to APPROVE, NEEDS_WORK or RETHINK "
+                "(include semantic_gap for RETHINK). Retained high or critical findings "
+                "preclude APPROVE. Supply evidence for applicable findings, "
+                "dismissals, resolutions, overrides, merges and effects. Decision definitions "
+                "and route are context only. On rejection correct and resubmit on this dispatch."
             )
         if job.node == "managed-review-qa" and (accepted := _accepted_test_context(run)):
             packet["reviewer_test_context"] = accepted
@@ -957,10 +1022,7 @@ def mutation_recheck_passed(original: dict[str, Any], result: dict[str, Any]) ->
 
 
 def prepare_rule_stage(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
-    require(
-        cycle_runtime.checks_green(run, manifest),
-        "Mandatory command receipts must pass before rule selection",
-    )
+    cycle_runtime.require_green(run, manifest)
     if "rule_package" in run.state.facts:
         return rule_stage_result(run)
     package = rule_package.prepare(run, Path.cwd(), manifest)
@@ -1094,9 +1156,8 @@ def group_state(run: ProcessRun) -> dict[str, Any]:
 def inspect(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
     facts = run.state.facts
     checks = facts.get("checks", {})
-    _, counts, errors, _ = validate_tool_results(
-        [bucket[-1] for bucket in checks.values()], manifest
-    )
+    progress = cycle_runtime.check_progress(run, manifest, history=bool(run.state.terminal))
+    counts, errors = progress.counts, progress.errors
     diff, issues = load_diff_context(manifest, read_source=CandidateMaterial(run, Path.cwd()).text)
     registry = {a["id"]: a["criteria"] for a in manifest["assignments"]}
     reviewers = {}
@@ -1121,13 +1182,9 @@ def inspect(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
             ]
         )
     else:
-        if (
-            "rules_policy" in run.subject
-            and "rule_package" not in facts
-            and cycle_runtime.checks_green(run, manifest)
-        ):
+        if "rules_policy" in run.subject and "rule_package" not in facts and progress.green:
             commands.append(["review", "run", "prepare-rules", "--run", run.run_id])
-        elif manifest["scope_files"]:
+        elif progress.green and manifest["scope_files"]:
             commands.extend(cycle_runtime.pending_commands(run, manifest, ["review", "run"]))
         for check in manifest["checks"]:
             key = check["id"]
@@ -1161,13 +1218,7 @@ def inspect(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
                 continue
             if history and history[-1]["status"] not in {"BLOCKED", "NOT_RUN"}:
                 continue
-            if (
-                all(
-                    checks.get(dep) and checks[dep][-1]["status"] == "PASS"
-                    for dep in check.get("after", [])
-                )
-                and select(run, "command").action == "check"
-            ):
+            if key in progress.ready and select(run, "command").action == "check":
                 commands.append(
                     [
                         "review",
@@ -1205,7 +1256,11 @@ def inspect(run: ProcessRun, manifest: dict[str, Any]) -> dict[str, Any]:
         "source_errors": issues,
         "check_errors": errors,
         "checks": {
-            c["id"]: checks[c["id"]][-1]["status"] if c["id"] in checks else "PENDING"
+            c["id"]: "BLOCKED"
+            if c["id"] in progress.stale
+            else checks[c["id"]][-1]["status"]
+            if c["id"] in checks
+            else "PENDING"
             for c in manifest["checks"]
         },
         "outstanding_checks": facts.get("executing", {}),
@@ -1289,11 +1344,11 @@ def execute_check(
             not previous or previous[-1]["status"] in {"BLOCKED", "NOT_RUN"},
             "Completed command cannot be rerun",
         )
-        graph = compile_dependencies({k: c.get("after", []) for k, c in commands.items()})
-        passed = frozenset(
-            k for k, b in facts.get("checks", {}).items() if b[-1]["status"] == "PASS"
+        progress = cycle_runtime.check_progress(run, manifest, before=key)
+        require(
+            key in progress.ready,
+            "; ".join(progress.stale.values()) or "Check dependency has no current PASS",
         )
-        require(key in graph.ready(passed), "Check dependency has no current PASS")
         active[key] = {"request": request, "attempt": len(previous) + 1}
         return dict(active[key])
 
@@ -1515,10 +1570,7 @@ def review_mutation(
             diff=patch_text(manifest),
         )
     if args.action == "decision-submit":
-        require(
-            cycle_runtime.checks_green(current, manifest),
-            "Mandatory command receipts must pass before Decision submission",
-        )
+        cycle_runtime.require_green(current, manifest)
         return dict(decisions.record_decisions(current, manifest, value))
     if args.action in {"raise-depth", "reintake"}:
         require(
@@ -1698,16 +1750,13 @@ def read_run(saved: ProcessRun, args: argparse.Namespace) -> dict[str, Any] | No
         return followup_checks.execute(Path.cwd(), saved, args.id, args.evidence)
     if args.action in {"mutation-execute", "mutation-reconcile"}:
         return run_mutation_command(saved, args)
-    if args.action == "decision-packet":
+    if args.action in {"decision-packet", "group-packet", "packet"}:
         manifest = subject.fresh(saved.subject)
-        require(
-            cycle_runtime.checks_green(saved, manifest),
-            "Mandatory command receipts must pass before Decision intake",
-        )
-        return decisions.decision_packet(saved, manifest)
-    if args.action == "group-packet":
-        return group_actions.read_packet(saved, args, saved.state.facts["rule_package"])
-    if args.action == "packet":
+        cycle_runtime.require_green(saved, manifest)
+        if args.action == "decision-packet":
+            return decisions.decision_packet(saved, manifest)
+        if args.action == "group-packet":
+            return group_actions.read_packet(saved, args, saved.state.facts["rule_package"])
         worker = engine.active(saved, args.id, args.dispatch)
         require(
             not worker.node.startswith("reviewer-tester:"),
@@ -1717,7 +1766,6 @@ def read_run(saved: ProcessRun, args: argparse.Namespace) -> dict[str, Any] | No
             args.handle and worker.handle == args.handle and worker.status == "running",
             "Need the live ticket and its bound handle",
         )
-        manifest = subject.fresh(saved.subject)
         return cycle_runtime.packet(saved, manifest, worker)
     return None
 
@@ -1762,9 +1810,7 @@ def publish_qa(
     published = cycle_runtime.enrich_result(current, manifest, dict(result))
     if pinned := current.subject.get("rules_policy"):
         if published["pipeline_status"] == "COMPLETE":
-            errors = report_behavior.enrich(current, manifest, published, value)
-            if errors:
-                published = cycle_runtime.incomplete_result(published, manifest, "; ".join(errors))
+            report_behavior.enrich(current, published, value)
         published["rules_policy_id"] = pinned["id"]
         published["completed_stage"] = (
             "reading" if published["pipeline_status"] == "COMPLETE" else "reading_incomplete"
@@ -1936,6 +1982,7 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
     value = load_object(args.input) if args.input else {}
 
     recovered = None
+    binding_parent: str | None = None
 
     def apply(current: ProcessRun, _: engine.Offer) -> dict[str, Any]:
         if args.action == "reconcile-check":
@@ -1957,7 +2004,10 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
             else subject.fresh(current.subject)
         )
         if args.action != "finish":
-            return review_mutation(current, manifest, args, value)
+            result = review_mutation(current, manifest, args, value)
+            if args.action == "bind" and binding_parent is not None:
+                review_worker_slot(current, args.id, binding_parent, args.dispatch)
+            return result
         require(args.input, "Supply QA evidence")
         return publish_qa(current, manifest, value)
 
@@ -1988,21 +2038,24 @@ def operate(args: argparse.Namespace) -> dict[str, Any]:
                     Path.cwd(), "code-review", saved.run_id, request, args.action, inputs, apply
                 )
             )
-    if args.action == "bind":
-        with reservation(workspace), mutation(workspace) as parent:
-            if parent is not None:
-                review_worker_slot(saved, args.id, parent, args.dispatch)
+    if args.action in {"assignment", "bind"}:
+        with reservation(workspace), mutation(workspace) as binding_parent:
+            if binding_parent is not None:
+                _require_managed_parent(saved, binding_parent)
             result = engine.change(
                 workspace, "code-review", saved.run_id, request, args.action, inputs, apply
             )
-    else:
-        result = engine.change(
-            workspace, "code-review", saved.run_id, request, args.action, inputs, apply
-        )
-        if args.action == "assignment":
-            with reservation(workspace), mutation(workspace) as parent:
-                if parent is not None:
-                    review_worker_slot(record(saved.run_id), args.id, parent, None)
+            if args.action == "assignment" and binding_parent is not None:
+                # Capacity may be unavailable. Keep the issued ticket durable for its retry.
+                with engine.process_lock(workspace, saved.run_id):
+                    current = record(saved.run_id)
+                    if worker := cycle_runtime.reserved_worker(current, args.id, result):
+                        cycle_runtime.require_green(current, current.subject["manifest"])
+                        review_worker_slot(current, worker.node, binding_parent, worker.dispatch)
+            return result
+    result = engine.change(
+        workspace, "code-review", saved.run_id, request, args.action, inputs, apply
+    )
     if args.action == "cancel" or (
         args.action == "mutation-submit" and value.get("action") in {"patches", "author-stopped"}
     ):
@@ -2016,13 +2069,24 @@ def run(args: argparse.Namespace) -> int:
             "decision-submit",
             "submit",
             "finish",
+            "group-read",
         }:
             from factory.runtime.implement_runtime import submit_worker_review
 
             require(
-                args.id and args.dispatch and args.handle and args.input,
-                "Protected Review needs its bound ticket and semantic reply",
+                args.id and args.dispatch and args.handle, "Protected Review needs its bound ticket"
             )
+            reading = args.action == "group-read"
+            if reading:
+                require(args.group in (None, "main"), "Protected Review only reads main tests")
+                value = {
+                    key: item
+                    for key, item in group_actions.inputs(args).items()
+                    if item is not None and key != "group"
+                }
+            else:
+                require(args.input, "Protected Review needs its semantic reply")
+                value = load_object(args.input)
             emit_json(
                 submit_worker_review(
                     Path(channel),
@@ -2031,9 +2095,10 @@ def run(args: argparse.Namespace) -> int:
                         "node": args.id,
                         "dispatch": args.dispatch,
                         "handle": args.handle,
-                        "submission": args.action,
-                        "value": load_object(args.input),
+                        "submission": "submit" if reading else args.action,
+                        "value": value,
                     },
+                    read_test=reading,
                 )
             )
             return 0

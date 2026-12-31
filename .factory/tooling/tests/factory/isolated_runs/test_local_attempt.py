@@ -24,7 +24,7 @@ from factory.isolated_runs import macos_worker, receiver_lifecycle
 from factory.isolated_runs.binding import CONTROL, Binding
 from factory.isolated_runs.contracts import FrozenIntake
 from factory.isolated_runs.local_attempt import await_attempt
-from factory.runtime import implement_runtime
+from factory.runtime import implement_runtime, workflow_cli
 from factory.runtime.contracts import LockedGraph
 from factory.runtime.implement_runtime import (
     AttemptAddress,
@@ -40,6 +40,67 @@ from factory.runtime.workflow_sources import lock_source
 from tests import python_client
 from tests.factory.isolated_runs.test_home_receiver import NATIVE_PACKET_CLIENT
 from tests.factory.runtime.workflow_fixture import WorkflowFixture
+
+
+@pytest.mark.level("integration")
+@pytest.mark.skipif(
+    sys.platform not in {"darwin", "linux"} or os.geteuid() == 0 or os.getegid() == 0,
+    reason="Local report ingress requires an unprivileged worker",
+)
+def test_worker_cannot_request_registered_commands(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = WorkflowFixture(request.addfinalizer)
+    fixture.ledger.init(fixture.g, fixture.config)
+    node = "write-label"
+    fixture.start(node)
+    before = fixture.ledger.read()
+    assignment = before["nodes"][node]
+    dispatch = assignment["dispatch_id"]
+    address = AttemptAddress(before["run_id"], node, dispatch, "c" * 64, assignment["handle"], 0)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "worker.sock"
+        monkeypatch.setenv("FACTORY_PILOT_REPORT_SOCKET", str(path))
+        monkeypatch.setenv("FACTORY_PILOT_NODE", node)
+        monkeypatch.setenv("FACTORY_PILOT_DISPATCH", dispatch)
+        parser = workflow_cli.build_parser(checks=True)
+        args = parser.parse_args(
+            [
+                "--workspace",
+                str(fixture.root),
+                "run",
+                node,
+                "generate",
+                "--request",
+                "fixture",
+                "--dispatch",
+                dispatch,
+            ]
+        )
+        with worker_report_ingress(
+            fixture.ledger,
+            address,
+            path,
+            worker_uid=os.geteuid(),
+            worker_gid=os.getegid(),
+            local=True,
+        ):
+            for identity in (dispatch, "d" * 32):
+                with pytest.raises(ValueError, match="Worker request rejected"):
+                    implement_runtime._worker_exchange(
+                        path,
+                        {
+                            "action": "run-check",
+                            "node_id": node,
+                            "dispatch_id": identity,
+                            "check_id": "generate",
+                            "request_id": "fixture",
+                        },
+                        timeout=5,
+                    )
+            with pytest.raises(Invalid, match="Engine verification belongs to the receiver"):
+                workflow_cli.run(args, parser)
+    assert fixture.ledger.read() == before
 
 
 @pytest.mark.level("integration")

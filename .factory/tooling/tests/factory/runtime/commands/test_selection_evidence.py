@@ -46,6 +46,10 @@ if code in (0, 1) and CASE != 'no-record':
     }
     if CASE != 'no-completion':
         result['completed'] = producer.completed
+    if CASE == 'excess':
+        result['tests'] = ['test_value', 'test_other']
+    if CASE == 'overlap':
+        result.update(selected=2, skipped=1, tests=['test_value'], skipped_tests=['test_value'])
     line = 'FACTORY_TEST_SELECTION ' + json.dumps(result)
     print(line)
     if CASE == 'duplicate':
@@ -162,6 +166,8 @@ def run_selected(
         ("no-completion", "completed"),
         ("wrong-mode", "expected filtered mode"),
         ("duplicate", "duplicate FACTORY_TEST_SELECTION"),
+        ("excess", "inconsistent completed and skipped IDs"),
+        ("overlap", "inconsistent completed and skipped IDs"),
     ],
 )
 def test_green_pytest_without_valid_selection_blocks(
@@ -217,6 +223,19 @@ def test_filtered_file_receipt_survives_short_handoff_and_restart(
     with patch.dict(os.environ, {"PATH": os.environ.get("PATH", "") + os.pathsep + "/unmeasured"}):
         with pytest.raises(Invalid, match="environment changed"):
             check_receipts(f.root, ledger.read(), NODE, [result], complete=False, engine=True)
+    for change in ("blocked", "wrong-scope", "reported-failure"):
+        altered = ledger.read()
+        observed = altered["executions"][result["execution_id"]]["verification"][0]
+        if change == "blocked":
+            observed["result"] = "BLOCKED"
+        elif change == "wrong-scope":
+            observed.update({"complete": True, "scope": "full"})
+        else:
+            observed["counts"].update(passed=1, failures=1)
+        with pytest.raises(
+            Invalid, match="evidence incomplete or inconsistent|scope differs|failures"
+        ):
+            check_receipts(f.root, altered, NODE, [result], complete=False, engine=True)
     altered = ledger.read()
     node = next(n for n in altered["graph"]["nodes"] if n["id"] == NODE)
     assigned = next(

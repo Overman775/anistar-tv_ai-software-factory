@@ -5,17 +5,17 @@ from typing import Any, Protocol, cast
 
 from factory.runtime import final_review, teacher, verifier
 from factory.runtime.agent_commands import command_shell, factory_command
-from factory.runtime.contracts import Dispatch, Node, ReviewBinding, State
+from factory.runtime.contracts import Dispatch, ReviewBinding, State, active_commands
 from factory.runtime.history import report_history
 from factory.runtime.history.history_repository import HistoryRepository
 from factory.runtime.knowledge.teacher_job_repository import TeacherJobRepository
 from factory.runtime.packets.content import pending_packet_confirmations
 from factory.runtime.reports.finish_requirements import (
-    controlled_failures,
-    for_node,
-    ordered_commands,
+    command_plan,
+    plan_for_node,
 )
 from factory.runtime.scheduling import escalation
+from factory.runtime.scheduling.claim_policy import next_ticket
 from factory.runtime.scheduling.orchestrator_graph import (
     Accept,
     Assign,
@@ -23,8 +23,8 @@ from factory.runtime.scheduling.orchestrator_graph import (
     GateEvidence,
     Hold,
     Outcome,
+    VerificationHold,
     Verify,
-    assignment_ticket,
     stop_identity,
 )
 from factory.runtime.workflow_config import check_config, reuse_worker_limits
@@ -168,7 +168,15 @@ def verification_progress(state: State) -> dict[str, object]:
         if spec_node["stage"] != "verify" or "dispatch_id" not in dispatch:
             continue
         assignment = dispatch.get("assignment")
-        obligations = assignment["requirements"] if assignment else for_node(state, spec_node)
+        if assignment:
+            obligations = assignment["requirements"]
+            plan = (
+                command_plan(state["config"]["_project"]["data"], obligations["allowed_checks"])
+                if state["status"] == "active" and "source" in state["config"]
+                else None
+            )
+        else:
+            obligations, plan = plan_for_node(state, spec_node)
         ticket = dispatch["dispatch_id"]
         commands = {
             rec["spec"]["id"]: (key, rec)
@@ -215,22 +223,14 @@ def verification_progress(state: State) -> dict[str, object]:
         }
         if "diagnostic_probe_for" in spec_node:
             row_set["diagnostic_dispatch_id"] = spec_node["diagnostic_probe_for"]
-        if (assignment is None or "source" in state["config"]) and state["status"] == "active":
-            plan = ordered_commands(
-                state["config"]["_project"]["data"],
-                [
-                    check
-                    for check in obligations["allowed_checks"]
-                    if check["kind"] != "observation"
-                ],
-            )
-            row_set["command_order"] = [c["id"] for c in plan]
+        if state["status"] == "active" and plan is not None:
+            row_set["command_order"] = list(plan)
         progress[node] = row_set
     return progress
 
 
 def _verification_actions(
-    state: State, nodes: dict[str, Node], outcomes: dict[str, Outcome], root: Path
+    state: State, outcomes: dict[str, Outcome], root: Path
 ) -> dict[str, object]:
     tickets: dict[str, str] = {}
     repairs: dict[str, object] = {}
@@ -239,22 +239,22 @@ def _verification_actions(
     for key, outcome in outcomes.items():
         attempt = state["nodes"][key]
         if isinstance(outcome, Verify):
-            tickets[key] = attempt.get("dispatch_id") or assignment_ticket(
-                state["run_id"], state["revision"], key, attempt["attempt"] + 1
-            )
-        if isinstance(outcome, Hold) and (repair := escalation.engine_repair(state, nodes[key])):
+            tickets[key] = attempt.get("dispatch_id") or next_ticket(state, key)
+        if not isinstance(outcome, VerificationHold):
+            continue
+        if repair := outcome.repair:
             repairs[key] = {"node_id": repair[0], "request": repair[1]}
-        if failures := controlled_failures(state, nodes[key]):
+        elif failure := outcome.approval:
             approvals[key] = {
                 "dispatch_id": attempt["dispatch_id"],
                 "request": attempt.get("engine_approval"),
-                "failed_checks": {cid: record["result"] for cid, record in failures.items()},
+                "failed_checks": {failure["id"]: failure},
             }
-        if (result := attempt.get("engine_verification")) and result["outcome"] == "BLOCKED":
+        elif outcome.required == "retry":
             retries[key] = {
                 "node_id": key,
                 "dispatch_id": attempt["dispatch_id"],
-                "terminal_evidence": graph_identity(result),
+                "terminal_evidence": graph_identity(attempt["engine_verification"]),
             }
     return {
         "verification_tickets": tickets,
@@ -306,7 +306,7 @@ def next_actions(
                 ledger.root, config, "checks", "reconcile", rid, shell=shell
             ),
         }
-        for rid, r in ledger.active_commands(state).items()
+        for rid, r in active_commands(state).items()
     }
     result: dict[str, Any] = {
         "run_status": state["status"],
@@ -370,7 +370,7 @@ def next_actions(
         source_stops = checkpoint.source_stops
         with reuse_worker_limits():
             outcomes = checkpoint.evaluate(list(state["nodes"]))
-        engine_actions = _verification_actions(state, nodes, outcomes, ledger.root)
+        engine_actions = _verification_actions(state, outcomes, ledger.root)
         review_questions = {
             key: questions
             for key, node in nodes.items()
@@ -473,7 +473,7 @@ def next_actions(
                 shell=shell,
             )
     tickets = {
-        key: assignment_ticket(run_id, state["revision"], key, state["nodes"][key]["attempt"] + 1)
+        key: next_ticket(state, key)
         for key in state["nodes"]
         if key in ready or blockers.get(key) == "QUEUED_CAPACITY"
     }

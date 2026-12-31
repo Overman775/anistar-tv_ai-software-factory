@@ -22,7 +22,9 @@ from factory.planning.plan_document import (
     table_after_header,
     validate_applicability,
 )
-from factory.planning.plan_revision import approval_error
+from factory.planning.plan_revision import PlanRevision, approval_error
+from factory.tasks.contracts import Criterion
+from factory.tasks.criteria import plan_criteria
 
 
 def without_fenced_code(text: str) -> str:
@@ -304,7 +306,9 @@ def validate_metadata(metadata: dict[str, str], phase: str) -> list[dict[str, st
     if phase == "draft" and status != "draft":
         errors.append(error("PHASE_STATUS_MISMATCH", "Draft phase requires status: draft"))
     if phase == "approved" and status != "approved":
-        errors.append(error("PHASE_STATUS_MISMATCH", "Approved phase requires status: approved"))
+        errors.append(
+            error("PHASE_STATUS_MISMATCH", "approved revision required (status: approved)")
+        )
     return errors
 
 
@@ -365,4 +369,61 @@ def validate_cross_section(text: str, metadata: dict[str, str]) -> list[dict[str
                     "Pre-authorized continuation needs explicit_user_delegation evidence",
                 )
             )
+    return errors
+
+
+def _inspect_plan(
+    revision: PlanRevision, phase: str
+) -> tuple[list[Criterion], list[dict[str, str]]]:
+    """Derive the validated criteria from the same snapshot as all other plan checks."""
+    text = revision.text
+    metadata, errors = revision.metadata, revision.metadata_errors.copy()
+    errors.extend(validate_structure(text))
+    criteria: list[Criterion] = []
+    try:
+        if "### Acceptance criteria" not in extract_section(text, "## Readiness and verification"):
+            raise ValueError("Acceptance table belongs in readiness section")
+        criteria = plan_criteria(text)
+        known = declared_capabilities(text)
+        for criterion in criteria:
+            applies = criterion["applies_to"]
+            if applies != "global" and not set(re.findall(r"CAP-\d{2,}", applies)) <= known:
+                errors.append(
+                    error("ACCEPTANCE_INVALID", "Acceptance references unknown capability")
+                )
+    except ValueError as exc:
+        errors.append(error("ACCEPTANCE_INVALID", str(exc)))
+    errors.extend(validate_pseudocode(text))
+    errors.extend(validate_metadata(metadata, phase))
+    errors.extend(validate_decisions(text))
+    errors.extend(validate_external_boundaries(text))
+    errors.extend(validate_api_evidence(text))
+    errors.extend(validate_cross_section(text, metadata))
+    return criteria, errors
+
+
+def approved_plan(text: str) -> tuple[dict[str, str], list[Criterion]]:
+    revision = PlanRevision(text)
+    criteria, errors = _inspect_plan(revision, "approved")
+    if errors:
+        issues = "\n".join(f"{issue['code']}: {issue['message']}" for issue in errors)
+        raise ValueError("Approved plan validation failed: " + issues)
+    return revision.metadata, criteria
+
+
+def validate(
+    text: str,
+    phase: str = "draft",
+    previous_text: str | None = None,
+    *,
+    change_kind: str = "auto",
+    change_evidence: str = "",
+) -> list[dict[str, str]]:
+    revision = PlanRevision(text)
+    _, errors = _inspect_plan(revision, phase)
+    if previous_text is not None:
+        transition_issues = revision.transition_errors(
+            PlanRevision(previous_text), change_kind=change_kind, change_evidence=change_evidence
+        )
+        errors += [issue for issue in transition_issues if issue not in errors]
     return errors

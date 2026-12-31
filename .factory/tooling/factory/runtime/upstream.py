@@ -1,6 +1,5 @@
 """Convert approved Planning and Decompose outputs at the Orchestrator intake boundary."""
 
-import re
 from collections.abc import Collection
 from pathlib import Path
 from typing import NamedTuple
@@ -9,7 +8,7 @@ from pydantic import TypeAdapter
 
 from factory import file_reader
 from factory.database.provider import current_database
-from factory.planning.plan_document import parse_plan_header
+from factory.planning.plan_rules import approved_plan
 from factory.processes.publication import identity
 from factory.runtime.contracts import Source, State, UpstreamTask
 from factory.runtime.workflow_core import (
@@ -20,8 +19,8 @@ from factory.runtime.workflow_core import (
     relative,
     require,
 )
+from factory.tasks.card import identifiers, task_header
 from factory.tasks.contracts import Task
-from factory.tasks.criteria import plan_criteria
 
 
 class PublishedDecomposition(NamedTuple):
@@ -30,19 +29,11 @@ class PublishedDecomposition(NamedTuple):
     tasks: dict[str, UpstreamTask]
 
 
-def approved_plan(root: Path, path: str, scope: str | list[str] = "all") -> Source:
-    text = file_reader.read_text(relative(root, path), encoding="utf-8")
-    return plan_identity(text, path, scope)
-
-
 def plan_identity(text: str, path: str, scope: str | list[str]) -> Source:
-    header = parse_plan_header(text).validated
-    if (
-        header is None
-        or header["status"] != "approved"
-        or header["approved_revision"] != header["revision"]
-    ):
-        raise Invalid("BLOCKED_NO_APPROVED_PLAN: approved revision required")
+    try:
+        header, criteria = approved_plan(text)
+    except ValueError as exc:
+        raise Invalid(f"BLOCKED_NO_APPROVED_PLAN: {exc}") from exc
     return {
         "kind": "approved_plan",
         "path": path,
@@ -50,27 +41,8 @@ def plan_identity(text: str, path: str, scope: str | list[str]) -> Source:
         "plan_id": header["plan_id"],
         "plan_revision": int(header["revision"]),
         "approved_revision": int(header["approved_revision"]),
-        "acceptance": acceptance_guard(plan_criteria, text),
+        "acceptance": criteria,
     }
-
-
-def field(text: str, name: str, *, default: str | None = None) -> str:
-    header = re.split(r"(?m)^## ", text, maxsplit=1)[0]
-    found = [
-        match.group(1)
-        for match in re.finditer(rf"(?m)^-[^\S\n]+\*\*{re.escape(name)}:\*\*[^\S\n]*(.*)$", header)
-    ]
-    if not found and default is not None:
-        return default
-    require(len(found) == 1, f"Decompose task needs exactly one {name} field")
-    return found[0].strip()
-
-
-def identifiers(text: str, name: str, *, optional: bool = False) -> list[str]:
-    value = field(text, name, default="—" if optional else None)
-    return (
-        [] if value in {"—", "-", "none"} else [key.strip().strip("`") for key in value.split(",")]
-    )
 
 
 def source_prerequisites(state: State, task_id: str) -> dict[str, str]:
@@ -83,7 +55,8 @@ def source_prerequisites(state: State, task_id: str) -> dict[str, str]:
         blockers = original["blocked_by"]
     elif source["kind"] == "factory_decompose_task":
         known = state["graph"]["tasks"].keys()
-        blockers = identifiers(source["snapshot"], "Blocked by", optional=True)
+        fields = acceptance_guard(task_header, source["snapshot"])
+        blockers = identifiers(fields.get("Blocked by", "—"))
     else:
         return {}
     external = [name for name in blockers if name not in known]
@@ -171,7 +144,8 @@ def check_tasks(sources: dict[str, Source], tasks: dict[str, Task], root: Path) 
                 or source.get("text")
                 or file_reader.read_text(relative(root, source["path"]), encoding="utf-8")
             )
-            key = field(text, "ID").strip("`")
+            fields = acceptance_guard(task_header, text, "ID", "Depends on")
+            key = fields["ID"].strip("`")
             task = tasks.get(key)
             require(
                 task is not None and task["source"] == source_key, f"Missing decomposed task {key}"
@@ -179,13 +153,9 @@ def check_tasks(sources: dict[str, Source], tasks: dict[str, Task], root: Path) 
             assert task is not None
             require(
                 {
-                    *identifiers(text, "Depends on"),
-                    *identifiers(text, "Parent task", optional=True),
-                    *(
-                        dep
-                        for dep in identifiers(text, "Blocked by", optional=True)
-                        if dep in tasks
-                    ),
+                    *identifiers(fields["Depends on"]),
+                    *identifiers(fields.get("Parent task", "—")),
+                    *(dep for dep in identifiers(fields.get("Blocked by", "—")) if dep in tasks),
                 }
                 <= set(task.get("depends_on", [])),
                 f"Lost hard dependency for {key}",

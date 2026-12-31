@@ -5,74 +5,51 @@ description: "Collect explicit technical-debt comments into a read-only ledger o
 
 # Factory Code Debt
 
-Read `.factory/contracts/common/project-policy.md`. Before dependent work, resolve
-project inputs with `factory project context --process code-debt --audience coordinator`
-(add `--scope PATH` for every known scope path). Read the returned instructions and
-actual applicable documents. Unknown scope retains obligations; it never waives them.
-
-
-Every deliberate shortcut has a limit and a reason to revisit it. Collect marked
-decisions into one ledger so a deferral cannot quietly become permanent.
-
-Read [communication](../../contracts/common/communication.md). One-shot inventory
-of explicit markers, not a search for every defect or proof the project has no debt.
+Follow [communication](../../contracts/common/communication.md),
+[project policy](../../contracts/common/project-policy.md) and AGENTS.md.
+Use the policy's checkout launcher and scopes for
+`project context --process code-debt --audience coordinator`. Read the selected material.
 
 ## Scan
 
-1. Read project `AGENTS.md`; resolve named path or current project repo by default.
-   No established project root: clarify. Default markers: `factory-debt:`,
-   `shortcut:`, older `ponytail:`. Use a user's custom marker when specified;
-   report the actual marker set and scope.
-2. Find literal marker candidates, including untracked and hidden source files;
-   skip `.git`, ignored dependencies, build output and caches. From scope root:
+Use the named path or current project repo. Clarify an unknown root.
+Search literal markers including hidden and untracked source. Skip .git,
+ignored dependencies, build output and caches.
 
-   ```bash
-   rg --hidden --line-number --no-heading --glob '!.git' -F -e 'factory-debt:' -e 'shortcut:' -e 'ponytail:' .
-   ```
+```sh
+rg --hidden --line-number --no-heading --glob '!.git' -F -e 'factory-debt:' -e 'shortcut:' -e 'ponytail:' .
+```
 
-   Do not require a comment prefix on the marker's line: block comments may span
-   lines; SQL/HTML and other languages use different delimiters. Step 3 decides
-   whether each candidate is a real comment.
-   Custom marker: search the exact supplied token, adding no colon or syntax
-   (`rg -F -- 'MARKER' .`, with the same hidden/ignore flags). Pass it as a literal
-   argument; never interpolate user text as shell code or an unescaped regex.
-   Exit 1 with no diagnostics means no matches; errors/inaccessible files mean
-   incomplete scan. Retrieve truncated output before claiming a complete ledger.
-3. Inspect each match and adjacent comment lines. Keep real deferrals only;
-   exclude string literals, documentation examples, copied instructions and
-   keyboard-shortcut descriptions. A text hit is a candidate, not a ledger row.
-   One actual marker produces one row, grouped by file; no top-20 cap.
-4. Extract stated decision, ceiling and revisit trigger exactly. Missing details
-   stay unknown; never invent a deadline, owner, approval or implementation plan.
-   Owner requested: use available blame/history as attribution, not proof of ownership.
+For a requested custom marker pass the exact token as one literal argument
+with `-e`. Never add punctuation or interpolate shell code. Exit 1 without
+diagnostics means no matches. Read clipped output in full. Errors and
+unreadable files leave the scan incomplete.
+
+Inspect adjacent lines, including multiline comments. Keep actual deferrals.
+Exclude strings, examples, copied instructions and keyboard shortcuts.
+Use only stated decisions, ceilings and revisit triggers. Leave missing
+facts unknown. Use Git attribution only on request. Authorship proves no
+ownership or approval.
 
 ## Output
 
-Scope, marker set and scan completeness first. One row per marker:
+Give scope, markers and completeness. Group by file, one row per genuine
+marker without a cap. Keep wording exact where summarizing could invent facts.
 
 `<file>:<line> | marker | decision | ceiling | revisit trigger | flags`
 
-Retain exact paths/markers; reader-facing prose follows communication.
-Flags: `no-limit` for missing ceiling; `no-trigger` for no actionable revisit
-condition or upgrade path. "Later" alone is not a trigger. Preserve original
-wording when a useful normalized summary would otherwise imply new facts.
-
-End with totals: markers, missing limits, missing triggers; then skipped areas
-and scan errors. No hits after a complete scan: "No marked debt in scanned scope."
-An incomplete scan never becomes an empty clean ledger.
+Flag missing limits with `no-limit` and missing concrete revisit conditions
+or upgrade paths with `no-trigger`. “Later” alone is insufficient. Total
+markers, missing limits and missing triggers. List omissions and errors.
+Only a complete empty scan supports “No marked debt in scanned scope.”
 
 ## Boundaries
 
-Read and report only. No marker edits, automatic closure, tickets or production
-changes. Comment presence does not authorize the compromise. Unmarked defects
-and whether limits are already exceeded require [Code Audit](../factory-code-audit/SKILL.md).
+Return this one-time inventory in chat. Save only on request, using an
+unoccupied path if unspecified. No edits, tickets, closure or monitoring.
+Route unmarked issues and exceeded limits to
+[Code Audit](../factory-code-audit/SKILL.md).
 
-Return ledger in chat by default. An explicit save request authorizes writing
-the requested report; use an unoccupied path when none specified. No extra
-confirmation for already authorized saving. Saving creates no recurring monitor.
-
-If the user authorizes addressing selected debt, pass exact rows/current source
-and known limits to [Factory Implement](../factory-implement/SKILL.md) through
-normal source intake. The marker alone is not an execution specification:
-resolve missing desired behavior through existing intake/planning rules.
-Implementation owns code, tests and review; audit/debt adds no approval gate.
+For authorized fixes pass exact rows, current source and known limits to
+[Implement](../factory-implement/SKILL.md). Resolve unspecified behavior
+through source intake before implementation. No extra approval gate.

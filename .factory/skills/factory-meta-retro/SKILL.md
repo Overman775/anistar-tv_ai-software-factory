@@ -11,31 +11,29 @@ metadata:
 
 # Factory Meta Retro
 
-Run one retrospective with the configured Retro worker. Use the caller's
-language for the report. The complete procedure is in the
-[Retro role](../../roles/retro.md) and [assignment contract](../../contracts/retro.md).
+Use the [Retro role](../../roles/retro.md) and [assignment](../../contracts/retro.md).
+In source read `.factory/roles/retro.md` and `.factory/contracts/retro.md`.
+Report in the caller's language. Retro investigates. Product or rule edits
+belong to an authorized implementation task. A proposal or author check
+cannot establish application or independent verification.
 
-1. Take the owner's scope and question. Use the named run with `--source-run`
-   or the named file with `--source-file`. For the current chat, provide the
-   relevant excerpt as a local session source with its authors and ordering.
-   Identify missing sources. Pass `--analysis-only` when requested.
-2. Run `cli meta-retro run init --request REQUEST` with those inputs in the
-   permanent controller checkout. Use `--source-workspace` when the source
-   belongs to a different checkout. Keep the returned run ID across interruptions.
-   If the owner requests a fresh analysis after completion, use a new request
-   and current sources. Keep the previous report as a separate record.
-3. Follow `cli meta-retro run status --run ID`. Claim once. Launch only the
-   configured Retro profile. Bind its observed session and deliver the packet
-   obtained with `packet --run ID --dispatch TICKET --handle SESSION`. After
-   an uncertain send, reconcile the existing ticket. If transport confirms the
-   worker was never launched, use `not-sent` with that dispatch, a stable
-   request ID and the evidence. Launch only on the resulting `spawn` action.
-4. Return the bound worker's report through `report --run ID --dispatch TICKET
-   --handle SESSION --request REQUEST --report FILE`. Display its findings,
-   limitations and receipt. An unavailable worker leaves a visible open ticket.
-   Attach available [bound native usage](../../workflow/usage.md) with
-   `--usage-file FILE`. Check measured coverage in `status.usage`.
-   A separate owner request may pass this report to self-improvement or select
-   an incident for Teacher Capture.
+1. From the permanent controller checkout start
+   `cli meta-retro run init --request REQUEST` with the question and
+   `--source-run` or `--source-file`. For this chat supply relevant excerpts
+   with authors and order. Record gaps. Add `--source-workspace` for a
+   different checkout and `--analysis-only` when requested. Keep the run
+   ID on interruption. For a new analysis retain the previous report and
+   start a fresh request with current sources.
+2. Follow `cli meta-retro run status --run ID`. Claim once. Launch the
+   configured Retro worker and bind its observed session. Deliver
+   `packet --run ID --dispatch TICKET --handle SESSION`.
+3. For uncertain delivery reconcile the existing ticket. Only for confirmed
+   nonlaunch use `not-sent` with dispatch, stable request ID and evidence.
+   Wait for `spawn` before launch.
+4. In both modes the bound worker submits via `report_command`. Check status
+   before retry. An unavailable worker leaves an open ticket. Report accepted
+   findings, limits and any receipt. Attach available [native usage](../../workflow/usage.md)
+   via `--usage-file FILE` and check `status.usage`. Self-improvement and
+   Teacher Capture need separate owner requests.
 
 [Credits and source](CREDITS.md)

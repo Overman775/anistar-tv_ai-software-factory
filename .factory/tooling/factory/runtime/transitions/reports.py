@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from factory.runtime import verifier
-from factory.runtime.commands.evidence import active_commands, check_receipts
+from factory.runtime.commands.evidence import check_receipts
 from factory.runtime.contracts import (
     Node,
     PilotReportBinding,
     Report,
     ReportDraft,
     ReportSubmission,
+    State,
+    active_commands,
     agent_key,
 )
 from factory.runtime.history import report_history
@@ -27,7 +31,6 @@ from factory.runtime.reports import (
     write_handoff,
 )
 from factory.runtime.run_journal import RunJournal
-from factory.runtime.scheduling import report_graph
 from factory.runtime.scheduling.attempt_graph import advance
 from factory.runtime.state_io import parse_report, parse_report_draft
 from factory.runtime.workflow_config import check_config
@@ -42,7 +45,11 @@ from factory.runtime.workflow_graph import overlaps
 from factory.tasks.contracts import Task
 
 
-def validate_author_failure(node: Node, role: str | None, report: Report | ReportDraft) -> None:
+def validate_worker_report(node: Node, role: str | None, report: Report | ReportDraft) -> None:
+    require(
+        report["stage_result"] != "APPROVAL_REQUIRED" and "approval_request" not in report,
+        "Approval belongs to engine verification; use workflow request-approval",
+    )
     if (
         node["stage"] == "work"
         and role == "implementer"
@@ -148,7 +155,6 @@ def prepare_report(
         report = parse_report_draft(draft)
         report.pop("observed_source_drift", None)
         checks = report.get("checks", [])
-        draft_checks = checks
         task = state["graph"]["tasks"][node["task"]]
         require(len(set(receipt_ids)) == len(receipt_ids), "Duplicate receipt")
         request_id = graph_identity([report, sorted(receipt_ids)])
@@ -202,23 +208,11 @@ def prepare_report(
             require(record["result"].get("execution_id") == receipt_id, "Receipt ID mismatch")
 
             require(record["spec"] in obligations["allowed_checks"], "Receipt is not assigned")
-            check_receipts(
-                journal.root,
-                state,
-                node_id,
-                [record["result"]],
-                complete=False,
-                require_pass=require_pass,
-            )
-            require(
-                not any(check.get("id") == record["result"]["id"] for check in checks),
-                "Selected receipt duplicates a draft check",
-            )
-            checks = [*checks, record["result"]]
+            checks.append(record["result"])
         report["checks"] = checks
-        validate_author_failure(node, current.get("role"), report)
+        validate_worker_report(node, current.get("role"), report)
         check_receipts(
-            journal.root, state, node_id, draft_checks, complete=False, require_pass=require_pass
+            journal.root, state, node_id, checks, complete=False, require_pass=require_pass
         )
         acceptance_guard(finish_requirements.validate_selection, obligations, checks)
         result = parse_report(
@@ -275,6 +269,29 @@ def prepare_report(
                 **(dict(pilot_prompt) if pilot_prompt is not None else {}),
             )
         return result
+
+
+def _decide(
+    state: State, node: Node, task: Task, report: Report
+) -> tuple[Literal["pass", "fail"], str]:
+    """Record project gates on success and the core stage evidence on every handoff."""
+    passed = report["outcome"] == "PASS"
+    if passed:
+        report["gate_results"] = acceptance_guard(
+            transition_gates.evaluate, state["config"]["_project"]["data"], node, task, report
+        )
+    acceptance_guard(review_findings.apply, state, node, report)
+    gate = transition_gates.stage_result(state, node, report)
+    report["gate_results"] = [gate, *report.get("gate_results", [])]
+    if passed:
+        return "pass", "passed"
+    if (
+        node["stage"] == "review"
+        and report["outcome"] == "BLOCKED"
+        and report["stage_result"] == "CHECKS_REQUESTED"
+    ):
+        return "fail", "revise_checks"
+    return "fail", "correction"
 
 
 def finish(
@@ -395,7 +412,7 @@ def finish(
         acceptance_guard(finish_requirements.validate_selection, obligations, checks)
         if outcome == "PASS":
             acceptance_guard(finish_requirements.validate_pass, obligations, report)
-        validate_author_failure(n, v.get("role"), report)
+        validate_worker_report(n, v.get("role"), report)
         check_receipts(
             journal.root, s, node_id, checks, complete=False, require_pass=outcome == "PASS"
         )
@@ -403,19 +420,13 @@ def finish(
             write_handoff.validate(journal.root, s, n, v, report)
         role_material.validate(journal.root, s, n, v, report)
         acceptance_guard(review_findings.check_assessments, s, n, report)
-        verdict = report_graph.evaluate(report_graph.Handoff(journal.root, s, n, task, report))
-        unsuccessful = report.get("unsuccessful_attempt")
-        if unsuccessful is not None:
-            require(
-                outcome == "FAIL" and report.get("stage_result") in {"FAIL_CODE", "FAIL_TEST"},
-                "Unsuccessful attempt needs actual work, an unmet requirement and evidence",
-            )
+        action, decision = _decide(s, n, task, report)
         report_ref, original = report_history.prepare(s, v, report)
         s.setdefault("report_hashes", {})[report_ref["path"]] = report_ref["sha256"]
         s.setdefault("report_index", {})[v["dispatch_id"]] = report_ref
         v.update(
             {
-                "status": advance(v, verdict.action),
+                "status": advance(v, action),
                 "terminal_input": submission_key,
                 "report": report,
                 "report_ref": report_ref,
@@ -428,7 +439,7 @@ def finish(
             node=node_id,
             dispatch_id=v["dispatch_id"],
             outcome=outcome,
-            decision=verdict.route,
+            decision=decision,
             reason=report["summary"],
             **(
                 {"usage": [row.model_dump(mode="json", exclude_none=True) for row in committed]}

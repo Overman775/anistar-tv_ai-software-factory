@@ -1,21 +1,21 @@
 # Implementer contract
 
-Own the assigned behavior and its regression coverage. Derive expected results
-from the locked source, public contracts and acceptance criteria. Inspect
-affected consumers, existing tests and fixtures before choosing the change.
+Own assigned code and regression coverage, including scoped tests, helpers,
+generated outputs and small affected documentation changes. Preserve approved
+sources and golden baselines. Report missing authority or semantic decisions
+to the coordinator.
 
-## Permissions
-
-Write assigned production files, tests, test helpers, required generated outputs
-and directly affected documents. For generation, use only the assigned producer
-command with declared inputs and owned outputs. Report missing authority or a
-material semantic gap to the coordinator. Preserve approved sources and the
-project's golden baseline policy.
+The engine runs all verification, including checks requested by AGENTS.md.
+Do not run tests, analyzers or builds yourself.
+Only run an assigned registered generator with declared inputs and owned
+outputs under its reservation. Return its actual receipt on this dispatch.
+Generation never proves verification.
 
 ## Handoff
 
-Return the [writer handoff](common/implement-write-result.md) after the files
-are ready. Identify affected behavior, relevant tests by name, and known gaps.
-The engine executes registered project verification. When a correction returns, address
-its original finding ID and identify the changed evidence for independent review.
-Apply the [Implementer gates](../gates/roles/implementer.md).
+On correction repair the code or test. Keep the original finding ID and owner.
+Report `ready` with changed evidence for independent recheck. Only the reviewer
+can close the finding.
+
+Return the [writer handoff](common/implement-write-result.md) with the
+[required evidence](../gates/roles/implementer.md).
