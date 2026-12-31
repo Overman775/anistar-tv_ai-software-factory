@@ -1,37 +1,39 @@
 /* Общая TV-композиция списков аниме, 16:9. Мобильная сетка не получает .home-stage.
-   Отступы: 8 / 16 / 24 / 32 / 48 / 64. Геометрия в одном месте:
+   Отступы зависят от ширины и высоты окна. Геометрия в одном месте:
    не добавлять локальные margin/padding в app.js или дублирующие media overrides. */
 .home-stage {
   --home-space-1: 8px;
   --home-space-2: 16px;
   --home-space-3: 24px;
   --home-space-4: 32px;
-  --home-feature-inset: 48px;
-  --home-feature-pad: 24px;
+  --home-feature-inset: clamp(40px,3.75vw,48px);
+  --home-feature-pad: clamp(18px,3.34dvh,24px);
+  --home-rail-bottom: clamp(24px,4.45dvh,32px);
   --home-feature-gap: var(--home-space-1);
   --home-rail-response: 64ms; /* Follow focus immediately; no idle debounce. */
-  --home-card-width: clamp(104px,17dvh,232px);
+  --home-card-width: clamp(92px,17dvh,232px);
   --home-feature-title: clamp(28px,3vw,56px);
   --home-feature-body: clamp(16px,1.7dvh,22px);
-  --home-rail-gap: var(--home-space-3);
-  --home-actions-slot: 48px;
+  --home-rail-gap: clamp(18px,1.88vw,24px);
+  --home-actions-slot: var(--tv-control,56px);
   --home-update-slot: 48px;
   /* По запросу все TV-карточки имеют единый кадр 2:3.
      Исходные размеры изображений остаются в HTML для стабильной загрузки,
      но не определяют высоту карточки. Лишнее кадрируется строго по центру. */
   --home-card-ratio: 2 / 3;
   --home-card-height: calc(var(--home-card-width) * 3 / 2);
-  --home-rail-height: calc(var(--home-card-height) + var(--home-space-3) + var(--home-space-4));
+  --home-rail-height: calc(var(--home-card-height) + var(--home-feature-pad) + var(--home-rail-bottom));
   --home-description-min: calc(2 * var(--home-feature-body) * 1.5);
-  --home-focus-gutter: var(--home-space-1);
-  --home-filter-height: 36px;
-  --home-filter-icon: 16px;
+  --home-focus-gutter: clamp(6px,.63vw,8px);
+  --home-filter-height: clamp(36px,5dvh,48px);
+  --home-filter-icon: clamp(14px,2.23vmin,16px);
   --home-copy-width: calc(100% * 2 / 3);
-  --home-backdrop-blur: 24px;
-  --home-backdrop-tone: .88;
-  --home-backdrop-copy-mask: linear-gradient(90deg,var(--color-transparent),var(--color-black) 48%);
-  --home-backdrop-bottom-mask: linear-gradient(0deg,var(--color-transparent) 0%,var(--color-black) 12%,var(--color-black) 100%);
-  --home-backdrop-shade: linear-gradient(90deg,var(--bg),var(--color-transparent) 72%);
+  /* Приближение плавных масок из шейдера Flutter на самом постере. */
+  --home-backdrop-blur: 2px;
+  --home-backdrop-tone: .78;
+  --home-backdrop-copy-mask: linear-gradient(90deg,transparent,rgba(0,0,0,.16) 18.5%,rgba(0,0,0,.5) 37%,rgba(0,0,0,.84) 55.5%,black 74%);
+  --home-backdrop-bottom-mask: linear-gradient(0deg,transparent,rgba(0,0,0,.16) 6.5%,rgba(0,0,0,.5) 13%,rgba(0,0,0,.84) 19.5%,black 26%);
+  --home-backdrop-shade: linear-gradient(90deg,rgba(40,20,45,.46),rgba(190,94,132,.18));
   --home-focus-outline: 3px;
   --home-card-rest-scale: .94;
   --home-card-selected-scale: 1.08;
@@ -47,7 +49,7 @@
    Вся компоновка остаётся в normal flow; absolute — только у декоративного фона. */
 .home-stage .home-redesign {
   /* Декоративный фон привязан ко всему экрану, включая область за карточками.
-     Только последние 12% у нижнего края растворяются в цвете страницы. */
+     Только последние 26% у нижнего края растворяются в цвете страницы. */
   position: relative; isolation: isolate;
   display: grid;
   grid-template-rows: minmax(0,1fr) auto;
@@ -58,7 +60,7 @@
      stacking context даже с position:static: без этого фон перекрывал ленту.
      При opacity-переходах верхний блок также остаётся ниже карточек. */
   position: static; isolation: auto; z-index: 0; display: grid;
-  grid-template-columns: minmax(0,1fr); align-items: start;
+  grid-template-columns: minmax(0,1fr); grid-template-rows:minmax(0,1fr); align-items: start;
   height: 100%; min-height: 0; max-height: none;
   gap: 0; margin: 0;
   padding: var(--home-feature-pad) var(--home-feature-inset);
@@ -71,6 +73,8 @@
    это раздвигает верхний стек или сдвигает его при отсутствии описания.
    Обновление и кнопки сохраняют свои нижние строки. */
 .home-stage .home-feature-copy {
+  grid-area:1 / 1; overflow-y:auto; scrollbar-width:none; overscroll-behavior:contain;
+  scroll-padding-block:var(--home-focus-gutter);
   position: relative; z-index: 1; display: grid;
   grid-template-rows: auto auto auto minmax(0,1fr) var(--home-update-slot) var(--home-actions-slot);
   width: var(--home-copy-width); max-width: none; height: 100%; min-height: 0;
@@ -93,7 +97,7 @@
   font-size: clamp(16px,1.7dvh,20px); line-height: 1.5; color: var(--muted);
   overflow-y: auto; align-content: start;
 }
-.home-feature-rating { --od-gap: var(--home-space-1); --od-icon-size: 20px; color: var(--text); white-space: nowrap; }
+.home-feature-rating { --od-gap: 4px; --od-icon-size: clamp(18px,2.78vmin,20px); color: var(--text); white-space: nowrap; }
 .home-feature-rating .od-icon { color: var(--accent); }
 .home-voice-publication { --od-gap: var(--home-space-2); }
 .home-voice-publication > span { display: block; }
@@ -162,21 +166,23 @@
   pointer-events: none; user-select: none;
   mask-image: var(--home-backdrop-bottom-mask); -webkit-mask-image: var(--home-backdrop-bottom-mask);
 }
-.home-backdrop-image,.home-backdrop-halo {
+.home-backdrop-image {
   display: block; position: absolute; top: 0; right: 0; width: 100%; height: 100%;
   object-fit:contain; object-position:center; border-radius:0;
-  filter: brightness(var(--home-backdrop-tone));
+  filter: blur(var(--home-backdrop-blur)) brightness(var(--home-backdrop-tone)) saturate(.83);
   mask-image: var(--home-backdrop-copy-mask); -webkit-mask-image: var(--home-backdrop-copy-mask);
 }
-.home-backdrop-halo { filter: blur(var(--home-backdrop-blur)); opacity: .64; }
-.home-feature-backdrop::after { content: ''; position: absolute; top: 0; left: 0; width: 100%; height: 100%; background: var(--home-backdrop-shade); }
+.home-feature-backdrop::after {
+  content:''; position:absolute; inset:0; background:var(--home-backdrop-shade); mix-blend-mode:soft-light;
+  mask-image:var(--home-backdrop-copy-mask); -webkit-mask-image:var(--home-backdrop-copy-mask);
+}
 .home-preview-empty { --od-gap: var(--home-space-3); grid-column: 1/-1; padding-inline: var(--home-focus-gutter); color: var(--muted); }
 .home-preview-empty h2 { font-size: var(--home-feature-title); color: var(--text); }
 /* Заголовок связан с лентой, не с процентной границей экрана:
-   сверху 16px, снизу 8px; у ленты 24px под масштаб и 32px снизу.
+   на небольших экранах сокращаются поля заголовка и ленты.
    Свободная высота уходит верхнему блоку, а не в пустоту между заголовком и лентой. */
 .home-stage .home-shelf { position: relative; z-index: 2; display: grid; grid-template-rows: auto auto; height: auto; min-height: 0; min-width: 0; }
-.home-shelf-header { --od-gap: var(--home-space-3); align-items: end; padding: var(--home-space-2) calc(var(--home-feature-inset) + var(--home-focus-gutter)) var(--home-space-1); }
+.home-shelf-header { --od-gap: var(--home-space-3); align-items: end; padding: clamp(12px,2.23dvh,16px) calc(var(--home-feature-inset) + var(--home-focus-gutter)) clamp(6px,1.12dvh,8px); }
 .home-shelf-header .od-field { --od-gap: var(--home-space-1); }
 .home-shelf-header h1 { font-size: clamp(20px,2.4dvh,28px); line-height: 1.25; letter-spacing: -.03em; }
 .home-stage .home-redesign > .home-shelf > .home-grid-wrap { min-height: 0; min-width: 0; padding: 0; margin: 0; }
@@ -187,7 +193,7 @@
   /* Общая верхняя линия постеров убирает лишний зазор над короткими обложками.
      8px после заголовка + 24px внутри ленты оставляют около 8–16px до рамки
      увеличенной карточки; высота резерва рассчитана по самому высокому постеру. */
-  gap: var(--home-rail-gap); padding-block: var(--home-space-3) var(--home-space-4);
+  gap: var(--home-rail-gap); padding-block: var(--home-feature-pad) var(--home-rail-bottom);
   scroll-snap-type: none;
   scroll-padding-inline: var(--od-rail-pad); overscroll-behavior-inline: contain; touch-action: pan-x pan-y;
 }
@@ -222,8 +228,11 @@
 @media (min-width:1440px) {
   .home-stage { --home-feature-inset: 64px; --home-rail-gap: 32px; }
 }
+@media (min-width:1440px) {
+  .home-stage { --home-feature-inset:64px; --home-rail-gap:32px; }
+}
 @media (min-height:900px) and (min-width:1024px) {
-  .home-stage { --home-feature-pad: 32px; --home-feature-gap: 16px; --home-actions-slot: 64px; }
+  .home-stage { --home-feature-gap:16px; }
 }
 @media (prefers-reduced-motion:reduce) {
   .home-stage .skeleton-poster { animation: none; }
@@ -232,7 +241,7 @@
 
 /* Shared poster card content; only TV dimensions/typography differ from mobile.
    Scaling the whole card keeps captions, score and ribbon attached to its frame. */
-.home-stage .home-poster-card { --media-card-rating-size:16px; --media-card-rating-icon:16px; --media-card-title-size:clamp(14px,1.6dvh,18px); --media-card-caption-pad:48px 12px 12px; }
+.home-stage .home-poster-card { --media-card-title-size:clamp(14px,1.6dvh,18px); --media-card-caption-pad:48px 12px 12px; }
 .home-stage .home-poster-card .poster-title { font-size:var(--media-card-title-size); padding:var(--media-card-caption-pad); }
 
 /* Shared TV catalogs: hero/shelf remain the same component on every data source. */
@@ -255,3 +264,16 @@
 /* Empty/error states retain their existing actions and can scroll on short screens. */
 .home-stage>.catalog-state-page,
 .home-stage>.favorites-catalog:not(.home-redesign) { height:100%; min-height:0; overflow:auto; }
+
+/* The filter column remains separate from the title and metadata skeletons. */
+.home-stage .tv-browse-placeholders {
+  grid-area:1/1; min-height:0; overflow:hidden; display:flex; flex-direction:column; gap:16px;
+  padding:var(--home-feature-pad) calc(var(--home-feature-inset) + var(--home-focus-gutter));
+}
+.home-stage .tv-browse-placeholders .native-skeleton-line { width:100%; height:32px; flex:none; }
+.home-stage .tv-browse-placeholders .native-skeleton-line:nth-child(2) { width:min(180px,100%); height:20px; }
+.home-stage .tv-browse-placeholders .native-skeleton-line:last-child { height:48px; flex-shrink:1; }
+.home-stage .tv-catalog-stage .home-poster-rail[inert] { overflow:hidden; }
+@media(prefers-reduced-motion:reduce){
+  .home-stage .tv-browse-placeholders .native-skeleton-line { animation:none; }
+}

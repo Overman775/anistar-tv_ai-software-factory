@@ -1,0 +1,105 @@
+/* AniStar · элементы. Один набор состояний для интерактивных кнопок
+   и неподвижных образцов в справочнике. Геометрию ряда задаёт контейнер. */
+:is(#app,.overlay) :is(.detail-actions,.catalog-feedback-actions,.login-actions,.native-intro-actions,.sort-panel-actions,.native-sheet-body,.kit-actions) button.btn:not(.sheet-option),
+#app :is(.native-startup,.catalog-feedback,.episode-empty,.search-form) button.btn:not(.search-icon-button) {
+  font:var(--font-action);border-radius:var(--button-radius);min-height:var(--action-height);
+  gap:var(--control-gap);border:0;padding-block:var(--space-2)
+}
+:is(#app,.overlay) :is(.detail-actions,.catalog-feedback,.tv-login,.side-sheet,.kit-actions,.sort-panel-actions,.search-form) button.btn>.od-icon {
+  --od-icon-size:var(--action-icon)
+}
+#app #main button.btn:is(.metadata-chip,.watch-order-link,.browse-sort-button,.episode-order) {
+  min-height:var(--small-height);font:var(--font-chip);border-radius:var(--button-radius)
+}
+#app #main button.btn:is(.metadata-chip,.watch-order-link,.browse-sort-button,.episode-order)>.od-icon {
+  --od-icon-size:var(--icon-s)
+}
+:is(#app,.overlay) button.btn:is(.primary,.danger,.save-title,.detail-more,.login-guest,[data-action=enter-guest]):not(:focus-visible),
+#app #main button.btn:where(.primary,.danger,.save-title,.detail-more,.metadata-chip):not(:focus-visible) {
+  background:var(--action-fill);color:var(--ink-primary);
+  box-shadow:inset 0 0 0 1px var(--action-edge)
+}
+:is(#app,.overlay) button.btn.primary:not(.search-submit):not(:focus-visible),
+#app #main button.btn.primary:not(.search-submit):not(:focus-visible) {
+  color:var(--surface-base);background:var(--ink-accent)
+}
+:is(#app,.overlay) button.btn.danger:not(:focus-visible),#app #main button.btn.danger:not(:focus-visible) {
+  background:var(--action-danger);color:var(--ink-error)
+}
+#app #main button.btn:is(.save-title,.metadata-chip)[aria-pressed=true]:not(:focus-visible) {
+  background:var(--surface-selected);color:var(--ink-accent);border-color:transparent
+}
+@media (hover:hover) {
+  #app #main button.btn:is(.save-title,.detail-more,.metadata-chip):enabled:not(:focus,[aria-pressed=true]):hover {
+    background-color:var(--action-hover);color:var(--ink-primary)
+  }
+}
+#app #main .kit-state-item button.btn[data-state=over] {background-color:var(--action-hover);color:var(--ink-primary)}
+#app #main .kit-actions .btn:enabled:active {scale:.96}
+#app #main .btn[data-state=off] {opacity:.44}
+#app #main .kit-state-item button.btn:is([data-state=focused],[data-state=busy]),
+:is(#app,.overlay) :is(.detail-actions,.kit-actions,.side-sheet,.login-actions,.native-intro-actions,.catalog-feedback) button:is(.btn,.sheet-option):enabled:focus-visible {
+  outline:none;border-color:transparent;color:var(--surface-base);background:var(--ink-primary);
+  box-shadow:var(--action-highlight);transform:scale(var(--tv-lift,1))
+}
+
+/* Поля и кнопки выровнены по внешнему краю, подпись и сообщение идут отдельно. */
+#app .tv-login .login-form .field {gap:var(--space-2)}
+#app .tv-login .login-form .field label {font:var(--type-field-label)}
+#app .tv-login .login-form .field :is(input,.password-visibility) {
+  min-height:var(--action-height);height:var(--action-height);padding-block:0;
+  border-radius:var(--field-radius);font:var(--font-body)
+}
+#app .tv-login .login-form .password-field {display:grid;grid-template-columns:minmax(0,1fr) var(--action-height);gap:var(--control-gap)}
+#app .tv-login .login-form .field .password-visibility {width:100%;min-width:0;padding:0}
+#app .tv-login .login-form .field .password-visibility .od-icon {--od-icon-size:var(--action-icon)}
+#app #main .search-page {--search-control:var(--action-height)}
+#app #main .search-page .search-input-row input {font:var(--font-body)}
+#app #main .search-page .search-form :is(.search-submit,.search-input-row) {border-radius:var(--button-radius)}
+#app #main .search-page .search-form :is(.search-submit,.search-icon-button)>.od-icon {--od-icon-size:var(--action-icon)}
+#app #main .search-page .search-input-error,#app .tv-login .field .error,#app .tv-login .auth-feedback p {
+  font:var(--font-note);color:var(--ink-error)
+}
+#app .tv-login .field input[aria-invalid=true],#app #main .search-page .search-input-row:has(input[aria-invalid=true]) {border-color:var(--ink-error)}
+
+
+/* Выбор отмечен галочкой. Фокус перемещается независимо от выбора. */
+:is(.overlay,#kit) :is(.side-sheet,.kit-state-item) .choice.sheet-option {
+  display:grid;grid-template-columns:var(--action-icon) minmax(0,1fr);align-items:center;
+  text-align:start;justify-content:start;gap:var(--control-gap);flex-direction:row;
+  width:100%;height:auto;min-height:var(--action-height);padding:var(--space-2) 1em;
+  border:1px solid transparent;border-radius:var(--field-radius);
+  font:var(--font-action);color:var(--ink-primary);background:var(--action-fill)
+}
+:is(.overlay,#kit) .choice .choice-mark {display:grid;place-items:center;width:var(--action-icon);min-height:var(--action-icon)}
+:is(.overlay,#kit) .choice .choice-mark .od-icon {--od-icon-size:var(--action-icon)}
+:is(.overlay,#kit) .choice .choice-label {min-width:0;text-align:start;overflow-wrap:anywhere}
+:is(.overlay,#kit) :is(.side-sheet,.kit-state-item) .choice.sheet-option[aria-pressed=true] {
+  background:var(--surface-selected);color:var(--ink-accent);border-color:transparent
+}
+.overlay .side-sheet .sheet-head h2 {font:var(--font-group);letter-spacing:-.025em;overflow-wrap:anywhere}
+.overlay .side-sheet .sheet-head .btn.sheet-dismiss {
+  width:var(--small-height);height:var(--small-height);min-height:var(--small-height);
+  min-width:var(--small-height);padding:0;border-radius:var(--button-radius)
+}
+.overlay .side-sheet .sheet-head .btn.sheet-dismiss .od-icon {--od-icon-size:var(--action-icon)}
+@media (min-width:1024px) {
+  :is(#app,.overlay) :is(.side-sheet,.native-intro-actions,.login-actions,.catalog-feedback,.kit-actions,.detail-actions) button:is(.btn,.sheet-option):enabled:focus,
+  #app #main button.btn:is(.detail-more,.save-title,.metadata-chip,.primary,.danger):enabled:focus {
+    color:var(--surface-base);background:var(--ink-primary);border-color:transparent;
+    box-shadow:var(--action-highlight);outline:none
+  }
+}
+@media (max-width:1023px) {
+  :is(#main,.side-sheet) :is(.btn,.sheet-option):focus:not(:focus-visible) {
+    outline:none;border-color:var(--control-rest-border,transparent)
+  }
+  :is(#app,.overlay) .side-sheet .native-sheet-body button.choice.sheet-option:focus-visible {
+    color:var(--surface-base);background:var(--ink-primary);box-shadow:var(--action-highlight);outline:none
+  }
+}
+@media (prefers-reduced-motion:reduce) {
+  :is(#app,.overlay) :is(.btn,.sheet-option,.menu button,.search-recent):enabled:is(:focus,:active,.is-stepping),
+  :is(#app,.overlay) .menu button:enabled:focus>.od-icon,
+  #app #main .kit-actions button:enabled:active {transition:none;transform:none;scale:none}
+}

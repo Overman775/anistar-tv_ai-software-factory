@@ -14,12 +14,12 @@
   :root{
     /* Только размеры адаптива; все цвета и формы наследуются из AppColors/Shape. */
     --compact-inset:24px;
-    --compact-gap:16px;
-    --compact-control:48px;
+    --compact-gap:var(--space-4);
+    --compact-control:var(--control-m);
     --compact-nav-height:72px;
-    --compact-title:24px;
-    --compact-body:16px;
-    --compact-caption:16px;
+    --compact-title:var(--size-heading-s);
+    --compact-body:var(--size-m);
+    --compact-caption:var(--size-m);
     --compact-sheet-max:92dvh;
   }
   html,body{height:100%;font-size:16px}
@@ -301,14 +301,13 @@
   background:var(--color-player-control);color:var(--color-player-text);
 }
 .tv-player.handheld-player .playback{grid-row:3;display:flex;flex-direction:column;gap:0;min-width:0}
-.tv-player.handheld-player .timeline{display:block;height:44px;min-height:44px;width:100%;margin:0;padding:0}
 .tv-player.handheld-player .controls{display:block;margin:0;min-width:0}
 .tv-player.handheld-player .player-transport{display:flex;align-items:center;gap:8px;width:100%;flex-wrap:nowrap}
 .tv-player.handheld-player .player-settings{display:none}
 .tv-player.handheld-player .player-time{display:flex;align-items:center;gap:0;margin:0 0 0 auto;font-size:16px;line-height:1.5;white-space:nowrap}
 .tv-player.handheld-player .player-stage{grid-row:2;display:grid;align-items:center;justify-items:center;padding:0;min-height:0}
 .tv-player.handheld-player[data-media-state=ready] .player-stage{display:none}
-.tv-player.handheld-player:not([data-media-state=ready]) .mobile-player-center{display:none}
+.tv-player.handheld-player:is([data-media-state=loading],[data-media-state=error]) .mobile-player-center{display:none}
 .tv-player.handheld-player.has-video-error .player-chrome{grid-template-rows:auto minmax(0,1fr)}
 .tv-player.handheld-player.has-video-error .playback{display:none}
 .tv-player.handheld-player .playback-feedback{display:flex;flex-direction:column;align-items:center;text-align:center;width:min(100%,480px);padding:16px;gap:16px}
@@ -400,18 +399,18 @@ body.handheld-playback .toast{bottom:max(16px,env(safe-area-inset-bottom));font-
   .genre-card-grid{--od-cols:2;--od-gap:16px}
   .compact-header{min-height:56px;padding-block:4px;gap:8px}
   .compact-header .brand img{width:40px}
-  .compact-heading,.compact-header .compact-context-heading{font-size:20px;font-weight:800;line-height:1.3}
+  .compact-heading,.compact-header .compact-context-heading{font:var(--font-page)}
   .compact-nav{gap:8px;min-height:72px;padding-inline:8px}
   .compact-nav button{font-size:14px;padding-inline:0}
-  .compact-nav button>span{font-size:14px;font-weight:500}
+  .compact-nav button>span{font:var(--font-chip);font-weight:500}
   .home-main .catalog-inspector{border:0;max-height:none;overflow:visible}
   .home-main .catalog-inspector:has(.browse-heading){padding-bottom:16px}
   .home-main .browse-sort-button{font-size:14px;min-height:48px;padding:8px 16px}
   .catalog-feedback{gap:24px}
-  .home-main .catalog-feedback h2{font-size:22px;font-weight:800;line-height:1.25}
-  .catalog-feedback p{font-size:16px;line-height:1.45}
+  .home-main .catalog-feedback h2{font:var(--font-group)}
+  .catalog-feedback p{font:var(--font-body)}
   .catalog-feedback-actions .btn{font-size:14px}
-  .home-main .section-title{font-size:20px;font-weight:800}
+  .home-main .section-title{font:var(--font-page)}
   .detail-page{padding:12px 16px 32px}
   .home-main .detail-title{display:block;font-size:20px;line-height:1.25;margin:0 0 24px;letter-spacing:0}
   .detail-intro{display:flex;flex-direction:column;align-items:stretch;gap:24px}
@@ -430,7 +429,7 @@ body.handheld-playback .toast{bottom:max(16px,env(safe-area-inset-bottom));font-
   .detail-filter-label{font-size:14px;padding:0}
   .detail-page>.detail-description,.detail-page>.detail-update,.detail-page>.detail-credits,.detail-page>.detail-watch-order,.detail-page>.detail-episodes{margin-inline:0}
   .detail-description{margin-top:24px;gap:8px}
-  .detail-page h2{font-size:19px;font-weight:800;line-height:1.3}
+  .detail-page h2{font:var(--font-group)}
   .detail-description p{font-size:14px;line-height:1.4;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:4;overflow:hidden}
   .detail-description.is-expanded p{display:block;overflow:visible;-webkit-line-clamp:unset}
   .native-description-toggle.touch-only{display:flex;align-items:center;width:fit-content;justify-content:flex-start;padding:12px 8px}
@@ -608,8 +607,13 @@ body.handheld-playback .toast{bottom:max(16px,env(safe-area-inset-bottom));font-
   padding:0; flex:none;
 }
 .search-page .search-form .search-submit {
-  padding:0 16px; margin-top:0; font-size:16px; line-height:1.5; gap:8px;
+  padding:0 16px; margin-top:0; font:var(--font-action); gap:var(--control-gap);
 }
-.search-page .search-form :is(.search-submit,.search-icon-button)>.od-icon { --od-icon-size:20px; }
-@media(max-width:1023px){.search-page { --search-control:48px; }}
-@media(min-width:1024px){.search-page { --search-control:56px; }}
+.search-page .search-form :is(.search-submit,.search-icon-button)>.od-icon { --od-icon-size:var(--action-icon); }
+.search-page {--search-control:var(--action-height)}
+
+@media(max-width:1023px) {
+  .shell #main #search-body:focus {outline:none}
+  .shell .compact-header .btn>.od-icon,.shell .compact-nav button>.od-icon {--od-icon-size:var(--icon-m)}
+  .shell .compact-header :is(.compact-heading,.compact-context-heading) {font:var(--font-page);letter-spacing:-.025em}
+}

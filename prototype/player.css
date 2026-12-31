@@ -1,0 +1,346 @@
+/* Панель AniStar. Видео и управление занимают одну ячейку экрана.
+   На TV симметричные крайние ряды держат Play точно в центре кадра. */
+.tv-player {
+  --accent:var(--tile-accent);
+  --disc:var(--control-m);
+  --seek:var(--control-xl);
+  --main-disc:var(--control-xxl);
+  --glyph:var(--icon-m);
+  --main-glyph:var(--icon-xl);
+  --dial:var(--icon-xl);
+  --edge:clamp(40px,4vw,80px);
+  --center-gap:clamp(32px,3vw,64px);
+  --glass-ink:var(--overlay-ink);
+  --glass:var(--overlay-normal);
+  --glass-active:var(--overlay-active);
+  --glass-caption:var(--overlay-caption);
+  --shade:linear-gradient(180deg,rgba(0,0,0,.82),rgba(0,0,0,.58) 13%,rgba(0,0,0,.05) 32%,transparent 45%,transparent 56%,rgba(0,0,0,.08) 66%,rgba(0,0,0,.59) 82%,rgba(0,0,0,.88));
+  overflow:hidden;
+}
+.tv-player:not(.handheld-player) .player-chrome {
+  grid-template: minmax(0,1fr) auto minmax(0,1fr) / minmax(0,1fr);
+  padding:clamp(32px,5vh,56px) var(--edge);
+  gap:0;
+}
+.tv-player:not(.has-video-error) .player-chrome {background:var(--shade)}
+.tv-player:not(.handheld-player) .player-top {
+  display:flex;align-self:start;align-items:center;gap:24px;
+}
+.tv-player:not(.handheld-player) .player-top .od-field {gap:4px}
+.tv-player:not(.handheld-player) .player-title {
+  font:var(--font-group);letter-spacing:-.025em;
+}
+.tv-player .player-top .od-field {text-shadow:0 2px 8px rgb(0 0 0 / 60%)}
+.tv-player .player-top .player-episode {
+  display:block;color:rgb(255 255 255 / 88%);font-weight:500;
+  font:var(--font-note);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.tv-player .mobile-player-tools,
+.tv-player .mobile-player-center,
+.tv-player .player-transport {display:flex;align-items:center;gap:16px}
+.tv-player .mobile-player-center {
+  grid-area:2/1;place-self:center;justify-content:center;gap:var(--center-gap);
+  padding:0;
+}
+.tv-player .player-stage {grid-area:2/1;place-self:center}
+.tv-player .player-stage:empty,
+.tv-player:is([data-media-state=loading],[data-media-state=error]) .mobile-player-center {display:none}
+.tv-player .playback {grid-area:3/1;align-self:end;position:relative}
+.tv-player .controls .player-transport {width:100%;flex-wrap:nowrap}
+.tv-player .player-transport .player-time {
+  display:flex;align-items:baseline;margin:0 auto 0 0;font:var(--type-label-m);
+  letter-spacing:.01em;white-space:nowrap;
+  text-shadow:0 1px 6px rgb(0 0 0 / 75%);
+}
+.tv-player .player-time-total {color:rgb(255 255 255 / 78%);font-weight:500}
+.tv-player .buffer-wait {display:none}
+.tv-player[data-media-state=buffering] .buffer-wait {
+  display:inline-flex;align-items:center;gap:.5em;margin-inline-start:.8em;
+  align-self:center;line-height:1.25;font-size:.94em;font-weight:600
+}
+.tv-player .buffer-wait .od-icon {--od-icon-size:var(--icon-s);color:var(--accent);animation:playback-loading 1s linear infinite}
+@media(max-width:540px){
+  .tv-player .buffer-wait>span {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+}
+@media(prefers-reduced-motion:reduce){
+  .tv-player .buffer-wait .od-icon {animation:none}
+}
+
+/* Постеры, жанры, серии и эти кнопки используют общий контур cards.css.
+   На ярком видео тёмная кромка отделяет розовое кольцо от картинки. */
+#app .tv-player .player-chrome .btn.player-frame {
+  --frame-outer:999px;--tile-zoom:var(--tile-lift-wide);
+  position:relative;isolation:isolate;overflow:visible;outline:0;border:0;box-shadow:none;
+  transition:transform var(--tile-leave) var(--tile-curve),background-color var(--tile-leave),box-shadow var(--tile-leave)
+}
+.tv-player .player-frame::before {
+  box-shadow:0 0 0 1px rgb(5 6 13 / 50%),inset 0 0 0 1px rgb(5 6 13 / 50%)
+}
+.tv-player .player-chrome :is(.player-top,.mobile-player-center,.player-transport) .btn {
+  --size:var(--disc);
+  --control-rest-border:transparent;
+  flex:none;align-items:center;justify-content:center;
+  width:var(--size);min-width:var(--size);height:var(--size);min-height:var(--size);
+  background:var(--glass);color:white;border-radius:50%;gap:0;padding:0;
+  touch-action:manipulation;
+}
+.tv-player:not(.handheld-player) {
+  --disc:clamp(48px,var(--control-m),88px);--seek:clamp(56px,var(--control-xl),112px);
+  --main-disc:clamp(76px,var(--control-xxl),152px);
+}
+.tv-player:not(.handheld-player) .player-chrome :is(.player-top,.player-transport) .btn:is(.episodes-control,.player-quality,.adjacent-episode) {
+  width:auto;gap:.58em;border-radius:100px;padding:0 1em;
+  font:var(--font-action);white-space:nowrap
+}
+.tv-player .player-chrome .adjacent-episode[data-action=next] {flex-direction:row-reverse}
+.tv-player .player-chrome .btn.player-quality>span {display:block}
+.tv-player.handheld-player .player-chrome :is(.episodes-control,.adjacent-episode)>span,
+.tv-player.handheld-player .player-chrome .player-quality>.od-icon {display:none}
+.tv-player.handheld-player .player-chrome .player-quality>span {font:var(--type-label-s)}
+.tv-player .player-chrome .btn .od-icon {--od-icon-size:var(--glyph)}
+.tv-player .player-chrome .mobile-player-center .btn {--size:var(--seek)}
+.tv-player .player-chrome .mobile-player-center .btn[data-action=toggle] {--size:var(--main-disc);background:var(--glass);color:white}
+.tv-player .player-chrome .mobile-player-center .btn[data-action=toggle] .od-icon {--od-icon-size:var(--main-glyph)}
+.tv-player .seek-dial {display:grid;place-items:center;line-height:1;font-size:calc(var(--dial) * .34)}
+.tv-player .seek-dial>* {grid-area:1/1}
+.tv-player .seek-dial b {font-weight:800;letter-spacing:-.04em}
+.tv-player .player-chrome .btn .seek-dial .od-icon {--od-icon-size:var(--dial);stroke-width:1.6}
+#app .tv-player .player-chrome .btn.player-frame:focus-visible,
+#app .tv-player:not(.handheld-player) .player-chrome .btn.player-frame:focus {
+  background:var(--glass-active);color:white;
+  transform:scale(var(--tile-zoom));box-shadow:0 5px 15px rgb(0 0 0 / 29%);
+  transition-duration:var(--tile-enter)
+}
+#app .tv-player .player-chrome .btn.player-frame:active {
+  background:var(--glass-active);color:white;transform:scale(.978);transition-duration:95ms
+}
+@media(hover:hover){
+  #app .tv-player .player-chrome .btn.player-frame:hover {background:var(--glass-active);color:white}
+}
+/* Прозрачный range оставляет доступное имя, фокус и большую область касания.
+   Дорожку, метку и подсказку двигает одна координата от 0 до 1. */
+.tv-player .seek-line {
+  --cursor:0;--loaded:0;--origin:0;
+  --handle:clamp(13px,1.95dvh,26px);
+  --tip-gap:clamp(20px,3.3dvh,38px);
+  --bar:clamp(4px,.56dvh,7px);
+  position:relative;container-type:inline-size;isolation:isolate;z-index:2;
+  flex:none;width:100%;height:clamp(48px,6dvh,82px);margin:0 0 4px;
+  touch-action:none;-webkit-user-select:none;user-select:none;cursor:pointer
+}
+.tv-player .seek-line input.timeline {
+  position:absolute;inset:0;z-index:1;width:100%;height:100%;min-height:0;
+  margin:0;padding:0;opacity:0;outline:none;border:0;touch-action:none;
+  cursor:pointer;-webkit-tap-highlight-color:transparent
+}
+.tv-player .seek-line input.timeline:active {cursor:grabbing}
+.seek-line>span,.seek-line>div {position:absolute;left:0;pointer-events:none}
+.seek-line .seek-track,.seek-line .seek-origin,.seek-line .seek-thumb {top:50%}
+.seek-line .seek-track {
+  width:100%;overflow:hidden;border-radius:999px;
+  height:var(--bar);background:rgb(255 255 255 / 22%);box-shadow:0 1px 3px rgb(0 0 0 / 42%);
+  transform:translateY(-50%);transition:transform 150ms var(--tile-curve)
+}
+.seek-track>span {position:absolute;inset:0;transform-origin:left}
+.seek-track .seek-buffer {transform:scaleX(var(--loaded));background:rgb(255 255 255 / 36%)}
+.seek-track .seek-fill {transform:scaleX(var(--cursor));background:var(--accent)}
+.seek-line .seek-thumb {transform:translate3d(calc(100cqi * var(--cursor)),0,0)}
+.seek-line .seek-thumb::before,.seek-line .seek-origin::before {
+  content:"";position:absolute;left:0;top:0;width:var(--handle);aspect-ratio:1;
+  background:var(--accent);border-radius:50%;transform:translate(-50%,-50%);
+  transition:transform 150ms var(--tile-curve),box-shadow 140ms ease-out;
+  box-shadow:0 1px 3px rgb(0 0 0 / 32%)
+}
+.seek-line .seek-origin {
+  opacity:0;transform:translate3d(calc(100cqi * var(--origin)),0,0);transition:opacity 100ms ease-out
+}
+.seek-line .seek-origin::before {
+  width:clamp(2px,.21vw,4px);height:calc(var(--bar)*3.6);border-radius:20px;background:#fff
+}
+.seek-line:is(:focus-within,.show-target) .seek-track {transform:translateY(-50%) scaleY(1.55)}
+.seek-line:is(:focus-within,.show-target) .seek-thumb::before {
+  transform:translate(-50%,-50%) scale(1.35);
+  box-shadow:0 0 0 5px rgb(255 148 188 / 20%),0 1px 4px rgb(0 0 0 / 48%)
+}
+.seek-line .seek-callout {
+  bottom:calc(50% + var(--tip-gap));
+  display:flex;align-items:baseline;justify-content:center;gap:.64em;
+  white-space:nowrap;width:max-content;max-width:100%;padding:.42em .84em;
+  background:var(--glass-caption);color:#fff;border-radius:var(--tile-radius);
+  font:var(--type-title);
+  font-variant-numeric:tabular-nums;line-height:1.35;
+  box-shadow:var(--tile-keyline),0 3px 14px rgb(0 0 0 / 19%);
+  text-shadow:0 1px 4px rgb(0 0 0 / 55%);opacity:0;
+  transform:translate3d(clamp(0px,calc(100cqi * var(--cursor) - 50%),100cqi - 100%),0,0);
+  transition:opacity 135ms ease-out
+}
+.seek-line .seek-offset {
+  min-width:5.1ch;text-align:center;font:var(--font-chip);color:var(--accent)
+}
+.seek-line.long-track .seek-time {min-width:4.6ch;text-align:right}
+.seek-line.long-track .seek-offset {min-width:5.9ch}
+.seek-line.show-target :is(.seek-callout,.seek-origin) {opacity:1;transition-duration:65ms}
+.tv-player .player-chrome .mobile-player-center {transition:opacity 150ms ease-out}
+.tv-player.scrubbing-line .player-chrome .mobile-player-center {
+  opacity:0;pointer-events:none
+}
+#app .tv-player .player-chrome .mobile-player-center .btn.player-control.is-stepping {
+  background:var(--glass-active);color:var(--accent)
+}
+.tv-player .btn:is([data-action="rewind"],[data-action="forward"]) {
+  touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none
+}
+.tv-player.handheld-player .seek-line {
+  --bar:4px;--handle:13px;--tip-gap:19px;height:44px;margin:0
+}
+.tv-player.handheld-player .seek-callout {font:var(--type-label-l)}
+@media (prefers-reduced-motion:reduce) {
+  .tv-player .player-frame::before,.tv-player .player-frame::after {transition:none!important}
+  .tv-player .seek-line :is(.seek-track,.seek-callout,.seek-origin),
+  .tv-player .seek-line .seek-thumb::before,
+  .tv-player .player-chrome .mobile-player-center {transition:none}
+}
+@media (forced-colors:active) {
+  .seek-line:focus-within {outline:2px solid Highlight;outline-offset:2px}
+  .seek-line .seek-thumb::before,.seek-track .seek-fill {background:Highlight;forced-color-adjust:none}
+}
+
+body:has(.quality-overlay,.overlay .episode-picker) .tv-player .player-chrome {opacity:0;pointer-events:none}
+.tv-player.handheld-player {
+  --disc:var(--control-s);--main-disc:var(--control-xl);--seek:var(--control-m);--glyph:var(--icon-s);--main-glyph:var(--icon-l);--dial:var(--icon-l);--center-gap:var(--space-6);
+  touch-action:manipulation;
+}
+/* Место сверху и снизу симметрично, даже если заголовок занял две строки. */
+.tv-player.handheld-player:not(.has-video-error) .player-chrome {
+  grid-template-rows:minmax(0,1fr) auto minmax(0,1fr);gap:0;
+}
+.tv-player.handheld-player .player-top {align-self:start}
+.tv-player.handheld-player .player-chrome .player-top .btn,
+.tv-player.handheld-player .player-chrome .player-transport .btn {
+  background:var(--glass);
+}
+@media (orientation:portrait) {
+  .tv-player.handheld-player .player-chrome {
+    padding-top:max(20px,env(safe-area-inset-top));padding-bottom:max(20px,env(safe-area-inset-bottom));
+  }
+}
+.tv-player.handheld-player .player-chrome .mobile-player-center .btn[data-action=toggle] .od-icon {--od-icon-size:var(--main-glyph)}
+.tv-player.handheld-player .player-chrome .player-top .od-icon {--od-icon-size:var(--glyph)}
+.tv-player.handheld-player .player-top .player-rotate {display:flex}
+.tv-player.handheld-player .player-top .mobile-player-tools {gap:8px}
+.tv-player.handheld-player .controls .player-transport {gap:8px}
+.tv-player.handheld-player .controls .player-time {margin:0 auto 0 0}
+.tv-player.handheld-player.has-video-error .playback {display:none}
+@media(max-height:480px) {
+  .tv-player.handheld-player .player-chrome {gap:0}
+  .tv-player.handheld-player .player-top {
+    grid-template-columns:44px minmax(0,1fr) auto 44px;
+  }
+  .tv-player.handheld-player .player-top .mobile-player-tools {grid-area:1/3}
+  .tv-player.handheld-player .player-top .player-rotate {grid-area:1/4}
+  .tv-player.handheld-player .player-top .player-title {-webkit-line-clamp:1}
+  .tv-player.handheld-player .playback-failure {gap:8px;padding:0}
+  .tv-player.handheld-player .playback-failure>.od-icon {display:none}
+}
+@media(prefers-reduced-motion:reduce) {
+  .tv-player .player-chrome .btn:is(:focus,:active,:focus-visible),.tv-player .player-chrome .btn {transition:none!important;transform:none!important}
+}
+
+/* В портрете используем поля над и под видео. Центр кадра остаётся
+   неподвижным при паузе, перемотке, открытии панелей и скрытии кнопок. */
+@media(orientation:portrait) and (max-aspect-ratio:4/5) and (min-height:540px){
+  .tv-player.handheld-player:not(.has-video-error) .player-chrome {
+    --half-frame:28.125vw;
+    --band:#101118;
+    background:linear-gradient(to bottom,var(--band) calc(50% - var(--half-frame)),
+      transparent calc(50% - var(--half-frame)) calc(50% + var(--half-frame)),
+      var(--band) calc(50% + var(--half-frame)));
+    padding-block:0;grid-template-rows:minmax(0,1fr) calc(2 * var(--half-frame)) minmax(0,1fr)
+  }
+  .handheld-player:not(.has-video-error) .player-chrome .player-top {
+    align-self:stretch;grid-template-columns:44px minmax(0,1fr) 44px;grid-template-rows:auto minmax(0,1fr);
+    padding-top:max(16px,env(safe-area-inset-top));gap:12px 8px
+  }
+  .handheld-player:not(.has-video-error) .player-top .mobile-player-tools {grid-area:1/2;justify-self:end}
+  .handheld-player:not(.has-video-error) .player-top>.od-field {
+    grid-area:2/1/3/-1;align-self:end;gap:6px;margin:0 0 clamp(18px,4dvh,48px);
+    text-shadow:none
+  }
+  .handheld-player:not(.has-video-error) .player-top .player-title {
+    font:var(--font-page);letter-spacing:-.025em;text-wrap:balance
+  }
+  .handheld-player:not(.has-video-error) .player-top .player-episode {color:var(--as-quiet);font-weight:600}
+  .tv-player.handheld-player:not(.has-video-error) .player-chrome :is(.player-top,.player-transport) .btn {
+    background:var(--surface-raised)
+  }
+  .tv-player.handheld-player:not(.has-video-error) .player-chrome :is(.episodes-control,.player-quality,.adjacent-episode) {
+    width:auto;padding-inline:15px;gap:var(--control-gap);border-radius:var(--button-radius);font:var(--font-action);
+    white-space:nowrap;--od-icon-size:var(--icon-s)
+  }
+  .tv-player.handheld-player:not(.has-video-error) .player-chrome :is(.episodes-control,.adjacent-episode)>span {display:block}
+  .tv-player.handheld-player:not(.has-video-error) .player-chrome .player-quality>.od-icon {display:block}
+  .tv-player.handheld-player:not(.has-video-error) .playback {
+    /* Умещаем подсказку в нижнем поле. Оставляем место для времени,
+       кнопок соседних выпусков и системной области жестов. */
+    --room:calc(50dvh - var(--half-frame));
+    --foot:max(clamp(12px,var(--room) - 166px,5.5dvh),env(safe-area-inset-bottom));
+    align-self:stretch;display:flex;flex-direction:column;gap:0;
+    padding-block:clamp(0px,var(--room) - var(--foot) - 124px,42px) var(--foot)
+  }
+  .tv-player.handheld-player:not(.has-video-error) .controls {flex:auto}
+  .tv-player.handheld-player:not(.has-video-error) .controls .player-transport {
+    display:grid;grid-template-columns:1fr 1fr;grid-template-rows:auto minmax(0,1fr);
+    gap:0 12px;height:100%
+  }
+  .tv-player.handheld-player:not(.has-video-error) .player-transport .player-time {grid-column:1/-1;margin:0;font:var(--type-label-m)}
+  .tv-player.handheld-player:not(.has-video-error) .player-transport .btn.adjacent-episode {
+    grid-row:2;width:100%;align-self:end;min-height:48px;padding:0 10px
+  }
+  .tv-player.handheld-player:not(.has-video-error) .player-transport [data-action=next] {grid-column:2}
+}
+/* Если над и под кадром 16:9 осталось меньше 184px, управление
+   временем и соседними сериями помещаем в одну строку. */
+@media(orientation:portrait) and (max-aspect-ratio:4/5) and (min-height:540px) and (max-height:calc(368px + 56.25vw)){
+  .handheld-player:not(.has-video-error) .player-chrome .player-top {
+    padding-top:max(8px,env(safe-area-inset-top));gap:8px
+  }
+  .handheld-player:not(.has-video-error) .player-top>.od-field {gap:3px;margin-bottom:10px}
+  .handheld-player:not(.has-video-error) .player-top .player-title {font:var(--type-title)}
+  .tv-player.handheld-player:not(.has-video-error) .playback {
+    padding-block-start:clamp(0px,var(--room) - var(--foot) - 92px,42px);
+  }
+  .tv-player.handheld-player:not(.has-video-error) .controls .player-transport {
+    display:flex;align-items:end;gap:10px
+  }
+  .tv-player.handheld-player:not(.has-video-error) .player-transport .player-time {
+    margin:0 auto 0 0;line-height:44px
+  }
+  .tv-player.handheld-player:not(.has-video-error) .player-transport .btn.adjacent-episode {
+    width:44px;min-height:44px;border-radius:50%
+  }
+  .tv-player.handheld-player:not(.has-video-error) .player-chrome .btn.adjacent-episode>span {display:none}
+}
+@media(max-height:340px) {
+  .tv-player.handheld-player .seek-line {--tip-gap:15px}
+  .tv-player.handheld-player .seek-callout {font:var(--type-label-m);padding-block:.3em}
+}
+@media(max-width:359px) and (orientation:portrait) and (min-height:540px){
+  .tv-player.handheld-player:not(.has-video-error) .player-chrome :is(.episodes-control,.player-quality,.adjacent-episode) {padding-inline:10px;gap:var(--space-1);font:var(--type-label-s)}
+  .tv-player.handheld-player:not(.has-video-error) .player-chrome .player-quality>.od-icon {display:none}
+}
+.tv-player .player-time-total {white-space:pre;font-variant-numeric:tabular-nums}
+.tv-player .player-time {font-variant-numeric:tabular-nums}
+
+/* В сенсорном списке оставляем полную карточку только для реальных превью. */
+.handheld-playback .side-sheet:has(.episode-picker) {
+  gap:16px;background:#14161f
+}
+.handheld-playback .side-sheet:has(.episode-picker) .sheet-head {align-items:center}
+.handheld-playback .side-sheet:has(.episode-picker) .sheet-head h2 {padding:0}
+.handheld-playback .side-sheet:has(.episode-picker) .sheet-dismiss {
+  display:grid;place-items:center;min-width:44px;min-height:44px;width:44px;height:44px;
+  padding:0;border:0;border-radius:50%;background:var(--episode-bg)
+}
+.handheld-playback .side-sheet:has(.episode-picker) .sheet-dismiss span {display:none}
+.handheld-playback .native-sheet-body:has(.episode-picker) {padding:4px 4px 12px;scrollbar-width:none}
+.handheld-playback .episode-picker {display:grid;grid-template-columns:minmax(0,1fr);gap:12px;padding:0}

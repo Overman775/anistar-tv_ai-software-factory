@@ -47,5 +47,54 @@
     "attack": {
       "url": "https://anistar.org/2998-attack_on_titan.html"
     }
+  },
+  "episodePreviews": {
+    "site-11072": {
+      "player": "https://v31.astar.bz/test/player2/videoas_p2p_new.php?id=11072",
+      "field": "image",
+      "episodes": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "width": 640,
+      "height": 360
+    },
+    "site-10989": {
+      "player": "https://v31.astar.bz/test/player2/videoas_p2p_new.php?id=10989",
+      "field": "image",
+      "episodes": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18
+      ],
+      "width": 640,
+      "height": 360
+    }
+  },
+  "demoVideo": {
+    "file": "night-rail.webm",
+    "source": "Оригинальная анимация для локального прототипа AniStar TV",
+    "durationSeconds": 90,
+    "audio": false
   }
 }

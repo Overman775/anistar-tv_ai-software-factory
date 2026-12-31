@@ -13,227 +13,24 @@ const data=[
 // не добавляется в главную выдачу. Данные и постер взяты со страницы /10686-.html.
 const relatedTitles=[{id:'frieren2',sourceId:'10686',title:'Провожающая в последний путь Фрирен 2 сезон',year:2026,episodes:10,genre:['Приключения','Сёнен','Фэнтези','Драма'],w:400,h:572,desc:'Продолжение путешествия Фрирен и её спутников.',rating:8.9,director:'Китагава Томоя',voiceover:'Русская озвучка',seriesInfo:'(10 эп.), 25 мин.'},...(window.ANISTAR_CATALOG_SNAPSHOT.relatedTitles||[])];
 // Дополнительные реальные тайтлы: локальный снимок каталога, подключённый до app.js.
-const siteCatalogItems=window.ANISTAR_CATALOG_SNAPSHOT.pages.flatMap(page=>page.items);
-// UI Kit / AppIcon — единый компонент функциональных иконок ВСЕГО приложения.
-// ОБЯЗАТЕЛЬНО ДЛЯ БУДУЩИХ ИИ: абсолютно ВСЕ иконки, которые рисует приложение,
-// должны быть из Lucide и создаваться общим AppIcon (в прототипе — icon()).
-// Это включает выход из аккаунта/приложения, закрытие, назад, подтверждение/отказ,
-// системные действия, настройки, поиск, фильтры, навигацию, избранное, плеер,
-// уведомления, загрузку, ошибки и пустые состояния — без исключений по типу экрана.
-// Не использовать Material Icons, Cupertino Icons, emoji, символы текста вместо иконок
-// или самодельные SVG. Для нового действия подобрать оригинальную иконку Lucide,
-// добавить её в общую таблицу и указать соответствие LucideIcons.* для Flutter.
-// Требование относится к UI приложения; нативные значки ОС приложение не подменяет.
-
-// ОКОНЧАТЕЛЬНЫЙ ВЫБОР: Lucide https://lucide.dev/icons/ для всего приложения.
-// Для будущих ИИ: это утверждённый единый набор, не временный вариант для сравнения.
-// При разработке мигрировать ВСЕ функциональные иконки на lucide_icons_flutter,
-// включая ТВ, будущую мобильную версию, плеер, диалоги и состояния ошибок.
-// Переиспользовать AppIcon и соответствия ниже, не подключать другие семейства.
-// В HTML используются SVG Lucide, во Flutter — иконочный шрифт указанного пакета.
-// SVG lucide-static 1.60.0 (ISC) встроены в lucideIcons; лицензия: assets/lucide/LICENSE.
-// Геометрия включена в таблицу ниже: нет CDN, загрузки шрифта или runtime fetch.
-// Для будущих ИИ: мигрировать все экраны ТВ и телефона на lucide_icons_flutter:
-// https://pub.dev/packages/lucide_icons_flutter (4.0.1, набор Lucide 1.60.0).
-// В pubspec.yaml подключить пакет; import 'package:lucide_icons_flutter/lucide_icons.dart';
-// Использовать Icon(LucideIcons.house), Icon(LucideIcons.heart) и т.д.
-// Поле flutter в таблице — проверенное имя LucideIcons.*, name — имя SVG на lucide.dev.
-// Не возвращать другие иконпаки/Material/Cupertino и не рисовать похожие SVG вручную.
-// Переиспользовать AppIcon во всём UI: меню, фильтры, карточки, окна, плеер, ошибки.
-// В web толщина --app-icon-stroke:2 для viewBox 24×24, цвет currentColor,
-// размер --od-icon-size. Во Flutter использовать общий AppIcon с согласованным весом.
-// SVG декоративный (aria-hidden); доступное имя сохранять на кнопке с действием.
-// Логотип AniStar — изображение бренда, не функциональная иконка.
-// Flutter-проект здесь не меняется: это требования миграции и соответствия компонентов.
-// Семантика избранного: heartPlus — добавить, heartMinus — удалить,
-// heart — раздел/сохранённый статус, heartOff — пустое избранное.
-// Не использовать heartCrack (разбитое сердце) для обычного удаления из коллекции.
-// Фильтры года/жанра/режиссёра используют общую Lucide list-filter (Flutter: listFilter).
-const lucideIcons={
-  search:{"name": "search", "flutter": "search", "svg": "<path d=\"m21 21-4.34-4.34\" />\n  <circle cx=\"11\" cy=\"11\" r=\"8\" />"},
-  "rotateScreen": {
-    "name":"rotate-cw-square",
-    "flutter":"rotateCwSquare",
-    "svg":'<path d="M12 5H6a2 2 0 0 0-2 2v3" /><path d="m9 8 3-3-3-3" /><path d="M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />'
-  },
-  "filter": {
-    "name": "list-filter",
-    "flutter": "listFilter",
-    "svg": "<path d=\"M2 5h20\" />\n  <path d=\"M6 12h12\" />\n  <path d=\"M9 19h6\" />"
-  },
-  "star": {
-    "name": "star",
-    "flutter": "star",
-    "svg": "<path d=\"M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z\" />"
-  },
-  "home": {
-    "name": "house",
-    "flutter": "house",
-    "svg": "<path d=\"M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8\" />\n  <path d=\"M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z\" />"
-  },
-  "heart": {
-    "name": "heart",
-    "flutter": "heart",
-    "svg": "<path d=\"M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5\" />"
-  },
-  "grid": {
-    "name": "layout-grid",
-    "flutter": "layoutGrid",
-    "svg": "<rect width=\"7\" height=\"7\" x=\"3\" y=\"3\" rx=\"1\" />\n  <rect width=\"7\" height=\"7\" x=\"14\" y=\"3\" rx=\"1\" />\n  <rect width=\"7\" height=\"7\" x=\"14\" y=\"14\" rx=\"1\" />\n  <rect width=\"7\" height=\"7\" x=\"3\" y=\"14\" rx=\"1\" />"
-  },
-  "back": {
-    "name": "arrow-left",
-    "flutter": "arrowLeft",
-    "svg": "<path d=\"m12 19-7-7 7-7\" />\n  <path d=\"M19 12H5\" />"
-  },
-  "arrow": {
-    "name": "chevron-right",
-    "flutter": "chevronRight",
-    "svg": "<path d=\"m9 18 6-6-6-6\" />"
-  },
-  "play": {
-    "name": "play",
-    "flutter": "play",
-    "svg": "<path d=\"M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z\" />"
-  },
-  "pause": {
-    "name": "pause",
-    "flutter": "pause",
-    "svg": "<rect x=\"14\" y=\"3\" width=\"5\" height=\"18\" rx=\"1\" />\n  <rect x=\"5\" y=\"3\" width=\"5\" height=\"18\" rx=\"1\" />"
-  },
-  "search": {
-    "name": "search",
-    "flutter": "search",
-    "svg": "<path d=\"m21 21-4.34-4.34\" />\n  <circle cx=\"11\" cy=\"11\" r=\"8\" />"
-  },
-  "close": {
-    "name": "x",
-    "flutter": "x",
-    "svg": "<path d=\"M18 6 6 18\" />\n  <path d=\"m6 6 12 12\" />"
-  },
-  "check": {
-    "name": "check",
-    "flutter": "check",
-    "svg": "<path d=\"M20 6 9 17l-5-5\" />"
-  },
-  "refresh": {
-    "name": "refresh-cw",
-    "flutter": "refreshCw",
-    "svg": "<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\" />\n  <path d=\"M21 3v5h-5\" />\n  <path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\" />\n  <path d=\"M8 16H3v5\" />"
-  },
-  "rotate": {
-    "name": "smartphone",
-    "flutter": "smartphone",
-    "svg": "<rect width=\"14\" height=\"20\" x=\"5\" y=\"2\" rx=\"2\" ry=\"2\" />\n  <path d=\"M12 18h.01\" />"
-  },
-  "rewind": {
-    "name": "rewind",
-    "flutter": "rewind",
-    "svg": "<path d=\"M12 6a2 2 0 0 0-3.414-1.414l-6 6a2 2 0 0 0 0 2.828l6 6A2 2 0 0 0 12 18z\" />\n  <path d=\"M22 6a2 2 0 0 0-3.414-1.414l-6 6a2 2 0 0 0 0 2.828l6 6A2 2 0 0 0 22 18z\" />"
-  },
-  "forward": {
-    "name": "fast-forward",
-    "flutter": "fastForward",
-    "svg": "<path d=\"M12 6a2 2 0 0 1 3.414-1.414l6 6a2 2 0 0 1 0 2.828l-6 6A2 2 0 0 1 12 18z\" />\n  <path d=\"M2 6a2 2 0 0 1 3.414-1.414l6 6a2 2 0 0 1 0 2.828l-6 6A2 2 0 0 1 2 18z\" />"
-  },
-  "list": {
-    "name": "list",
-    "flutter": "list",
-    "svg": "<path d=\"M3 5h.01\" />\n  <path d=\"M3 12h.01\" />\n  <path d=\"M3 19h.01\" />\n  <path d=\"M8 5h13\" />\n  <path d=\"M8 12h13\" />\n  <path d=\"M8 19h13\" />"
-  },
-  "logout": {
-    "name": "log-out",
-    "flutter": "logOut",
-    "svg": "<path d=\"m16 17 5-5-5-5\" />\n  <path d=\"M21 12H9\" />\n  <path d=\"M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4\" />"
-  },
-  "user": {
-    "name": "user",
-    "flutter": "user",
-    "svg": "<path d=\"M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2\" />\n  <circle cx=\"12\" cy=\"7\" r=\"4\" />"
-  },
-  "info": {
-    "name": "info",
-    "flutter": "info",
-    "svg": "<circle cx=\"12\" cy=\"12\" r=\"10\" />\n  <path d=\"M12 16v-4\" />\n  <path d=\"M12 8h.01\" />"
-  },
-  "heartPlus": {
-    "name": "heart-plus",
-    "flutter": "heartPlus",
-    "svg": "<path d=\"m14.479 19.374-.971.939a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5a5.2 5.2 0 0 1-.219 1.49\" />\n  <path d=\"M15 15h6\" />\n  <path d=\"M18 12v6\" />"
-  },
-  "heartMinus": {
-    "name": "heart-minus",
-    "flutter": "heartMinus",
-    "svg": "<path d=\"m14.876 18.99-1.368 1.323a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5a5.2 5.2 0 0 1-.244 1.572\" />\n  <path d=\"M15 15h6\" />"
-  },
-  "heartOff": {
-    "name": "heart-off",
-    "flutter": "heartOff",
-    "svg": "<path d=\"M10.5 4.893a5.5 5.5 0 0 1 1.091.931.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 1.872-1.002 3.356-2.187 4.655\" />\n  <path d=\"m16.967 16.967-3.459 3.346a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5a5.5 5.5 0 0 1 2.747-4.761\" />\n  <path d=\"m2 2 20 20\" />"
-  },
-  "previous": {
-    "name": "skip-back",
-    "flutter": "skipBack",
-    "svg": "<path d=\"M17.971 4.285A2 2 0 0 1 21 6v12a2 2 0 0 1-3.029 1.715l-9.997-5.998a2 2 0 0 1-.003-3.432z\" />\n  <path d=\"M3 20V4\" />"
-  },
-  "next": {
-    "name": "skip-forward",
-    "flutter": "skipForward",
-    "svg": "<path d=\"M21 4v16\" />\n  <path d=\"M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z\" />"
-  },
-  "seekBack": {
-    "name": "rotate-ccw",
-    "flutter": "rotateCcw",
-    "svg": "<path d=\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\" />\n  <path d=\"M3 3v5h5\" />"
-  },
-  "seekForward": {
-    "name": "rotate-cw",
-    "flutter": "rotateCw",
-    "svg": "<path d=\"M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8\" />\n  <path d=\"M21 3v5h-5\" />"
-  },
-  "episodeList": {
-    "name": "list-video",
-    "flutter": "listVideo",
-    "svg": "<path d=\"M21 5H3\" />\n  <path d=\"M10 12H3\" />\n  <path d=\"M10 19H3\" />\n  <path d=\"M15 12.003a1 1 0 0 1 1.517-.859l4.997 2.997a1 1 0 0 1 0 1.718l-4.997 2.997a1 1 0 0 1-1.517-.86z\" />"
-  },
-  "eye": {
-    "name": "eye",
-    "flutter": "eye",
-    "svg": "<path d=\"M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0\" />\n  <circle cx=\"12\" cy=\"12\" r=\"3\" />"
-  },
-  "eyeOff": {
-    "name": "eye-off",
-    "flutter": "eyeOff",
-    "svg": "<path d=\"M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49\" />\n  <path d=\"M14.084 14.158a3 3 0 0 1-4.242-4.242\" />\n  <path d=\"M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143\" />\n  <path d=\"m2 2 20 20\" />"
-  },
-  "loading": {
-    "name": "loader-circle",
-    "flutter": "loaderCircle",
-    "svg": "<path d=\"M21 12a9 9 0 1 1-6.219-8.56\" />"
-  },
-  "alert": {
-    "name": "circle-alert",
-    "flutter": "circleAlert",
-    "svg": "<circle cx=\"12\" cy=\"12\" r=\"10\" />\n  <line x1=\"12\" x2=\"12\" y1=\"8\" y2=\"12\" />\n  <line x1=\"12\" x2=\"12.01\" y1=\"16\" y2=\"16\" />"
-  }
-};
-Object.assign(lucideIcons,{"arrow-down":{"name":"arrow-down","flutter":"arrowDown","svg":"<path d=\"M12 5v14\" />\n  <path d=\"m19 12-7 7-7-7\" />"},"arrow-left":{"name":"arrow-left","flutter":"arrowLeft","svg":"<path d=\"m12 19-7-7 7-7\" />\n  <path d=\"M19 12H5\" />"},"arrow-up":{"name":"arrow-up","flutter":"arrowUp","svg":"<path d=\"m5 12 7-7 7 7\" />\n  <path d=\"M12 19V5\" />"},"check":{"name":"check","flutter":"check","svg":"<path d=\"M20 6 9 17l-5-5\" />"},"chevron-right":{"name":"chevron-right","flutter":"chevronRight","svg":"<path d=\"m9 18 6-6-6-6\" />"},"circle-alert":{"name":"circle-alert","flutter":"circleAlert","svg":"<circle cx=\"12\" cy=\"12\" r=\"10\" />\n  <line x1=\"12\" x2=\"12\" y1=\"8\" y2=\"12\" />\n  <line x1=\"12\" x2=\"12.01\" y1=\"16\" y2=\"16\" />"},"eye-off":{"name":"eye-off","flutter":"eyeOff","svg":"<path d=\"M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49\" />\n  <path d=\"M14.084 14.158a3 3 0 0 1-4.242-4.242\" />\n  <path d=\"M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143\" />\n  <path d=\"m2 2 20 20\" />"},"eye":{"name":"eye","flutter":"eye","svg":"<path d=\"M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0\" />\n  <circle cx=\"12\" cy=\"12\" r=\"3\" />"},"fast-forward":{"name":"fast-forward","flutter":"fastForward","svg":"<path d=\"M12 6a2 2 0 0 1 3.414-1.414l6 6a2 2 0 0 1 0 2.828l-6 6A2 2 0 0 1 12 18z\" />\n  <path d=\"M2 6a2 2 0 0 1 3.414-1.414l6 6a2 2 0 0 1 0 2.828l-6 6A2 2 0 0 1 2 18z\" />"},"funnel":{"name":"funnel","flutter":"funnel","svg":"<path d=\"M10 20a1 1 0 0 0 .553.895l2 1A1 1 0 0 0 14 21v-7a2 2 0 0 1 .517-1.341L21.74 4.67A1 1 0 0 0 21 3H3a1 1 0 0 0-.742 1.67l7.225 7.989A2 2 0 0 1 10 14z\" />"},"heart-minus":{"name":"heart-minus","flutter":"heartMinus","svg":"<path d=\"m14.876 18.99-1.368 1.323a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5a5.2 5.2 0 0 1-.244 1.572\" />\n  <path d=\"M15 15h6\" />"},"heart-off":{"name":"heart-off","flutter":"heartOff","svg":"<path d=\"M10.5 4.893a5.5 5.5 0 0 1 1.091.931.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 1.872-1.002 3.356-2.187 4.655\" />\n  <path d=\"m16.967 16.967-3.459 3.346a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5a5.5 5.5 0 0 1 2.747-4.761\" />\n  <path d=\"m2 2 20 20\" />"},"heart-plus":{"name":"heart-plus","flutter":"heartPlus","svg":"<path d=\"m14.479 19.374-.971.939a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5a5.2 5.2 0 0 1-.219 1.49\" />\n  <path d=\"M15 15h6\" />\n  <path d=\"M18 12v6\" />"},"heart":{"name":"heart","flutter":"heart","svg":"<path d=\"M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5\" />"},"house":{"name":"house","flutter":"house","svg":"<path d=\"M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8\" />\n  <path d=\"M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z\" />"},"info":{"name":"info","flutter":"info","svg":"<circle cx=\"12\" cy=\"12\" r=\"10\" />\n  <path d=\"M12 16v-4\" />\n  <path d=\"M12 8h.01\" />"},"layout-grid":{"name":"layout-grid","flutter":"layoutGrid","svg":"<rect width=\"7\" height=\"7\" x=\"3\" y=\"3\" rx=\"1\" />\n  <rect width=\"7\" height=\"7\" x=\"14\" y=\"3\" rx=\"1\" />\n  <rect width=\"7\" height=\"7\" x=\"14\" y=\"14\" rx=\"1\" />\n  <rect width=\"7\" height=\"7\" x=\"3\" y=\"14\" rx=\"1\" />"},"list-filter":{"name":"list-filter","flutter":"listFilter","svg":"<path d=\"M2 5h20\" />\n  <path d=\"M6 12h12\" />\n  <path d=\"M9 19h6\" />"},"list-video":{"name":"list-video","flutter":"listVideo","svg":"<path d=\"M21 5H3\" />\n  <path d=\"M10 12H3\" />\n  <path d=\"M10 19H3\" />\n  <path d=\"M15 12.003a1 1 0 0 1 1.517-.859l4.997 2.997a1 1 0 0 1 0 1.718l-4.997 2.997a1 1 0 0 1-1.517-.86z\" />"},"list":{"name":"list","flutter":"list","svg":"<path d=\"M3 5h.01\" />\n  <path d=\"M3 12h.01\" />\n  <path d=\"M3 19h.01\" />\n  <path d=\"M8 5h13\" />\n  <path d=\"M8 12h13\" />\n  <path d=\"M8 19h13\" />"},"loader-circle":{"name":"loader-circle","flutter":"loaderCircle","svg":"<path d=\"M21 12a9 9 0 1 1-6.219-8.56\" />"},"log-in":{"name":"log-in","flutter":"logIn","svg":"<path d=\"m10 17 5-5-5-5\" />\n  <path d=\"M15 12H3\" />\n  <path d=\"M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4\" />"},"log-out":{"name":"log-out","flutter":"logOut","svg":"<path d=\"m16 17 5-5-5-5\" />\n  <path d=\"M21 12H9\" />\n  <path d=\"M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4\" />"},"pause":{"name":"pause","flutter":"pause","svg":"<rect x=\"14\" y=\"3\" width=\"5\" height=\"18\" rx=\"1\" />\n  <rect x=\"5\" y=\"3\" width=\"5\" height=\"18\" rx=\"1\" />"},"play":{"name":"play","flutter":"play","svg":"<path d=\"M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z\" />"},"refresh-cw":{"name":"refresh-cw","flutter":"refreshCw","svg":"<path d=\"M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8\" />\n  <path d=\"M21 3v5h-5\" />\n  <path d=\"M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16\" />\n  <path d=\"M8 16H3v5\" />"},"rewind":{"name":"rewind","flutter":"rewind","svg":"<path d=\"M12 6a2 2 0 0 0-3.414-1.414l-6 6a2 2 0 0 0 0 2.828l6 6A2 2 0 0 0 12 18z\" />\n  <path d=\"M22 6a2 2 0 0 0-3.414-1.414l-6 6a2 2 0 0 0 0 2.828l6 6A2 2 0 0 0 22 18z\" />"},"rotate-ccw":{"name":"rotate-ccw","flutter":"rotateCcw","svg":"<path d=\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\" />\n  <path d=\"M3 3v5h5\" />"},"rotate-cw-square":{"name":"rotate-cw-square","flutter":"rotateCwSquare","svg":"<path d=\"M12 5H6a2 2 0 0 0-2 2v3\" />\n  <path d=\"m9 8 3-3-3-3\" />\n  <path d=\"M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2\" />"},"rotate-cw":{"name":"rotate-cw","flutter":"rotateCw","svg":"<path d=\"M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8\" />\n  <path d=\"M21 3v5h-5\" />"},"search":{"name":"search","flutter":"search","svg":"<path d=\"m21 21-4.34-4.34\" />\n  <circle cx=\"11\" cy=\"11\" r=\"8\" />"},"share-2":{"name":"share-2","flutter":"share2","svg":"<circle cx=\"18\" cy=\"5\" r=\"3\" />\n  <circle cx=\"6\" cy=\"12\" r=\"3\" />\n  <circle cx=\"18\" cy=\"19\" r=\"3\" />\n  <line x1=\"8.59\" x2=\"15.42\" y1=\"13.51\" y2=\"17.49\" />\n  <line x1=\"15.41\" x2=\"8.59\" y1=\"6.51\" y2=\"10.49\" />"},"skip-back":{"name":"skip-back","flutter":"skipBack","svg":"<path d=\"M17.971 4.285A2 2 0 0 1 21 6v12a2 2 0 0 1-3.029 1.715l-9.997-5.998a2 2 0 0 1-.003-3.432z\" />\n  <path d=\"M3 20V4\" />"},"skip-forward":{"name":"skip-forward","flutter":"skipForward","svg":"<path d=\"M21 4v16\" />\n  <path d=\"M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z\" />"},"smartphone":{"name":"smartphone","flutter":"smartphone","svg":"<rect width=\"14\" height=\"20\" x=\"5\" y=\"2\" rx=\"2\" ry=\"2\" />\n  <path d=\"M12 18h.01\" />"},"star":{"name":"star","flutter":"star","svg":"<path d=\"M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z\" />"},"user":{"name":"user","flutter":"user","svg":"<path d=\"M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2\" />\n  <circle cx=\"12\" cy=\"7\" r=\"4\" />"},"x":{"name":"x","flutter":"x","svg":"<path d=\"M18 6 6 18\" />\n  <path d=\"m6 6 12 12\" />"},"login":{"name":"log-in","flutter":"logIn","svg":"<path d=\"m10 17 5-5-5-5\" />\n  <path d=\"M15 12H3\" />\n  <path d=\"M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4\" />"},"file":{"name":"list","flutter":"list","svg":"<path d=\"M3 5h.01\" />\n  <path d=\"M3 12h.01\" />\n  <path d=\"M3 19h.01\" />\n  <path d=\"M8 5h13\" />\n  <path d=\"M8 12h13\" />\n  <path d=\"M8 19h13\" />"},"share":{"name":"share-2","flutter":"share2","svg":"<circle cx=\"18\" cy=\"5\" r=\"3\" />\n  <circle cx=\"6\" cy=\"12\" r=\"3\" />\n  <circle cx=\"18\" cy=\"19\" r=\"3\" />\n  <line x1=\"8.59\" x2=\"15.42\" y1=\"13.51\" y2=\"17.49\" />\n  <line x1=\"15.41\" x2=\"8.59\" y1=\"6.51\" y2=\"10.49\" />"},"up":{"name":"arrow-up","flutter":"arrowUp","svg":"<path d=\"m5 12 7-7 7 7\" />\n  <path d=\"M12 19V5\" />"},"down":{"name":"arrow-down","flutter":"arrowDown","svg":"<path d=\"M12 5v14\" />\n  <path d=\"m19 12-7 7-7-7\" />"},"seekBack":{"name":"rotate-ccw","flutter":"rotateCcw","svg":"<path d=\"M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8\" />\n  <path d=\"M3 3v5h5\" />"},"seekForward":{"name":"rotate-cw","flutter":"rotateCw","svg":"<path d=\"M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8\" />\n  <path d=\"M21 3v5h-5\" />"}});
-const icon=n=>{
-  const entry=lucideIcons[n]||lucideIcons.info;
-  return `<svg class="od-icon lucide-icon" data-lucide="${entry.name}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${entry.svg}</svg>`;
-};
-const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// Curate the demo without editing the captured site response.
+const catalogPages=window.ANISTAR_CATALOG_SNAPSHOT.pages.map(page=>({
+  ...page,items:page.items.filter(a=>!a.categories?.includes('Хентай'))
+}));
+const siteCatalogItems=catalogPages.flatMap(page=>page.items);
+// Общая разметка приложения и живых примеров в components.html.
+const {icon,esc,brand,button,choice,playerControl,seekControl,seekStep,seekLine,searchField,loginField,togglePasswordVisibility,releaseLine,releaseNotice,displayTitle,mediaCard,favoriteRibbon,genreCard,episodeTile,onCardHover}=window.AniStarUI;
 const read=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
-let fav=new Set(read('anistar-tv-favorites',['frieren','spy'])),watched=new Set(read('anistar-tv-watched',[]));
-function save(){try{if(nativeAccount())localStorage.setItem('anistar-native-favorites:'+nativeState.user,JSON.stringify([...fav]));localStorage.setItem('anistar-tv-favorites',JSON.stringify([...fav]));localStorage.setItem('anistar-tv-watched',JSON.stringify([...watched]))}catch{}}
-let route={name:'home'},history=[],sort='default',playing=false,position=0,quality='SD',timer,toastTimer,lastContent='card-frieren',returnFromSheet=null,held=null;
+let fav=new Set(),watched=new Set();
+function saveFavorites(){
+  if(!nativeAccount())return;
+  try{localStorage.setItem('anistar-native-favorites:'+nativeState.user,JSON.stringify([...fav]));}catch{}
+}
+let route={name:'home'},history=[],playing=false,quality='HD',toastTimer,lastContent='card-site-11072',returnFromSheet=null,held=null;
 const app=$('#app');
-// Native parity layer — reference: /Users/overman/Desktop/anistar_tv/anistar_tv/lib/.
-// All server operations below are fixtures; no credentials, cookies or private logs
-// are imported. AppMotion, UI Kit and feature presentation remain the source of truth.
-// Показываем developer-build вариант: AppConfig.isDebugToolsEnabled = !kReleaseMode.
-// Поэтому «Логи» доступны в прототипе. Для release-сценария выставить debugTools=false.
-const nativeState={detailCache:new Set(),detailStatus:'ready',debugTools:true,access:read('anistar-native-access',null)==='account'?'account':null,user:read('anistar-native-user',''),destination:'home',expandedDescription:null,loginReturn:null,loginDestination:null,startupStage:'site',quality:'SD',events:[],logOpen:false,refreshing:false,seek:null};
+// Локальные сценарии прототипа. Интерфейс проектируем для следующей версии приложения.
+// Данные, статусы входа и просмотра имитируются. Технические логи скрыты.
+const nativeState={detailCache:new Set(),detailStatus:'ready',debugTools:false,access:read('anistar-native-access',null)==='account'?'account':null,user:read('anistar-native-user',''),destination:'home',loginReturn:null,loginDestination:null,startupStage:'site',events:[],logOpen:false,refreshing:false};
 function nativeAccount(){return nativeState.access==='account';}
 function nativeHistoryKey(){return 'anistar-search-history-v2:'+(nativeAccount()?'account:'+nativeState.user:'guest');}
 function nativeLoadHistory(){
@@ -241,9 +38,22 @@ function nativeLoadHistory(){
   recentSearches=Array.isArray(entries)?entries.filter(x=>{if(typeof x!=='string'||!x.trim()||[...x].length>120||seen.has(same(x)))return false;seen.add(same(x));return true;}).map(x=>x.trim()).slice(0,8):[];
 }
 function nativeLog(message){nativeState.events.push(new Date().toLocaleTimeString('ru-RU')+'  INFO  '+message);nativeState.events=nativeState.events.slice(-200);}
-function nativeIntro(){return `<main class="native-intro" tabindex="-1"><section class="native-intro-brand">${brand()}</section><section class="native-intro-actions"><h1>Смотрите аниме на AniStar TV</h1><p>Войдите в аккаунт или продолжите без входа.</p><div class="od-stack">${button('sign-in','Войти','','btn primary','data-focus="intro-sign-in"')}${button('enter-guest','Продолжить без входа','','btn','data-focus="intro-guest"')}</div></section></main>`;}
+function entryArt(){
+  const records=catalogPages.flatMap(page=>page.items);
+  const columns=[[3,0,4,6],[5,1,2,8],[10,7,11,13]];
+  return `<div class="entry-art" aria-hidden="true"><div class="entry-posters">${columns.map(column=>
+    `<div>${column.map(i=>records[i]).filter(Boolean).map(a=>
+      `<img src="assets/${esc(a.id)}.jpg" width="${a.w}" height="${a.h}" alt="">`).join('')}</div>`
+  ).join('')}</div></div>`;
+}
+function nativeIntro(){
+  return `<main class="native-intro" tabindex="-1">${entryArt()}<section class="native-intro-brand">${brand()}</section>
+    <section class="native-intro-actions"><h1>Что будем смотреть?</h1>
+    <p>Войдите, чтобы сохранять аниме в избранном и отмечать просмотренные серии.</p>
+    <div class="od-stack">${button('sign-in','Войти в аккаунт','','btn primary','data-focus="intro-sign-in"')}${button('enter-guest','Смотреть без входа','','btn','data-focus="intro-guest"')}</div></section></main>`;
+}
 function nativeStartup(){
-  if(nativeState.startupError)return `<main class="native-startup"><img src="assets/anistar-logo.png" width="1254" height="1254" alt=""><div class="catalog-feedback">${icon('alert')}<h1>${nativeState.startupStage==='site'?'Не удалось подключиться к AniStar':'Не удалось проверить сессию'}</h1><p>${esc(nativeState.startupError)}</p>${button('startup-retry','Попробовать снова','refresh','btn primary')}</div></main>`;
+  if(nativeState.startupError)return `<main class="native-startup"><img src="assets/anistar-logo.png" width="1254" height="1254" alt=""><div class="catalog-feedback" role="alert"><h1>${nativeState.startupStage==='site'?'Не удалось подключиться к AniStar':'Не удалось проверить сессию'}</h1><p>${esc(nativeState.startupError)}</p>${button('startup-retry','Попробовать снова','refresh','btn primary')}</div></main>`;
   return `<main class="native-startup" tabindex="-1" data-focus="startup-surface"><img src="assets/anistar-logo.png" width="1254" height="1254" alt=""><h1>AniStar TV</h1><span class="native-spinner" aria-hidden="true">${icon('loading')}</span><p role="status">${nativeState.startupStage==='site'?'Проверяем доступность AniStar…':'Проверяем сохранённую сессию…'}</p></main>`;
 }
 function nativeBeginStartup(){
@@ -260,84 +70,155 @@ function nativeBeginStartup(){
 }
 function requestNativeLogin(destination=null){
   nativeState.loginDestination=destination;
-  nativeState.loginReturn={route:{...route},key:$('.overlay')?returnFromSheet:currentKey(),scroll:$('#main')?.scrollTop||0};
+  nativeState.loginReturn={route,key:$('.overlay')?returnFromSheet:currentKey(),scroll:(route.name==='search'?$('#search-body'):$('#main'))?.scrollTop||0};
   closeSheet(false);go({name:'login'},false);
 }
 function cancelNativeLogin(){
   const previous=nativeState.loginReturn;nativeState.loginReturn=null;nativeState.loginDestination=null;
-  route=previous?.route||{name:'intro'};render(previous?.key,previous?.scroll||0);
+  route=previous?.route||{name:'intro'};
+  if(route.name==='detail'&&nativeState.detailCache.has(route.id))nativeState.detailStatus='ready';
+  render(previous?.key,previous?.scroll||0);
+  if(route.name==='detail'&&nativeState.detailStatus==='loading')nativeLoadDetail(route.id);
 }
 function completeNativeAccess(access,user=''){
-  nativeState.access=access;nativeState.user=user;nativeState.expandedDescription=null;nativeState.rootScroll={};
+  const requested=nativeState.loginDestination;
+  const frame=nativeState.loginReturn,previous=frame?.route;
+  const resume=requested?.favorite||(previous?.name==='detail'?previous.id:null);
+  // Сохраняем только публичную часть пути. Личные данные, результаты поиска,
+  // запросы и состояния плеера не переносим между гостем и аккаунтом.
+  const renewed=frame?.key==='session-login';
+  const keepPublic=access==='account'&&(nativeState.access==='guest'||renewed)&&
+    !!frame&&[...history,frame].every(h=>['home','genres','browse','detail'].includes(h.route.name));
+  const section=keepPublic&&nativeState.destination==='genres'?'genres':'home';
+  const trail=keepPublic?history:[];
+  const offsets=nativeState.rootScroll||{};
+  nativeState.rootScroll=keepPublic?{home:offsets.home,genres:offsets.genres}:{};
+  nativeState.detailCache.clear();
+  nativeState.access=access;nativeState.user=user;
+  if(renewed)demoCases.delete('expired');
   // AuthController: guest lives only in this process. Never persist it as a saved session.
   // Demo account stores only a name/access marker; never credentials or server cookies.
   try{if(access==='account'){localStorage.setItem('anistar-native-access',JSON.stringify(access));localStorage.setItem('anistar-native-user',JSON.stringify(user));}else{localStorage.removeItem('anistar-native-access');localStorage.removeItem('anistar-native-user');}}catch{}
   nativeLoadHistory();nativeResetSearchContext();
   fav=new Set(access==='account'?read('anistar-native-favorites:'+user,['frieren','spy']):[]);
   watched=new Set(access==='account'?read('anistar-native-viewing:'+user,[]):[]);
-  nativeState.loginReturn=null;nativeState.loginDestination=null;nativeState.destination='home';history=[];route={name:'home'};render();
+  nativeState.loginReturn=null;nativeState.loginDestination=null;
+  nativeState.destination=section;history=trail;route={name:section};
+  for(const entry of trail){
+    if(['home','genres'].includes(entry.route.name)&&entry.key)tvSectionFocus.set(entry.route.name,entry.key);
+  }
+  if(access==='account'&&resume&&item(resume)){
+    if(keepPublic&&previous.name!=='detail'){
+      history.push({...frame,key:'card-'+resume});
+      if(previous.name==='home')selectedCatalogId=resume;
+      if(previous.name==='browse')previous.selectedId=resume;
+    }else if(!keepPublic){
+      if(homeFeed.items.some(a=>a.id===resume))selectedCatalogId=resume;
+      history.push({route,key:'card-'+selectedCatalogId,scroll:0});
+    }
+    // Само добавление всегда остаётся явным действием после успешного входа.
+    route={name:'detail',id:resume,focusFavorite:!!requested?.favorite,
+      firstEpisodes:previous?.firstEpisodes};
+    nativeState.detailStatus='loading';render();nativeLoadDetail(resume);
+  }else if(access==='account'&&requested==='favorites')activateSection('favorites');
+  else if(keepPublic){
+    route=previous;
+    const key=isCompactUI()?'':route.name==='genres'?lastContent:
+      homeSelection()?'card-'+homeSelection().id:'';
+    render(key,frame.scroll);
+    if(tvCatalogRoute()&&document.activeElement?.matches('.home-poster-card'))revealHomeCard(document.activeElement,true);
+  }else render();
   nativeLog(access==='account'?'Вход в аккаунт выполнен':'Включён гостевой доступ');
 }
 function nativeSignOut(){
+  nativeState.detailCache.clear();fav=new Set();watched=new Set();nativeState.loginDestination=null;
   closeSheet(false);nativeState.access=null;nativeState.user='';nativeState.loginReturn=null;
   try{localStorage.removeItem('anistar-native-access');localStorage.removeItem('anistar-native-user');}catch{}
   nativeLoadHistory();nativeResetSearchContext();history=[];route={name:'intro'};render();nativeLog('Выход из аккаунта');
 }
 function nativeQualitySheet(){
-  // Two UI fixtures, one remote test clip; this is not a real SD/HD HLS source swap.
-  sheet('Качество видео',['SD','HD'].map(q=>button('set-native-quality',q,quality===q?'check':'','sheet-option',`data-value="${q}" data-focus="quality-${q}" aria-pressed="${quality===q}"`)).join(''),{showClose:false});
-  returnFromSheet='player-surface';focus('quality-'+quality,true);
+  const option=q=>{
+    const selected=quality===q;
+    return choice('set-native-quality',q==='HD'?'HD · 720p':'SD · 360p',selected,q,'quality-'+q);
+  };
+  sheet('Качество видео',['HD','SD'].map(option).join(''),{quality:true,showClose:true});
+  returnFromSheet='quality';focus('quality-'+quality,true);
+}
+// Переключение разделов отменяет перенос фокуса. Уже запрошенная страница
+// остаётся общей для того же поиска. Новое подтверждение, очистка и смена
+// пользователя меняют поколение отдельно и не принимают старый ответ.
+function leaveSearchSection(){
+  searchState.advanceFrom=null;
 }
 async function nativeMoreSearch(retry=false){
-  if(route.name!=='search'||!searchState.hasNext||searchState.loadingMore||searchState.moreError&&!retry)return;
-  const id=searchState.requestId,origin=currentKey();searchState.loadingMore=true;searchState.moreError=false;
-  const tail=$('.native-search-tail');if(tail)tail.innerHTML=tvCatalogRoute()?tvSearchTail():'<p role="status">Загружаем…</p>';
-  await new Promise(resolve=>setTimeout(resolve,450));if(route.name!=='search'||id!==searchState.requestId)return;
-  searchState.loadingMore=false;
-  if(normalizeSearch(searchState.query)==='сбой страницы'&&!retry)searchState.moreError=true;
-  else{searchState.items=[...searchState.allItems];searchState.hasNext=false;}
-  syncSearchBody();if(origin)focus(origin,true);
+  const state=searchState;
+  if(route.name!=='search'||state.status!=='ready'||!state.hasNext||state.loadingMore||state.moreError&&!retry)return;
+  const generation=state.requestId;
+  const before=state.items.length;
+  if(retry){
+    const last=state.items.at(-1);
+    if(last&&currentKey()==='search-more'){
+      focus('card-'+last.id);
+      state.advanceFrom=currentKey();
+    }
+  }
+  state.loadingMore=true;state.moreError=false;
+  const tail=$('.native-search-tail');
+  if(tail)tail.innerHTML=tvCatalogRoute()?tvSearchTail():'<p role="status">Загружаем…</p>';
+  $('.home-grid-wrap')?.setAttribute('aria-busy','true');
+  await new Promise(resolve=>setTimeout(resolve,450));
+  if(generation!==state.requestId)return;
+  state.loadingMore=false;
+  if(normalizeSearch(state.query)==='сбой страницы'&&!retry)state.moreError=true;
+  else{
+    state.items=state.allItems.slice(0,before+CATALOG_PAGE_SIZE);
+    state.hasNext=state.items.length<state.allItems.length;
+  }
+  const advance=state.advanceFrom;state.advanceFrom=null;
+  if(route.name!=='search')return;
+  const grid=$('.search-results [data-grid]'),end=$('.native-search-tail');
+  if(!grid||!end)return;
+  // Append siblings. Replacing the whole section would drop focus, scroll,
+  // the current IME selection and the inspector's in-progress transition.
+  const more=state.items.slice(before);
+  if(tvCatalogRoute())end.insertAdjacentHTML('beforebegin',more.map(homeCard).join(''));
+  else grid.insertAdjacentHTML('beforeend',more.map(a=>card(a)).join(''));
+  end.innerHTML=tvCatalogRoute()?tvSearchTail():mobileSearchTail();
+  $('.home-grid-wrap')?.setAttribute('aria-busy','false');
+  grid.classList.toggle('short-rail',!state.hasNext&&state.items.length<=6);
+  if(!state.hasNext||state.moreError)$('#search-sentinel')?.remove();
+  setupCatalogObserver();
+  if(more.length&&advance&&currentKey()===advance&&!$('.overlay'))focus('card-'+more[0].id);
+}
+function mobileSearchTail(){
+  if(searchState.moreError)return `<p role="alert">Не удалось загрузить следующую страницу.</p>${button('search-more','Повторить загрузку','refresh','btn')}`;
+  return searchState.loadingMore?'<p role="status">Загружаем…</p>':'';
 }
 function nativeLogs(){
   const content=nativeState.events.join('\n');
   return `<section class="native-logs"><header class="native-log-header">${button('back','Назад','back','btn icon','data-focus="logs-back" aria-label="Назад"')}<h1>Логи</h1><div class="od-row">${button('refresh-logs','Обновить','refresh','btn icon','aria-label="Обновить логи"')}${nativeState.logOpen?button('share-logs','Поделиться логом','share','btn icon','aria-label="Поделиться логом"'):''}</div></header><div class="od-field native-log-select"><label for="log-file">Файл лога</label><select id="log-file" data-focus="log-file"><option value="">Выберите файл</option><option value="session" ${nativeState.logOpen?'selected':''}>prototype-session.log</option></select></div>${nativeState.logOpen?`<pre class="native-log-content" tabindex="0" data-focus="log-content">${esc(content||'Нет записей')}</pre><div class="native-log-scroll od-row">${button('log-top','В начало','up','btn')}${button('log-bottom','В конец','down','btn')}</div>`:`<div class="catalog-feedback">${icon('file')}<h2>${nativeState.events.length?'Выберите файл':'Создайте несколько логов'}</h2>${nativeState.events.length?'<p>Содержимое выбранного лога появится здесь.</p>':''}</div>`}</section>`;
 }
 async function nativeRefreshCurrent(){
-  if(nativeState.refreshing)return;nativeState.refreshing=true;
+  if(nativeState.refreshing||$('.overlay')||route.name==='detail'&&nativeState.detailStatus==='loading')return;
+  nativeState.refreshing=true;
   const origin=route,key=currentKey(),scroll=$('#main')?.scrollTop||0;
   const node=document.createElement('div');node.className='native-refresh';node.setAttribute('role','status');node.innerHTML=icon('loading')+'<span>Обновляем…</span>';$('#main')?.prepend(node);
   await new Promise(resolve=>setTimeout(resolve,500));nativeState.refreshing=false;
-  if(route!==origin)return;node.remove();render(key,scroll);nativeLog('Содержимое обновлено');
+  if(route!==origin)return;
+  node.remove();
+  if($('.overlay'))return;
+  render(key,scroll);nativeLog('Содержимое обновлено');
 }
-function nativeCancelSeek(){nativeState.seek=null;playerScrubbing=false;$('.native-seek-preview')?.remove();}
-function nativeSeekKey(e){
-  if(route.name!=='player'||isCompactUI()||$('.overlay')||mediaState!=='ready'||!mediaDuration)return;
-  if(!['ArrowLeft','ArrowRight'].includes(e.key)||!(document.activeElement?.id==='timeline'||document.activeElement?.matches('.tv-player')))return;
-  e.preventDefault();e.stopImmediatePropagation();showPlayerControls(false);clearTimeout(playerControlsTimer);playerScrubbing=true;
-  const now=Date.now();if(!nativeState.seek||nativeState.seek.key!==e.key)nativeState.seek={key:e.key,start:now,value:position};
-  const seek=nativeState.seek,elapsed=now-seek.start,step=elapsed>=3000?60:elapsed>=1500?30:10;
-  seek.value=Math.max(0,Math.min(mediaDuration,seek.value+(e.key==='ArrowLeft'?-step:step)));
-  const range=$('#timeline');if(range){range.value=seek.value;range.setAttribute('aria-valuetext','Перемотка: '+fmt(seek.value));}
-  let preview=$('.native-seek-preview');if(!preview){preview=document.createElement('div');preview.className='native-seek-preview';preview.setAttribute('role','status');$('.player-chrome')?.append(preview);}preview.textContent=fmt(seek.value)+' / '+fmt(mediaDuration);
-}
-// Capture precedes generic remote spatial navigation. One seek on key release,
-// not dozens of native seek calls per repeated key event (PlayerView held seek).
-document.addEventListener('keydown',nativeSeekKey,true);
-document.addEventListener('keyup',e=>{if(!nativeState.seek||e.key!==nativeState.seek.key)return;e.preventDefault();e.stopImmediatePropagation();const value=nativeState.seek.value;nativeCancelSeek();seekMedia(value);armPlayerControls();},true);
-window.addEventListener('blur',nativeCancelSeek);
 document.addEventListener('keydown',e=>{
-  if(nativeState.seek&&['Escape','BrowserBack'].includes(e.key))nativeCancelSeek();
-  const sort=$('.overlay .browse-sort-draft');
-  if(sort&&['ArrowLeft','ArrowRight'].includes(e.key)){e.preventDefault();e.stopImmediatePropagation();}
-  if(route.name==='browse'&&!$('.overlay')&&['ArrowDown','ArrowUp'].includes(e.key)){
-    const key=currentKey();if(e.key==='ArrowDown'&&key==='browse-sort'&&genreCatalogError()){e.preventDefault();e.stopImmediatePropagation();focus('retry-genre');}
-    else if(e.key==='ArrowUp'&&key==='retry-genre'){e.preventDefault();e.stopImmediatePropagation();focus('browse-sort');}
+  // В сортировке горизонтальные стрелки не закрывают панель и не меняют черновик.
+  if($('.overlay .browse-sort-draft')&&['ArrowLeft','ArrowRight'].includes(e.key)){
+    e.preventDefault();e.stopImmediatePropagation();
   }
 },true);
 document.addEventListener('change',e=>{if(e.target.id==='log-file'){nativeState.logOpen=!!e.target.value;render(nativeState.logOpen?'log-content':'log-file');}});
-document.addEventListener('scroll',e=>{if(route.name==='search'&&e.target.id==='search-body'){searchState.scroll=e.target.scrollTop;if(e.target.scrollHeight-e.target.scrollTop-e.target.clientHeight<320)void nativeMoreSearch();}},{capture:true,passive:true});
+document.addEventListener('scroll',e=>{if(route.name==='search'&&isCompactUI()&&e.target.id==='search-body'){searchState.scroll=e.target.scrollTop;if(e.target.scrollHeight-e.target.scrollTop-e.target.clientHeight<400)void nativeMoreSearch();}},{capture:true,passive:true});
 let nativePull=null;
-document.addEventListener('pointerdown',e=>{if(e.pointerType==='touch'&&isCompactUI()&&['home','favorites','browse','detail'].includes(route.name)&&$('#main')?.scrollTop===0&&!$('.overlay'))nativePull={x:e.clientX,y:e.clientY};},{passive:true});
+document.addEventListener('pointerdown',e=>{if(e.pointerType==='touch'&&isCompactUI()&&['home','favorites','browse','detail','genres'].includes(route.name)&&$('#main')?.scrollTop===0&&!$('.overlay'))nativePull={x:e.clientX,y:e.clientY};},{passive:true});
 document.addEventListener('pointerup',e=>{if(nativePull&&e.clientY-nativePull.y>80&&Math.abs(e.clientX-nativePull.x)<50)void nativeRefreshCurrent();nativePull=null;},{passive:true});
 document.addEventListener('pointercancel',()=>nativePull=null);
 document.addEventListener('click',async e=>{
@@ -345,35 +226,46 @@ document.addEventListener('click',async e=>{
   const action=b.dataset.action;
   const handled=['sign-in','enter-guest','cancel-login','confirm-signout','logs','description-toggle','quality','set-native-quality','refresh-episodes','search-more','refresh-logs','share-logs','log-top','log-bottom','favorite','previous','next'];
   if(!handled.includes(action))return;e.preventDefault();e.stopImmediatePropagation();
-  if(action==='sign-in'){requestNativeLogin();return;}
+  if(action==='sign-in'){requestNativeLogin(b.dataset.id?{favorite:b.dataset.id}:null);return;}
   if(action==='enter-guest'){completeNativeAccess('guest');return;}
   if(action==='cancel-login'){cancelNativeLogin();return;}
   if(action==='confirm-signout'){nativeSignOut();return;}
   if(action==='logs'){const key=returnFromSheet||currentKey();closeSheet(false);focus(key,true);go({name:'logs'});return;}
-  if(action==='description-toggle'){nativeState.expandedDescription=nativeState.expandedDescription===b.dataset.id?null:b.dataset.id;const section=b.closest('.detail-description');section.classList.toggle('is-expanded',nativeState.expandedDescription===b.dataset.id);b.setAttribute('aria-expanded',String(nativeState.expandedDescription===b.dataset.id));b.textContent=nativeState.expandedDescription?'Свернуть описание':'Подробнее';return;}
+  if(action==='description-toggle'){
+    route.storyOpen=!route.storyOpen;
+    const section=b.closest('.detail-description');
+    section.classList.toggle('is-expanded',route.storyOpen);
+    b.setAttribute('aria-expanded',String(route.storyOpen));
+    b.textContent=route.storyOpen?'Свернуть':'Читать дальше';
+    section.scrollIntoView({block:'start',behavior:'instant'});
+    return;
+  }
   if(action==='previous'||action==='next'){const n=nativeAdjacentEpisode(item(route.id),Number(route.episode),action);if(n!==null)selectPlayerEpisode(n);return;}
   if(action==='quality'){nativeQualitySheet();return;}
-  if(action==='set-native-quality'){quality=b.dataset.value;nativeState.quality=quality;closeSheet(true,()=>{const button=$('[data-action="quality"]');if(button){button.querySelector('span').textContent=quality;button.setAttribute('aria-label','Качество: '+quality);}});nativeLog('Выбрано качество '+quality);return;}
+  if(action==='set-native-quality'){
+    if(quality===b.dataset.value){closeSheet();return;}
+    quality=b.dataset.value;
+    closeSheet(true,()=>{
+      const control=$('[data-action="quality"]');
+      if(!control)return;
+      control.querySelector('span').textContent=quality;
+      control.setAttribute('aria-label','Качество: '+quality);
+    });
+    nativeLog('Выбрано качество '+quality);
+    return;
+  }
   if(action==='refresh-episodes'){void nativeRefreshCurrent();return;}
   if(action==='search-more'){void nativeMoreSearch(true);return;}
   if(action==='refresh-logs'){nativeLog('Журнал обновлён');render('log-file');return;}
   if(action==='log-top'||action==='log-bottom'){const content=$('.native-log-content');if(content)content.scrollTop=action==='log-top'?0:content.scrollHeight;return;}
   if(action==='share-logs'){try{if(navigator.share)await navigator.share({title:'AniStar TV — логи',text:nativeState.events.join('\n')});else if(navigator.clipboard)await navigator.clipboard.writeText(nativeState.events.join('\n'));toast(navigator.share?'':'Лог скопирован');}catch{toast('Не удалось поделиться логом.');}return;}
-  if(action==='favorite'){
-    if(!nativeAccount()){requestNativeLogin();return;}
-    const id=b.dataset.id,key=returnFromSheet,scroll=$('#main')?.scrollTop||0,origin=route,accountFavorites=fav;
-    b.disabled=true;b.setAttribute('aria-busy','true');b.innerHTML=icon('loading')+'<span>Сохраняем…</span>';
-    await new Promise(resolve=>setTimeout(resolve,600));
-    if(!nativeAccount()||fav!==accountFavorites)return;
-    fav.has(id)?fav.delete(id):fav.add(id);save();
-    if(route===origin){closeSheet(false);render(key,scroll);}nativeLog('Избранное обновлено');
-  }
+  if(action==='favorite')void changeFavorite(b.dataset.id,b);
 },true);
 
 // SearchScreen/SearchBloc/SearchRules now exist in Flutter. Native parity 2026-11-11.
 // HTML uses local fixtures for the same states; real HTTP/auth remain in Flutter.
-const searchState={draft:'',query:'',status:'idle',items:[],selectedId:null,requestId:0};
-let recentSearches=(()=>{const stored=read('anistar-search-history',[]);return Array.isArray(stored)?[...new Set(stored.filter(x=>typeof x==='string'&&x.trim()).map(x=>x.trim().slice(0,120)))].slice(0,8):[]})();
+const searchState={draft:'',query:'',validation:'',status:'idle',items:[],allItems:[],selectedId:null,requestId:0,scroll:0,advanceFrom:null};
+let recentSearches=[];
 const normalizeSearch=text=>String(text).toLocaleLowerCase('ru').replace(/ё/g,'е').replace(/[^\p{L}\p{N}]+/gu,' ').trim();
 function persistSearchHistory(){try{localStorage.setItem(nativeHistoryKey(),JSON.stringify(recentSearches));}catch{}}
 function rememberSearch(query){const same=s=>s.trim().toLocaleLowerCase('ru').replace(/ё/g,'е');recentSearches=[query,...recentSearches.filter(x=>same(x)!==same(query))].slice(0,8);persistSearchHistory();}
@@ -382,11 +274,11 @@ async function searchCatalog(query,retry=false){
   await new Promise(resolve=>setTimeout(resolve,500));
   const q=normalizeSearch(query);
   if((q==='ошибка'||q==='offline')&&!retry)throw new Error('Не удалось загрузить результаты. Попробуйте ещё раз.');
-  const all=[...data,...siteCatalogItems,...relatedTitles].map(catalogRecord);
+  const all=Array.from(new Map([...data,...siteCatalogItems,...relatedTitles].map(a=>[a.id,catalogRecord(a)])).values());
   if(q==='демо'||q==='demo'||q==='сбой страницы'||retry&&(q==='ошибка'||q==='offline'))return all;
   const aliases={frieren:'frieren',jujutsu:'jujutsu',demon:'demon',chainsaw:'chainsaw',attack:'attack',spy:'spy'};
   // Локальный поиск по русскому и оригинальному названию, независимо от ё/е,
-  // регистра, знаков и порядка слов. Поддерживает короткие запросы от 2 символов.
+  // регистра, знаков и порядка слов. Минимум 4 символа, как в SearchRules.
   const terms=q.split(/\s+/).filter(Boolean);
   if(!terms.length)return [];
   return all.filter(a=>{
@@ -399,20 +291,29 @@ function searchMessage(title,copy,action,label,ic='search'){
   return `<div class="search-feedback catalog-feedback od-stack">${icon(ic)}<h2>${esc(title)}</h2>${copy?`<p>${esc(copy)}</p>`:''}${action?`<div class="catalog-feedback-actions od-cluster">${button(action,label,action==='search-retry'?'refresh':'search','btn')}</div>`:''}</div>`;
 }
 function searchBody(){
+  if(searchState.status==='loading'&&tvCatalogRoute())return loadingCatalogStage('Ищем аниме…');
   if(searchState.status==='loading')return `<p class="search-status" role="status">Ищем аниме…</p>${catalogSkeleton()}`;
   if(searchState.status==='error')return searchMessage('Поиск недоступен',searchState.error||'Не удалось загрузить результаты. Попробуйте ещё раз.','search-retry','Повторить','alert');
   if(searchState.status==='ready'){
-    if(!searchState.items.length)return searchMessage('Ничего не найдено','Попробуйте другое название или проверьте написание.');
-    if(tvCatalogRoute())return tvCatalogScreen('Результаты: '+searchState.query+' · '+searchState.items.length,'search-results');
-    return `<p class="search-status" role="status">Результаты для «${esc(searchState.query)}» · Найдено: ${searchState.items.length}</p><section class="search-results home-catalog"><section id="catalog-inspector" class="catalog-inspector od-row-top" aria-label="О выбранном аниме">${inspectorContent()}</section><div class="home-grid-wrap">${grid(searchState.items)}</div></section><div class="native-search-tail">${searchState.moreError?`<p role="alert">Не удалось загрузить следующую страницу.</p>${button('search-more','Повторить загрузку','refresh','btn')}`:searchState.loadingMore?'<p role="status">Загружаем…</p>':''}</div>${searchState.hasNext?'<div id="search-sentinel" aria-hidden="true"></div>':''}`;
+    if(!searchState.items.length)return searchMessage('Ничего не найдено','Проверьте написание или попробуйте другое название.','search-edit','Изменить запрос');
+    const label=`Результаты для «${searchState.query}»`;
+    if(tvCatalogRoute())return tvCatalogScreen(label,'search-results');
+    return `<p class="search-status" role="status">${esc(label)}</p>
+      <section class="search-results home-catalog"><div class="home-grid-wrap">${grid(searchState.items)}</div></section>
+      <div class="native-search-tail">${mobileSearchTail()}</div>
+      ${searchState.hasNext&&!searchState.moreError?'<div id="search-sentinel" aria-hidden="true"></div>':''}`;
   }
-  if(!recentSearches.length)return searchMessage('Что будем смотреть?','');
-  return `<div class="search-history"><div class="search-history-heading od-row"><h2 class="od-fill">Последние запросы</h2><button type="button" class="btn" data-action="search-clear-history" data-focus="search-clear-history">Очистить</button></div><div class="od-stack">${recentSearches.map((q,i)=>`<div class="search-history-row od-row"><button type="button" class="search-recent od-fill" data-action="search-recent" data-index="${i}" data-focus="search-recent-${i}"><span class="od-clamp-2">${esc(q)}</span></button><button type="button" class="btn search-icon-button od-fixed" data-action="search-remove-history" data-index="${i}" data-focus="search-remove-${i}" aria-label="Удалить запрос ${esc(q)}">${icon('close')}</button></div>`).join('')}</div></div>`;
+  const tv=!isCompactUI();
+  // Местная подборка для демо. В приложении берём до шести уже загруженных карточек.
+  const picks=[homeFeed.items[0],item('frieren'),homeFeed.items[1],item('spy'),item('chainsaw'),item('demon')]
+    .filter(Boolean).slice(0,tv&&!recentSearches.length?5:6);
+  const suggestions=`<section class="search-picks"><h2>Можно посмотреть</h2><div class="od-grid poster-grid" data-grid>${picks.map(a=>card(a)).join('')}</div></section>`;
+  const historyList=`<div class="search-history"><div class="search-history-heading od-row"><h2 class="od-fill">Последние запросы</h2><button type="button" class="btn" data-action="search-clear-history" data-focus="search-clear-history">${tv?'Очистить всё':'Очистить'}</button></div><div class="od-stack history-track">${recentSearches.map((q,i)=>`<div class="search-history-row od-row"><button type="button" class="search-recent od-fill" data-action="search-recent" data-index="${i}" data-focus="search-recent-${i}"><span class="${tv?'od-truncate':'od-clamp-2'}" title="${esc(q)}">${esc(q)}</span></button><button type="button" class="btn search-icon-button od-fixed" data-action="search-remove-history" data-index="${i}" data-focus="search-remove-${i}" aria-label="Удалить запрос ${esc(q)}">${icon('close')}</button></div>`).join('')}</div></div>`;
+  if(!tv)return (recentSearches.length?historyList:'')+(picks.length?suggestions:'');
+  return `<div class="search-start">${recentSearches.length?historyList:''}${suggestions}</div>`;
 }
 // SearchField / UI Kit: видимая подсказка внутри поля — placeholder.
-// По просьбе пользователя она скрывается при фокусе, возвращается при blur,
-// если поле пустое. Связанный label остаётся для доступного имени, визуально скрыт.
-// Flutter: hintText + FocusNode.hasFocus; не удалять semanticsLabel при фокусе.
+// В пустом поле подсказка остаётся видимой и при фокусе. У поля есть отдельное доступное имя.
 // Крестик внутри поля справа (Flutter suffixIcon) очищает ввод; Back — отдельная навигация.
 // TV SearchFocus / для будущих ИИ: два разных режима, НЕ геометрический поиск
 // ближайшей кнопки. Navigation: поле → очистка → «Найти» (и обратно).
@@ -443,8 +344,23 @@ function endSearchEditing(){
   searchEditing=false;
   const input=$('#search-query');if(input)input.readOnly=false;
 }
+// Пульт показывает запись целиком вместе с крестиком. Встроенный WebKit
+// рисует системную полосу поверх текста, поэтому горизонтальная прокрутка своя.
+document.addEventListener('focusin',event=>{
+  const entry=event.target.closest('.search-start .search-history-row');
+  if(entry)entry.scrollIntoView({inline:'nearest',block:'nearest',behavior:'instant'});
+});
+document.addEventListener('wheel',event=>{
+  const track=event.target.closest('.search-start .history-track');
+  if(!track||event.ctrlKey||track.scrollWidth<=track.clientWidth)return;
+  const before=track.scrollLeft;
+  track.scrollLeft+=(event.deltaX||event.deltaY)*(event.deltaMode===1?24:1);
+  if(before!==track.scrollLeft)event.preventDefault();
+},{passive:false});
 function focusSearchBody(){
-  const target=$('#search-body .anime-card, #search-body [data-action="search-recent"], #search-body [data-action="search-retry"], #search-body [data-action="search-edit"]');
+  if(currentKey()==='search-submit'&&focus('search-clear-history'))return;
+  if(searchState.status==='ready'&&searchState.selectedId&&focus('card-'+searchState.selectedId))return;
+  const target=$('#search-body [data-action="search-recent"], #search-body .anime-card, #search-body [data-action="search-retry"], #search-body [data-action="search-edit"]');
   if(target)focus(target.dataset.focus);
 }
 document.addEventListener('click',e=>{if(e.target.id==='search-query'&&!isCompactUI())beginSearchEditing();});
@@ -452,10 +368,13 @@ document.addEventListener('focusout',e=>{if(e.target.id==='search-query')endSear
 document.addEventListener('keydown',e=>{
   if(route.name!=='search'||isCompactUI()||$('.overlay'))return;
   const active=document.activeElement,key=e.key,query=active?.id==='search-query';
-  const consume=()=>{e.preventDefault();e.stopImmediatePropagation();held=null;};
+  const consume=()=>{e.preventDefault();e.stopImmediatePropagation();cancelRemotePress();};
   // Не подтверждать промежуточный составной символ как запрос (IME/composition).
   if(query&&(e.isComposing||e.keyCode===229)){e.stopImmediatePropagation();return;}
   if(query&&searchEditing){
+    if(key==='ArrowDown'){consume();endSearchEditing();focusSearchBody();return;}
+    if(key==='ArrowLeft'&&!active.value){consume();endSearchEditing();focus('nav-search');return;}
+    if(key==='ArrowRight'&&!active.value){consume();endSearchEditing();focus('search-submit');return;}
     if(['Escape','BrowserBack'].includes(key)){consume();endSearchEditing();return;}
     if(['Enter','Select','Accept'].includes(key)){consume();endSearchEditing();void runSearch();return;}
     // Нативное редактирование и IME получают стрелки без preventDefault.
@@ -465,7 +384,7 @@ document.addEventListener('keydown',e=>{
   if(['Escape','BrowserBack'].includes(key)||(key==='Backspace'&&!query)){
     consume();back();return; // Тот же корневой контракт, что у остальных разделов.
   }
-  if(query&&['Enter','Select','Accept'].includes(key)){consume();beginSearchEditing();return;}
+  if(query&&['Enter','Select','Accept'].includes(key)){consume();if(active.value.trim()&&active.value.trim()!==searchState.query)void runSearch();else beginSearchEditing();return;}
   // Физическая клавиатура также может начать ввод без лишнего Enter.
   if(query&&!e.ctrlKey&&!e.metaKey&&!e.altKey&&(key.length===1||key==='Backspace')){beginSearchEditing();return;}
   if(!key.startsWith('Arrow'))return;
@@ -478,23 +397,47 @@ document.addEventListener('keydown',e=>{
     if(key==='ArrowRight'&&current!=='search-submit')focus(query&&clear&&!clear.disabled?'search-clear':'search-submit');
     return;
   }
+  // У истории два горизонтальных уровня действий. По вертикали выбираем
+  // ближайший постер, пропуская элементы за пределами прокрученного ряда.
   const row=active?.closest('.search-history-row');
-  if(row){
-    consume();const rows=[...document.querySelectorAll('.search-history-row')],index=rows.indexOf(row);
-    const remove=active.dataset.action==='search-remove-history';
-    if(key==='ArrowLeft')focus(remove?'search-recent-'+index:'nav-search');
-    if(key==='ArrowRight'&&!remove)focus('search-remove-'+index);
-    if(key==='ArrowUp'){if(!index)focus('search-query');else focus((remove?'search-remove-':'search-recent-')+(index-1));}
-    if(key==='ArrowDown'&&index+1<rows.length)focus((remove?'search-remove-':'search-recent-')+(index+1));
+  const picks=$('.search-start .search-picks');
+  const nearestVisible=selector=>{
+    const r=active.getBoundingClientRect(),x=r.x+r.width/2;
+    const bounds=$('#search-body').getBoundingClientRect();
+    const candidates=[...document.querySelectorAll(selector)].map(el=>{
+      const box=el.getBoundingClientRect(),center=box.x+box.width/2;
+      return {el,center,d:Math.abs(center-x)};
+    }).filter(item=>item.center>=bounds.left&&item.center<=bounds.right);
+    const target=candidates.sort((a,b)=>a.d-b.d)[0]?.el;
+    return target&&focus(target.dataset.focus);
+  };
+  if(active?.dataset.focus==='search-clear-history'){
+    consume();
+    if(key==='ArrowUp')focus('search-submit');
+    if(key==='ArrowLeft'||key==='ArrowDown')nearestVisible('.history-track .search-recent')||focus('search-recent-0');
     return;
   }
-  if(active?.closest('#search-body')&&!active.closest('[data-grid]')){
+  if(row){
+    consume();
+    const i=Number(active.dataset.index),remove=active.dataset.action==='search-remove-history';
+    if(key==='ArrowLeft')focus(remove?'search-recent-'+i:i?'search-remove-'+(i-1):'nav-search');
+    if(key==='ArrowRight')focus(!remove?'search-remove-'+i:i+1<recentSearches.length?'search-recent-'+(i+1):'search-clear-history');
+    if(key==='ArrowUp')focus(remove?'search-clear-history':'search-query');
+    if(key==='ArrowDown')nearestVisible('.search-picks .anime-card');
+    return;
+  }
+  if(picks?.contains(active)&&key==='ArrowUp'){
+    consume();
+    if(!nearestVisible('.history-track .search-recent'))focus('search-query');
+    return;
+  }
+  if(active?.closest('#search-body')&&!active.closest('[data-grid], .home-feature, .home-poster-rail')){
     consume();if(key==='ArrowUp')focus('search-query');else if(key==='ArrowLeft')focus('nav-search');else if(key==='ArrowDown')focusSearchBody();
   }
 },true);
 
 function search(){
-  return `<section class="search-page" aria-labelledby="search-title"><h1 class="section-title search-title" id="search-title">Поиск</h1><form id="search-form" class="search-form" role="search"><div class="search-field od-field od-fill"><label class="sr-only" for="search-query">Название аниме</label><div class="search-input-row od-row"><input class="od-fill" id="search-query" name="query" type="search" placeholder="Название аниме" autocomplete="off" enterkeyhint="search" data-focus="search-query" aria-describedby="search-input-error" value="${esc(searchState.draft)}"><button type="button" class="btn search-icon-button od-fixed" data-action="search-clear" data-focus="search-clear" aria-label="Очистить запрос" ${searchState.draft?'':'disabled'}>${icon('close')}</button></div><span id="search-input-error" class="search-input-error" role="alert"></span></div><button type="button" class="btn primary search-submit" data-action="search-submit" data-focus="search-submit">${icon('search')}<span>Найти</span></button></form><div id="search-body" aria-busy="${searchState.status==='loading'}">${searchBody()}</div></section>`;
+  return `<section class="search-page" aria-labelledby="search-title"><h1 class="section-title search-title" id="search-title">Поиск</h1><form id="search-form" class="search-form" role="search">${searchField(searchState.draft,searchState.validation)}<button type="button" class="btn primary search-submit" data-action="search-submit" data-focus="search-submit">${icon('search')}<span>Найти</span></button></form><div id="search-body" tabindex="-1" aria-busy="${searchState.status==='loading'}">${searchBody()}</div></section>`;
 }
 function syncSearchBody(){
   if(route.name!=='search'||!$('#search-body'))return;
@@ -504,8 +447,16 @@ function syncSearchBody(){
   if(tvCatalogRoute()&&$('.home-poster-rail'))$('.home-poster-rail').scrollLeft=tvRailOffset();
   setupCatalogObserver();
 }
+function finishSearchInput(){
+  // Результаты и история на телефоне не требуют повторного открытия клавиатуры.
+  if(isCompactUI())$('#search-body')?.focus({preventScroll:true});
+  else focus('search-query',true);
+}
+function clearRecentQueries(){
+  recentSearches=[];persistSearchHistory();syncSearchBody();finishSearchInput();
+}
 function resetSearch(){
-  searchState.requestId++;Object.assign(searchState,{draft:'',query:'',status:'idle',items:[],selectedId:null,hasNext:false,loadingMore:false,moreError:false});
+  searchState.requestId++;Object.assign(searchState,{draft:'',query:'',validation:'',status:'idle',items:[],allItems:[],advanceFrom:null,scroll:0,selectedId:null,hasNext:false,loadingMore:false,moreError:false});
   const input=$('#search-query');if(input){input.value='';input.removeAttribute('aria-invalid');}
   if($('#search-input-error'))$('#search-input-error').textContent='';
   if($('[data-action="search-clear"]'))$('[data-action="search-clear"]').disabled=true;
@@ -513,27 +464,48 @@ function resetSearch(){
 }
 async function runSearch(value=$('#search-query')?.value??searchState.draft,retry=false){
   const query=String(value).trim(),length=[...query].length,input=$('#search-query');
-  const requestId=++searchState.requestId;
-  tvCatalogOffsets.delete('search:'+query);
+  if(!query){resetSearch();return;}
+  if(!retry&&searchState.query===query){
+    if(searchState.status==='loading'){
+      if(isCompactUI())finishSearchInput();
+      return;
+    }
+    if(searchState.status==='ready'){
+      endSearchEditing();
+      if(isCompactUI())finishSearchInput();
+      else if(tvCatalogRoute())focusSearchBody();
+      return;
+    }
+  }
+  const requestId=++searchState.requestId,origin=route;
+  searchState.railOffset=0;
   endSearchEditing();
   if(input)input.value=query;
-  const message=length>0&&length<2?'Введите не менее 2 символов.':length>120?'Введите не более 120 символов.':'';
+  const message=length<4?'Введите не менее 4 символов.':length>120?'Введите не более 120 символов.':'';
   $('#search-input-error').textContent=message;input?.setAttribute('aria-invalid',String(!!message));
-  Object.assign(searchState,{scroll:0,draft:query,query,status:message?'idle':query?'loading':'ready',items:[],selectedId:null,hasNext:false,loadingMore:false,moreError:false,error:''});
+  Object.assign(searchState,{scroll:0,draft:query,query,validation:message,status:message?'idle':'loading',items:[],allItems:[],selectedId:null,advanceFrom:null,hasNext:false,loadingMore:false,moreError:false,error:''});
   if($('[data-action="search-clear"]'))$('[data-action="search-clear"]').disabled=!query;
-  focus('search-query',true);if($('#main'))$('#main').scrollTop=0;if($('#search-body'))$('#search-body').scrollTop=0;syncSearchBody();
-  if(!query||message)return;
+  if(message)focus('search-query',true);else finishSearchInput();
+  if($('#main'))$('#main').scrollTop=0;
+  if($('#search-body'))$('#search-body').scrollTop=0;
+  syncSearchBody();
+  if(message)return;
   rememberSearch(query);
   try{
     const items=await searchCatalog(query,retry);if(requestId!==searchState.requestId)return;
-    searchState.allItems=items;searchState.items=items.slice(0,4);searchState.hasNext=items.length>4;searchState.status='ready';searchState.selectedId=items[0]?.id;
+    const firstSize=normalizeSearch(query)==='сбой страницы'?4:CATALOG_PAGE_SIZE;
+    searchState.allItems=items;searchState.items=items.slice(0,firstSize);
+    searchState.hasNext=items.length>firstSize;searchState.status='ready';searchState.selectedId=items[0]?.id;
   }catch(error){if(requestId!==searchState.requestId)return;searchState.status='error';searchState.error=error.message;}
   if(route.name!=='search')return;
-  const keepFocus=currentKey()==='search-query'&&searchState.draft===query&&!searchEditing;
+  if(searchState.status==='error'&&searchState.draft.trim()!==query)searchState.status='idle';
+  const keepFocus=origin===route&&currentKey()==='search-query'&&searchState.draft===query&&!searchEditing&&!$('.overlay');
   syncSearchBody();
-  // Не красть фокус при завершении запроса. Успех тоже остаётся в форме как SearchScreen;
-  // Down открывает результат; при ошибке доступен явный повтор, без потери запроса.
-  if(keepFocus)focus('search-query',true);
+  // После подтверждения с пульта первый результат готов к открытию по OK.
+  // Не менять фокус при новом вводе или уходе в меню, а на телефоне оставить управление браузеру.
+  if(keepFocus&&tvCatalogRoute()&&searchState.status==='ready'&&searchState.items.length){
+    focus('card-'+searchState.items[0].id,true);
+  }else if(keepFocus)focus('search-query',true);
 }
 // История локальная, максимум 8 запросов, без фиктивных подсказок. Хранить только
 // запросы, не личные данные. Удаление одного пункта и всей истории доступны касанием
@@ -543,7 +515,14 @@ document.addEventListener('input',e=>{
   if(e.target.id!=='search-query')return;
   searchState.draft=e.target.value;
   $('[data-action="search-clear"]').disabled=!e.target.value;
+  searchState.validation='';
   e.target.removeAttribute('aria-invalid');$('#search-input-error').textContent='';
+  if(!searchState.draft.trim()&&(searchState.status!=='idle'||searchState.query)){
+    resetSearch();return;
+  }
+  if(searchState.status==='error'&&searchState.draft.trim()!==searchState.query){
+    searchState.status='idle';syncSearchBody();
+  }
 });
 document.addEventListener('click',e=>{
   const b=e.target.closest('[data-action]');if(!b||b.disabled||b.closest('.overlay'))return;
@@ -555,11 +534,21 @@ document.addEventListener('click',e=>{
     // изменить value без input. Во Flutter все способы ведут в один onSearch.
     case 'search-submit':void runSearch($('#search-query')?.value??searchState.draft);break;
     case 'search-clear':resetSearch();break;
-    case 'search-edit':focus('search-query');break;
-    case 'search-retry':void runSearch(searchState.query,true);break;
+    case 'search-edit':focus('search-query');beginSearchEditing();$('#search-query')?.select();break;
+    case 'search-retry':{
+      const draft=$('#search-query').value.trim();
+      void runSearch(draft,draft===searchState.query);break;
+    }
     case 'search-recent':if(recentSearches[Number(b.dataset.index)])void runSearch(recentSearches[Number(b.dataset.index)]);break;
-    case 'search-remove-history':{const index=Number(b.dataset.index);recentSearches.splice(index,1);persistSearchHistory();syncSearchBody();if(!focus('search-recent-'+Math.min(index,recentSearches.length-1)))focus('search-query');break;}
-    case 'search-clear-history':recentSearches=[];persistSearchHistory();syncSearchBody();focus('search-query');break;
+    case 'search-remove-history':{
+      const index=Number(b.dataset.index);
+      recentSearches.splice(index,1);persistSearchHistory();syncSearchBody();
+      if(!focus('search-recent-'+Math.min(index,recentSearches.length-1)))finishSearchInput();
+      break;
+    }
+    case 'search-clear-history':
+      sheet('Очистить историю поиска?',button('close','Отмена')+button('confirm-clear-history','Очистить всё','','btn danger'),{profile:true,showClose:false});
+      focus('close',true);break;
   }
 });
 
@@ -610,34 +599,29 @@ function setMenuExpanded(open){
 }
 function syncMenuFocus(){setMenuExpanded(!isCompactUI()&&!!document.activeElement?.closest('.sidebar'));}
 // Постер скрыт внутри TV-подробностей: общего Hero между каталогом и сериалом нет.
-// Остаётся обычное появление страницы; возврат восстанавливает фокус/прокрутку.
+// Переход к сериалу и обратно мгновенный. На TV так же открывается выдача.
 function animateRoute(previous){
+  if(route.name==='intro'&&previous.startsWith('startup:')){
+    for(const [i,column] of [...document.querySelectorAll('.entry-posters>div')].entries()){
+      animateUI(column,[{opacity:.45,transform:`translateY(${i%2?-28:24}px)`},{opacity:1,transform:'none'}],motion.page*2.6);
+    }
+    animateUI($('.native-intro-actions'),[{opacity:.4,transform:'translateY(10px)'},{opacity:1,transform:'none'}],motion.page);
+    return;
+  }
   const current=route.name+':'+(route.id||(route.filterType?route.filterType+':'+route.genre:route.genre)||'');
-  if(!previous||previous===current)return;
+  if(!previous||previous===current||route.name==='detail'||
+     (previous.startsWith('detail:')&&route.name!=='player')||
+     (!isCompactUI()&&route.name==='browse'))return;
   const el=$('#main')||$('.player')||$('.login');
-  const isDetail=route.name==='detail';
-  animateUI(el,isDetail?[{opacity:0,transform:'translateY(16px)'},{opacity:1,transform:'translateY(0)'}]:[{opacity:0},{opacity:1}],isDetail?motion.page:motion.fast);
+  animateUI(el,[{opacity:0},{opacity:1}],motion.fast);
 }
 reducedMotion.addEventListener('change',e=>{
   if(e.matches)(document.getAnimations?.()||[]).forEach(a=>{try{a.finish()}catch{a.cancel()}});
 });
 
-const item=id=>[...data,...siteCatalogItems,...relatedTitles].find(a=>a.id===id)||data[0];
-const poster=a=>`<img class="od-media" src="assets/${a.id}.jpg" width="${a.w||225}" height="${a.h}" alt="Постер аниме «${esc(a.title)}»">`;
-// UI Kit / ActionButton: один уникальный focus key на узел. Явный ключ
-// важнее action: у ссылок сезонов и пунктов панелей ключи различаются.
-// Не дублировать data-focus в HTML — браузер сохраняет первый атрибут.
-// Flutter: один стабильный FocusNode/ValueKey для конкретного действия.
-function button(action,label,ic='',cls='btn',attrs=''){
-  const key=attrs.match(/\bdata-focus="([^"]*)"/)?.[1]??action;
-  const rest=attrs.replace(/\s*\bdata-focus="[^"]*"/g,'');
-  return `<button type="button" class="${cls}" data-action="${action}" data-focus="${esc(key)}" ${rest}>${ic?icon(ic):''}<span>${label}</span></button>`;
-}
-// Brand is a static native UI Kit component; app exit is Android root Back.
-function brand(){
-  // lib/packages/ui_kit: AnistarLogo/LoginBrand. Логотип не запускает выход.
-  return '<div class="brand"><img src="assets/anistar-logo.png" width="1254" height="1254" alt=""><span>AniStar <em>TV</em></span></div>';
-}
+const byId=new Map([...data,...siteCatalogItems,...relatedTitles].map(a=>[a.id,a]));
+const item=id=>byId.get(id);
+const poster=a=>`<img class="od-media" src="assets/${a.id}.jpg" width="${a.w||225}" height="${a.h}" alt="Постер аниме «${esc(displayTitle(a.title))}»">`;
 // UI Kit / AccountSummary — информация о профиле, НЕ кнопка и не пункт навигации.
 // Для будущих ИИ: аватар — ОДИН квадрат .account-picture, без «квадрата в квадрате».
 // Инициалы строго по центру; при наличии фото оно занимает весь квадрат с object-fit:cover
@@ -657,30 +641,52 @@ function accountSummary(profile){
 document.addEventListener('error',event=>{if(event.target.matches?.('[data-account-photo]'))event.target.remove();},true);
 function menu(){
   const routes=[['home','Главная','home'],['search','Поиск','search'],...(nativeAccount()?[['favorites','Избранное','heart']]:[]),['genres','Жанры','grid']];
-  return `<aside class="sidebar ${menuExpanded?'is-expanded':''}" aria-label="Основная навигация"><div class="menu-inner">${brand()}<nav class="menu">${routes.map(([n,t,ic])=>`<button type="button" data-action="nav" data-name="${n}" data-focus="nav-${n}" aria-label="${t}" ${route.name===n||(route.name==='browse'&&n==='genres')||(route.name==='detail'&&n===nativeState.destination)?'aria-current="page"':''}>${icon(ic)}<span>${t}</span></button>`).join('')}<button type="button" data-action="${nativeAccount()?'signout':'sign-in'}" data-focus="nav-account" aria-label="${nativeAccount()?'Выйти из аккаунта':'Войти'}">${icon(nativeAccount()?'logout':'login')}<span>${nativeAccount()?'Выйти из аккаунта':'Войти'}</span></button>${nativeState.debugTools?`<button type="button" data-action="logs" data-focus="nav-logs" aria-label="Открыть логи">${icon('file')}<span>Открыть логи</span></button>`:''}</nav>${nativeAccount()?`<div class="account">${accountSummary({displayName:nativeState.user,initials:nativeState.user.slice(0,2).toUpperCase(),avatarUrl:null})}</div>`:''}</div></aside>`;
+  const signed=nativeAccount();
+  const avatar=signed?`<b class="tv-avatar" aria-hidden="true">${esc([...nativeState.user].slice(0,2).join('').toUpperCase())}</b>`:icon('login');
+  const account=signed?'Профиль':'Войти';
+  const active=['browse','detail'].includes(route.name)?nativeState.destination:route.name;
+  return `<aside class="sidebar ${menuExpanded?'is-expanded':''}" aria-label="Основная навигация">
+    <div class="menu-inner">${brand()}<nav class="menu">
+      ${routes.map(([n,t,ic])=>`<button type="button" data-action="nav" data-name="${n}" data-focus="nav-${n}" aria-label="${t}" ${active===n?'aria-current="page"':''}>${icon(ic)}<span>${t}</span></button>`).join('')}
+      ${nativeState.debugTools&&!signed?button('logs','Открыть логи','file','','data-focus="nav-logs"'):''}
+      <button type="button" class="tv-profile" data-action="${signed?'account':'sign-in'}" data-focus="nav-account" aria-label="${signed?'Профиль '+esc(nativeState.user):account}">
+        ${avatar}<span class="tv-account-label"><strong>${account}</strong>${signed?`<small class="od-truncate">${esc(nativeState.user)}</small>`:''}</span>
+      </button>
+    </nav></div>
+  </aside>`;
 }
 // AdaptiveNavigation: одна route и одна история для ТВ и телефона, без копии приложения.
 // Скрытая навигация inert; одинаковые focus keys допустимы только у взаимоисключающих
 // вариантов. focus() ниже выбирает видимый элемент. Логотип телефона НЕ запускает exit.
 function compactHeader(){
   const nested=['detail','browse','logs'].includes(route.name);
-  const label=route.name==='browse'?route.genre:route.name==='detail'?item(route.id).title:({home:'Главная',search:'Поиск',favorites:'Избранное',genres:'Жанры',logs:'Логи'})[route.name]||'AniStar';
+  const label=route.name==='browse'?route.genre:route.name==='detail'?displayTitle(item(route.id).title):({home:'Главная',search:'Поиск',favorites:'Избранное',genres:'Жанры',logs:'Логи'})[route.name]||'AniStar';
   // Content owns long titles; the mobile bar must not repeat them.
-  const contentTitle=['detail','genres','browse'].includes(route.name);
+  const contentTitle=['detail','browse'].includes(route.name);
   return `<header class="compact-header" aria-label="${contentTitle?'Навигация':esc(label)}">${nested?button('back','Назад','back','btn compact-back','aria-label="Назад"'):brand()}${contentTitle?'':`<h1 class="compact-heading ${nested?'compact-context-heading':''}"><span class="compact-heading-text">${esc(label)}</span></h1>`}<button type="button" class="btn compact-account" data-action="${nativeAccount()?'account':'sign-in'}" data-focus="compact-account" aria-label="${nativeAccount()?'Аккаунт: '+esc(nativeState.user):'Войти'}">${icon(nativeAccount()?'user':'login')}</button></header>`;
 }
 function compactNavigation(){
   const current=['home','favorites','genres','search'].includes(route.name)?route.name:nativeState.destination;
   return `<nav class="compact-nav" aria-label="Основная навигация">${[['home','Главная','home'],['search','Поиск','search'],...(nativeAccount()?[['favorites','Избранное','heart']]:[]),['genres','Жанры','grid']].map(([name,label,ic])=>`<button type="button" data-action="nav" data-name="${name}" data-focus="nav-${name}" ${current===name?'aria-current="page"':''}>${icon(ic)}<span>${label}</span></button>`).join('')}</nav>`;
 }
-function compactAccount(){
+function openAccount(){
   if(!nativeAccount()){requestNativeLogin();return;}
+  if(!isCompactUI()){
+    const info=accountSummary({displayName:nativeState.user,initials:[...nativeState.user].slice(0,2).join('').toUpperCase()});
+    sheet('Профиль',`<div class="tv-profile-summary">${info}</div>
+      ${button('close','Вернуться','back','btn','data-focus="profile-back"')}
+      ${nativeState.debugTools?button('logs','Открыть логи','file','btn'):''}
+      ${button('signout','Выйти из аккаунта','logout','btn')}`,{profile:true,showClose:false});
+    focus('profile-back',true);
+    return;
+  }
   sheet('Аккаунт',`<div class="compact-profile">${accountSummary({displayName:nativeState.user,initials:nativeState.user.slice(0,2).toUpperCase(),avatarUrl:null})}</div>${button('signout','Выйти из аккаунта','logout','btn')}${nativeState.debugTools?button('logs','Открыть логи','file','btn'):''}`,{showClose:false});
 }
 function syncAdaptiveLayout(){
   const compact=isCompactUI();
   syncSearchInputMode();
   syncDetailDisclosureLayout();
+  syncStory();
   arrangePlayerControls();
   const sidebar=$('.sidebar');if(sidebar)sidebar.inert=compact;
   for(const node of document.querySelectorAll('.compact-header,.compact-nav'))node.inert=!compact;
@@ -788,6 +794,9 @@ compactLayout.addEventListener('change',()=>{
     return;
   }
   if(['browse','favorites','search'].includes(route.name)&&main){const key=currentKey();cancelHomeRailMove();render(key);return;}
+  if(route.name==='detail'&&nativeState.detailStatus==='ready'){
+    render(isCompactUI()?'':currentKey(),main?.scrollTop||0);return;
+  }
   syncAdaptiveLayout();
 });
 phoneLayout.addEventListener('change',()=>{cancelInspectorUpdate();cancelInspectorAnimations();});
@@ -807,87 +816,49 @@ const catalogDetails={
 };
 // Старые демонстрационные тайтлы остаются доступны через избранное и поиск.
 const legacyCatalogRecords=data.map(a=>({...a,posterUri:'assets/'+a.id+'.jpg',rating:catalogRatings[a.id]??null,genres:[...a.genre],description:a.desc,seriesInfo:'ТВ · '+a.episodes+' эпизодов',...(catalogDetails[a.id]||{})}));
-// Размеры реальных порций: первая 9 (реклама исключена), вторая 10.
 // Это локальный снимок, не живой API. Новые серии не выводятся из счётчика эпизодов.
-const catalogPages=window.ANISTAR_CATALOG_SNAPSHOT.pages;
 const CATALOG_PAGE_SIZE=window.ANISTAR_CATALOG_SNAPSHOT.pageSize;
 const homeFeed={items:[],page:0,hasNext:true,loading:false,error:null};
 let homeRailScroll=0,homeMobileScroll=0,homeRailMotion=null;
 let selectedCatalogId=catalogPages[0].items[0]?.id,selectedFavoritesId=null,catalogObserver=null,pendingCatalogFocus=null,inspectorResizeObserver=null;
 function catalogRecord(a){return homeFeed.items.find(x=>x.id===a.id)||catalogPages.flatMap(p=>p.items).find(x=>x.id===a.id)||legacyCatalogRecords.find(x=>x.id===a.id)||(a.id==='frieren2'?{...a,watchOrder:catalogDetails.frieren.watchOrder}:a);}
-/** UI Kit / MediaCard — единый компонент карточек главной, избранного и жанров.
- * Не копировать разметку и анимацию в новые экраны: вызывать mediaCard(options).
- * variant: poster | landscape | episode — готовые варианты; ratio: [w,h] переопределяет их.
- * frameHeight: положительное число px, если нужна фиксированная высота; по умолчанию
- * высота следует пропорциям и ширине сетки. fit: cover | contain, без растягивания.
- * imageWidth/imageHeight — реальные размеры файла; title — доступное имя и подпись.
- * action/id/genre/focusKey задают поведение; saved включает отметку избранного.
- * episodeNumber/status — номер и состояние серии; вариант episode использует previewUri и общую подложку подписи.
- * Motion, focus, reduced-motion и подпись централизованы в CSS .ui-media-card.
- * Пример: mediaCard({title:'Жанр',image:'assets/genres/drama.jpg',imageWidth:219,
- * imageHeight:92,variant:'landscape',action:'genre',genre:'Драма',focusKey:'genre-3'}).
- */
-// MediaCard / FavoriteRibbon: полупрозрачная закладка, свисающая от верхнего края.
-// SVG ниже — декоративная форма подложки, не альтернативная функциональная иконка.
-// Сверху прямой край без скруглений; только нижние кончики и вырез смягчены примерно на 4px.
-// Верх должен прилегать к краю постера как закладка. Сердце остаётся непрозрачным.
-// Скруглять нужно и нижние кончики/вырез в самом path: border-radius не меняет контур SVG.
-// Сердце внутри всегда берём из общего Lucide AppIcon. Это статус, не отдельная кнопка.
-function favoriteRibbon(){
-  return `<span class="badge media-card-favorite" aria-label="В избранном"><svg class="favorite-ribbon-shape" viewBox="0 0 36 48" width="36" height="48" aria-hidden="true" focusable="false"><path d="M0 0h36v42q0 5-4 3l-12-6q-2-1-4 0L4 45q-4 2-4-3V0Z"/></svg>${icon('heart')}</span>`;
-}
-function mediaCard({title,image='',imageWidth=225,imageHeight=350,variant='poster',id=null,action='detail',focusKey='',saved=false,genre=null,episodeNumber=null,status='',caption='',selected=false,rating=null,cardClass=''}){
-  const attrs=`type="button" data-action="${esc(action)}" data-focus="${esc(focusKey||action)}" ${id!==null?`data-id="${esc(id)}"`:''} ${genre!==null?`data-genre="${esc(genre)}"`:''} ${episodeNumber!==null?`data-episode="${episodeNumber}"`:''}`;
-  if(variant==='episode')return `<button class="ui-media-card anime-card native-episode ${selected?'is-current-episode':''}" ${attrs} aria-label="${esc(title+(caption?', '+caption:'')+(status?', '+status:'')+(selected?', текущая':''))}" ${selected?'aria-current="step"':''}><span class="poster-wrap">${image?`<img class="od-media" src="${esc(image)}" width="${imageWidth}" height="${imageHeight}" alt="">`:`<span class="native-preview-fallback" aria-hidden="true">${icon('alert')}</span>`}<span class="poster-title od-field"><span class="media-card-label">${esc(title)}</span>${caption?`<span class="media-card-status">${esc(caption)}</span>`:''}</span>${status?`<span class="native-watched" aria-label="Просмотрено">${icon('check')}</span>`:''}${selected?`<span class="native-current" aria-hidden="true">${icon('check')}</span>`:''}</span></button>`;
-  // Shared TV/mobile poster overlays. Data and favorite state have one producer;
-  // parents control dimensions via CSS variables, never a second card template.
-  const score=typeof rating==='number'&&Number.isFinite(rating)?`<span class="media-card-rating" aria-label="Рейтинг ${rating.toFixed(1)} из 10">${icon('star')}<span>${rating.toFixed(1).replace('.',',')}</span></span>`:'';
-  const content=`<span class="poster-wrap"><img class="od-media" src="${esc(image)}" width="${imageWidth}" height="${imageHeight}" alt="">${score}${saved?favoriteRibbon():''}<span class="poster-title"><span class="od-clamp-2">${esc(title)}</span></span></span>`;
-  // Card tap opens the title. No per-card menu button; saved status is passive.
-  // Favorite actions remain in title details / the existing long-press sheet.
-  return `<div class="native-media-item"> <button class="ui-media-card anime-card od-tile poster-card${variant==='landscape'?' ui-media-card--landscape':''}${cardClass?' '+esc(cardClass):''}${selected?' is-selected':''}" ${attrs} aria-label="${esc(title)}">${content}</button></div>`;
-}
+// Постер и жанр используют mediaCard(), страница и панель плеера — episode().
+// Общая геометрия, фокус и состояние нажатия определены в cards.css (.media-tile).
 // Shared poster component: stable title ID, rating and current-account favorite status.
 function card(a,{tvHome=false}={}){
   // Favorites already conveys this status; suppress the ribbon in both layouts.
   const saved=route.name!=='favorites'&&nativeAccount()&&fav.has(a.id);
-  return mediaCard({title:a.title,image:'assets/'+a.id+'.jpg',imageWidth:a.w||225,imageHeight:a.h,id:a.id,focusKey:'card-'+a.id,saved,rating:tvHome||route.name==='home'?catalogRecord(a).rating:null,cardClass:tvHome?'home-poster-card':'',selected:tvHome&&a.id===selectedInspectorId()});
+  return mediaCard({title:a.title,image:'assets/'+a.id+'.jpg',imageWidth:a.w||225,imageHeight:a.h,id:a.id,focusKey:'card-'+a.id,saved,rating:catalogRecord(a).rating,cardClass:tvHome?'home-poster-card':'',selected:tvHome&&a.id===selectedInspectorId()});
 }
 function grid(items){return `<div class="od-grid poster-grid" data-grid>${items.map(a=>card(a)).join('')}</div>`;}
 // Loading повторяет геометрию постера: подписи у MediaCard внутри картинки.
 // Не возвращать внешние полоски-подписи, иначе выдача скачет при загрузке.
 function catalogSkeleton(){return `<div class="od-grid poster-grid home-grid" aria-hidden="true">${Array.from({length:4},()=>'<div class="catalog-skeleton"><div class="skeleton-poster"></div></div>').join('')}</div>`;}
-const selectedGenreIds=new Map();
 // UI Kit / CatalogSort: общий механизм для CatalogFilter года/жанра/режиссёра.
 // Источник Flutter: catalog_sort_sheet.dart + CatalogSortCriterion + CatalogSort.
 // Фильтр задаёт состав каталога (path), сортировка — criterion/ascending. В production
 // передавать оба в AnistarCatalogRepository/AnistarCatalogSort и заново грузить page 1.
 // Сортировать только загруженную страницу большого каталога вместо запроса НЕЛЬЗЯ:
 // местная сортировка ниже нужна только маленькой локальной подборке прототипа.
-// Даты не переписывать: publishedAt остаётся исходной строкой; сравнение использует
-// отдельное publishedISO. Нет даты — запись идёт после известных дат в любом порядке.
-// Точное соответствие из AnistarCatalogRepository: popularity → rating,
-// visits → views (HTML news_read), comments → comments (HTML comm_num).
-// Ранее popularity ошибочно искал отдельное поле: рейтинг — верный источник,
-// как в уже работающей мобильной реализации. Счётчики не выдумывать.
-// ПЕРЕНОС ВО FLUTTER, не новый алгоритм: переиспользовать CatalogSortSheet,
-// FilteredCatalogRepository и AnistarCatalogRepository.getFilteredPage(filter,page,sort).
-// HtmlCatalogParameters.cookies(path): date/rating/news_read/comm_num/title;
-// dle_sort_cat и dle_direction_cat=asc|desc, dle_no_cache=1. Для /filter/janrs/
-// суффикс xfsearch вместо cat. Это cookies, НЕ произвольные query-параметры.
-// verify(): form#news_set_sort a.sort-actv должен подтверждать поле/направление;
-// при неподтверждённом ответе показывать ошибку, не считать сортировку успешной.
-// ВАЖНО: текущий HtmlCatalogParameters.isValidPath допускает жанровые пути,
-// но НЕ /filter/year/ и /filter/director/. Для поддержки этих фильтров расширить
-// валидатор и проверить подтверждение сортировки на их HTML, сохраняя кодировку href.
-// Прототип фильтрует локальные записи для всех трёх типов; это не проверка сервера.
-const browseSorts=new Map();
-const sortCriteria=[['date','По дате'],['popularity','По популярности'],['visits','По посещаемости'],['comments','По комментариям'],['title','По алфавиту']];
+// В макете сортируем маленький снимок. При переносе отправляем только
+// подтверждённые сайтом фильтр и сортировку, см. DESIGN-HANDOFF.md.
+// Visits / comments are absent from the local snapshot.
+const sortCriteria=[['date','По дате'],['popularity','По рейтингу'],['title','По алфавиту']];
 let browseSortDraft=null,browseSortOrigin=null;
-function browseFilterKey(){return (route.filterType||'genre')+':'+route.genre;}
-function currentBrowseSort(){return browseSorts.get(browseFilterKey())||{criterion:'date',ascending:false};}
+function currentBrowseSort(){return route.sort||{criterion:'date',ascending:false};}
+function openCatalogFilter(type,value,path){
+  // Повторное OK на том же фильтре возвращает в выдачу, не добавляя ещё один экран.
+  const same=path&&route.filterPath?path===route.filterPath:
+    (route.filterType||'genre')===type&&normalizeSearch(route.genre||'')===normalizeSearch(value);
+  if(route.name==='browse'&&same){
+    const id=homeSelection()?.id;
+    if(id)focus('card-'+id);
+    return;
+  }
+  go({name:'browse',filterType:type,genre:value,filterPath:path});
+}
 function filteredCatalogRecords(){
-  const records=[...data,...siteCatalogItems].map(catalogRecord);
+  const records=[...siteCatalogItems,...data,...relatedTitles].map(catalogRecord);
   if(route.filterType==='year')return records.filter(a=>String(a.year)===route.genre);
   if(route.filterType==='director')return records.filter(a=>a.director===route.genre);
   if(['author','manga'].includes(route.filterType))return records.filter(a=>a[route.filterType]===route.genre);
@@ -898,11 +869,17 @@ function filteredCatalogRecords(){
 }
 function sortValue(record,criterion){
   if(criterion==='title')return record.title;
-  if(criterion==='date')return record.publishedISO||null;
-  const value=record[{popularity:'rating',visits:'visits',comments:'commentCount'}[criterion]];
-  return typeof value==='number'&&Number.isFinite(value)?value:null;
+  if(criterion==='date'){
+    // The snapshot preserves the site's newest-first order. Relative dates
+    // are labels, not machine-readable timestamps.
+    const index=siteCatalogItems.findIndex(a=>a.id===record.id);
+    return index>=0?siteCatalogItems.length-index:null;
+  }
+  return criterion==='popularity'?scoreOf(record):null;
 }
-function canSortBy(criterion){return ['date','popularity','visits','comments','title'].includes(criterion);}
+function canSortBy(criterion){
+  return ['date','popularity','title'].includes(criterion);
+}
 function sortedBrowseRecords(records){
   const settings=currentBrowseSort(),sign=settings.ascending?1:-1;
   return records.map((record,index)=>({record,index})).sort((a,b)=>{
@@ -921,19 +898,14 @@ function browseSortControl(){
   // Every existing catalog-filter entry uses the same compact label/control row.
   return `<div class="catalog-filter-row" role="group" aria-label="Фильтр каталога"><span class="catalog-filter-label">Фильтр</span>${button('browse-sort',browseSortLabel(),'filter','btn browse-sort-button',`aria-label="Фильтр, сортировка: ${esc(browseSortLabel())}" aria-haspopup="dialog" ${genreSessionExpired()?'disabled':''}`)}</div>`;
 }
-// Один выбор = фиксированное место Lucide-check слева + подпись рядом.
-// Не использовать space-between: он разносит галочку и текст по краям строки.
-function browseSortChoice(action,label,selected,value,focusKey,disabled=false){
-  return `<button class="sheet-option sort-choice" data-action="${action}" data-value="${value}" data-focus="${focusKey}" aria-pressed="${selected}" ${disabled?'disabled':''}><span class="sort-choice-mark" aria-hidden="true">${selected?icon('check'):''}</span><span class="sort-choice-label">${esc(label)}</span></button>`;
-}
 function browseSortPanel(){
   const draft=browseSortDraft;
-  return `<div class="sort-criteria od-stack" role="group" aria-label="Сортировать">${sortCriteria.map(([key,label])=>browseSortChoice('draft-sort-criterion',label,draft.criterion===key,key,'criterion-'+key,!canSortBy(key))).join('')}</div><h3 class="sort-order-title" id="sort-order-title">Порядок</h3><div class="od-stack" role="group" aria-labelledby="sort-order-title">${[false,true].map(ascending=>browseSortChoice('draft-sort-direction',browseSortDirection({...draft,ascending}),draft.ascending===ascending,ascending,'direction-'+ascending)).join('')}</div><div class="sort-panel-actions od-stack">${button('apply-browse-sort','Применить','','btn primary')}${button('close','Отмена','','btn')}</div>`;
+  return `<div class="sort-criteria od-stack" role="group" aria-label="Сортировать">${sortCriteria.map(([key,label])=>choice('draft-sort-criterion',label,draft.criterion===key,key,'criterion-'+key,!canSortBy(key))).join('')}</div><h3 class="sort-order-title" id="sort-order-title">Порядок</h3><div class="od-stack" role="group" aria-labelledby="sort-order-title">${[false,true].map(ascending=>choice('draft-sort-direction',browseSortDirection({...draft,ascending}),draft.ascending===ascending,ascending,'direction-'+ascending)).join('')}</div><div class="sort-panel-actions od-stack">${button('apply-browse-sort','Применить','','btn primary')}${button('close','Отмена','','btn')}</div>`;
 }
 function openBrowseSort(){
   if(route.name!=='browse'||genreSessionExpired())return;
   browseSortDraft={...currentBrowseSort()};browseSortOrigin=route;
-  sheet('Сортировка','<div id="browse-sort-draft" class="browse-sort-draft">'+browseSortPanel()+'</div>',{showClose:false});
+  sheet('Сортировка','<div id="browse-sort-draft" class="browse-sort-draft">'+browseSortPanel()+'</div>',{sort:true,showClose:true});
   focus('criterion-'+browseSortDraft.criterion,true);
 }
 function changeBrowseSortDraft(action,value){
@@ -947,58 +919,68 @@ function changeBrowseSortDraft(action,value){
 function applyBrowseSort(){
   if(!browseSortDraft||route!==browseSortOrigin)return;
   const origin=route,previous=currentBrowseSort();
-  if(previous.criterion===browseSortDraft.criterion&&previous.ascending===browseSortDraft.ascending){closeSheet();return;}
-  browseSorts.set(browseFilterKey(),{...browseSortDraft});
+  if(previous.criterion===browseSortDraft.criterion&&previous.ascending===browseSortDraft.ascending){
+    closeSheet();
+    return;
+  }
+  delete route.filterReturnFocus;
+  route.sort={...browseSortDraft};
   // Как Flutter _chooseSort(): сохранять фильтр, сбросить выдачу к началу,
   // оставить фокус на сортировке. Отмена/Back не меняют применённые настройки.
-  selectedGenreIds.delete(browseFilterKey());tvCatalogOffsets.delete('browse:'+browseFilterKey());
+  route.selectedId=null;route.railOffset=0;
   closeSheet(true,()=>{if(route===origin)render('browse-sort',0);});
 }
-const tvCatalogOffsets=new Map();
+let favoritesOffset=0;
 let restoringTvCatalogFocus=false;
 function tvCatalogRoute(){return !isCompactUI()&&['home','browse','favorites','search'].includes(route.name);}
-function tvCatalogKey(){return route.name+':'+(route.name==='browse'?browseFilterKey():route.name==='search'?searchState.query:'');}
-function tvRailOffset(){return route.name==='home'?homeRailScroll:tvCatalogOffsets.get(tvCatalogKey())||0;}
-function rememberTvRailOffset(value){if(route.name==='home')homeRailScroll=value;else tvCatalogOffsets.set(tvCatalogKey(),value);}
+function tvRailOffset(){
+  if(route.name==='home')return homeRailScroll;
+  if(route.name==='favorites')return favoritesOffset;
+  return (route.name==='search'?searchState:route).railOffset||0;
+}
+function rememberTvRailOffset(value){
+  if(route.name==='home')homeRailScroll=value;
+  else if(route.name==='favorites')favoritesOffset=value;
+  else (route.name==='search'?searchState:route).railOffset=value;
+}
 function activeCatalogItems(){
   if(route.name==='search')return searchState.items;
   if(route.name==='favorites')return [...data,...siteCatalogItems,...relatedTitles].filter(a=>fav.has(a.id)).map(catalogRecord);
   if(route.name==='browse')return sortedBrowseRecords(filteredCatalogRecords());
   return homeFeed.items;
 }
-function selectedInspectorId(){if(route.name==='search')return searchState.selectedId;return route.name==='favorites'?selectedFavoritesId:route.name==='browse'?selectedGenreIds.get((route.filterType||'genre')+':'+route.genre):selectedCatalogId;}
-function selectInspectorId(id){if(route.name==='search'){searchState.selectedId=id;return;}if(route.name==='favorites')selectedFavoritesId=id;else if(route.name==='browse')selectedGenreIds.set((route.filterType||'genre')+':'+route.genre,id);else selectedCatalogId=id;}
+function selectedInspectorId(){if(route.name==='search')return searchState.selectedId;return route.name==='favorites'?selectedFavoritesId:route.name==='browse'?route.selectedId:selectedCatalogId;}
+function selectInspectorId(id){if(route.name==='search'){searchState.selectedId=id;return;}if(route.name==='favorites')selectedFavoritesId=id;else if(route.name==='browse')route.selectedId=id;else selectedCatalogId=id;}
 // Общий заголовок для избранного и выбранного жанра. Главная остаётся без заголовка раздела.
 function catalogSectionHeading(){return route.name==='favorites'?'<h1 id="favorites-title" class="section-title">Избранное</h1>':route.name==='browse'?`<div class="browse-heading"><h1 id="browse-title" class="section-title">${esc(route.genre)}</h1>${browseSortControl()}</div>`:'';}
 // UI Kit / AnimeTitle: .anime-title общий с detail(); меняется только уровень h1/h2.
 // В списках текст ограничен двумя строками, на экране тайтла показывается полностью.
 // Обновление из HTML сайта, без API: брать .reason.textContent и .date-icon.textContent
 // соответствующего тайтла; trim() допустим только для внешних пробелов.
-// В ленте и полной карточке эти строки выводятся ОДИНАКОВО через publicationText().
-// Не выделять номер/«заключительная» regex-ом, не собирать новое сообщение из частей:
-// сайт может написать диапазон серий, смену озвучки или произвольное обновление.
-// Сохранять исходные формулировку, скобки и дату строкой. Не использовать Date/DateTime,
-// не пересчитывать часовой пояс, не заменять дату на «сегодня» и не добавлять свой префикс.
-// Отсутствующие поля скрывать. HTML сайта не вставлять: только извлечённый текст + esc().
+// Дата остаётся строкой сайта. Подпись о выпуске сокращаем только для показа.
+// Никогда не использовать текст публикации или общее число эпизодов для запуска.
 function publicationText(c,messageClass,dateClass){
   return `${c.updateText?`<p class="${messageClass}">${esc(c.updateText)}</p>`:''}${c.publishedAt?`<span class="${dateClass}">${esc(c.publishedAt)}</span>`:''}`;
 }
-// Home-only composition. Reuses localized posters and catalog records; other catalogs retain their layout.
+// TV: общая композиция для каталога, поиска, избранного и выдачи жанра.
 function homeSelection(){const items=activeCatalogItems();return items.find(a=>a.id===selectedInspectorId())||items[0];}
 // Same renderer as mobile; TV adds only sizing/selection through a modifier.
 function homeCard(a){return card({...item(a.id),...a},{tvHome:true});}
 function homeMetadataFilters(c,a){
   // На главной только жанры: без подписи слева и без внутренних скроллеров.
   // Остальные метаданные и фильтры остаются на полной странице сериала.
-  return `<div class="home-feature-tags od-cluster" role="group" aria-label="Жанры">${(c.genres||a.genre||[]).map((genre,i)=>metadataFilter('genre',genre,esc(genre),'home-filter-genre-'+i)).join('')}</div>`;
+  return `<div class="home-feature-tags od-cluster" role="group" aria-label="Жанры">${(c.genres||a.genre||[]).map((genre,i)=>metadataFilter(c,'genre',genre,'home-filter-genre-'+i)).join('')}</div>`;
 }
-// Только TV-главная: длинная fixture второго тайтла для проверки TextOverflow.ellipsis.
-// Реальные description/desc в catalog-data.js и полный сюжет сериала не изменяются.
 const homeDescriptionOriginals=new WeakMap();
 function homeDescriptionText(c){
-  const original=c.description||'';
-  if(route.name!=='home'||c.id!==catalogPages[0].items[1]?.id||!original)return original;
-  return 'Демонстрация длинного описания. '+Array.from({length:12},()=>original).join(' ');
+  return (c.description||c.desc||'').trim();
+}
+function titleSize(title){
+  const length=Array.from(title).length;
+  return length>78?'title-long':length>41?'title-medium':'';
+}
+function scoreOf(c){
+  return Number.isFinite(c.rating)&&c.rating>=0&&c.rating<=10?c.rating:null;
 }
 function syncHomeDescriptionLines(){
   if(!tvCatalogRoute())return;
@@ -1009,11 +991,12 @@ function syncHomeDescriptionLines(){
   text.textContent=full;description.removeAttribute('aria-label');
   description.dataset.truncated='false';
   const lineHeight=parseFloat(getComputedStyle(description).lineHeight);
-  const available=description.clientHeight;
-  if(!lineHeight||available<lineHeight)return;
+  const available=description.getBoundingClientRect().height;
+  if(!lineHeight)return;
+  if(available+.5<lineHeight){text.textContent='';description.setAttribute('aria-label',full);return;}
   // Размер берём из реальной свободной области, а не из количества символов.
   // Округляем вниз до целых строк; при resize всегда восстанавливаем исходник.
-  const limit=Math.floor(available/lineHeight)*lineHeight;
+  const limit=Math.floor((available+.5)/lineHeight)*lineHeight;
   if(text.scrollHeight<=limit+1)return;
   // Двоичный подбор гарантирует видимое многоточие и в браузерах, где
   // -webkit-line-clamp обрезает текст без ellipsis при растянутой grid-строке.
@@ -1034,63 +1017,124 @@ document.fonts?.ready.then(()=>syncHomeDescriptionLines());
 function selectHomeCard(id){
   document.querySelectorAll('.home-poster-card').forEach(card=>card.classList.toggle('is-selected',card.dataset.id===id));
 }
-// Same confirmed-viewing rule as the title screen, including sparse episode lists.
-function homeWatchEpisode(a){
-  const ascending=[...episodeNumbersDescending(a)].sort((x,y)=>x-y);
-  const prefix=a.id+':';
-  const confirmed=[...watched].filter(key=>key.startsWith(prefix)).map(key=>Number(key.slice(prefix.length))).filter(Number.isFinite);
-  for(const record of a.episodeRecords||[])if(record.isWatched)confirmed.push(record.number);
-  const last=confirmed.length?Math.max(...confirmed):null;
-  return ascending.find(number=>last===null||number>last)??ascending[0];
+function favoriteState(id){
+  const busy=pendingFavorites.has(id),saved=fav.has(id);
+  return {busy,saved,label:busy?'Сохраняем…':saved?'В избранном':'В избранное',
+    glyph:busy?'loading':saved?'heart':'heartPlus',hint:busy?'Сохраняем…':saved?'Убрать из избранного':'Добавить в избранное'};
 }
-function homeFavoriteButton(id){
+function favoriteControl(id){
   if(!nativeAccount())return '';
-  const saved=nativeAccount()&&fav.has(id),busy=pendingFavorites.has(id);
-  return button('favorite-toggle',busy?'Сохраняем…':saved?'Убрать из избранного':'В избранное',saved?'heartMinus':'heartPlus','btn home-favorite-action',`data-id="${esc(id)}" data-focus="home-feature-favorite" aria-pressed="${saved}" aria-busy="${busy}" aria-disabled="${busy}"`);
+  const {busy,saved,label,glyph,hint}=favoriteState(id);
+  const key='favorite-toggle';
+  return button('favorite-toggle',label,glyph,'btn save-title',`data-focus="${key}" data-id="${esc(id)}" aria-label="${hint}" title="${hint}" aria-pressed="${saved}" aria-busy="${busy}" aria-disabled="${busy}"`);
+}
+function audioVariant(c){
+  const value=(c.voiceover||'').trim();
+  return /^русская озвучка$/i.test(value)?'':value;
+}
+function detailFormat(c){
+  // Прогнозы вида «>12 эп.» не уточняют доступность серий.
+  return (c.seriesInfo||'').replace(/\(?>\d+\s*эп\.?\)?/gi,'')
+    .replace(/\(?(\d+)\s*эп(?:изод(?:ов|а)?)?\.?\)?/gi,(_,digits)=>{
+      const n=Number(digits),last=n%10;
+      const word=n%100>=11&&n%100<=14?'серий':last===1?'серия':last>=2&&last<=4?'серии':'серий';
+      return digits+' '+word;
+    }).replace(/^[,\s]+/,'').replace(/\s*,\s*/g,' · ').replace(/^ТВ\s+(?=\d)/,'ТВ · ').trim();
+}
+function catalogFacts(c){
+  const raw=c.seriesInfo||'';
+  const type=/фильм/i.test(raw)?'Фильм':/^ТВ/i.test(raw)?'ТВ':null;
+  const length=raw.match(/\d+\s*мин\.?/i)?.[0];
+  return [c.year,type,length,audioVariant(c)].filter(Boolean);
 }
 // TV 16:9: нижняя лента закреплена grid-строкой экрана; верхний блок занимает остаток.
-// Порядок: название / сведения с датой / жанры / описание (в том числе пустое) / обновление / действия.
-// В home.css заданы grid-row: кнопки и обновление закреплены снизу постоянными строками.
+// Обновление, заголовок, факты и сюжет меняются вместе. Жанры остаются над лентой.
 // Смена фокуса анимирует только opacity; высоту hero и координату ленты не анимировать.
 function homeInspectorContent(){
   const c=homeSelection();
   if(!c)return `<div class="home-preview-empty od-stack"><span class="eyebrow">Главная</span><h2>Выбирайте, что смотреть</h2><p>Подборка появится после загрузки каталога.</p></div>`;
-  const a=item(c.id),rating=typeof c.rating==='number'&&Number.isFinite(c.rating)?c.rating:null;
-  const n=homeWatchEpisode(a),descriptionText=homeDescriptionText(c);
-  // Отсутствие списка серий в каталожном снимке не означает «серий нет».
-  // Кнопка остаётся акцентной и доступной: открывает сериал для выбора серии,
-  // а при известном номере запускает уже существующий сценарий воспроизведения.
-  const watch=button(n===undefined?'detail':'play','Смотреть','play','btn primary home-watch-action',`data-id="${esc(c.id)}" ${n===undefined?'':`data-episode="${n}"`} data-focus="home-feature-play" aria-label="${n===undefined?'Открыть серии: '+esc(c.title):'Смотреть: '+esc(c.title)+', серия '+n}"`);
-  // Background fits the screen height at the poster ratio; rail keeps its own crop.
-  return `<div class="home-feature-backdrop" style="--home-backdrop-ratio:${a.w||225} / ${a.h||350}" aria-hidden="true"><img class="home-backdrop-halo" src="assets/${esc(c.id)}.jpg" width="${a.w||225}" height="${a.h||350}" alt=""><img class="home-backdrop-image" src="assets/${esc(c.id)}.jpg" width="${a.w||225}" height="${a.h||350}" alt=""></div><div class="home-feature-copy od-stack"><h2 class="anime-title">${esc(c.title)}</h2><div class="home-feature-facts od-cluster">${rating!==null?`<span class="home-feature-rating od-row" aria-label="Рейтинг ${rating.toFixed(1)} из 10">${icon('star')}<strong>${rating.toFixed(1).replace('.',',')}</strong><span class="home-rating-scale">/ 10</span></span>`:''}${c.seriesInfo?`<span>${esc(c.seriesInfo)}</span>`:''}${c.voiceover||c.publishedAt?`<span class="home-voice-publication od-cluster">${c.voiceover?`<span>${esc(c.voiceover)}</span>`:''}${c.publishedAt?`<span class="home-publication-date od-nowrap" aria-label="Дата обновления">${esc(c.publishedAt)}</span>`:''}</span>`:''}</div>${homeMetadataFilters(c,a)}<p class="home-feature-description"${descriptionText?'':' aria-hidden="true"'}><span class="home-description-text">${esc(descriptionText)}</span></p>${c.updateText?`<div class="home-feature-update od-field"><p class="home-update-text">${esc(c.updateText)}</p></div>`:''}<div class="home-feature-actions od-cluster">${watch}${homeFavoriteButton(c.id)}</div></div>`;
+  const a=item(c.id),rating=scoreOf(c);
+  const descriptionText=homeDescriptionText(c);
+  return `<div class="home-feature-backdrop" aria-hidden="true" data-art="${esc(c.id)}"><img class="home-backdrop-image" decoding="async" src="assets/${esc(c.id)}.jpg" width="${a.w||225}" height="${a.h||350}" alt=""></div>
+  <div class="home-feature-copy od-stack ${descriptionText?'':'no-synopsis'}">
+    ${tvRelease(c)}
+    <h2 class="anime-title ${titleSize(c.title)}">${esc(displayTitle(c.title))}</h2>
+    <div class="home-feature-facts od-cluster">
+      ${rating!==null?`<span class="home-feature-rating od-row" aria-label="Рейтинг ${rating.toFixed(1).replace('.',',')} из 10">${icon('star')}<strong>${rating.toFixed(1).replace('.',',')}</strong></span>`:''}
+      ${catalogFacts(c).map(value=>`<span class="fact">${esc(value)}</span>`).join('')}
+    </div>
+    <p class="home-feature-description"${descriptionText?'':' aria-hidden="true"'}><span class="home-description-text">${esc(descriptionText)}</span></p>
+    ${homeMetadataFilters(c,a)}
+  </div>`;
 }
+function unavailableNotice(){
+  return `<div class="tv-release unavailable-notice">${icon('info')}Список серий недоступен</div>`;
+}
+function tvRelease(c){
+  // Факт публикации не гарантирует воспроизведение. Приоритет есть только
+  // у уже известного результата этой сессии, без подгрузки на фокусе.
+  if(nativeState.detailCache.has(c.id)&&Array.isArray(c.episodeRecords)&&!c.episodeRecords.length){
+    return unavailableNotice();
+  }
+  return releaseLine(c);
+}
+// One request owns both layers. Late decodes must not replace a newer selection.
+let inspectorGeneration=0;
 function updateHomeInspector(id){
   selectHomeCard(id);
   if(!activeCatalogItems().some(a=>a.id===id)||pendingInspectorId===id)return;
-  cancelInspectorUpdate();cancelInspectorAnimations();
+  cancelInspectorUpdate();
   if(selectedInspectorId()===id)return;
-  const el=$('#catalog-inspector'),origin=route;
+  const el=$('#catalog-inspector'),origin=route,generation=inspectorGeneration;
   if(!el)return;
   pendingInspectorId=id;
   const commit=()=>{
-    if(route!==origin||!el.isConnected||pendingInspectorId!==id)return;
+    if(generation!==inspectorGeneration||route!==origin||!el.isConnected||pendingInspectorId!==id)return;
+    cancelInspectorAnimations();
+    const outgoing=[...el.children];
     selectInspectorId(id);pendingInspectorId=null;
     el.innerHTML=homeInspectorContent();
     syncHomeDescriptionLines();
-    if(!reducedMotion.matches){const incoming=animateUI(el,[{opacity:0},{opacity:1}],220,motion.enter);if(incoming)inspectorMotions.push(incoming);}
+    if(reducedMotion.matches||typeof el.animate!=='function')return;
+    // The background remains anchored to the viewport. The two copies share a grid cell.
+    const incoming=[...el.children];
+    for(const node of outgoing){
+      node.setAttribute('inert','');
+      node.setAttribute('aria-hidden','true');
+      node.style.pointerEvents='none';
+      for(const child of node.querySelectorAll('[id],[data-action],[data-focus]')){
+        child.removeAttribute('id');child.removeAttribute('data-action');child.removeAttribute('data-focus');
+      }
+      el.append(node);
+    }
+    const finish=()=>outgoing.forEach(node=>node.remove());
+    inspectorTransitions.push(finish);
+    // Фон перетекает непрерывно. У заголовков фазы не пересекаются,
+    // чтобы при смене тайтла зритель не видел двойную надпись.
+    const animations=[
+      ...outgoing.map(node=>node.matches('.home-feature-copy')
+        ?animateUI(node,[{opacity:1},{opacity:0,offset:.37},{opacity:0}],220,'linear')
+        :animateUI(node,[{opacity:1},{opacity:0}],220)),
+      ...incoming.map(node=>node.matches('.home-feature-copy')
+        ?animateUI(node,[{opacity:0},{opacity:0,offset:.37,easing:motion.enter},{opacity:1}],220,'linear')
+        :animateUI(node,[{opacity:0},{opacity:1}],220))
+    ].filter(Boolean);
+    inspectorMotions.push(...animations);
+    Promise.all(animations.map(animation=>animation.finished)).then(finish,finish);
   };
   if(reducedMotion.matches){commit();return;}
   inspectorUpdateTimer=setTimeout(()=>{
     inspectorUpdateTimer=null;
-    const outgoing=animateUI(el,[{opacity:1},{opacity:0}],110,motion.exit);
-    if(outgoing){inspectorMotions.push(outgoing);outgoing.finished.then(commit,()=>{});}else commit();
+    const poster=el.closest('.tv-catalog-stage')?.querySelector('.home-poster-card.is-selected img');
+    if(poster?.decode)poster.decode().then(commit,commit);
+    else commit();
   },motion.inspectorDelay);
 }
-function homeLoadingCards(){
+function homeLoadingCards(firstPage=false){
   const nextPage=catalogPages[homeFeed.page];
-  const count=nextPage?.items.length??CATALOG_PAGE_SIZE;
+  const count=firstPage?CATALOG_PAGE_SIZE:(nextPage?.items.length??CATALOG_PAGE_SIZE);
   // Одна заглушка на каждую запись следующего ответа; единая геометрия TV-кадра 2:3.
-  return `<div class="home-loading-cards od-row" aria-hidden="true">${Array.from({length:count},()=>'<div class="home-loading-card od-stack"><div class="skeleton-poster"></div></div>').join('')}</div>${homeFeed.loading?`<span class="sr-only" role="status">Загружаем следующую страницу: ${count} аниме…</span>`:''}`;
+  return `<div class="home-loading-cards od-row" aria-hidden="true">${Array.from({length:count},()=>'<div class="home-loading-card od-stack"><div class="skeleton-poster"></div></div>').join('')}</div>${!firstPage&&homeFeed.loading?`<span class="sr-only" role="status">Загружаем следующую страницу: ${count} аниме…</span>`:''}`;
 }
 // TV infinite scroll: только реальная видимость первого незагруженного слота,
 // без rootMargin-предзагрузки. Фокус/первый шаг вправо сами по себе не являются запросом.
@@ -1109,9 +1153,9 @@ function onHomeRailScroll(event){
 }
 
 function tvSearchTail(){
-  if(searchState.moreError)return `<div class="home-rail-error od-stack"><p>Не удалось загрузить следующую страницу.</p>${button('search-more','Повторить','refresh','btn')}</div>`;
+  if(searchState.moreError)return `<div class="home-rail-error od-stack" role="alert"><p>Страница не загрузилась</p>${button('search-more','Повторить','refresh','btn')}</div>`;
   if(!searchState.hasNext)return '';
-  const remaining=searchState.allItems.length-searchState.items.length;
+  const remaining=Math.min(CATALOG_PAGE_SIZE,searchState.allItems.length-searchState.items.length);
   return `<div class="home-loading-cards od-row" aria-hidden="true">${Array.from({length:remaining},()=>'<div class="home-loading-card"><div class="skeleton-poster"></div></div>').join('')}</div>${searchState.loadingMore?'<span class="sr-only" role="status">Загружаем результаты…</span>':''}`;
 }
 function maybeLoadTvSearch(){
@@ -1122,7 +1166,9 @@ function maybeLoadTvSearch(){
 }
 function homeRailMarkup(){
   const tail=route.name==='home'?`<div id="catalog-pagination" class="catalog-pagination">${paginationContent()}</div><span id="catalog-sentinel" aria-hidden="true"></span>`:route.name==='search'?`<div class="native-search-tail">${tvSearchTail()}</div>`:'';
-  return `<div class="home-poster-rail od-rail" data-grid aria-label="Аниме"><span class="sr-only">Влево и вправо — выбор аниме, OK — открыть сериал</span>${activeCatalogItems().map(homeCard).join('')}${tail}</div>`;
+  const items=activeCatalogItems();
+  const short=items.length<=(route.name==='search'?6:5)&&!(route.name==='search'&&searchState.hasNext);
+  return `<div class="home-poster-rail od-rail${short?' short-rail':''}" data-grid aria-label="Аниме"><span class="sr-only">Влево и вправо — выбор аниме, OK — открыть сериал</span>${items.map(homeCard).join('')}${tail}</div>`;
 }
 function tvCatalogScreen(label,extraClass=''){
   const items=activeCatalogItems(),chosen=homeSelection();
@@ -1137,34 +1183,43 @@ function cancelHomeRailMove(){
   if(homeRailMotion)cancelAnimationFrame(homeRailMotion.frame);
   homeRailMotion=null;
 }
-function revealHomeCard(card){
-  const rail=card.closest('.home-poster-rail'),slot=card.closest('.native-media-item');
+function revealHomeCard(card,immediate=false){
+  const rail=card?.closest('.home-poster-rail'),slot=card?.closest('.native-media-item');
   if(!rail||!slot||isCompactUI())return;
   const inset=parseFloat(getComputedStyle(rail).paddingLeft)||0;
   const requested=slot.getBoundingClientRect().left-rail.getBoundingClientRect().left+rail.scrollLeft-inset;
   const target=Math.max(0,Math.min(requested,Math.max(0,rail.scrollWidth-rail.clientWidth)));
-  if(reducedMotion.matches){cancelHomeRailMove();rail.scrollLeft=target;rememberTvRailOffset(rail.scrollLeft);return;}
-  if(homeRailMotion?.rail===rail){homeRailMotion.target=target;return;}
+  if(immediate||reducedMotion.matches){cancelHomeRailMove();rail.scrollLeft=target;rememberTvRailOffset(rail.scrollLeft);return;}
+  const step=slot.getBoundingClientRect().width+(parseFloat(getComputedStyle(rail).columnGap)||0);
+  if(homeRailMotion?.rail===rail){homeRailMotion.target=target;homeRailMotion.step=step;return;}
   cancelHomeRailMove();
   if(Math.abs(target-rail.scrollLeft)<0.5)return;
   const response=parseFloat(getComputedStyle(rail).getPropertyValue('--home-rail-response'))||64;
-  const state={rail,target,origin:route,lastTime:performance.now(),frame:0};
+  const state={rail,target,step,origin:route,lastTime:performance.now(),frame:0};
   homeRailMotion=state;
   const tick=now=>{
     if(homeRailMotion!==state)return;
     if(route!==state.origin||!rail.isConnected||isCompactUI()){cancelHomeRailMove();return;}
     const remaining=state.target-rail.scrollLeft;
-    if(reducedMotion.matches||Math.abs(remaining)<0.5){
+    const dt=Math.max(0,now-state.lastTime);state.lastTime=now;
+    // CatalogRailMotion: one interval in 64 ms, accelerate only when behind.
+    const distance=Math.abs(remaining),extra=Math.max(0,distance-state.step);
+    const movement=(state.step+5*extra)*Math.min(1,dt/response);
+    if(reducedMotion.matches||distance<1||movement>=distance){
       rail.scrollLeft=state.target;rememberTvRailOffset(rail.scrollLeft);homeRailMotion=null;return;
     }
-    const dt=Math.max(0,now-state.lastTime);state.lastTime=now;
-    // Frame-rate independent ease-out. Retargeting does not reset its clock.
-    rail.scrollLeft+=remaining*(1-Math.exp(-dt/response));
+    rail.scrollLeft+=Math.sign(remaining)*movement;
     rememberTvRailOffset(rail.scrollLeft);
     state.frame=requestAnimationFrame(tick);
   };
   state.frame=requestAnimationFrame(tick);
 }
+
+window.addEventListener('resize',()=>{
+  if(!tvCatalogRoute())return;
+  const card=$('.home-poster-rail .home-poster-card.is-selected');
+  if(card)revealHomeCard(card,true);
+},{passive:true});
 
 function inspectorContent(){
   if(route.name==='home')return homeInspectorContent();
@@ -1175,32 +1230,12 @@ function inspectorContent(){
   selectInspectorId(c.id);
   const rating=typeof c.rating==='number'&&Number.isFinite(c.rating)&&c.rating>=0&&c.rating<=10?c.rating:null;
   const facts=[c.year,...(c.genres||[]).slice(0,2)].filter(Boolean);
-  return `${catalogSectionHeading()}<div class="inspector-copy od-stack"><h2 class="anime-title od-clamp-2">${esc(c.title)}</h2><div class="inspector-category-row od-row">${rating!==null?`<span class="inspector-rating" aria-label="Рейтинг ${rating.toFixed(1).replace('.',',')} из 10">${icon('star')}<strong>${rating.toFixed(1).replace('.',',')}</strong><span>/ 10</span></span>`:''}<span class="inspector-categories od-clamp-2">${facts.map(esc).join(' · ')}</span></div>${c.description?`<p class="inspector-description od-clamp-2">${esc(c.description)}</p>`:''}</div>${c.updateText||c.publishedAt?`<aside class="inspector-news od-stack" aria-label="Последнее обновление">${publicationText(c,'episode-news','publication-date')}</aside>`:''}`;
+  return `${catalogSectionHeading()}<div class="inspector-copy od-stack"><h2 class="anime-title od-clamp-2">${esc(displayTitle(c.title))}</h2><div class="inspector-category-row od-row">${rating!==null?`<span class="inspector-rating" aria-label="Рейтинг ${rating.toFixed(1).replace('.',',')} из 10">${icon('star')}<strong>${rating.toFixed(1).replace('.',',')}</strong><span>/ 10</span></span>`:''}<span class="inspector-categories od-clamp-2">${facts.map(esc).join(' · ')}</span></div>${c.description?`<p class="inspector-description od-clamp-2">${esc(c.description)}</p>`:''}</div>${c.updateText||c.publishedAt?`<aside class="inspector-news od-stack" aria-label="Последнее обновление">${publicationText(c,'episode-news','publication-date')}</aside>`:''}`;
 }
-// UI Kit / InspectorMotion — одна реализация для главной, избранного и фильтров.
-// Для будущих ИИ / Flutter: фокус карточки меняется СРАЗУ; данные описания — после
-// 150 мс остановки. При повторном движении отменять таймер: показывать только последний
-// выбранный тайтл, без очередей, сетевых запросов и перестроения сетки карточек.
-// ОБЯЗАТЕЛЬНО ДЛЯ БУДУЩИХ ИИ: во Flutter реализовать замену через AnimatedCrossFade.
-// Общий компонент для главной, избранного и выдачи фильтров. firstChild/secondChild —
-// два буфера текста: заполнить скрытый новым тайтлом и переключить crossFadeState.
-// Не менять содержимое видимого child до начала перехода. Разделить затухания:
-// старый исчезает на интервале 0–0.5 (easeInCubic), новый проявляется на 0.5–1
-// (easeOutCubic). Одновременно видимых текстов быть не должно. Без сдвига и scale.
-// Flutter: при showSecond firstCurve=Interval(0,0.5,curve:AppMotion.exit),
-// secondCurve=Interval(0.5,1,curve:AppMotion.enter). При showFirst поменять интервалы
-// и кривые местами: secondChild уходит в первой половине, firstChild входит во второй.
-// Обычная замена длится AppMotion.page (280 мс) для ОБОИХ текстов; общие кривые
-// брать из AppMotion (easeOutCubic/easeInCubic). duration/reverseDuration при чередовании
-// буферов одинаковы — AppMotion.page, чтобы направление toggle не меняло темп.
-// firstCurve в AnimatedCrossFade инвертируется самим виджетом: не инвертировать дважды.
-// Фон и блюр вне AnimatedCrossFade; анимируются только copy/news. Высоту панели
-// не анимировать: при переносе предусмотреть стабильную текстовую область/layoutBuilder.
-// Максимум два текстовых слоя; прерванные переходы не накапливать. Старый слой
-// исключён из accessibility и фокуса (в HTML aria-hidden/inert).
-// Производительность Flutter проверять в profile на слабом ТВ; HTML её не доказывает.
-// Reduced motion: смена сразу без проявления. При уходе со страницы отменять всё.
+// TV uses the paired background/text transition above. The compact inspector
+// retains its own text-only transition and shares cancellation on navigation.
 function cancelInspectorUpdate(){
+  inspectorGeneration++;
   clearTimeout(inspectorUpdateTimer);inspectorUpdateTimer=null;pendingInspectorId=null;
 }
 function cancelInspectorAnimations(){
@@ -1272,7 +1307,7 @@ function home(){
     if(!homeFeed.items.length&&homeFeed.error)content=`<div class="catalog-error" role="alert"><h2>Не удалось загрузить каталог</h2><p>Попробуй ещё раз или вернись позже.</p>${button('retry-catalog','Повторить','refresh','btn primary')}</div>`;
     return `<section class="catalog home-catalog mobile-home-catalog" aria-labelledby="catalog-title"><h1 id="catalog-title" class="sr-only">Главная — каталог аниме</h1><div class="home-grid-wrap" aria-busy="${homeFeed.loading}">${content}</div><div id="catalog-pagination" class="catalog-pagination">${paginationContent()}</div><div id="catalog-sentinel" aria-hidden="true"></div></section>`;
   }
-  return tvCatalogScreen('Каталог аниме');
+  return tvCatalogScreen('Новинки');
 }
 function syncCatalogStatus(){
   const el=$('#catalog-pagination');if(el)el.innerHTML=paginationContent();
@@ -1288,7 +1323,12 @@ function setupCatalogObserver(){
     reserve();
     if(typeof ResizeObserver!=='undefined'){inspectorResizeObserver=new ResizeObserver(reserve);inspectorResizeObserver.observe(inspector);}
   }
-  if(route.name==='search'&&main&&sentinel&&isCompactUI()&&typeof IntersectionObserver!=='undefined'){catalogObserver=new IntersectionObserver(entries=>{if(entries.some(e=>e.isIntersecting))void nativeMoreSearch();},{root:main,rootMargin:'0px 0px 240px 0px'});catalogObserver.observe(sentinel);}
+  if(route.name==='search'&&sentinel&&isCompactUI()&&typeof IntersectionObserver!=='undefined'){
+    catalogObserver=new IntersectionObserver(entries=>{
+      if(sentinel.isConnected&&entries.some(e=>e.isIntersecting))void nativeMoreSearch();
+    },{root:$('#search-body'),rootMargin:'0px 0px 400px 0px'});
+    catalogObserver.observe(sentinel);
+  }
   if(tvCatalogRoute()){
     const rail=$('.home-poster-rail');
     if(rail){rail.addEventListener('scroll',onHomeRailScroll,{passive:true});}
@@ -1345,7 +1385,10 @@ async function loadCatalog(){
       else resolve(page);
     },loadDelay));
     const seen=new Set(homeFeed.items.map(a=>a.id));
-    const added=next.items.filter(a=>!seen.has(a.id));
+    const added=next.items.filter(a=>{
+      if(seen.has(a.id))return false;
+      seen.add(a.id);return true;
+    });
     homeFeed.items.push(...added);homeFeed.page=next.page;homeFeed.hasNext=next.hasNext;homeFeed.loading=false;
     if(route.name==='home'){
       const grid=$('.home-grid-wrap [data-grid]');
@@ -1615,48 +1658,38 @@ const siteGenres=[
   }
 ];
 function genres(){
-  // Тот же MediaCard, что на главной: меняется только preset landscape.
-  // Исходные картинки жанров 219×92; фокус и анимацию здесь не дублировать.
-  return `<section class="catalog home-catalog genres-catalog" aria-labelledby="genres-title"><header class="section-header"><h1 id="genres-title" class="section-title">Жанры</h1></header><div class="od-grid genre-card-grid" data-grid>${siteGenres.map((g,i)=>mediaCard({title:g.name,image:g.image,imageWidth:g.width,imageHeight:g.height,variant:'landscape',action:'genre',genre:g.name,focusKey:'genre-'+i})).join('')}</div></section>`;
+  return `<section class="catalog home-catalog genres-catalog" aria-labelledby="genres-title">
+    <header class="section-header"><h1 id="genres-title" class="section-title">Жанры</h1></header>
+    <div class="od-grid genre-card-grid" data-grid>${siteGenres.map(genreCard).join('')}</div>
+  </section>`;
 }
-// Для будущих ИИ: выдача жанра повторяет главную и «Избранное» один в один:
-// те же card/grid, закреплённый inspectorContent, описание по фокусу и анимации.
-// Отличаются от главной только фильтр списка и заголовок с названием жанра.
-// Заголовок имеет тот же section-title, что «Избранное»; отдельный стиль не добавлять.
-// Сердечки скрываются только в «Избранном», в выдаче жанра показывают сохранённый статус.
-// UI Kit / CatalogFeedback: ошибка загрузки и пустая выдача — разные состояния.
-// Для будущих ИИ: «Вампиры» намеренно показывают ошибку каталога в прототипе.
-// «Повторить» имитирует запрос и снова показывает ошибку: реального API здесь нет.
-// «Детектив» — пример пустой выдачи, НЕ ошибка сети. Не показывать retry для пустоты.
-// В production брать состояние из репозитория, убрать привязку к названиям жанров.
-// Все цвета/иконки/кнопки общие; заголовок раздела сохраняется, фокус — на действии.
-// КАРТА ДЛЯ БУДУЩЕЙ РАЗРАБОТКИ:
-// 1. Открыть «Жанры» → «Вампиры»: genreCatalogError() принудительно включает failed.
-// 2. Открыть «Жанры» → «Детектив»: activeCatalogItems() возвращает пустой массив
-//    локальных данных; browse() вызывает catalogFeedback(false). Это успешная пустая
-//    выдача, а не подтверждение отсутствия аниме на настоящем сайте.
-// 3. catalogFeedback(failed) — общий renderer обоих состояний; оформление в app.css
-//    под CatalogFeedback / UI Kit. Не копировать отдельную разметку под каждый жанр.
-// 4. retryGenreCatalog(): route.catalogRetrying блокирует повторные клики, 800 мс —
-//    только имитация. Заменить задержку загрузкой исходной страницы выбранного жанра
-//    через существующий репозиторий/HTML-парсер AniStar (отдельного API нет).
-//    Не трактовать ошибку сети или парсинга как успешный пустой список.
-// 5. При успехе показать общую grid(items) и inspectorContent(); при ошибке оставить
-//    «Повторить», после успеха фокус на первой карточке. Сохранять жанр и прокрутку.
-// 6. origin защищает от позднего ответа после перехода. Во Flutter дополнительно
-//    отменять устаревшие запросы/использовать request ID и проверять mounted.
-// 7. chooseAnotherGenre() возвращает в жанры с прежним фокусом, если они в history.
-//    На ТВ доступны стрелки/OK/Back; сообщения озвучиваются через alert/status,
-//    загрузка помечена aria-busy. Не переносить тестовую привязку «Вампиры» в production.
-function genreCatalogError(){return route.name==='browse'&&(!route.filterType||route.filterType==='genre')&&route.genre==='Вампиры';}
+// Отдельные демонстрационные состояния ошибки, пустого списка и истечения сессии.
+function genreCatalogError(){return demoCases.has('catalog-error')&&route.name==='browse'&&(!route.filterType||route.filterType==='genre')&&route.genre==='Вампиры'&&!route.retried;}
 function catalogFeedback(failed){
-  const loading=failed&&!!route.catalogRetrying;
-  return `<div class="catalog-feedback" ${failed?'role="alert"':'role="status"'} aria-busy="${loading}">${icon(loading?'loading':failed?'alert':'grid')}<h2>${loading?'Загружаем каталог…':failed?'Каталог недоступен':'Каталог пуст'}</h2><p>${loading?'Подождите немного.':failed?'Не удалось получить список аниме. Проверьте подключение и попробуйте ещё раз.':'На сайте AniStar не найдено аниме.'}</p>${failed?`<div class="catalog-feedback-actions od-cluster">${button('retry-genre',loading?'Загружаем…':'Попробовать снова',loading?'':'refresh','btn primary',`aria-disabled="${loading}" aria-busy="${loading}"`)}</div>`:''}</div>`;
+  const loading=failed&&!!route.catalogRetrying,fromGenres=history.at(-1)?.route.name==='genres';
+  const action=failed
+    ?button('retry-genre',loading?'Загружаем…':'Повторить',loading?'loading':'refresh','btn primary',`aria-disabled="${loading}" aria-busy="${loading}"`)
+    :button('back',fromGenres?'К жанрам':'Вернуться','back','btn primary','data-focus="browse-back"');
+  return `<div class="catalog-feedback" ${failed?'role="alert"':'role="status"'} aria-busy="${loading}">
+    ${icon(loading?'loading':failed?'alert':'grid')}
+    <h2>${loading?'Загружаем…':failed?'Не удалось загрузить аниме':'Пока ничего нет'}</h2>
+    <p>${loading?'':failed?'Проверьте подключение и попробуйте снова.':fromGenres?'Попробуйте выбрать другой жанр.':'По этому фильтру нет результатов.'}</p>
+    <div class="catalog-feedback-actions od-cluster">${action}</div></div>`;
 }
 function retryGenreCatalog(){
   if(!genreCatalogError()||route.catalogRetrying)return;
-  const origin=route;route.catalogRetrying=true;render('retry-genre');
-  setTimeout(()=>{origin.catalogRetrying=false;if(route===origin)render('retry-genre');},800);
+  const origin=route;route.catalogRetrying=true;render(tvCatalogRoute()?'':'retry-genre');
+  setTimeout(()=>{
+    origin.catalogRetrying=false;origin.retried=true;
+    if(route!==origin)return;
+    const key=currentKey();
+    if($('.overlay')){
+      const stage=$('#main>.tv-catalog-stage.browse-catalog');
+      if(stage)stage.outerHTML=browse();
+      return;
+    }
+    render(key.startsWith('nav-')?key:'');
+  },800);
 }
 function chooseAnotherGenre(){
   if(history[history.length-1]?.route.name==='genres')back();else go({name:'genres'});
@@ -1670,44 +1703,47 @@ function chooseAnotherGenre(){
 // «Войти снова» открывает общую login(); Back возвращает к жанрам. После успешного
 // реального входа можно повторить исходный запрос с восстановлением контекста.
 // В HTML вход имитируется; в Flutter использовать AuthController и его маршрутизацию.
-function genreSessionExpired(){return nativeAccount()&&route.name==='browse'&&(!route.filterType||route.filterType==='genre')&&route.genre==='Драма';}
+function genreSessionExpired(){return demoCases.has('expired')&&nativeAccount()&&route.name==='browse'&&(!route.filterType||route.filterType==='genre')&&route.genre==='Драма';}
 function sessionExpiredFeedback(){
   return `<div class="catalog-feedback" role="alert">${icon('user')}<h2>Сессия истекла</h2><p>Войдите в аккаунт снова, чтобы продолжить.</p><div class="catalog-feedback-actions od-cluster">${button('session-login','Войти снова','user','btn primary')}${button('choose-genres','К жанрам','','btn')}</div></div>`;
 }
+function loadingCatalogStage(label,withSort=false){
+  return `<section class="catalog home-catalog home-redesign tv-catalog-stage ${withSort?'browse-catalog':'search-results'}" aria-label="${esc(label)}">
+    <div class="tv-browse-placeholders" aria-hidden="true" inert>
+      <div class="native-skeleton-line"></div><div class="native-skeleton-line"></div><div class="native-skeleton-line"></div>
+    </div>
+    ${withSort?`<div class="tv-catalog-tools" inert>${browseSortControl()}</div>`:''}
+    <section class="home-shelf" aria-busy="true">
+      <header class="home-shelf-header od-row"><h1>${esc(label)}</h1></header>
+      <div class="home-poster-rail od-rail" inert>${homeLoadingCards(true)}</div>
+    </section>
+    <span class="sr-only" role="status">${withSort?'Загружаем каталог…':esc(label)}</span>
+  </section>`;
+}
 function browse(){
+  if(tvCatalogRoute()&&route.catalogRetrying)return loadingCatalogStage(route.genre,true);
   const items=activeCatalogItems(),failed=genreCatalogError(),expired=genreSessionExpired();
   if(tvCatalogRoute()&&!failed&&!expired&&items.length)return tvCatalogScreen(route.genre,'browse-catalog');
-  return `<section class="catalog home-catalog browse-catalog ${expired||failed||!items.length?'catalog-state-page':''}" aria-labelledby="browse-title">${!expired&&!failed&&items.length?`<section id="catalog-inspector" class="catalog-inspector od-row-top" aria-label="О выбранном аниме">${inspectorContent()}</section><div class="home-grid-wrap">${grid(items)}</div>`:`<header class="section-header">${catalogSectionHeading()}</header>${expired?sessionExpiredFeedback():catalogFeedback(failed)}`}</section>`;
+  return `<section class="catalog home-catalog browse-catalog ${expired||failed||!items.length?'catalog-state-page':''}" aria-labelledby="browse-title">${!expired&&!failed&&items.length?`<section id="catalog-inspector" class="catalog-inspector od-row-top" aria-label="О выбранном аниме">${inspectorContent()}</section><div class="home-grid-wrap">${grid(items)}</div>`:`<header class="section-header"><h1 id="browse-title" class="section-title">${esc(route.genre)}</h1></header>${expired?sessionExpiredFeedback():catalogFeedback(failed)}`}</section>`;
 }
-// Flutter EpisodeCard / MediaCardMetrics: реальное превью, номер, отдельное
-// название при наличии и подтверждённая viewing-отметка. В локальных fixtures
-// превью отсутствует: используем такой же fallback, как AppNetworkImage.
-// ТВ — три колонки, компактный экран — одна. Не подменять кадры иллюстрациями жанров.
-// UI Kit / EpisodeOrder — единый порядок отображения в карточке и выборе плеера.
-// Для будущих ИИ: сначала ПОСЛЕДНЯЯ доступная серия, затем по убыванию до первой.
-// Сортировать реальные доступные
-// эпизоды по числовому номеру DESC на копии списка, не по тексту/индексу карточки.
-// Сохранять исходные episode ID/номер/URL и ключи фокуса: порядок не меняет их.
-// «Следующая/предыдущая», история и выбор продолжения работают по номеру серии,
-// а не позиции в этой выдаче. detail() повторяет актуальный selectAnimeWatchAction.
+// Для запуска, истории и перехода к соседям важен номер, а не индекс в сетке.
 function episodeNumbersDescending(a){
-  // Server episode numbers may have gaps. Never infer availability from a count.
+  // Только старые демонстрационные карточки без записей используют счётчик для макета списка.
   const supplied=Array.isArray(a.episodeRecords)?a.episodeRecords.map(e=>e.number):a.episodeNumbers;
   const numbers=Array.isArray(supplied)?supplied:Array.from({length:Math.max(0,Number(a.episodes)||0)},(_,i)=>i+1);
   return [...new Set(numbers.filter(n=>Number.isInteger(n)&&n>0))].sort((a,b)=>b-a);
 }
-function episode(a,n){
-  // EpisodeCard/EpisodeCaption: number + optional distinct title + confirmed viewing.
-  // Local fixtures omit previewUri: show the native network-image fallback,
-  // not unrelated genre art. Add real preview dimensions with an acquired image.
-  const record=a.episodeRecords?.find(e=>e.number===n);
-  const title=record?.title?.trim(),caption=title&&title.toLocaleLowerCase('ru')!==('Серия '+n).toLocaleLowerCase('ru')?title:'';
-  return mediaCard({title:'Серия '+n,caption,image:record?.preview||'',imageWidth:record?.previewWidth||219,imageHeight:record?.previewHeight||92,variant:'episode',action:'play',id:a.id,episodeNumber:n,focusKey:'episode-'+n,status:record?.isWatched||watched.has(a.id+':'+n)?'Просмотрено':''});
+// Один источник номера, подписи и отметки просмотра для страницы аниме и плеера.
+function episodeWatched(a,n){
+  return nativeAccount()&&(a.episodeRecords?.find(e=>e.number===n)?.isWatched||watched.has(a.id+':'+n));
 }
-// UI Kit / MetadataFilter: год, жанры и режиссёр — действия фильтрации, НЕ статичные теги.
-// Для будущих ИИ: на сайте эти поля служат фильтрами. В приложении каждое значение
-// должно быть достижимо фокусом ТВ-пульта и запускать соответствующую выдачу по OK.
-// Использовать общие btn, focus и AppMotion, как у «В избранное»; не заменять на span.
+function episode(a,n,picker=false){
+  return episodeTile(a,n,{
+    picker,current:picker&&n===Number(route.episode),seen:episodeWatched(a,n)
+  });
+}
+// Если источник дал маршрут, значение — фильтр, доступный с пульта.
+// Остальные метаданные показываем как текст и пропускаем при навигации.
 // Прототип фильтрует локальные записи. При подключении парсера передавать реальные
 // ссылки фильтров из сайта, а не конструировать адрес режиссёра/года по подписи.
 // Проверенный пример источника (карточка Фрирен, 22.10.2026):
@@ -1735,8 +1771,16 @@ function episode(a,n){
 // не сбрасывать выбранный жанр/режиссёра/год при смене criterion/ascending.
 // Один renderer metadataFilter() и один класс .metadata-chip для ВСЕХ типов фильтров.
 // Не заводить отдельные стили кнопок года, жанра или режиссёра.
-function metadataFilter(type,value,label,key){
-  return button('filter',label,'filter','btn metadata-chip',`data-filter-type="${esc(type)}" data-filter-value="${esc(value)}" data-focus="${esc(key)}" aria-label="${esc('Показать аниме: '+label)}"`);
+function metadataFilter(c,type,value,key){
+  const field=type==='genre'?'janrs':type;
+  const label=esc(value);
+  // В снимке имя и роль должны совпасть с реальной ссылкой. Для набора
+  // ручных примеров оставляем только явно заданные локальные связи.
+  const source=c.sourceFilters?.find(filter=>
+    normalizeSearch(filter.label)===normalizeSearch(value)&&filter.sourceUrl?.includes('/filter/'+field+'/'));
+  const path=source?.sourceUrl.match(/\/filter\/[^?#]+/)?.[0]||'';
+  if(!path&&c.id.startsWith('site-'))return `<span class="metadata-text">${label}</span>`;
+  return button('filter',label,'','btn metadata-chip',`data-filter-type="${esc(type)}" data-filter-path="${esc(path)}" data-filter-value="${esc(value)}" data-focus="${esc(key)}" aria-label="${esc('Показать аниме: '+value)}"`);
 }
 // Для будущих ИИ: в полной карточке избранное переключается прямым запросом,
 // БЕЗ правой панели. Панель favoriteSheet — отдельный сценарий долгого нажатия
@@ -1744,46 +1788,78 @@ function metadataFilter(type,value,label,key){
 // Состояние, текст и Lucide-иконку менять только после успешного ответа;
 // при ошибке сохранять прежнее состояние и разрешать повтор. Сейчас запрос имитируется.
 const pendingFavorites=new Set();
-function detailFavoriteButton(id){
-  const busy=pendingFavorites.has(id),saved=fav.has(id);
-  return button('favorite-toggle',busy?'Сохраняем…':saved?'Убрать из избранного':'В избранное',saved?'heartMinus':'heartPlus','btn',`data-id="${esc(id)}" aria-pressed="${saved}" aria-busy="${busy}" aria-disabled="${busy}"`);
+// The longest label reserves the same amount of space before and after loading.
+function detailFavoriteSlot(action=''){
+  if(!nativeAccount())return '';
+  return `<span class="detail-favorite-slot"><span class="btn ${action?'detail-favorite-reserve':'detail-skeleton'}" aria-hidden="true" inert>${icon('heart')}<span>В избранном</span></span>${action}</span>`;
 }
 function syncDetailFavorite(id){
   const b=document.querySelector('[data-action="favorite-toggle"]');
   if(!b||b.dataset.id!==id)return;
-  const busy=pendingFavorites.has(id),saved=fav.has(id);
-  b.innerHTML=icon(saved?'heartMinus':'heartPlus')+`<span>${busy?'Сохраняем…':saved?'Убрать из избранного':'В избранное'}</span>`;
+  const {busy,saved,label,glyph,hint}=favoriteState(id);
+  b.innerHTML=icon(glyph)+'<span>'+label+'</span>';
+  b.title=hint;b.setAttribute('aria-label',hint);
   b.setAttribute('aria-pressed',String(saved));
   b.setAttribute('aria-busy',String(busy));
   b.setAttribute('aria-disabled',String(busy));
 }
-async function toggleDetailFavorite(id){
-  if(pendingFavorites.has(id))return;
-  if(!nativeAccount()){requestNativeLogin();return;}
-  const accountFavorites=fav,nextSaved=!fav.has(id);
+// Независимо от того, открыта ли панель, один запрос принадлежит аккаунту и тайтлу.
+// В живой версии меняем статус только после подтверждения источником.
+async function changeFavorite(id,action){
+  if(!nativeAccount()){requestNativeLogin({favorite:id});return;}
+  if(pendingFavorites.has(id)||!item(id))return;
+  const scope=fav,adding=!scope.has(id);
   pendingFavorites.add(id);
-  syncDetailFavorite(id); // Не заменять кнопку: фокус пульта остаётся на том же элементе.
-  try{
-    // При интеграции заменить задержку запросом добавления/удаления и проверить ответ.
-    await new Promise(resolve=>setTimeout(resolve,650));
-    // A delayed mock response must not update a different guest/account context.
-    if(!nativeAccount()||fav!==accountFavorites)return;
-    nextSaved?fav.add(id):fav.delete(id);
-    save();
-    toast(nextSaved?'Добавлено в избранное':'Удалено из избранного');
-  }catch{
-    toast('Не удалось изменить избранное. Попробуйте ещё раз.');
-  }finally{
-    pendingFavorites.delete(id);
-    syncDetailFavorite(id);
-    if(['home','favorites','browse','search'].includes(route.name)&&!$('.overlay')){
-      render(currentKey(),$('#main')?.scrollTop||0);
+  syncDetailFavorite(id);
+  if(action){
+    action.setAttribute('aria-busy','true');action.setAttribute('aria-disabled','true');
+    action.innerHTML=icon('loading')+'<span>Сохраняем…</span>';
+  }
+  await new Promise(resolve=>setTimeout(resolve,600));
+  if(fav!==scope||!nativeAccount())return;
+  pendingFavorites.delete(id);
+  const index=route.name==='favorites'?activeCatalogItems().findIndex(a=>a.id===id):-1;
+  adding?fav.add(id):fav.delete(id);
+  saveFavorites();syncDetailFavorite(id);
+  nativeLog('Избранное обновлено');
+  const pending=$('.favorite-panel button[data-action="favorite"]');
+  const update=()=>{
+    if(route.name==='favorites')restoreFavoriteSelection(index);
+    else syncFavoriteRibbon(id);
+    if(route.name!=='player')toast(adding?'Добавлено в избранное':'Удалено из избранного',adding?'heart':'heartMinus');
+  };
+  if(pending?.dataset.id===id&&!pending.closest('[data-closing]'))closeSheet(true,update);
+  else if(route.name==='favorites'&&$('.overlay'))route.favoriteRefresh={index};
+  else update();
+}
+function restoreFavoriteSelection(index){
+  const items=activeCatalogItems(),key=currentKey(),scroll=$('#main')?.scrollTop||0;
+  const selected=items.find(a=>'card-'+a.id===key)||items.find(a=>a.id===selectedFavoritesId)||
+    items[Math.min(Math.max(0,index),items.length-1)];
+  selectInspectorId(selected?.id||null);
+  const target=key.startsWith('nav-')?key:selected?'card-'+selected.id:'home';
+  if(!selected)rememberTvRailOffset(0);
+  render(target,scroll);
+  if(tvCatalogRoute()&&document.activeElement?.matches('.home-poster-card'))revealHomeCard(document.activeElement,true);
+}
+function syncFavoriteRibbon(id){
+  for(const poster of document.querySelectorAll('.poster-card[data-action="detail"]')){
+    if(poster.dataset.id!==id)continue;
+    const slot=poster.querySelector('.poster-wrap');
+    const saved=route.name!=='favorites'&&nativeAccount()&&fav.has(id);
+    const label=poster.getAttribute('aria-label').replace(/\. В избранном$/,'');
+    poster.setAttribute('aria-label',label+(saved?'. В избранном':''));
+    if(!saved){slot.querySelector('.media-card-favorite')?.remove();continue;}
+    if(!slot.querySelector('.media-card-favorite')){
+      slot.insertAdjacentHTML('beforeend',favoriteRibbon());
+      animateUI(slot.querySelector('.media-card-favorite'),[{transform:'translateY(-65%)',opacity:0},{transform:'translateY(0)',opacity:1}],240);
     }
   }
 }
 function detailFilters(a,c){
-  const extra=(type,label,value)=>value?`<div class="detail-filter-row"><span class="detail-filter-label" id="detail-${type}-label">${label}</span><div class="od-cluster" role="group" aria-labelledby="detail-${type}-label">${metadataFilter(type,value,esc(value),'detail-'+type)}</div></div>`:'';
-  return `<div class="detail-filters od-stack"><div class="detail-filter-row"><span class="detail-filter-label" id="detail-genres-label">Жанры</span><div class="od-cluster" role="group" aria-labelledby="detail-genres-label">${(c.genres||a.genre||[]).map((g,i)=>metadataFilter('genre',g,esc(g),'detail-genre-'+i)).join('')}</div></div>${extra('director','Режиссёр',c.director)}${extra('author','Автор',c.author)}${extra('manga','Манга',c.manga)}</div>`;
+  const genres=c.genres||a.genre||[];
+  const extra=(type,label,value)=>value?`<div class="detail-filter-row"><span class="detail-filter-label" id="detail-${type}-label">${label}</span><div class="od-cluster" role="group" aria-labelledby="detail-${type}-label">${metadataFilter(c,type,value,'detail-'+type)}</div></div>`:'';
+  return `<div class="detail-filters od-stack">${genres.length?`<div class="detail-filter-row"><span class="detail-filter-label" id="detail-genres-label">Жанры</span><div class="od-cluster" role="group" aria-labelledby="detail-genres-label">${genres.map((g,i)=>metadataFilter(c,'genre',g,'detail-genre-'+i)).join('')}</div></div>`:''}${extra('director','Режиссёр',c.director)}${extra('author','Автор',c.author)}${extra('manga','Манга',c.manga)}</div>`;
 }
 
 // Название тайтла расположено над постером и информацией; размер --home-title,
@@ -1796,7 +1872,7 @@ function detailFilters(a,c){
 // Выводить текст безопасно через esc(); отсутствующую дату скрывать, не вычислять.
 function detailPublication(c){
   if(!c.updateText&&!c.publishedAt)return '';
-  return `<aside class="detail-update od-stack" aria-label="Обновление и публикация">${publicationText(c,'detail-publication-message','detail-publication-date')}</aside>`;
+  return `<aside class="detail-update od-stack" aria-label="Обновление и публикация">${publicationText({...c,updateText:releaseNotice(c)},'detail-publication-message','detail-publication-date')}</aside>`;
 }
 // Постер находится внутри раскрываемых сведений; переход Hero отключён.
 // UI Kit: ссылки франшизы идут ПОСЛЕ описания, публикации и сведений, ПЕРЕД сериями.
@@ -1822,8 +1898,9 @@ function detailWatchOrder(c){
     try{pageId=new URL(entry.url).pathname.match(/^\/(\d+)(?:-|\.html|\/|$)/)?.[1]}catch{return ''}
     const current=!!sourceId&&!!pageId&&pageId===String(sourceId);
     const id=pageId==='9576'?'frieren':[...siteCatalogItems,...relatedTitles].find(a=>String(a.sourceId)===pageId)?.id;
-    const label=entry.label+(current?', Открыто':'');
-    return `<li>${id?button(current?'current-part':'detail',label,'','btn watch-order-link'+(current?' is-current':''),`data-id="${esc(id)}" data-focus="watch-order-${i}" ${current?'aria-current="page"':''}`):`<p class="native-watch-order-unavailable">${esc(label)}</p>`}</li>`;
+    const label=esc(entry.label)+(current?' · Открыто':'');
+    if(current)return `<li><span class="native-watch-order-unavailable is-current" aria-current="page">${label}</span></li>`;
+    return `<li>${id?button('detail',label,'','btn watch-order-link',`data-id="${esc(id)}" data-focus="watch-order-${i}"`):`<p class="native-watch-order-unavailable">${label}</p>`}</li>`;
   }).join('')}</ol></section>`;
 }
 // На странице сериала нет «следующей серии»: запуск только из карточек выпусков.
@@ -1844,7 +1921,24 @@ function syncDetailDisclosureLayout(){
   if(!visible&&panel.contains(document.activeElement))toggle.focus({preventScroll:true});
   panel.hidden=!visible;panel.inert=!visible;panel.toggleAttribute('inert',!visible);
   toggle.setAttribute('aria-expanded',String(visible));
-  toggle.querySelector('span').textContent=visible?'Скрыть подробности':'Подробнее';
+  toggle.querySelector('span').textContent=toggle.getAttribute('aria-expanded')==='true'?'Свернуть':'Об аниме';
+}
+function syncStory(){
+  const story=$('.detail-information:not([hidden]) .detail-description');
+  if(!story)return;
+  const text=story.querySelector('p'),toggle=story.querySelector('.native-description-toggle');
+  const mobile=isCompactUI();
+  toggle.hidden=!mobile||(!route.storyOpen&&text.scrollHeight<=text.clientHeight+2);
+  story.tabIndex=!mobile&&(story.offsetHeight>innerHeight*.22||!!$('.no-playlist'))?0:-1;
+}
+function moveStory(direction){
+  const main=$('#main'),story=$('.detail-description');
+  const {top,bottom}=story.getBoundingClientRect();
+  const limit=main.clientHeight*.09;
+  const remainder=direction>0?bottom+limit-main.clientHeight:limit-top;
+  if(remainder<2)return false;
+  main.scrollTop+=direction*Math.min(remainder,main.clientHeight*.75);
+  return true;
 }
 function toggleDetailDisclosure(open=!detailDisclosureOpen()){
   if(route.name!=='detail')return;
@@ -1856,12 +1950,13 @@ function toggleDetailDisclosure(open=!detailDisclosureOpen()){
   const startOpacity=panel.hidden?0:Number(getComputedStyle(panel).opacity);
   cancelDetailDisclosureMotion();route[isCompactUI()?'mobileDetailsOpen':'detailsOpen']=!!open;
   toggle.setAttribute('aria-expanded',String(!!open));
-  toggle.querySelector('span').textContent=open?'Скрыть подробности':'Подробнее';
+  toggle.querySelector('span').textContent=toggle.getAttribute('aria-expanded')==='true'?'Свернуть':'Об аниме';
   // Закрываемая область сразу покидает фокус; анимация не оставляет невидимых кнопок.
   if(!open&&panel.contains(document.activeElement))focus('detail-more',true);
   panel.hidden=false;panel.inert=!open;panel.toggleAttribute('inert',!open);
   // The content is already in the local snapshot. Reveal it without a fake request
   // or skeleton flash. Animate measured height so the episode grid moves smoothly.
+  if(open)syncStory();
   const endHeight=open?panel.scrollHeight:0;
   panel.classList.add('is-animating');
   const animation=animateUI(panel,[
@@ -1879,51 +1974,77 @@ function toggleDetailDisclosure(open=!detailDisclosureOpen()){
 }
 // Initial TV focus is the latest actually available episode, not the planned count.
 // Descending numbers also handle gaps; explicit history keys take precedence in render().
+function episodeList(a){
+  const list=episodeNumbersDescending(a);
+  return route.firstEpisodes?list.reverse():list;
+}
+function episodeOrderButton(){
+  const first=!!route.firstEpisodes;
+  return button('episode-order',first?'С первой серии':'Сначала новые',first?'up':'down','btn episode-order',
+    `aria-label="Серии. ${first?'С первой серии. Показать новые первыми':'Сначала новые. Начать с первой серии'}"`);
+}
+function toggleEpisodeOrder(){
+  if(route.name!=='detail')return;
+  const grid=$('.episode-card-grid'),control=$('.episode-order');
+  if(!grid||!control)return;
+  route.firstEpisodes=!route.firstEpisodes;
+  for(const card of [...grid.children].reverse())grid.append(card);
+  control.outerHTML=episodeOrderButton();
+  if(!isCompactUI())focus('episode-order');
+  if(!reducedMotion.matches)animateUI(grid,[{opacity:.55,transform:'translateY(5px)'},{opacity:1,transform:'none'}],motion.fast);
+}
 function detailInitialFocus(){
   if(nativeState.detailStatus==='error')return 'retry-detail';
-  const latest=episodeNumbersDescending(item(route.id))[0];
-  return latest===undefined?'detail-more':'episode-'+latest;
+  const first=episodeList(item(route.id))[0];
+  if(first!==undefined)return 'episode-'+first;
+  if(nativeAccount())return 'favorite-toggle';
+  return $('.detail-information [data-action="filter"]')?.dataset.focus||'return-from-empty';
 }
 function detail(){
   const a=item(route.id);
-  // Detail data already lives in the snapshot: do not render a large poster skeleton
-  // and then replace it with the collapsed page. No deferred whole-page rerender.
-  if(nativeState.detailStatus==='loading'&&!nativeState.failDetail){
-    nativeState.detailStatus='ready';nativeState.detailCache.add(a.id);
-  }
   if(nativeState.detailStatus==='loading')return nativeDetailLoading(a);
   if(nativeState.detailStatus==='error')return nativeDetailError(a);
-  const c=catalogRecord(a),numbers=episodeNumbersDescending(a);
-  const rating=typeof c.rating==='number'?c.rating:null;
-  const description=c.description||a.desc||'Описание отсутствует в локальном снимке каталога.';
-  const visible=detailDisclosureOpen();
-  return `<div class="detail-page">
-    <h1 id="anime-title" class="anime-title detail-title">${esc(a.title)}</h1>
-        <div class="actions detail-actions">
-          ${button('detail-disclosure-toggle',visible?'Скрыть подробности':'Подробнее','chevron-right','btn detail-more',`data-focus="detail-more" aria-controls="detail-information" aria-expanded="${visible}"`)}
-          ${nativeAccount()?detailFavoriteButton(a.id):''}
+  const c=catalogRecord(a),numbers=episodeList(a);
+  const seen=numbers.filter(n=>episodeWatched(a,n)).length;
+  const rating=scoreOf(c);
+  const description=homeDescriptionText(c)||a.desc;
+  // При пустом плейлисте полезнее сразу показать сведения. Back возвращает в каталог.
+  const infoOnly=!numbers.length;
+  const visible=infoOnly||detailDisclosureOpen();
+  const topBack=infoOnly&&!nativeAccount()&&!isCompactUI()&&!c.sourceFilters?.length;
+  return `<div class="detail-page${infoOnly?' no-playlist':''}" data-art="${esc(a.id)}" style="--series-art:url(assets/${esc(a.id)}.jpg)">
+    ${infoOnly?unavailableNotice():tvRelease(c)}
+    <h1 id="anime-title" class="anime-title detail-title ${titleSize(a.title)}">${esc(displayTitle(a.title))}</h1>
+        <div class="actions detail-actions" ${infoOnly&&!nativeAccount()&&!topBack?'hidden':''}>
+          ${topBack?button('back','Вернуться','back','btn','data-focus="return-from-empty"'):infoOnly?'':button('detail-disclosure-toggle',visible?'Свернуть':'Об аниме','chevron-right','btn detail-more',`data-focus="detail-more" aria-controls="detail-information" aria-expanded="${visible}"`)}
+          ${detailFavoriteSlot(favoriteControl(a.id))}
         </div>
         <section id="detail-information" class="detail-information od-stack" role="region" aria-label="Подробная информация о сериале" ${visible?'':'hidden inert'}>
     <section class="detail-intro" aria-labelledby="anime-title">
       <div class="detail-poster">${poster(a)}</div>
       <div class="detail-overview od-stack">
-        ${rating!==null?`<div class="detail-filter-row detail-rating-row"><span class="detail-filter-label">Рейтинг</span><div class="od-cluster"><span class="detail-rating native-rating" aria-label="Рейтинг ${rating.toFixed(1)} из 10">${icon('star')}<strong>${rating.toFixed(1).replace('.',',')}</strong><span class="detail-rating-scale">/ 10</span></span></div></div>`:''}
-        <div class="detail-filter-row"><span class="detail-filter-label" id="detail-year-label">Год</span><div class="od-cluster" role="group" aria-labelledby="detail-year-label">${metadataFilter('year',String(a.year),String(a.year),'detail-year')}</div></div>
+        ${rating!==null?`<div class="detail-filter-row detail-rating-row"><span class="detail-filter-label">Рейтинг</span><div class="od-cluster"><span class="detail-rating native-rating" aria-label="Рейтинг ${rating.toFixed(1).replace('.',',')} из 10">${icon('star')}<strong>${rating.toFixed(1).replace('.',',')}</strong><span class="detail-rating-scale">/ 10</span></span></div></div>`:''}
+        ${a.year?`<div class="detail-filter-row"><span class="detail-filter-label" id="detail-year-label">Год</span><div class="od-cluster" role="group" aria-labelledby="detail-year-label">${metadataFilter(c,'year',String(a.year),'detail-year')}</div></div>`:''}
+        ${[["Формат",detailFormat(c)],["Озвучка",audioVariant(c)]].filter(([,text])=>text).map(([caption,text])=>`<div class="detail-filter-row detail-format"><span class="detail-filter-label">${caption}</span><span>${esc(text)}</span></div>`).join('')}
         ${detailFilters(a,c)}
       </div>
     </section>
-          <section class="detail-description ${nativeState.expandedDescription===a.id?'is-expanded':''}" aria-labelledby="description-title">
+          ${description?`<section class="detail-description ${route.storyOpen?'is-expanded':''}" aria-labelledby="description-title" data-focus="story" tabindex="-1">
             <h2 id="description-title">Сюжет</h2><p>${esc(description)}</p>
-            <button type="button" class="native-description-toggle touch-only" data-action="description-toggle" data-id="${a.id}" data-focus="description-toggle" aria-expanded="${nativeState.expandedDescription===a.id}">${nativeState.expandedDescription===a.id?'Свернуть описание':'Подробнее'}</button>
-          </section>
+            <button type="button" class="native-description-toggle touch-only" data-action="description-toggle" data-id="${a.id}" data-focus="description-toggle" aria-expanded="${!!route.storyOpen}">${route.storyOpen?'Свернуть':'Читать дальше'}</button>
+          </section>`:''}
           ${detailPublication(c)}
-          ${c.seriesInfo||c.voiceover?`<section class="detail-credits" aria-label="Сведения об аниме">${c.seriesInfo?`<p>${esc(c.seriesInfo)}</p>`:''}${c.voiceover?`<p>${esc(c.voiceover)}</p>`:''}</section>`:''}
     ${detailWatchOrder(c)}
     </section>
-    <section class="detail-episodes" aria-labelledby="episodes-title">
-      <div class="section-head"><h2 id="episodes-title">Серии</h2></div>
-      ${numbers.length?`<div class="od-grid episode-card-grid" data-grid>${numbers.map(n=>episode(a,n)).join('')}</div>`:`<div class="catalog-feedback"><h2>${a.sourceId?'Список серий не загружен':'Серии не найдены'}</h2><p>${a.sourceId?'В локальном снимке есть сведения об аниме, но нет списка выпусков. Это не означает, что серии ещё не вышли.':'Для этого аниме пока нет доступных выпусков.'}</p>${a.sourceId?button('back','Вернуться к каталогу','back','btn'):button('refresh-episodes','Обновить серии','refresh','btn',`data-id="${a.id}"`)}</div>`}
-    </section>
+    ${numbers.length?`<section class="detail-episodes" aria-label="Выпуски">
+      <div class="section-head"><h2 id="episodes-title">Серии</h2>
+        ${seen?`<span class="tv-seen">${icon('check')}Просмотрено ${seen} из ${numbers.length}</span>`:''}
+        ${numbers.length>1?episodeOrderButton():''}
+      </div>
+      <div class="od-grid episode-card-grid" data-grid>${numbers.map(n=>episode(a,n)).join('')}</div>
+    </section>`:topBack||isCompactUI()?'':`<section class="detail-episodes"><div class="catalog-feedback episode-empty">
+      ${button('back','Вернуться','back','btn','data-focus="return-from-empty"')}
+    </div></section>`}
   </div>`;
 }
 // TV Login / UI Kit: общий AppColors, AppMotion, радиусы controls и Lucide AppIcon.
@@ -1935,15 +2056,20 @@ function detail(){
 // и не выводить в консоль. Подключение реального AuthRepository — отдельная работа.
 // Технические пояснения остаются здесь, не возвращать их в пользовательский экран.
 function login(){
-  return `<main class="login tv-login"><section class="login-copy" aria-label="AniStar TV">${brand()}</section><form class="login-form" id="login" novalidate aria-labelledby="login-title"><h1 id="login-title">Вход в аккаунт</h1><div id="error-summary" role="alert"></div><div class="field"><label for="username">Логин</label><input id="username" data-focus="username" autocomplete="username" autocapitalize="none" spellcheck="false" required aria-describedby="username-error"><span id="username-error" class="error" aria-live="polite"></span></div><div class="field"><label for="password">Пароль</label><div class="password-field"><input id="password" data-focus="password" type="password" autocomplete="current-password" required aria-describedby="password-error"><button class="btn password-visibility" type="button" data-action="toggle-password" data-focus="toggle-password" aria-label="Показать пароль" aria-pressed="false">${icon('eye')}</button></div><span id="password-error" class="error" aria-live="polite"></span></div><div id="auth-error" class="auth-feedback" role="alert" aria-live="assertive"></div><div class="login-actions od-stack"><button class="btn primary" type="button" data-action="login-submit" data-focus="login-submit">Войти</button>${button('cancel-login','Отмена','','btn login-guest','data-focus="login-guest"')}</div></form></main>`;
-}
-function togglePasswordVisibility(){
-  const input=$('#password'),control=document.querySelector('[data-action="toggle-password"]');
-  if(!input||!control)return;
-  const reveal=input.type==='password';input.type=reveal?'text':'password';
-  control.innerHTML=icon(reveal?'eyeOff':'eye');
-  control.setAttribute('aria-label',reveal?'Скрыть пароль':'Показать пароль');
-  control.setAttribute('aria-pressed',String(reveal));
+  return `<main class="login tv-login">
+    ${entryArt()}<section class="login-copy" aria-label="AniStar TV">${brand()}</section>
+    <form class="login-form" id="login" novalidate autocomplete="off" aria-labelledby="login-title">
+      <h1 id="login-title">Вход в аккаунт</h1>
+      <p class="login-note">Для демо придумайте логин и пароль.</p>
+      ${loginField()}
+      ${loginField(true)}
+      <div id="auth-error" class="auth-feedback" role="alert"></div>
+      <div class="login-actions od-stack">
+        <button class="btn primary" type="submit" data-action="login-submit" data-focus="login-submit">Войти</button>
+        ${button('cancel-login','Отмена','','btn login-guest','data-focus="login-guest"')}
+      </div>
+    </form>
+  </main>`;
 }
 // Однозначные вертикальные переходы пульта. Глаз доступен вправо в конце пароля
 // или через Tab; в остальном стрелки Left/Right продолжают редактировать поле.
@@ -1962,88 +2088,91 @@ document.addEventListener('keydown',e=>{
   }
 },true);
 
-function fmt(n){n=Math.max(0,Math.floor(Number(n)||0));return Math.floor(n/60)+':'+String(n%60).padStart(2,'0')}
 // TV Player / UI Kit. Компоновка из Flutter PlayerOverlay:
 // lib/packages/features/player/presentation/widgets/player_overlay.dart.
-// Название/серия сверху; timeline снизу; play, seek, prev/next, время слева,
-// выбор серии/качество справа. Все иконки — общий AppIcon/Lucide.
+// Панели серий и качества открываются из шапки. В центре — просмотр и перемотка.
 // PlayerOverlay: актуальная Flutter-компоновка содержит Back-иконку и на ТВ.
 // 4 секунды — таймер исходного Flutter player_screen.dart. На паузе/в панели
 // управление не скрывать. Скрытые кнопки исключать из фокуса, OK/стрелки возвращают UI.
-// Тестовый трейлер Big Buck Bunny: WebM VP8/Vorbis — основной формат,
-// MP4 H.264/AAC — запасной. Не считать поддержку MP4 гарантированной в превью.
-// По запросу пользователя не включать MP4 в ассеты проекта; нужен доступ в интернет.
-// Источники: https://dl6.webmfiles.org/big-buck-bunny_trailer.webm
-// и https://media.w3.org/2010/05/bunny/trailer.mp4 — Blender Foundation,
-// Big Buck Bunny, CC BY 3.0. Только для теста UI; все серии запускают один этот ролик.
-// Реальные currentTime/duration и события media управляют UI вместо таймера демо.
-// При переносе во Flutter подключить нативный VideoPlayer и реальные URL серий.
-// SD/HD в HTML имитируют PlayerChoicesDialog; тестовый поток общий, фактическая смена HLS только во Flutter.
-// Для будущих ИИ: ссылки testSources ТОЛЬКО тестовые, не URL серий AniStar.
-// При реальной интеграции заменить их данными PlaybackSession, не оставлять в production.
-// Скрытие повторяет player_view.dart: AnimatedOpacity(AppMotion.fast), IgnorePointer,
-// ExcludeSemantics и ExcludeFocus. Скрывается весь overlay с затемнением, не VideoPlayer.
-// Таймер/пауза/scrubbing — player_screen.dart: _scheduleControlsHide/_onControlsTimer.
-// Скрыть overlay ≠ закрыть плеер: видео продолжает играть. Back вызывает возврат
-// к сериям (_backToEpisodes/maybePop), останавливает видео и удаляет таймер UI.
-// На ТВ не добавлять экранную кнопку возврата; onVideoTap только показывает UI.
-let playerControlsTimer=null,playerControlsVisible=true,playerTransportKey='toggle',playerScrubbing=false;
-let mediaDuration=0,mediaEpisodeKey='';
+// Один тихий локальный WebM для макета. Привязываем только по выбору серии.
+// В production этим управляет PlaybackSession. Смена качества здесь визуальная.
+let playerControlsTimer=null,playerControlsVisible=true,playerTransportKey='toggle';
+let playerSeek=null,mediaEpisodeKey='';
 const testVideo=document.createElement('video');
 testVideo.className='player-video';
-// HTTP 200 не означает поддержку кодека во встроенном браузере.
-// Выбирать формат через canPlayType; запрет play не скрывать и не обходить.
-const testSources=[
-  {url:'https://dl6.webmfiles.org/big-buck-bunny_trailer.webm',type:'video/webm; codecs="vp8, vorbis"'},
-  {url:'https://media.w3.org/2010/05/bunny/trailer.mp4',type:'video/mp4; codecs="avc1.4D401E, mp4a.40.2"'},
-  {url:'https://media.w3.org/2010/05/bunny/trailer.ogv',type:'video/ogg; codecs="theora, vorbis"'}
-];
-let testSourceIndex=testSources.findIndex(source=>testVideo.canPlayType(source.type)!=='');
-if(testSourceIndex<0)testSourceIndex=0;
-testVideo.src=testSources[testSourceIndex].url;
-let attemptedTestSources=new Set([testSourceIndex]);
-// UI Kit / PlaybackFeedback: паттерн Flutter PlayerRetryView/TvStateView.
-// Impeccable harden: понятная причина + действие, без кодов исключений на экране.
-// Технические детали остаются в console.warn, не в пользовательском сообщении.
-// loading — начальная загрузка; buffering — поверх текущего кадра без seek/reset.
-// При ошибке фокус на «Повторить», Back пульта возвращает к сериям. Экранного Back нет.
-// Только для просмотра макета: каждая новая сессия jujutsu («Магическая битва»)
-// намеренно начинает с ошибки. «Повторить» отключает имитацию и запускает тестовый URL.
-// Этот сценарий удалить при подключении реального PlaybackSession, не менять парсер.
+testVideo.playsInline=true;testVideo.tabIndex=-1;testVideo.preload='none';
+testVideo.setAttribute('aria-label','Демонстрационное видео — поезд в сумерках');
+const demoClip='assets/night-rail.webm';
+const demoCases=new Set(new URLSearchParams(location.search).getAll('demo'));
+const previewMinutes=Number(new URLSearchParams(location.search).get('minutes'));
+let demoTrack=null;
+// Только в витрине и по прямой демо-ссылке. Повторяем один локальный WebM,
+// чтобы оценивать длинные выпуски без второй копии видео и внешних запросов.
+// В обычном просмотре шкала всегда берёт длительность из самого файла.
+function repeatedClip(video,seconds){
+  let offset=0;
+  return {
+    get offset(){return offset;},
+    get duration(){return video.duration?seconds:0;},
+    get currentTime(){return offset+video.currentTime;},
+    set currentTime(value){
+      const span=video.duration;
+      offset=Math.max(0,Math.min(seconds-span,Math.floor(value/span)*span));
+      video.currentTime=value-offset;
+    },
+    advance(){
+      const next=offset+video.duration;
+      if(next>=seconds)return false;
+      this.currentTime=next;
+      return true;
+    }
+  };
+}
+nativeState.failStartup=demoCases.has('startup-error');
+nativeState.failDetail=demoCases.has('detail-error');
+let attemptedPlayback=false;
 let mediaState='ready',mediaFailureText='',simulatedVideoFailure=false,mediaStateTimer=null;
+// Временное ожидание сегмента не мешает выбрать другую позицию.
+function playerInteractive(){return mediaState==='ready'||mediaState==='buffering';}
 function renderPlaybackFeedback(){
   const main=$('.tv-player'),stage=$('#playback-feedback');
   if(route.name!=='player'||!main||!stage)return;
-  const failed=mediaState==='error',busy=['loading','buffering'].includes(mediaState);
+  const failed=mediaState==='error',busy=mediaState==='loading';
   main.classList.toggle('has-video-error',failed);
   main.dataset.mediaState=mediaState;
   const center=main.querySelector('.mobile-player-center');
-  if(center){center.inert=failed||busy||!playerControlsVisible;center.setAttribute('aria-hidden',String(failed||busy));}
+  if((busy||mediaState==='buffering')&&!playerControlsVisible)showPlayerControls(false);
+  if(center){center.inert=failed||busy||!playerControlsVisible;center.setAttribute('aria-hidden',String(failed||busy||!playerControlsVisible));}
   stage.setAttribute('aria-busy',String(busy));
-  stage.innerHTML=failed?`<section class="playback-feedback playback-failure" role="alert" aria-labelledby="video-error-title">${icon('alert')}<h2 id="video-error-title">Не удалось загрузить видео</h2><p>${esc(mediaFailureText)}</p>${button('retry-video','Повторить','refresh','btn primary')}</section>`:busy?`<div class="playback-feedback playback-wait" role="status">${icon('loading')}<p>${mediaState==='buffering'?'Буферизация…':'Загружаем видео…'}</p></div>`:'';
+  stage.innerHTML=failed?`<section class="playback-feedback playback-failure" role="alert" aria-labelledby="video-error-title">${icon('alert')}<h2 id="video-error-title">Не удалось загрузить видео</h2><p>${esc(mediaFailureText)}</p>${button('retry-video','Повторить','refresh','btn primary')}</section>`:busy?`<div class="playback-feedback playback-wait" role="status">${icon('loading')}<p>Загружаем видео…</p></div>`:'';
   const controls=main.querySelector('.playback');
-  if(controls){controls.inert=failed;failed?controls.setAttribute('aria-hidden','true'):controls.removeAttribute('aria-hidden');}
+  if(controls){controls.inert=failed||!playerControlsVisible;controls.inert?controls.setAttribute('aria-hidden','true'):controls.removeAttribute('aria-hidden');}
   if(failed){clearTimeout(playerControlsTimer);showPlayerControls(false);focus('retry-video',true);}
 }
 function setMediaState(next,message=''){
   clearTimeout(mediaStateTimer);mediaStateTimer=null;
   if(simulatedVideoFailure&&next!=='error')return;
   mediaState=next;mediaFailureText=message;
+  if(!playerInteractive())playerSeek?.deactivate();
   if(next!=='ready')clearTimeout(playerControlsTimer);
   renderPlaybackFeedback();
-  if(next==='ready')armPlayerControls();
+  if(next==='ready'){
+    if(!isCompactUI()&&playerControlsVisible&&!$('.overlay')&&
+      (document.activeElement===document.body||document.activeElement?.matches('.tv-player')))focus('toggle',true);
+    armPlayerControls();
+  }
 }
 function scheduleMediaWait(next){
   if(route.name!=='player'||simulatedVideoFailure||mediaState==='error')return;
   clearTimeout(mediaStateTimer);
-  mediaStateTimer=setTimeout(()=>{if(route.name==='player'&&!simulatedVideoFailure)setMediaState(next);},300);
+  mediaStateTimer=setTimeout(()=>{if(route.name==='player'&&!simulatedVideoFailure){if(testVideo.paused){allowPausedStart();return;}setMediaState(next);}},300);
 }
 function retryVideo(){
-  if(route.name!=='player')return;
-  simulatedVideoFailure=false;testVideo.pause();setMediaState('loading');
-  if(testVideo.error){attemptedTestSources=new Set([testSourceIndex]);testVideo.src=testSources[testSourceIndex].url;testVideo.load();}
-  if(testVideo.readyState>=2)setMediaState('ready');
-  focus('toggle',true);
+  if(route.name!=='player'||mediaState!=='error')return;
+  simulatedVideoFailure=false;
+  setMediaState('loading');
+  if(!testVideo.hasAttribute('src')||testVideo.error)testVideo.src=demoClip;
+  if(isCompactUI())focus('player-surface',true);
   toggleMedia();
 }
 function reportMediaFailure(error){
@@ -2057,21 +2186,8 @@ function reportMediaFailure(error){
   else if(code===3)message='Не удалось прочитать видео. Попробуйте загрузить его ещё раз.';
   else if(code===4||error?.name==='NotSupportedError')message='Источник недоступен или формат не поддерживается. Попробуйте ещё раз.';
   else message='Не удалось начать воспроизведение. Попробуйте ещё раз.';
-  console.warn('Test video playback',{source:testVideo.currentSrc||testVideo.src,mediaCode:code,detail:testVideo.error?.message||error?.message});
   testVideo.pause();setMediaState('error',message);
 }
-function tryAlternateTestSource(){
-  const next=testSources.findIndex((source,i)=>!attemptedTestSources.has(i)&&testVideo.canPlayType(source.type)!=='');
-  if(next<0)return false;
-  attemptedTestSources.add(next);testSourceIndex=next;mediaDuration=0;position=0;
-  testVideo.src=testSources[next].url;testVideo.load();
-  if(route.name==='player'){syncPlayerPosition();setMediaState('loading');}
-  return true;
-}
-testVideo.preload='metadata';testVideo.playsInline=true;testVideo.tabIndex=-1;
-testVideo.setAttribute('aria-label','Тестовый трейлер Big Buck Bunny');
-// Длительность и геометрию брать из metadata. SD/HD — локальная UI-имитация;
-// реальную смену источника выполняет Flutter PlaybackSession.
 function syncMediaButton(){
   if(route.name!=='player')return;
   const b=document.querySelector('[data-action="toggle"]');if(!b)return;
@@ -2080,82 +2196,129 @@ function syncMediaButton(){
   b.setAttribute('aria-label',label);b.setAttribute('title',label);b.setAttribute('aria-pressed',String(playing));
 }
 function mountTestVideo(){
-  if(route.name!=='player'){releasePlayerOrientation();clearTimeout(mediaStateTimer);mediaEpisodeKey='';testVideo.pause();return;}
+  if(route.name!=='player'){
+    releasePlayerOrientation();clearTimeout(mediaStateTimer);mediaEpisodeKey='';
+    demoTrack=null;testVideo.pause();return;
+  }
   const key=route.id+':'+route.episode;
   const changed=mediaEpisodeKey!==key;
-  if(changed){clearTimeout(mediaStateTimer);mediaEpisodeKey=key;testVideo.currentTime=0;position=0;simulatedVideoFailure=route.id==='jujutsu';mediaState=simulatedVideoFailure?'error':testVideo.readyState>=2?'ready':'loading';mediaFailureText=simulatedVideoFailure?'Не удалось подключиться к видео. Попробуйте загрузить серию ещё раз.':'';}
-  if(simulatedVideoFailure)testVideo.pause();
+  if(changed){
+    demoTrack=demoCases.has('seek')&&[24,60].includes(previewMinutes)?repeatedClip(testVideo,previewMinutes*60):null;
+    playerTransportKey=centerKey='toggle';
+    clearTimeout(mediaStateTimer);
+    mediaEpisodeKey=key;
+    simulatedVideoFailure=demoCases.has('video-error')&&!attemptedPlayback;
+    attemptedPlayback=true;
+    mediaState=simulatedVideoFailure?'error':testVideo.readyState>=2?'ready':'loading';
+    mediaFailureText=simulatedVideoFailure?'Повторите попытку или выберите другую серию.':'';
+    if(testVideo.readyState)testVideo.currentTime=0;
+  }
   const host=$('.tv-player');if(host&&!host.contains(testVideo))host.prepend(testVideo);
-  mediaDuration=Number.isFinite(testVideo.duration)?testVideo.duration:0;
-  syncPlayerPosition();syncMediaButton();renderPlaybackFeedback();
+  playerSeek=window.AniStarSeek.attach({
+    root:host,video:testVideo,track:demoTrack||testVideo,reduced:reducedMotion,
+    available:()=>route.name==='player'&&playerInteractive()&&!app.inert,
+    reveal:()=>{cancelPlayerTap();showPlayerControls(false);},idle:armPlayerControls
+  });
+  syncMediaButton();renderPlaybackFeedback();
+  if(simulatedVideoFailure){testVideo.pause();return;}
+  // Прямая ссылка из handoff. Обычный запуск серии всегда начинается с нуля.
+  if(changed&&demoCases.delete('seek')){
+    const preview=route;
+    testVideo.addEventListener('loadedmetadata',()=>{
+      if(route!==preview||!Number.isFinite(testVideo.duration))return;
+      const track=demoTrack||testVideo;
+      track.currentTime=track.duration/2;
+      if(!isCompactUI()&&!app.inert)focus('timeline',true);
+    },{once:true});
+    testVideo.preload='auto';
+    testVideo.src=demoClip;
+    return;
+  }
+  if(!testVideo.hasAttribute('src')||testVideo.error)testVideo.src=demoClip;
+  if(changed&&testVideo.paused)toggleMedia();
 }
 function toggleMedia(){
-  if(simulatedVideoFailure||mediaState==='error')return;
-  if(testVideo.paused){
-    if(testVideo.ended)testVideo.currentTime=0;
-    if(testVideo.readyState<2)scheduleMediaWait('loading');
-    const requestedSource=testVideo.src;
-    testVideo.play().catch(error=>{if(requestedSource!==testVideo.src)return;if(error.name==='NotSupportedError'&&tryAlternateTestSource())return;reportMediaFailure(error);});
-  }else testVideo.pause();
+  if(route.name!=='player'||simulatedVideoFailure||mediaState==='error')return;
+  if(!testVideo.paused){testVideo.pause();return;}
+  if(testVideo.ended)(demoTrack||testVideo).currentTime=0;
+  if(testVideo.readyState<2)scheduleMediaWait('loading');
+  const key=mediaEpisodeKey;
+  testVideo.play().catch(error=>{if(key===mediaEpisodeKey)reportMediaFailure(error);});
 }
-function seekMedia(value){
-  if(!mediaDuration)return;
-  position=Math.max(0,Math.min(mediaDuration,value));testVideo.currentTime=position;
-  syncPlayerPosition();armPlayerControls();
+// Некоторые WebView до первого нажатия отдают только метаданные.
+ // Не прячем кнопку запуска в ожидании canplay при остановленном видео.
+function allowPausedStart(){
+  clearTimeout(mediaStateTimer);
+  mediaStateTimer=setTimeout(()=>{
+    if(route.name==='player'&&testVideo.paused&&mediaState==='loading'&&!testVideo.error)setMediaState('ready');
+  },1200);
 }
-testVideo.addEventListener('loadedmetadata',()=>{mediaDuration=testVideo.duration;quality=nativeState.quality;const b=document.querySelector('[data-action="quality"]');if(b){b.querySelector('span').textContent=quality;b.setAttribute('aria-label','Качество: '+quality);}syncPlayerPosition();});
-testVideo.addEventListener('timeupdate',()=>{if(route.name==='player'){position=testVideo.currentTime;if(playerControlsVisible)syncPlayerPosition();}});
-testVideo.addEventListener('play',()=>{if(simulatedVideoFailure){testVideo.pause();return;}playing=true;syncMediaButton();armPlayerControls();});
-testVideo.addEventListener('pause',()=>{playing=false;syncMediaButton();if(route.name==='player')showPlayerControls();});
-testVideo.addEventListener('ended',()=>{playing=false;syncMediaButton();showPlayerControls();});
-testVideo.addEventListener('error',()=>{if(simulatedVideoFailure)return;if(!tryAlternateTestSource())reportMediaFailure(testVideo.error);});
+testVideo.addEventListener('loadedmetadata',()=>{
+  if(route.name==='player'&&testVideo.paused&&mediaState==='loading')setMediaState('ready');
+});
+testVideo.addEventListener('play',()=>{if(route.name!=='player'||simulatedVideoFailure){testVideo.pause();return;}playing=true;syncMediaButton();armPlayerControls();});
+testVideo.addEventListener('pause',()=>{if(!testVideo.paused)return;playing=false;syncMediaButton();if(route.name==='player'){if(mediaState==='buffering')setMediaState('ready');showPlayerControls();}});
+testVideo.addEventListener('ended',()=>{
+  if(route.name==='player'&&demoTrack?.advance()){toggleMedia();return;}
+  playing=false;syncMediaButton();showPlayerControls();
+});
+testVideo.addEventListener('error',()=>reportMediaFailure(testVideo.error));
 testVideo.addEventListener('loadstart',()=>scheduleMediaWait('loading'));
 testVideo.addEventListener('waiting',()=>scheduleMediaWait(testVideo.currentTime>0?'buffering':'loading'));
 testVideo.addEventListener('stalled',()=>{if(playing)scheduleMediaWait('buffering');});
 testVideo.addEventListener('canplay',()=>{if(route.name==='player')setMediaState('ready');});
 testVideo.addEventListener('playing',()=>{if(route.name==='player')setMediaState('ready');});
-// UI Kit / PlayerIcon: ВСЕ значки плеера — Lucide через общий icon()/AppIcon.
-// play/pause → LucideIcons.play/pause; перемотка → rotateCcw/rotateCw;
-// предыдущая/следующая серия → skipBack/skipForward; список серий → listVideo.
-// Это те же AppIcon, stroke и currentColor, что в каталоге, меню и избранном.
-// При смене play↔pause также вызывать icon(), не вставлять системный символ.
-// Flutter: использовать lucide_icons_flutter; не возвращать Material/Cupertino
-// иконки из прежнего PlayerOverlay. Кнопка качества остаётся текстовой меткой.
-function playerControl(action,label,ic,attrs=''){
-  return `<button class="btn player-control" data-action="${action}" data-focus="${action}" aria-label="${esc(label)}" title="${esc(label)}" ${attrs}>${icon(ic)}<span class="sr-only">${esc(label)}</span></button>`;
-}
+// Один набор кнопок для пульта и касаний. При повороте видео остаётся в DOM.
 function player(){
-  const a=item(route.id);
-  return `<main class="player tv-player" tabindex="-1" data-focus="player-surface" aria-label="Видеоплеер"><div class="player-chrome"><header class="player-top">${button('back','К сериям','back','btn player-back','aria-label="К сериям"')}<div class="od-field"><h1 class="player-title">${esc(a.title)}</h1><span class="player-episode">Серия ${route.episode}</span></div><div class="mobile-player-tools touch-only" aria-label="Серия и качество"></div>${button('rotate-player','Повернуть экран','rotateScreen','btn touch-only player-rotate','aria-label="Повернуть экран"')}</header><div class="mobile-player-center touch-only" role="group" aria-label="Воспроизведение и перемотка"></div><div id="playback-feedback" class="player-stage" aria-live="polite"></div><section class="playback" aria-label="Управление воспроизведением"><label for="timeline" class="sr-only">Позиция воспроизведения</label><input class="timeline" data-focus="timeline" id="timeline" type="range" min="0" max="${mediaDuration||1}" step="0.1" value="${position}" aria-valuetext="${fmt(position)}"><div class="controls"><div class="transport player-transport">${playerControl('toggle',playing?'Пауза':'Воспроизвести',playing?'pause':'play',`aria-pressed="${playing}"`)}${playerControl('rewind','Назад на 10 секунд','seekBack')}${playerControl('forward','Вперёд на 10 секунд','seekForward')}${nativeAdjacentEpisode(a,Number(route.episode),'previous')!==null?playerControl('previous','Предыдущая серия','previous'):''}${nativeAdjacentEpisode(a,Number(route.episode),'next')!==null?playerControl('next','Следующая серия','next'):''}<div class="player-time od-nowrap" aria-label="Время воспроизведения"><span id="position">${fmt(position)}</span><span class="player-time-total" id="duration"> / ${mediaDuration?fmt(mediaDuration):'—:—'}</span></div></div><div class="transport player-settings">${playerControl('episodes','Выбрать серию','episodeList')}${button('quality',quality,'','btn player-quality',`aria-label="Качество: ${quality}"`)}</div></div></section></div></main>`;
+  const a=item(route.id),n=Number(route.episode);
+  const name=a.episodeRecords?.find(e=>e.number===n)?.title?.trim();
+  const caption=name&&name.toLowerCase()!=='серия '+n?' · '+name:'';
+  const adjacent=(key,label)=>{
+    const other=nativeAdjacentEpisode(a,n,key);
+    if(other===null)return '';
+    return button(key,'Серия '+other,key,'btn player-control adjacent-episode player-frame',`aria-label="${label}, ${other}"`);
+  };
+  return `<main class="player tv-player" tabindex="-1" data-focus="player-surface" aria-label="Видеоплеер">
+    <div class="player-chrome">
+      <header class="player-top">
+        ${button('back','К сериям','back','btn player-back player-frame','aria-label="К сериям" title="К сериям"')}
+        <div class="od-field">
+          <h1 class="player-title" title="${esc(displayTitle(a.title))}">${esc(displayTitle(a.title))}</h1>
+          <span class="player-episode">Серия ${n}${esc(caption)}</span>
+        </div>
+        <div class="mobile-player-tools" role="group" aria-label="Серия и качество">
+          ${button('episodes','Серии','episodeList','btn player-control episodes-control player-frame','aria-label="Выбрать серию"')}
+          ${button('quality',quality,'playerSettings','btn player-quality player-frame',`aria-label="Качество: ${quality}" title="Качество видео"`)}
+        </div>
+        ${button('rotate-player','Повернуть экран','rotateScreen','btn touch-only player-rotate player-frame','aria-label="Повернуть экран"')}
+      </header>
+      <div class="mobile-player-center" role="group" aria-label="Воспроизведение и перемотка">
+        ${seekControl('rewind')}
+        ${playerControl('toggle',playing?'Пауза':'Воспроизвести',playing?'pause':'play',`aria-pressed="${playing}"`)}
+        ${seekControl('forward')}
+      </div>
+      <div id="playback-feedback" class="player-stage" aria-live="polite"></div>
+      <section class="playback" aria-label="Управление воспроизведением">
+        ${seekLine()}
+        <div class="controls"><div class="transport player-transport">
+          <div class="player-time od-nowrap" aria-label="Время воспроизведения"><span id="position">0:00</span><span class="player-time-total" id="duration"> / —:—</span><span class="buffer-wait" role="status">${icon('loading')}<span>Буферизация…</span></span></div>
+          ${adjacent('previous','Предыдущая серия')}${adjacent('next','Следующая серия')}
+        </div></div>
+      </section>
+    </div>
+  </main>`;
 }
-// HandheldPlayer / источник компоновки и размеров:
-// Flutter features/player/presentation/widgets/mobile_player_controls.dart:
-// MobilePlayerControlButton = 48×48, glyph 26; центральный Play = 64×64, glyph 36.
-// В прототипе все glyph — Lucide/AppIcon; шапка содержит серии, качество и поворот.
-// Для будущих ИИ: команды/узлы кнопок общие с ТВ. Перемещаем реальные элементы,
-// НЕ создаём вторую копию toggle/quality/episodes и не монтируем видео заново.
-// Центр — rewind / play / forward, низ — timeline + previous/next/time.
-// Поворот/fullscreen не вызывает render(), не сбрасывает позицию или PlaybackSession.
 function arrangePlayerControls(){
-  const main=$('.tv-player');
-  if(!main){document.body.classList.remove('handheld-playback');return;}
-  const handheld=isCompactUI()||playerFullscreenOwned;
-  main.classList.toggle('handheld-player',handheld);
+  const main=$('.tv-player'),handheld=!!main&&(isCompactUI()||playerFullscreenOwned);
   document.body.classList.toggle('handheld-playback',handheld);
-  const center=main.querySelector('.mobile-player-center'),tools=main.querySelector('.mobile-player-tools');
-  const transport=main.querySelector('.player-transport'),settings=main.querySelector('.player-settings');
-  if(!center||!tools||!transport||!settings)return;
-  const control=action=>main.querySelector(`[data-action="${action}"]`);
-  const centerOrder=handheld?['rewind','toggle','forward']:['toggle','rewind','forward'];
-  if(handheld){
-    for(const action of centerOrder)center.append(control(action));
-    for(const action of ['episodes','quality'])tools.append(control(action));
-  }else{
-    const previous=control('previous');
-    for(const action of centerOrder)transport.insertBefore(control(action),previous);
-    for(const action of ['episodes','quality'])settings.append(control(action));
+  main?.classList.toggle('handheld-player',handheld);
+  if(main)syncRotateLabel();
+  const picker=$('.overlay:not([data-closing]) .episode-picker');
+  if(main&&picker&&handheld===!!picker.closest('.episode-panel')){
+    const selected=currentKey();
+    openPlayerEpisodes();
+    if(selected.startsWith('episode-'))focus(selected);
   }
-  syncRotateLabel();
 }
 function syncRotateLabel(){
   const button=$('[data-action="rotate-player"]');if(!button)return;
@@ -2213,15 +2376,27 @@ document.addEventListener('fullscreenchange',()=>{
   }
   arrangePlayerControls();
 });
-window.addEventListener('resize',()=>{if(route.name==='player')syncRotateLabel();},{passive:true});
+// При повороте сохраняем текущую строку даже если изменилась высота панели.
+let layoutFrame=0;
+window.addEventListener('resize',()=>{
+  if(route.name==='player')syncRotateLabel();
+  if(!['player','detail'].includes(route.name))return;
+  cancelAnimationFrame(layoutFrame);
+  layoutFrame=requestAnimationFrame(()=>{
+    const active=document.activeElement;
+    if(route.name==='detail')syncStory();
+    const card=active?.closest('[data-episode]')||$('.episode-picker [aria-current="step"]');
+    if(card&&!card.closest('[inert]'))card.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+  });
+},{passive:true});
 function armPlayerControls(){
   clearTimeout(playerControlsTimer);
-  if(route.name!=='player'||!playing||!playerControlsVisible||playerScrubbing||mediaState!=='ready'||document.hidden||$('.overlay'))return;
+  if(route.name!=='player'||!playing||!playerControlsVisible||playerSeek?.active()||mediaState!=='ready'||document.hidden||$('.overlay'))return;
   playerControlsTimer=setTimeout(hidePlayerControls,4000);
 }
 function hidePlayerControls(){
-  if(route.name!=='player'||!playing||playerScrubbing||mediaState!=='ready'||document.hidden||$('.overlay'))return;
-  playerTransportKey=document.activeElement?.closest('.controls')?currentKey():playerTransportKey;
+  if(route.name!=='player'||!playing||playerSeek?.active()||mediaState!=='ready'||document.hidden||$('.overlay'))return;
+  playerTransportKey=document.activeElement?.closest('.player-chrome')?currentKey():playerTransportKey;
   playerControlsVisible=false;
   const main=$('.tv-player');if(!main)return;
   for(const region of main.querySelectorAll('.player-top,.mobile-player-center,.playback')){region.inert=true;region.setAttribute('aria-hidden','true');}
@@ -2229,68 +2404,114 @@ function hidePlayerControls(){
 }
 function showPlayerControls(restore=true){
   if(route.name!=='player')return;
-  const wasHidden=!playerControlsVisible;playerControlsVisible=true;syncPlayerPosition();
+  const wasHidden=!playerControlsVisible;playerControlsVisible=true;playerSeek?.sync();
   const main=$('.tv-player');if(!main)return;
   main.classList.remove('controls-hidden');
   for(const region of main.querySelectorAll('.player-top,.mobile-player-center,.playback')){region.inert=false;region.removeAttribute('aria-hidden');}
-  const center=main.querySelector('.mobile-player-center');if(center)center.inert=mediaState!=='ready';
+  const center=main.querySelector('.mobile-player-center');if(center)center.inert=!playerInteractive();
   if(mediaState==='error'){const playback=main.querySelector('.playback');playback.inert=true;playback.setAttribute('aria-hidden','true');}
   if(wasHidden&&restore&&!focus(playerTransportKey,true))focus('toggle',true);
   armPlayerControls();
 }
-function syncPlayerPosition(){
-  const range=$('#timeline');
-  if(range){range.max=mediaDuration||1;range.disabled=!mediaDuration;range.value=position;range.setAttribute('aria-valuetext',fmt(position)+' из '+fmt(mediaDuration));}
-  if($('#duration'))$('#duration').textContent=' / '+(mediaDuration?fmt(mediaDuration):'—:—');
-  if($('#position'))$('#position').textContent=fmt(position);
-}
-// Явные ряды навигации как в Flutter: timeline ↔ транспорт. Без геометрического
-// поиска, который может перескочить через кнопки. Уход вверх/вниз возвращает видео.
+// Ряды соответствуют экрану. Выбор в центре сохраняется при переходе к шкале.
+let centerKey='toggle';
 document.addEventListener('keydown',e=>{
   if(route.name!=='player'||$('.overlay'))return;
-  if($('.handheld-player'))return; // На touch-layout доступны обычные Tab/геометрическая навигация.
-  if(mediaState==='error'){if(e.key.startsWith('Arrow')||e.key==='Tab'){e.preventDefault();e.stopImmediatePropagation();focus('retry-video',true);}return;}
+  playerSeek?.keydown(e);
+  if(e.defaultPrevented||$('.handheld-player'))return;
   const ok=['Enter',' ','Select','Accept'].includes(e.key),arrow=e.key.startsWith('Arrow');
-  if(!ok&&!arrow)return;
-  if(!playerControlsVisible){e.preventDefault();e.stopImmediatePropagation();held=null;showPlayerControls();return;}
+  const media=['MediaPlay','MediaPause','MediaPlayPause'].includes(e.key);
+  if(!ok&&!arrow&&!media&&e.key!=='Tab')return;
+  const consume=()=>{e.preventDefault();e.stopImmediatePropagation();cancelRemotePress();};
+  if(media||(ok&&(!playerControlsVisible||document.activeElement?.matches('#timeline,.tv-player,[data-action="toggle"]')))){
+    consume();
+    if(e.repeat||!playerInteractive())return;
+    // На скрытом видео OK всегда управляет воспроизведением. Не активировать
+    // прежний Back или переход серии повторным нажатием.
+    if(!playerControlsVisible){showPlayerControls(false);focus('toggle',true);}
+    if((e.key==='MediaPlay'&&!testVideo.paused)||(e.key==='MediaPause'&&testVideo.paused))return;
+    toggleMedia();return;
+  }
+  if(!playerControlsVisible){
+    consume();showPlayerControls(false);
+    focus(e.key==='ArrowDown'?'timeline':e.key==='ArrowUp'?'episodes':'toggle',true);return;
+  }
   armPlayerControls();
   if(!arrow)return;
-  e.preventDefault();e.stopImmediatePropagation();
-  const current=document.activeElement;
-  if(current?.id==='timeline'){
-    if(['ArrowLeft','ArrowRight'].includes(e.key)){seekMedia(position+(e.key==='ArrowLeft'?-10:10));}
-    else if(e.key==='ArrowDown'){if(!focus(playerTransportKey,true))focus('toggle',true);}
-    else hidePlayerControls();
+  consume();
+  const rows=[['back','episodes','quality'],mediaState==='error'?['retry-video']:['rewind','toggle','forward'],['timeline'],['previous','next']]
+    .map(keys=>keys.filter(k=>{
+      const node=document.querySelector(`.tv-player [data-focus="${k}"]`);
+      return node&&!node.disabled&&!node.closest('[inert]')&&node.getClientRects().length&&getComputedStyle(node).visibility==='visible';
+    })).filter(row=>row.length);
+  const key=currentKey(),i=rows.findIndex(r=>r.includes(key));
+  if(i<0){focus('toggle',true)||focus('retry-video',true)||focus('back',true);return;}
+  const row=rows[i],col=row.indexOf(key);
+  if(row.includes('toggle'))centerKey=key;
+  if(e.key==='ArrowLeft'||e.key==='ArrowRight'){
+    const target=row[col+(e.key==='ArrowLeft'?-1:1)];
+    if(target)focus(target,true);
+    if(!e.repeat&&row.includes('toggle')&&(!target||key==='toggle')){
+      playerSeek?.armArrow(e.key,document.activeElement);
+    }
     return;
   }
-  const controls=[...document.querySelectorAll('.controls button:not(:disabled)')];
-  const index=controls.indexOf(current);
-  if(e.key==='ArrowUp'){playerTransportKey=currentKey();focus('timeline',true);}
-  else if(e.key==='ArrowDown')hidePlayerControls();
-  else controls[Math.max(0,Math.min(controls.length-1,index+(e.key==='ArrowLeft'?-1:1)))]?.focus();
+  const next=rows[i+(e.key==='ArrowUp'?-1:1)];
+  if(!next)return;
+  const target=next.includes('toggle')?centerKey:next.includes('episodes')?
+    (key==='rewind'?'back':key==='forward'?'quality':'episodes'):next[0];
+  focus(target,true);
 },true);
-document.addEventListener('pointermove',e=>{if(route.name==='player'&&e.target.closest('.tv-player')&&!$('.overlay'))showPlayerControls();});
-document.addEventListener('click',e=>{if(route.name==='player'&&!$('.overlay')&&e.target.closest('.tv-player')&&!e.target.closest('button,input'))showPlayerControls();});
-document.addEventListener('pointerdown',e=>{
-  if(route.name!=='player'||$('.overlay'))return;
-  if(e.target.id==='timeline'){playerScrubbing=true;clearTimeout(playerControlsTimer);}
-  else if(e.target.closest('.tv-player'))showPlayerControls();
+document.addEventListener('pointermove',e=>{
+  if(route.name!=='player'||e.pointerType!=='mouse'||!e.target.closest('.tv-player')||$('.overlay')||playerSeek?.active())return;
+  showPlayerControls();
+  const target=e.target.closest('.tv-player:not(.handheld-player) .player-frame');
+  if(target&&!e.buttons&&target!==document.activeElement)target.focus({preventScroll:true});
 });
-function finishPlayerScrubbing(){if(!playerScrubbing)return;playerScrubbing=false;if(route.name==='player')showPlayerControls();}
-document.addEventListener('pointerup',finishPlayerScrubbing);
-document.addEventListener('pointercancel',finishPlayerScrubbing);
+document.addEventListener('click',e=>{
+  if(route.name==='player'&&!$('.overlay')&&e.target.closest('.tv-player:not(.handheld-player)')&&!e.target.closest('button,input'))showPlayerControls();
+});
+let playerTap=null;
+function cancelPlayerTap(){clearTimeout(playerTap?.timer);playerTap=null;}
+document.addEventListener('pointerdown',e=>{
+  if(e.target.closest('.tv-player button,.seek-line'))cancelPlayerTap();
+});
+document.addEventListener('pointerup',e=>{
+  if(!e.target.closest('.handheld-player')||e.target.closest('button,input,.playback,.player-top')||
+    !playerInteractive()||$('.overlay'))return;
+  const now=performance.now(),side=e.clientX/innerWidth;
+  const delta=side<.4?-seekStep:side>.6?seekStep:0;
+  if(delta&&playerTap?.delta===delta&&now-playerTap.time<320&&Math.hypot(e.clientX-playerTap.x,e.clientY-playerTap.y)<64){
+    playerSeek?.nudge(Math.sign(delta));
+    playerTap={time:now,x:e.clientX,y:e.clientY,delta,timer:setTimeout(cancelPlayerTap,320)};
+    return;
+  }
+  cancelPlayerTap();
+  const hide=playerControlsVisible&&playing;
+  if(!hide)showPlayerControls(false);
+  if(!delta){if(hide)hidePlayerControls();return;}
+  playerTap={time:now,x:e.clientX,y:e.clientY,delta,timer:setTimeout(()=>{
+    if(hide&&!$('.overlay'))hidePlayerControls();playerTap=null;
+  },320)};
+});
+document.addEventListener('pointercancel',cancelPlayerTap);
 document.addEventListener('visibilitychange',()=>{
-  if(document.hidden){clearTimeout(playerControlsTimer);playerScrubbing=false;if(route.name==='player')testVideo.pause();}
+  if(document.hidden){
+    playerSeek?.deactivate();cancelPlayerTap();clearTimeout(playerControlsTimer);
+    if(route.name==='player')testVideo.pause();
+  }
 });
 
 // Выбирать видимый вариант навигации: скрытый sidebar не получает фокус на телефоне.
 function focus(key,prevent=false){const el=[...document.querySelectorAll('[data-focus]')].find(b=>b.dataset.focus===key&&!b.disabled&&!b.closest('[inert],[hidden]')&&b.getClientRects().length&&getComputedStyle(b).visibility!=='hidden');if(el){const restoring=restoringTvCatalogFocus;restoringTvCatalogFocus=prevent&&!!el.closest('.home-poster-rail');el.focus({preventScroll:true});restoringTvCatalogFocus=restoring;if(!prevent){if(el.closest('.home-poster-rail'))revealHomeCard(el);else el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});}return true}return false;}
 function currentKey(){return document.activeElement?.dataset.focus||''}
 function render(key='',scroll=0){
+  if(nativeState.lastRoute!==route.name)$('.toast')?.remove();
+  cancelPlayerTap();playerSeek?.dispose();playerSeek=null;
   cancelDetailDisclosureMotion();
   cancelHomeRailMove();
-  clearTimeout(playerControlsTimer);playerScrubbing=false;playerControlsVisible=true;cancelInspectorUpdate();cancelInspectorAnimations();
-  const previousRoute=renderedRoute;clearInterval(timer);closeSheet(false);
+  clearTimeout(playerControlsTimer);playerControlsVisible=true;cancelInspectorUpdate();cancelInspectorAnimations();
+  const previousRoute=renderedRoute;closeSheet(false);
   const view=({home,favorites,genres,browse,detail,login,player,search,intro:nativeIntro,startup:nativeStartup,logs:nativeLogs}[route.name]||nativeRouteError)();
   const standalone=['intro','startup','login','player'].includes(route.name);
   app.innerHTML=standalone?view:route.name==='logs'?`<main class="native-logs-route home-shell" id="main" tabindex="-1">${view}</main>`:`<div class="shell home-shell ${menuExpanded?'menu-is-open':''}">${menu()}${compactHeader()}<div class="menu-scrim" aria-hidden="true"></div><main class="main home-main ${tvCatalogRoute()?'home-stage ':''}${route.name==='favorites'?'favorites-main':route.name==='genres'?'genres-main':route.name==='detail'?'detail-main':''}" id="main" tabindex="-1">${view}</main>${compactNavigation()}</div>`;
@@ -2300,49 +2521,82 @@ function render(key='',scroll=0){
   if(route.name==='detail'&&nativeState.detailStatus==='loading'&&!key){$('#main')?.focus({preventScroll:true});}
   else if(isCompactUI()&&!key){($('#main')||$('.tv-player')||$('main'))?.focus({preventScroll:true});}
   else if(!focus(key||initial,!!scroll||!!key&&tvCatalogRoute())){const target=focusables(app).find(n=>!n.closest('.sidebar'));target?.focus({preventScroll:true});}
-  if(route.name==='browse'&&!key&&(genreCatalogError()||!activeCatalogItems().length))focus(genreCatalogError()?'retry-genre':'nav-genres',true);
+  if(route.name==='detail'&&!key&&$('.no-playlist')&&currentKey()!=='return-from-empty')$('#main').scrollTop=0;
+  if(route.name==='browse'&&route.catalogRetrying&&tvCatalogRoute())$('#main')?.focus({preventScroll:true});
+  else if(route.name==='browse'&&!key&&!isCompactUI()&&(genreCatalogError()||!activeCatalogItems().length))
+    focus(genreCatalogError()?'retry-genre':'browse-back',true);
   if(genreSessionExpired())focus('session-login',true);
   mountTestVideo();armPlayerControls();setupCatalogObserver();syncMenuFocus();animateRoute(previousRoute);renderedRoute=route.name+':'+(route.id||(route.filterType?route.filterType+':'+route.genre:route.genre)||'');
   nativeState.lastRoute=route.name;
 }
-// TV / SectionNavigation — общий контракт для будущих ИИ и Flutter UI Kit.
-// Up/Down в раскрытом меню ТОЛЬКО выбирают пункт фокусом, не меняют экран.
-// Только OK/Select/клик подтверждает раздел: открыть его с начала и передать фокус
-// первому аниме/жанру. Новый вход в поиск запрашивает IME, повторный — только фокус.
-// Меню сворачивается
-// существующим syncMenuFocus(), когда фокус уходит из sidebar, без таймера/дубликата.
-// Пустое избранное: действие «Перейти на главную». Если содержимого/действий нет,
-// фокус остаётся на выбранном пункте меню; скелетоны не получают фокус.
-// На handheld не переносить ТВ-фокус на карточку: render() оставляет обычный
-// touch-сценарий, без прыжка прокрутки и вызова клавиатуры.
-// Flutter: после появления содержимого requestFocus первого доступного FocusNode;
-// selected destination и focused item — независимы, не выбирать route на onFocus.
-// Это ТОЛЬКО подтверждение корневого раздела. Возврат из detail по-прежнему
-// восстанавливает конкретный focus key и scroll из history, не вызывает эту функцию.
+// Меню меняет раздел только по OK. Фокус храним отдельно от анимированного
+// описания, чтобы быстрый выход из ленты не возвращал предыдущий постер.
+const tvSectionFocus=new Map();
+function returnToContent(){
+  const main=$('#main');
+  if(!main)return;
+  const saved=focusables(main).find(el=>el.dataset.focus===lastContent);
+  if(saved&&focus(lastContent,true))return;
+  if(route.name==='detail'&&nativeState.detailStatus!=='loading'&&focus(detailInitialFocus()))return;
+  if(route.name==='search'&&focus('search-query'))return;
+  const selected=main.querySelector('.home-poster-card.is-selected');
+  (selected||focusables(main)[0]||main).focus({preventScroll:true});
+}
+function saveRootScroll(){
+  const offset=(route.name==='search'?$('#search-body'):$('#main'))?.scrollTop||0;
+  if(isCompactUI()&&['home','genres','favorites','search'].includes(route.name)){
+    nativeState.rootScroll??={};
+    nativeState.rootScroll[route.name]=offset;
+  }
+  return offset;
+}
 function activateSection(name){
   if(!['home','favorites','genres','search'].includes(name))return;
   if(name==='favorites'&&!nativeAccount()){requestNativeLogin(name);return;}
-  // MobileHomeShell retains each tab's scroll controller. TV confirmation still
-  // activates its first focus target. A detail return restores history separately.
-  nativeState.rootScroll??={};
-  if(['home','favorites','genres','search'].includes(route.name))nativeState.rootScroll[route.name]=(route.name==='search'?$('#search-body')?.scrollTop:$('#main')?.scrollTop)||0;
-  const restoreScroll=isCompactUI()?nativeState.rootScroll[name]||0:0;
+  // Confirming the current section closes the rail without resetting its selection.
+  if(!isCompactUI()&&name===route.name&&document.activeElement?.closest('.sidebar')){
+    returnToContent();return;
+  }
+  saveRootScroll();
+  const restoreScroll=isCompactUI()?nativeState.rootScroll?.[name]||0:0;
+  if(name!=='search'&&nativeState.destination==='search')leaveSearchSection();
   const newSearch=name==='search'&&route.name!=='search';
   history=[];playing=false;nativeState.destination=name;route={name};
+  const savedKey=tvSectionFocus.get(name);
+  if(!isCompactUI()&&['home','favorites'].includes(name)&&savedKey){
+    const match=activeCatalogItems().find(a=>'card-'+a.id===savedKey);
+    if(match)selectInspectorId(match.id);
+  }
   let target='nav-'+name;
   if(name==='search')target='search-query';
-  else if(name==='genres')target='genre-0';
-  else if(name==='home')target=homeFeed.items.length?'card-'+homeFeed.items[0].id:homeFeed.error?'retry-catalog':target;
-  else if(name==='favorites')target=activeCatalogItems().length?'card-'+activeCatalogItems()[0].id:'home';
+  else if(name==='genres')target=savedKey||'genre-0';
+  else if(name==='home'||name==='favorites'){
+    const selected=homeSelection();
+    target=selected?'card-'+selected.id:name==='favorites'?'home':homeFeed.error?'retry-catalog':target;
+  }
   render(isCompactUI()?'':target,restoreScroll);
+  if(!isCompactUI()){
+    const active=document.activeElement;
+    if(active.closest('.home-poster-rail'))revealHomeCard(active,true);
+    else if(active.closest('.genre-card-grid'))active.scrollIntoView({block:'nearest'});
+  }
   // SearchScreen.openKeyboardOnEntry: новый вход открывает IME, повтор активного
   // раздела/возврат из detail — нет. Web может лишь сфокусировать input; ОС решает IME.
-  if(newSearch)requestAnimationFrame(()=>{if(route.name==='search'){const input=$('#search-query');if(input){searchEditing=!isCompactUI();input.readOnly=false;input.focus({preventScroll:true});}}});
+  const searchOrigin=route;
+  if(newSearch)requestAnimationFrame(()=>{if(route===searchOrigin&&route.name==='search'&&
+    !$('.overlay')&&(document.activeElement===$('#main')||document.activeElement===$('#search-query'))){const input=$('#search-query');if(input){searchEditing=!isCompactUI();input.readOnly=false;input.focus({preventScroll:true});}}});
 }
 function go(next,push=true){
-  const sourceKey=currentKey(),sourceScroll=(route.name==='search'?$('#search-body')?.scrollTop:$('#main')?.scrollTop)||0;
+  // При быстром OK фон ещё может показывать предыдущий постер. Возврат всегда к открытому.
+  if(tvCatalogRoute()&&next.name==='detail'&&document.activeElement?.closest('.home-poster-rail')){
+    selectInspectorId(next.id);
+    revealHomeCard(document.activeElement,true);
+  }
+  const sourceKey=currentKey(),sourceScroll=saveRootScroll();
   const mutate=()=>{
-    if(push)history.push({route:{...route},key:sourceKey,scroll:sourceScroll});playing=false;position=0;route=next;nativeState.expandedDescription=null;
+    if(push)history.push({route:{...route},key:sourceKey,scroll:sourceScroll,
+      index:route.name==='favorites'?activeCatalogItems().findIndex(a=>'card-'+a.id===sourceKey):-1});
+    playing=false;route=next;
     if(next.name==='detail')nativeState.detailStatus=nativeState.detailCache.has(next.id)?'ready':'loading';
     render();if(next.name==='detail'&&nativeState.detailStatus==='loading')nativeLoadDetail(next.id);
   };
@@ -2353,31 +2607,61 @@ function back(){
   if(route.name==='startup')return;
   if(route.name==='intro')return;
   if(route.name==='login'){cancelNativeLogin();return;}
-  if(route.name==='detail'&&!isCompactUI()&&route.detailsOpen){toggleDetailDisclosure(false);focus('detail-more',true);return;}
+  if(!isCompactUI()&&['detail','browse'].includes(route.name)&&document.activeElement?.closest('.sidebar')){
+    returnToContent();return;
+  }
+  if(route.name==='detail'&&!isCompactUI()&&route.detailsOpen&&$('[data-focus=detail-more]')){toggleDetailDisclosure(false);focus('detail-more');$('#main').scrollTop=0;return;}
   if(!isCompactUI()&&['home','favorites','genres','search'].includes(route.name)){
     if(!document.activeElement?.closest('.sidebar')){focus('nav-'+route.name);return;}
     if(route.name!=='home')activateSection('home');else appExitSheet();return;
   }
-  if(document.activeElement?.closest('.sidebar')){focus(lastContent);return;}
-  if(route.name==='home'){focus('nav-home');return;}
+  if(document.activeElement?.closest('.sidebar')){returnToContent();return;}
+  if(isCompactUI()&&['home','search','genres','favorites'].includes(route.name)){
+    if(route.name==='search'&&document.activeElement===$('#search-query')){
+      document.activeElement.blur();return;
+    }
+    if(route.name==='home')appExitSheet();else activateSection('home');
+    return;
+  }
   const old=history.pop();
   const restore=()=>{
     playing=false;route=old?.route||{name:'home'};
     // Detail status belongs to the restored title, not the child route just left.
     if(route.name==='detail')nativeState.detailStatus=nativeState.detailCache.has(route.id)?'ready':'loading';
-    render(old?.key,old?.scroll||0);
+    let key=old?.key;
+    if(route.name==='favorites'&&old?.index>=0){
+      const items=activeCatalogItems();
+      const selection=items.find(a=>'card-'+a.id===key)||items[Math.min(old.index,items.length-1)];
+      selectInspectorId(selection?.id||null);
+      key=selection?'card-'+selection.id:'home';
+    }
+    render(key,old?.scroll||0);
+    if(tvCatalogRoute()&&document.activeElement?.matches('.home-poster-card'))revealHomeCard(document.activeElement,true);
     if(route.name==='detail'&&nativeState.detailStatus==='loading')nativeLoadDetail(route.id);
   };
   restore();
 }
-function toast(message){$('.toast')?.remove();clearTimeout(toastTimer);const el=document.createElement('div');el.className='toast';el.setAttribute('role','status');el.textContent=message;document.body.append(el);toastTimer=setTimeout(()=>el.remove(),2800);}
+function toast(message,glyph='info'){
+  $('.toast')?.remove();clearTimeout(toastTimer);
+  const el=document.createElement('div');
+  el.className='toast';el.setAttribute('role','status');
+  el.innerHTML=icon(glyph)+`<span>${esc(message)}</span>`;
+  document.body.append(el);
+  toastTimer=setTimeout(()=>el.remove(),glyph==='info'?3200:2000);
+}
 function closeSheet(restore=true,onClosed=null){
   const el=$('.overlay');if(!el)return;
   if(el.dataset.closing==='true'&&restore)return;
   const target=returnFromSheet||lastContent;
   const finish=()=>{
     if(!el.isConnected)return;
-    el.remove();app.inert=false;armPlayerControls();
+    el.remove();app.inert=false;playerSeek?.sync();armPlayerControls();
+    if(restore&&route.favoriteRefresh){
+      const {index}=route.favoriteRefresh;delete route.favoriteRefresh;restoreFavoriteSelection(index);return;
+    }
+    if(restore&&route.showDetailsOnClose){
+      delete route.showDetailsOnClose;render(target,$('#main')?.scrollTop||0);onClosed?.();return;
+    }
     if(restore){if(!focus(target))document.querySelector('#main button:not(:disabled),.sidebar button,.player button,.login input')?.focus();syncMenuFocus();}
     onClosed?.();
   };
@@ -2385,28 +2669,60 @@ function closeSheet(restore=true,onClosed=null){
   el.dataset.closing='true';
   const panel=el.querySelector('.side-sheet'),scrim=el.querySelector('.panel-scrim'),state=getComputedStyle(panel),opacity=getComputedStyle(scrim).opacity;
   const transform=state.transform==='none'?'translate(0,0)':state.transform;
-  const destination=isCompactUI()&&phoneLayout.matches?'translateY(100%)':'translateX(100%)';
+  const destination=isCompactUI()&&phoneLayout.matches?'translateY(100%)':panel.matches('.episode-panel')?'translateX(115%)':'translateX(100%)';
   (el.getAnimations?.({subtree:true})||[]).forEach(a=>a.cancel());
   animateUI(scrim,[{opacity},{opacity:0}],motion.menuExit,motion.exit);
   const animation=animateUI(panel,[{transform},{transform:destination}],motion.menuExit,motion.exit);
   if(animation)animation.finished.then(finish,()=>{if(el.isConnected&&el.dataset.closing==='true')finish()});else finish();
 }
 function sheet(title,content,options={}){
-  clearTimeout(playerControlsTimer);
+  $('.toast')?.remove();
+  playerSeek?.interrupt();clearTimeout(playerControlsTimer);
   const target=$('.overlay')?returnFromSheet:currentKey();closeSheet(false);returnFromSheet=target;
   const el=document.createElement('div');el.className='overlay';
+  if(route.name!=='player')el.classList.add('app-controls');
+  if(options.episodes)el.classList.add('episode-overlay');
+  if(options.quality)el.classList.add('quality-overlay');
+  if(options.sort)el.classList.add('sort-overlay');
   const menuStyle=getComputedStyle($('.sidebar')||document.documentElement);
   el.style.setProperty('--menu-bg',menuStyle.getPropertyValue('--menu-bg').trim()||motionStyle.getPropertyValue('--color-menu-bg-base').trim());
   el.style.setProperty('--menu-control-focus',menuStyle.getPropertyValue('--menu-control-focus').trim()||motionStyle.getPropertyValue('--color-control-focus').trim());
   // TvSideSheet/AppActionSheet: header stays outside the scrollable body.
   // Episode/quality current-item scrolling must not scroll the title offscreen.
-  el.innerHTML=`<div class="panel-scrim" aria-hidden="true"></div><section class="side-sheet ${options.favorite?'favorite-panel':''}" role="dialog" aria-modal="true" aria-labelledby="sheet-title"><div class="sheet-head"><h2 id="sheet-title">${esc(title)}</h2><button type="button" class="btn icon sheet-dismiss${options.showClose===false?' touch-only':''}" data-action="close" data-focus="sheet-dismiss" aria-label="Закрыть панель">${icon('close')}<span>Закрыть</span></button></div><div class="native-sheet-body">${content}</div></section>`;
+  if(options.favorite&&!isCompactUI())content+=button('close','Отмена','','btn','data-focus="cancel-favorite"');
+  el.innerHTML=`<div class="panel-scrim" aria-hidden="true"></div><section class="side-sheet ${options.favorite?'favorite-panel':options.profile?'profile-panel':''}" role="dialog" aria-modal="true" aria-labelledby="sheet-title"><div class="sheet-head"><h2 id="sheet-title">${esc(title)}</h2><button type="button" class="btn icon sheet-dismiss${options.showClose===false?' touch-only':''}" data-action="close" data-focus="sheet-dismiss" aria-label="Закрыть панель">${icon('close')}<span>Закрыть</span></button></div><div class="native-sheet-body">${content}</div></section>`;
+  if(options.favorite){
+    const cover=document.createElement('img');
+    cover.src='assets/'+options.favorite+'.jpg';cover.className='favorite-cover';cover.alt='';
+    el.querySelector('.sheet-head').prepend(cover);
+  }
+  if(options.episodes){
+    const panel=el.querySelector('.side-sheet');
+    panel.classList.add('episode-panel');
+    const name=document.createElement('p');
+    name.className='picker-title';
+    name.textContent=displayTitle(item(route.id).title);
+    panel.querySelector('.sheet-head').after(name);
+    panel.append(options.episodes);
+  }
   document.body.append(el);app.inert=true;
-  el.addEventListener('click',e=>{if(e.target===el)closeSheet();});
+  el.addEventListener('click',e=>{if(e.target===el||e.target.matches('.panel-scrim'))closeSheet();});
   animateUI(el.querySelector('.panel-scrim'),[{opacity:0},{opacity:motion.scrimOpacity}],motion.menuEnter);
-  const panel=el.querySelector('.side-sheet'),entrance=isCompactUI()&&phoneLayout.matches?'translateY(100%)':'translateX(100%)';
+  const panel=el.querySelector('.side-sheet'),entrance=isCompactUI()&&phoneLayout.matches?'translateY(100%)':panel.matches('.episode-panel')?'translateX(115%)':'translateX(100%)';
   animateUI(panel,[{transform:entrance},{transform:'translate(0,0)'}],motion.menuEnter);
-  (el.querySelector('button:not(:disabled):not([data-action="close"])')||el.querySelector('button:not(:disabled)'))?.focus();
+  const initial=el.querySelector('.episode-picker [aria-current="step"]')||el.querySelector('button:not(:disabled):not([data-action="close"])')||el.querySelector('button:not(:disabled)');
+  if(initial?.matches('[data-episode]')){
+    initial.focus({preventScroll:true});
+    initial.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
+    // Край затемняется только там, где список действительно продолжается.
+    const list=initial.closest('.native-sheet-body');
+    const edge=()=>{
+      list.classList.toggle('more-above',list.scrollTop>1);
+      list.classList.toggle('more-below',list.scrollTop+list.clientHeight<list.scrollHeight-1);
+    };
+    edge();
+    list.addEventListener('scroll',edge,{passive:true});
+  }else initial?.focus();
 }
 // Для будущих ИИ: это ТВ-панель по долгому нажатию на карточку.
 // На ТВ НЕ показывать крестик (showClose:false): закрытие пультом Back/Escape/влево.
@@ -2414,10 +2730,23 @@ function sheet(title,content,options={}){
 // В HTML крестик .touch-only включается адаптивным CSS; во Flutter выбирать по
 // возможностям платформы, не по одному разрешению телевизора. Это общий renderer sheet().
 function favoriteSheet(id){
-  if(!nativeAccount()){
-    sheet(item(id).title,`<p class="sheet-copy">Войдите в аккаунт, чтобы добавлять аниме в избранное.</p>${button('sign-in','Войти','login','btn primary')}`,{showClose:false});return;
+  if(!id||!item(id)||$('.overlay'))return;
+  if(currentKey()!=='card-'+id)focus('card-'+id,true);
+  if(tvCatalogRoute()&&document.activeElement?.closest('.home-poster-rail')){
+    cancelInspectorUpdate();cancelInspectorAnimations();
+    selectInspectorId(id);
+    const inspector=$('#catalog-inspector');
+    if(inspector){inspector.innerHTML=homeInspectorContent();syncHomeDescriptionLines();}
   }
-  const a=item(id);sheet(a.title,button('favorite',fav.has(id)?'Удалить из избранного':'Добавить в избранное',fav.has(id)?'heartMinus':'heartPlus','btn favorite-action',`data-id="${id}"`),{favorite:true,showClose:false});
+  const attrs=`data-id="${esc(id)}"`,options={favorite:id,showClose:false};
+  if(!nativeAccount()){
+    sheet(displayTitle(item(id).title),`<p class="sheet-copy">Войдите, чтобы сохранить аниме в избранном.</p>${button('sign-in','Войти','login','btn primary',attrs)}`,options);
+    return;
+  }
+  const {saved,busy}=favoriteState(id);
+  const label=busy?'Сохраняем…':saved?'Убрать из избранного':'В избранное';
+  const glyph=busy?'loading':saved?'heartMinus':'heartPlus';
+  sheet(displayTitle(item(id).title),button('favorite',label,glyph,'btn favorite-action',attrs+` aria-busy="${busy}" aria-disabled="${busy}"`),options);
 }
 // Для будущих ИИ: те же правила закрытия, что у favoriteSheet.
 // ТВ: без крестика; «Остаться» или Back закрывает панель, «Выйти» подтверждает выход.
@@ -2437,55 +2766,99 @@ function favoriteSheet(id){
 // Это задача для нативного приложения; не заменять её browser beforeunload/window.close.
 // Только прототип: подтверждение показывает результат, НЕ закрывает окно браузера
 // и НЕ выходит из аккаунта. Во Flutter после подтверждения вызвать API платформы.
-// Временный запуск по логотипу удалить при переносе: см. brand(testExit).
 function appExitSheet(){
-  sheet('Выйти из приложения?',`${button('confirm-app-exit','Выйти','logout','btn danger')}${button('close','Остаться')}`,{showClose:false});
+  sheet('Выйти из приложения?',`${button('confirm-app-exit','Выйти','logout','btn danger')}${button('close','Остаться')}`,{showClose:false,profile:!isCompactUI()});
   focus('close',true);
 }
 function signoutSheet(){
-  sheet('Выйти из аккаунта?',`${button('confirm-signout','Выйти','logout','btn danger')}${button('close','Остаться')}`,{showClose:false});
+  sheet('Выйти из аккаунта?',`${button('confirm-signout','Выйти','logout','btn danger')}${button('close','Остаться')}`,{showClose:false,profile:!isCompactUI()});
   // Как в подтверждении закрытия: безопасное действие получает первый фокус.
   // Во Flutter переиспользовать ConfirmDialog UI Kit с initialFocus на «Остаться».
   focus('close',true);
 }
 
-// UI Kit / PlayerChoices: оформление панелей общее с меню, Lucide и AppMotion.
-// Открывать список на текущей серии с фокусом и прокруткой; текущую помечать отдельно
-// от фокуса. Повторный выбор текущей серии только закрывает панель, без сброса видео.
-// Смена серии ВНУТРИ плеера не вызывает go()/push в history: иначе Back проходит
-// через все выбранные серии вместо возврата к экрану аниме. Позиция сбрасывается
-// только при выборе другой серии. Качество брать из реальной PlaybackSession;
-// у тестового видео доступен один формат — не добавлять выдуманные 720p/1080p.
+// Текущая серия и перемещаемый фокус независимы. Выбор текущей закрывает
+// панель без перемотки. Переключение выпуска не добавляет шаг в историю Back.
 function openPlayerEpisodes(){
-  const a=item(route.id),cards=episodeNumbersDescending(a).map(n=>episode(a,n).replace('data-action="play"','data-action="select-player-episode"'));
-  sheet('Выбрать серию',`<div class="od-grid episode-picker" data-grid>${cards.join('')}</div>`,{showClose:false});
-  returnFromSheet='player-surface';
-  const current=document.querySelector(`.episode-picker [data-episode="${route.episode}"]`);
-  if(current){current.setAttribute('aria-current','step');current.setAttribute('aria-label','Серия '+route.episode+', текущая');current.classList.add('is-current-episode');current.focus();current.scrollIntoView({block:'center',behavior:'instant'});}
+  const a=item(route.id),numbers=episodeList(a);
+  const tv=!isCompactUI()&&!playerFullscreenOwned;
+  const cards=numbers.map(n=>episode(a,n,true)).join('');
+  let summary=null;
+  if(tv){
+    const count=numbers.filter(n=>episodeWatched(a,n)).length;
+    summary=document.createElement('div');
+    summary.className='picker-summary';
+    summary.innerHTML=`<span>${icon('nowPlaying')}В плеере · Серия ${Number(route.episode)}</span>
+      ${count?`<span data-count aria-label="Просмотрено ${count} из ${numbers.length}">${icon('check')}${count} из ${numbers.length}</span>`:''}`;
+  }
+  const dense=tv&&numbers.length>12&&!numbers.some(n=>n>=100);
+  sheet('Выбрать серию',`<div class="od-grid episode-picker${dense?' dense-picker':''}" data-grid>${cards}</div>`,{episodes:summary,showClose:tv});
+  returnFromSheet='episodes';
+}
+function moveEpisodeFocus(panel,active,key){
+  const grid=panel.querySelector('.episode-picker');
+  const cards=[...grid.querySelectorAll('[data-episode]')];
+  const cols=nativeGridColumns(grid),i=cards.indexOf(active);
+  const dismiss=panel.querySelector('.sheet-dismiss');
+  if(active===dismiss){
+    if(key==='ArrowDown')focus(panel.dataset.lastTile||cards[0]?.dataset.focus);
+    else if(key==='ArrowLeft')closeSheet();
+    return;
+  }
+  if(i<0)return;
+  const col=i%cols;
+  let next=i;
+  if(key==='ArrowLeft'){
+    if(!col){closeSheet();return;}
+    next--;
+  }else if(key==='ArrowRight'&&col+1<cols)next++;
+  else if(key==='ArrowUp'){
+    if(i<cols){
+      panel.dataset.lastTile=active.dataset.focus;
+      dismiss.focus({preventScroll:true});return;
+    }
+    next-=cols;
+  }else if(key==='ArrowDown'&&i-col+cols<cards.length)next=Math.min(i+cols,cards.length-1);
+  if(next!==i&&cards[next])focus(cards[next].dataset.focus);
 }
 function selectPlayerEpisode(n){
   n=Number(n);const a=item(route.id);
   if(route.name!=='player'||!episodeNumbersDescending(a).includes(n))return;
   if(n===Number(route.episode)){closeSheet();return;}
-  testVideo.pause();route.episode=n;position=0;
+  testVideo.pause();route.episode=n;
   const previous=history[history.length-1];if(previous?.route.name==='detail'){previous.key='episode-'+n;previous.scroll=0;}
-  render('player-surface');
+  render(isCompactUI()?'player-surface':'toggle');
 }
 function play(id,n){
   const episode=Number(n);if(!episodeNumbersDescending(item(id)).includes(episode))return;
-  go({name:'player',id,episode});
+  quality='HD';
+  go({name:'player',id,episode,firstEpisodes:route.firstEpisodes});
   const previous=history[history.length-1];if(previous?.route.name==='detail'){previous.key='episode-'+episode;previous.scroll=0;}
 }
 document.addEventListener('focusin',e=>{
   syncMenuFocus();
   if(e.target.closest('#main')&&e.target.dataset.focus)lastContent=e.target.dataset.focus;
+  if(searchState.advanceFrom!==currentKey())searchState.advanceFrom=null;
+  if(pendingCatalogFocus?.origin!==currentKey())pendingCatalogFocus=null;
+  if(!isCompactUI()&&['home','favorites','genres'].includes(route.name)&&
+     e.target.matches('.home-poster-rail .anime-card,.genre-card-grid .anime-card')){
+    tvSectionFocus.set(route.name,e.target.dataset.focus);
+  }
   const card=e.target.closest('.home-grid-wrap .anime-card');
-  if(!card){cancelInspectorUpdate();cancelInspectorAnimations();}
+  if(!card){
+    if(tvCatalogRoute()&&pendingInspectorId&&$('#catalog-inspector')){
+      // A quick Back or menu hop should not leave one poster under another title.
+      selectInspectorId(pendingInspectorId);
+      $('#catalog-inspector').innerHTML=homeInspectorContent();
+      syncHomeDescriptionLines();
+    }
+    cancelInspectorUpdate();cancelInspectorAnimations();
+  }
   if(card&&['home','favorites','browse','search'].includes(route.name)){
     updateInspector(card.dataset.id);
     if(route.name!=='home'&&!tvCatalogRoute())return;
     const grid=card.closest('[data-grid]'),cells=[...grid.querySelectorAll('.anime-card')];
-    if(!isCompactUI()&&!restoringTvCatalogFocus)revealHomeCard(card);
+    if(!isCompactUI()&&!restoringTvCatalogFocus&&!pointingAtCard)revealHomeCard(card);
     if(isCompactUI()){
       const threshold=getComputedStyle(grid).gridTemplateColumns.split(' ').length*2;
       if(cells.indexOf(card)>=cells.length-threshold)maybeLoadCatalog();
@@ -2493,74 +2866,188 @@ document.addEventListener('focusin',e=>{
   }
 });
 document.addEventListener('focusout',()=>queueMicrotask(syncMenuFocus));
-document.addEventListener('pointerover',e=>{const card=e.target.closest('.home-grid-wrap .anime-card');if(card)updateInspector(card.dataset.id)});
-document.addEventListener('click',e=>{if(e.target.closest('.overlay[data-closing="true"]'))return;if(e.target.matches('.menu-scrim')){if(!focus(lastContent))document.querySelector('#main button')?.focus();syncMenuFocus();return}const b=e.target.closest('[data-action]');if(!b||b.disabled)return;const action=b.dataset.action,id=b.dataset.id;switch(action){case'detail-disclosure-toggle':toggleDetailDisclosure();break;case'rotate-player':void rotatePlayer();break;case'account':compactAccount();break;case'browse-sort':openBrowseSort();break;case'draft-sort-criterion':case'draft-sort-direction':changeBrowseSortDraft(action,b.dataset.value);break;case'apply-browse-sort':applyBrowseSort();break;case'session-login':requestNativeLogin();break;case'app-exit':appExitSheet();break;case'confirm-app-exit':closeSheet();toast('Выход подтверждён');break;case'retry-genre':retryGenreCatalog();break;case'choose-genres':chooseAnotherGenre();break;case'retry-video':retryVideo();break;case'toggle-password':togglePasswordVisibility();break;case'nav':activateSection(b.dataset.name);break;case'home':history=[];go({name:'home'},false);break;case'retry-catalog':void loadCatalog();break;case'detail':go({name:'detail',id});break;case'genre':go({name:'browse',genre:b.dataset.genre});break;case'filter':go({name:'browse',filterType:b.dataset.filterType,genre:b.dataset.filterValue});break;case'back':back();break;case'close':closeSheet();break;case'favorite-toggle':void toggleDetailFavorite(id);break;case'favorite':{const origin=returnFromSheet,scroll=$('#main')?.scrollTop||0;fav.has(id)?fav.delete(id):fav.add(id);save();render(origin,scroll);if(route.name==='favorites'&&!fav.size)focus('nav-favorites');toast(fav.has(id)?'Добавлено в избранное':'Удалено из избранного');break}case'play':play(id,b.dataset.episode||1);break;case'sort':sheet('Порядок аниме',`<p class="sheet-copy">Сортировка демонстрационной подборки</p>${[['default','По умолчанию'],['year','Сначала новые'],['name','По названию']].map(([v,t])=>button('set-sort',t,sort===v?'check':'','sheet-option',`data-value="${v}" aria-pressed="${sort===v}" data-focus="sort-${v}"`)).join('')}`);break;case'set-sort':sort=b.dataset.value;render('sort');break;case'signout':signoutSheet();break;case'confirm-signout':history=[];go({name:'login'},false);break;case'toggle':toggleMedia();break;case'rewind':case'forward':seekMedia(position+(action==='rewind'?-10:10));break;case'quality':sheet('Качество видео',`${[quality].map(q=>button('set-quality',q,'check','sheet-option',`data-value="${q}" aria-pressed="true" data-focus="quality-${q}"`)).join('')}`,{showClose:false});break;case'set-quality':quality=b.dataset.value;closeSheet();break;case'episodes':openPlayerEpisodes();break;case'select-player-episode':selectPlayerEpisode(b.dataset.episode);break;case'previous':case'next':{const a=item(route.id),nextEpisode=Number(route.episode)+(action==='previous'?-1:1);if(nextEpisode>=1&&nextEpisode<=a.episodes){route.episode=nextEpisode;position=0;testVideo.pause();render('toggle')}break}}});
+// OK открывает карточку под указателем. Открытое меню и панель сохраняют фокус.
+let pointingAtCard=false;
+onCardHover(document,card=>{
+  if($('.overlay')&&!card.closest('.overlay'))return;
+  if(document.activeElement?.closest('.sidebar'))return;
+  pointingAtCard=true;
+  try{card.focus({preventScroll:true});}finally{pointingAtCard=false;}
+});
+document.addEventListener('click',e=>{
+  if(e.target.closest('.overlay[data-closing="true"]'))return;
+  if(e.target.matches('.menu-scrim')){returnToContent();syncMenuFocus();return;}
+  const b=e.target.closest('[data-action]');
+  if(!b||b.disabled||b.getAttribute('aria-disabled')==='true')return;
+  const {action,id}=b.dataset;
+  switch(action){
+    case 'episode-order':toggleEpisodeOrder();break;
+    case 'detail-disclosure-toggle':toggleDetailDisclosure();break;
+    case 'rotate-player':void rotatePlayer();break;
+    case 'account':openAccount();break;
+    case 'confirm-clear-history':closeSheet(false);clearRecentQueries();break;
+    case 'browse-sort':openBrowseSort();break;
+    case 'draft-sort-criterion':case 'draft-sort-direction':changeBrowseSortDraft(action,b.dataset.value);break;
+    case 'apply-browse-sort':applyBrowseSort();break;
+    case 'session-login':requestNativeLogin();break;
+    case 'app-exit':appExitSheet();break;
+    case 'confirm-app-exit':closeSheet();toast('Выход подтверждён');break;
+    case 'retry-genre':retryGenreCatalog();break;
+    case 'choose-genres':chooseAnotherGenre();break;
+    case 'retry-video':retryVideo();break;
+    case 'toggle-password':togglePasswordVisibility();break;
+    case 'nav':activateSection(b.dataset.name);break;
+    case 'home':activateSection('home');break;
+    case 'retry-catalog':void loadCatalog();break;
+    case 'detail':go({name:'detail',id});break;
+    case 'genre':go({name:'browse',genre:b.dataset.genre});break;
+    case 'filter':openCatalogFilter(b.dataset.filterType,b.dataset.filterValue,b.dataset.filterPath);break;
+    case 'back':back();break;
+    case 'close':closeSheet();break;
+    case 'favorite-toggle':void changeFavorite(id);break;
+    case 'play':play(id,b.dataset.episode||1);break;
+    case 'signout':signoutSheet();break;
+    case 'toggle':toggleMedia();break;
+    case 'rewind':case 'forward':
+      // После удержания Chrome может прислать touch-click с detail=0.
+      // Касание и мышь уже обработаны на pointerup. Остаётся активация
+      // без указателя, например через средство доступности.
+      if(!e.detail&&!e.pointerType&&!e.sourceCapabilities?.firesTouchEvents){
+        playerSeek?.nudge(action==='rewind'?-1:1);
+      }
+      break;
+    case 'episodes':openPlayerEpisodes();break;
+    case 'select-player-episode':selectPlayerEpisode(b.dataset.episode);break;
+  }
+});
 function focusables(root){return [...root.querySelectorAll('button:not(:disabled),input,select,textarea,a[href],[tabindex="0"]')].filter(x=>!x.closest('[inert],[hidden]')&&x.getClientRects().length)}
-function spatial(key){const overlay=$('.overlay'),active=document.activeElement,root=overlay||app;if(overlay&&key==='ArrowLeft'){closeSheet();return}if(active?.matches('input:not([type=range])')){if(key==='ArrowLeft'||key==='ArrowRight')return;}if(active?.matches('input[type=range]')&&(key==='ArrowLeft'||key==='ArrowRight')){seekMedia(position+(key==='ArrowLeft'?-10:10));return}if(active?.closest('.sidebar')){if(key==='ArrowRight'){if(route.name==='search'){focus('search-query');return;}if(!focus(lastContent))document.querySelector('#main button')?.focus();return}const list=focusables($('.sidebar')),index=list.indexOf(active);if(key==='ArrowUp')list[Math.max(0,index-1)]?.focus();if(key==='ArrowDown')list[Math.min(list.length-1,index+1)]?.focus();return;}if(!overlay&&route.name==='search'&&key==='ArrowDown'&&active?.closest('#search-form')){const first=$('.search-results [data-grid] button,[data-action=search-recent],[data-action=search-retry],[data-action=search-edit]');if(first){first.focus();first.scrollIntoView({block:'nearest'});}return;}if(!overlay&&tvCatalogRoute()){
+function spatial(key){const overlay=$('.overlay'),active=document.activeElement,root=overlay||app;
+  const picker=overlay?.querySelector('.episode-panel');
+  if(picker){moveEpisodeFocus(picker,active,key);return;}
+  if(overlay&&key==='ArrowLeft'){closeSheet();return}if(active?.matches('input:not([type=range])')){if(key==='ArrowLeft'||key==='ArrowRight')return;}if(active?.matches('input[type=range]')&&(key==='ArrowLeft'||key==='ArrowRight'))return;if(active?.closest('.sidebar')){if(key==='ArrowRight'){returnToContent();return}const list=focusables($('.sidebar')),index=list.indexOf(active);if(key==='ArrowUp')list[Math.max(0,index-1)]?.focus();if(key==='ArrowDown')list[Math.min(list.length-1,index+1)]?.focus();return;}if(!overlay&&route.name==='search'&&key==='ArrowDown'&&active?.closest('#search-form')){const first=$('.search-results [data-grid] button,[data-action=search-recent],[data-action=search-retry],[data-action=search-edit]');if(first){first.focus();first.scrollIntoView({block:'nearest'});}return;}if(!overlay&&tvCatalogRoute()){
   const rail=$('.home-poster-rail'),cells=rail?[...rail.querySelectorAll('.anime-card')]:[],index=cells.indexOf(active);
   const reachCatalogFilter=()=>{
     if(route.name!=='browse')return false;
     const target=$('[data-focus="browse-sort"]');if(!target||target.disabled)return false;
     route.filterReturnFocus=currentKey();return focus('browse-sort');
   };
+  if(active?.matches('.catalog-feedback-actions .btn')&&route.name==='browse'&&!genreSessionExpired()){
+    if(key==='ArrowLeft')focus('nav-'+nativeState.destination);
+    return;
+  }
+  if(active?.closest('.search-picks')){
+    const choices=[...active.closest('.search-picks').querySelectorAll('.anime-card')];
+    const i=choices.indexOf(active);
+    if(key==='ArrowLeft')focus(i>0?choices[i-1].dataset.focus:'nav-search');
+    if(key==='ArrowRight'&&choices[i+1])focus(choices[i+1].dataset.focus);
+    return;
+  }
   if(index>=0){
-    if(key==='ArrowLeft'){if(index===0)focus('nav-'+(route.name==='browse'?'genres':route.name));else focus(cells[index-1].dataset.focus);return;}
-    if(key==='ArrowRight'){if(index+1<cells.length)focus(cells[index+1].dataset.focus);else if(route.name==='search'){if(searchState.moreError)focus('search-more');else maybeLoadTvSearch();}else if(route.name==='home'&&homeFeed.error)focus('retry-catalog');else if(route.name==='home'&&homeFeed.hasNext){pendingCatalogFocus={origin:currentKey(),cols:1};maybeLoadCatalog();}return;}
+    if(key==='ArrowLeft'){if(index===0)focus('nav-'+(route.name==='browse'?nativeState.destination:route.name));else focus(cells[index-1].dataset.focus);return;}
+    if(key==='ArrowRight'){if(index+1<cells.length)focus(cells[index+1].dataset.focus);else if(route.name==='search'){if(searchState.moreError)focus('search-more');else if(searchState.hasNext){searchState.advanceFrom=currentKey();maybeLoadTvSearch();}}else if(route.name==='home'&&homeFeed.error)focus('retry-catalog');else if(route.name==='home'&&homeFeed.hasNext){pendingCatalogFocus={origin:currentKey(),cols:1};maybeLoadCatalog();}return;}
     if(key==='ArrowUp'){
-      // С карточки вверх — Смотреть; вправо — Избранное; вверх с действий — нижний фильтр.
-      // Перед выходом из ленты синхронизируем выбранный тайтл, даже во время fade.
+      // В короткой выдаче постер остаётся на месте. Ищем ближайший к нему жанр.
+      // Синхронизируем выбор до перехода к жанрам, в том числе во время анимации.
       cancelInspectorUpdate();cancelInspectorAnimations();
       selectInspectorId(active.dataset.id);
       const inspector=$('#catalog-inspector');if(inspector){inspector.innerHTML=homeInspectorContent();syncHomeDescriptionLines();}
-      focus('home-feature-play')||focus('home-feature-favorite');return;
+      if(!inspector)return;
+      const tags=[...inspector.querySelectorAll('[data-action="filter"]')];
+      const bottom=tags.at(-1)?.offsetTop;
+      const row=tags.filter(tag=>tag.offsetTop===bottom);
+      if(active.closest('.short-rail')){
+        const center=node=>{const r=node.getBoundingClientRect();return r.left+r.width/2;};
+        const x=center(active);
+        row.sort((a,b)=>Math.abs(center(a)-x)-Math.abs(center(b)-x));
+      }
+      const nearest=row[0];
+      if(nearest)focus(nearest.dataset.focus);
+      else if(route.name==='search')focus('search-query');
+      else reachCatalogFilter();
+      return;
     }
     if(key==='ArrowDown')return;
   }
   if(active?.matches('.home-feature [data-action="filter"]')){
     const filters=[...document.querySelectorAll('.home-feature [data-action="filter"]')],i=filters.indexOf(active);
-    if(key==='ArrowLeft'){if(i>0)focus(filters[i-1].dataset.focus);else focus('nav-'+(route.name==='browse'?'genres':route.name));return;}
+    if(key==='ArrowLeft'){if(i>0)focus(filters[i-1].dataset.focus);else focus('nav-'+(route.name==='browse'?nativeState.destination:route.name));return;}
     if(key==='ArrowRight'){if(i+1<filters.length)focus(filters[i+1].dataset.focus);else reachCatalogFilter();return;}
     if(key==='ArrowUp'&&i===0){if(!reachCatalogFilter()&&route.name==='search')focus('search-query');return;}
     const box=active.getBoundingClientRect(),center=box.x+box.width/2,sign=key==='ArrowUp'?-1:1;
     const next=filters.filter(el=>el!==active).map(el=>{const r=el.getBoundingClientRect();return {el,dy:(r.y-box.y)*sign,dx:Math.abs(r.x+r.width/2-center)};}).filter(v=>v.dy>8).sort((a,b)=>a.dy-b.dy||a.dx-b.dx)[0];
-    if(next)focus(next.el.dataset.focus);else if(key==='ArrowDown')focus('home-feature-play')||focus('home-feature-favorite');
+    if(next)focus(next.el.dataset.focus);else if(key==='ArrowUp'){if(route.name==='search')focus('search-query');else reachCatalogFilter();}else if(key==='ArrowDown')focus('card-'+homeSelection()?.id);
     return;
-  }
-  if(active?.closest('.home-feature-actions')){
-    if(key==='ArrowDown'){focus('card-'+homeSelection()?.id);return;}
-    if(key==='ArrowUp'){const last=[...document.querySelectorAll('.home-feature [data-action="filter"]')].at(-1);if(!focus(last?.dataset.focus)&&!reachCatalogFilter()&&route.name==='search')focus('search-query');return;}
-    if(key==='ArrowLeft'){if(currentKey()==='home-feature-favorite'&&focus('home-feature-play'))return;focus('nav-'+(route.name==='browse'?'genres':route.name));return;}
-    if(key==='ArrowRight'){if(currentKey()==='home-feature-play'){if(!focus('home-feature-favorite'))reachCatalogFilter();}else reachCatalogFilter();return;}
   }
   if(currentKey()==='browse-sort'){
     if(key==='ArrowLeft'){
       const lastGenre=[...document.querySelectorAll('.home-feature [data-action="filter"]')].at(-1);
-      if(!focus(route.filterReturnFocus)&&!focus(lastGenre?.dataset.focus))focus('home-feature-play');
+      if(!focus(route.filterReturnFocus)&&!focus(lastGenre?.dataset.focus))focus('card-'+homeSelection()?.id);
     }else if(key==='ArrowDown')focus('card-'+homeSelection()?.id);
     return;
   }
   if(currentKey()==='search-more'&&(key==='ArrowLeft'||key==='ArrowUp')){focus(cells.at(-1)?.dataset.focus);return;}
   if(currentKey()==='retry-catalog'&&(key==='ArrowLeft'||key==='ArrowUp')){focus(cells.at(-1)?.dataset.focus);return;}
 }
-const grid=active?.closest('[data-grid]');if(grid){const cells=[...grid.children].map(n=>n.matches('.anime-card')?n:n.querySelector('.anime-card')).filter(Boolean),index=cells.indexOf(active),cols=getComputedStyle(grid).gridTemplateColumns.split(' ').length;if(key==='ArrowLeft'&&index%cols===0){focus('nav-'+(route.name==='browse'?'genres':['home','search','favorites','genres'].includes(route.name)?route.name:'home'));return}if(key==='ArrowRight'&&(index%cols===cols-1||index===cells.length-1))return;if(key==='ArrowLeft'){cells[index-1]?.focus();return}if(key==='ArrowRight'){cells[index+1]?.focus();return}if(key==='ArrowDown'){if(index+cols<cells.length){cells[index+cols].focus();cells[index+cols].scrollIntoView({block:'nearest'})}else if(route.name==='home'){if(homeFeed.error)focus('retry-catalog');else if(homeFeed.hasNext){pendingCatalogFocus={origin:currentKey(),cols};maybeLoadCatalog();}}return}if(key==='ArrowUp'&&index>=cols){cells[index-cols].focus();cells[index-cols].scrollIntoView({block:'nearest'});return}if(key==='ArrowUp'&&route.name==='search'){focus('search-query');return;}if(key==='ArrowUp'&&route.name==='home')return;if(key==='ArrowUp'&&route.name==='favorites')return;if(key==='ArrowUp'&&route.name==='detail'){focus('detail-more');return}if(key==='ArrowUp'&&route.name==='browse'){focus('browse-sort',true);return;}}
+const grid=active?.closest('[data-grid]');if(grid){const cells=[...grid.children].map(n=>n.matches('.anime-card')?n:n.querySelector('.anime-card')).filter(Boolean),index=cells.indexOf(active),cols=getComputedStyle(grid).gridTemplateColumns.split(' ').length;if(key==='ArrowLeft'&&index%cols===0){focus('nav-'+(route.name==='browse'?'genres':['home','search','favorites','genres'].includes(route.name)?route.name:'home'));return}if(key==='ArrowRight'&&(index%cols===cols-1||index===cells.length-1))return;if(key==='ArrowLeft'){cells[index-1]?.focus();return}if(key==='ArrowRight'){cells[index+1]?.focus();return}if(key==='ArrowDown'){if(index+cols<cells.length){cells[index+cols].focus();cells[index+cols].scrollIntoView({block:'nearest'})}else if(index-index%cols+cols<cells.length){focus(cells.at(-1).dataset.focus);}else if(route.name==='home'){if(homeFeed.error)focus('retry-catalog');else if(homeFeed.hasNext){pendingCatalogFocus={origin:currentKey(),cols};maybeLoadCatalog();}}return}if(key==='ArrowUp'&&index>=cols){cells[index-cols].focus();cells[index-cols].scrollIntoView({block:'nearest'});return}if(key==='ArrowUp'&&route.name==='search'){focus('search-query');return;}if(key==='ArrowUp'&&route.name==='home')return;if(key==='ArrowUp'&&route.name==='favorites')return;if(key==='ArrowUp'&&route.name==='detail'){focus('detail-more');return}if(key==='ArrowUp'&&route.name==='browse'){focus('browse-sort',true);return;}}
 const r=active.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2,horizontal=key==='ArrowLeft'||key==='ArrowRight',sign=key==='ArrowLeft'||key==='ArrowUp'?-1:1;const candidates=focusables(root).filter(el=>el!==active&&(!el.closest('.sidebar')||key==='ArrowLeft')).map(el=>{const b=el.getBoundingClientRect(),dx=b.x+b.width/2-x,dy=b.y+b.height/2-y,forward=(horizontal?dx:dy)*sign,cross=Math.abs(horizontal?dy:dx);return {el,forward,score:forward+cross*2}}).filter(v=>v.forward>8).sort((a,b)=>a.score-b.score);if(candidates[0]){candidates[0].el.focus({preventScroll:true});candidates[0].el.scrollIntoView({block:'nearest',inline:'nearest'})}}
-document.addEventListener('keydown',e=>{if($('.overlay[data-closing="true"]')){e.preventDefault();return;}if(['Escape','BrowserBack'].includes(e.key)||e.key==='Backspace'&&!e.target.matches('input')){e.preventDefault();held=null;back();return}if(e.target.matches('select,textarea'))return;if(e.key.startsWith('Arrow')){if(e.target.matches('input:not([type=range])')&&['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();spatial(e.key);return}if(e.key==='Tab'&&$('.overlay')){const list=focusables($('.overlay')),i=list.indexOf(document.activeElement);e.preventDefault();list[(i+(e.shiftKey?-1:1)+list.length)%list.length]?.focus();return}if(['Enter',' ','Select','Accept'].includes(e.key)&&!e.target.matches('input:not([type=range])')){e.preventDefault();const b=document.activeElement;if(!held)held={key:e.key,target:b,long:false};if(e.repeat&&held.target===b&&b.dataset.action==='detail'&&!held.long){held.long=true;favoriteSheet(b.dataset.id)}}});
-document.addEventListener('keyup',e=>{if(!held||e.key!==held.key)return;e.preventDefault();const state=held;held=null;if(!state.long&&state.target===document.activeElement)state.target.click()});
-window.addEventListener('blur',()=>held=null);
+// Пульт вызывает click программно на отпускании. Показываем отклик сразу,
+// не задерживая выбор и не перехватывая удержание OK на постере.
+function pressTVButton(control){
+  if(!control||isCompactUI()||route.name==='player'||reducedMotion.matches||
+    !control.matches('button:is(.btn,.sheet-option,.search-recent,.menu button):enabled')||
+    control.getAttribute('aria-disabled')==='true')return;
+  const style=getComputedStyle(control);
+  const duration=parseFloat(style.getPropertyValue('--tv-press-time'));
+  if(!duration)return;
+  const menuButton=control.closest('.menu');
+  const rest=menuButton?{filter:'brightness(1)'}:{scale:'1'};
+  const pressed=menuButton?{filter:'brightness(.86)'}:{scale:'.96'};
+  // Отдельное свойство scale не сбрасывает анимацию фокуса на transform.
+  animateUI(control,[{...rest,easing:'ease-out'},{...pressed,offset:.36,easing:motion.enter},rest],duration,'linear');
+}
+document.addEventListener('pointerdown',e=>{
+  if(e.isPrimary&&e.button===0)pressTVButton(e.target.closest('button'));
+});
+// Обратная связь появляется только при удержании, короткий OK не мигает.
+function startCardHold(card,touch=false){
+  card.classList.add('is-holding');
+  card.style.setProperty('--hold-time',touch?'440ms':'390ms');
+}
+function stopCardHold(card){
+  card?.classList.remove('is-holding');card?.style.removeProperty('--hold-time');
+}
+function cancelRemotePress(){
+  clearTimeout(held?.timer);stopCardHold(held?.target);held=null;
+}
+document.addEventListener('keydown',e=>{if($('.overlay[data-closing="true"]')){e.preventDefault();return;}if(['Escape','BrowserBack'].includes(e.key)||e.key==='Backspace'&&!e.target.matches('input')){e.preventDefault();cancelRemotePress();back();return}if(e.target.matches('select,textarea'))return;if(e.key.startsWith('Arrow')){if(e.target.matches('input:not([type=range])')&&['ArrowLeft','ArrowRight'].includes(e.key))return;e.preventDefault();spatial(e.key);return}if(e.key==='Tab'&&$('.overlay')){const list=focusables($('.overlay')),i=list.indexOf(document.activeElement);e.preventDefault();list[(i+(e.shiftKey?-1:1)+list.length)%list.length]?.focus();return}if(['Enter',' ','Select','Accept'].includes(e.key)&&!e.target.matches('input:not([type=range])')){e.preventDefault();const b=document.activeElement;if(held||e.repeat)return;
+  held={key:e.key,target:b,long:false};
+  pressTVButton(b);
+  if(b.matches('.anime-card[data-action="detail"]')){
+    const press=held;startCardHold(b);
+    press.timer=setTimeout(()=>{
+      if(held!==press||document.activeElement!==b||!b.isConnected)return;
+      press.long=true;stopCardHold(b);favoriteSheet(b.dataset.id);
+    },550);
+  }
+}});
+document.addEventListener('keyup',e=>{if(!held||e.key!==held.key)return;e.preventDefault();const state=held;cancelRemotePress();if(!state.long&&state.target===document.activeElement)state.target.click()});
+window.addEventListener('blur',()=>{cancelRemotePress();cancelTouchCardPress();});
+document.addEventListener('focusout',e=>{if(held?.target===e.target&&!held.long)cancelRemotePress();});
 // Touch / MediaCard: long press открывает ТО ЖЕ favoriteSheet, что удержание OK.
 // Перемещение пальца отменяет жест: прокрутка никогда не добавляет в избранное.
 // Не использовать preventDefault на pointerdown и не захватывать pointer для списка.
 // Для Flutter перенести в общий MediaCard.onLongPress, не копировать по каталогам.
 let touchCardPress=null,suppressedCardClick=null;
-function cancelTouchCardPress(){clearTimeout(touchCardPress?.timer);touchCardPress=null;}
+function cancelTouchCardPress(){clearTimeout(touchCardPress?.timer);stopCardHold(touchCardPress?.card);touchCardPress=null;}
 document.addEventListener('pointerdown',e=>{
   if(e.pointerType!=='touch'||!isCompactUI()||$('.overlay'))return;
   const card=e.target.closest('.ui-media-card[data-action="detail"]');if(!card)return;
   cancelTouchCardPress();
+  startCardHold(card,true);
   const press={card,pointerId:e.pointerId,x:e.clientX,y:e.clientY,timer:null};
   press.timer=setTimeout(()=>{
     if(touchCardPress!==press||!card.isConnected)return;
-    suppressedCardClick={card,until:Date.now()+1200};touchCardPress=null;
+    suppressedCardClick={card,until:Date.now()+800};cancelTouchCardPress();
     favoriteSheet(card.dataset.id);
   },600);
   touchCardPress=press;
@@ -2577,22 +3064,20 @@ document.addEventListener('click',e=>{
   }
 },true);
 document.addEventListener('contextmenu',e=>{const card=e.target.closest('.ui-media-card[data-action="detail"]');if(card){e.preventDefault();cancelTouchCardPress();if(!$('.overlay'))favoriteSheet(card.dataset.id)}});
-document.addEventListener('input',e=>{if(e.target.id==='timeline'){seekMedia(Number(e.target.value))}});
 function validate(input){const el=$('#'+input.id+'-error');if(!el)return true;const valid=input.id==='username'?!!input.value.trim():!!input.value;el.textContent=valid?'':input.id==='username'?'Введите логин.':'Введите пароль.';input.setAttribute('aria-invalid',!valid);return valid;}
-document.addEventListener('focusout',e=>{if(e.target.matches('#username,#password'))validate(e.target)});
+document.addEventListener('input',e=>{
+  if(!e.target.matches('#username,#password'))return;
+  if(e.target.getAttribute('aria-invalid')==='true')validate(e.target);
+  $('#auth-error').textContent='';
+});
 function submitNativeLogin(form=$('#login')){
   if(!form||route.name!=='login'||!form.isConnected)return;
   if(form.dataset.submitting==='true')return;
   const errors=[$('#username'),$('#password')].filter(x=>!validate(x));
-  const summary=$('#error-summary');
-  if(errors.length){
-    summary.className='error-summary';
-    summary.innerHTML='Проверьте данные:'+errors.map(x=>`<a href="#${x.id}">${x.id==='username'?'Логин':'Пароль'}</a>`).join('');
-    errors[0].focus();return;
-  }
-  summary.className='';summary.textContent='';
   const authFeedback=$('#auth-error');authFeedback.textContent='';
-  const submittedLogin=$('#username').value.trim().toLowerCase();
+  if(errors.length){errors[0].focus();return;}
+  const account=$('#username').value.trim(),submittedLogin=account.toLowerCase();
+  for(const input of form.querySelectorAll('input'))input.readOnly=true;
   form.dataset.submitting='true';form.setAttribute('aria-busy','true');
   const b=form.querySelector('[data-action="login-submit"]');
   b.textContent='Входим…';b.setAttribute('aria-disabled','true');b.setAttribute('aria-busy','true');
@@ -2605,16 +3090,17 @@ function submitNativeLogin(form=$('#login')){
     // отказ авторизации с пустыми полями. Неверные credentials очищают только пароль;
     // сетевые/серверные ошибки сохраняют оба поля, как LoginScreen во Flutter.
     // Прототип: error / offline / server — локальные сценарии, на сервер не отправляются.
-    const failures={error:'Неверный логин или пароль. Проверьте данные и попробуйте ещё раз.',offline:'Нет соединения. Проверьте подключение к интернету и повторите вход.',server:'Сервис временно недоступен. Попробуйте войти позже.'};
-    const failure=failures[submittedLogin]||null;
+    const failures={error:'Неверный логин или пароль.',offline:'Нет соединения. Проверьте сеть и повторите вход.',server:'Сервис временно недоступен. Попробуйте войти позже.'};
+    const failure=Object.hasOwn(failures,submittedLogin)?failures[submittedLogin]:null;
     if(failure){
       form.dataset.submitting='false';form.removeAttribute('aria-busy');
+      for(const input of form.querySelectorAll('input'))input.readOnly=false;
       b.textContent='Войти';b.removeAttribute('aria-disabled');b.removeAttribute('aria-busy');
       authFeedback.innerHTML=icon('alert')+`<p>${esc(failure)}</p>`;
       if(submittedLogin==='error')$('#password').value='';
-      focus('password',true);return;
+      focus('password');return;
     }
-    const account=$('#username').value.trim();form.reset();completeNativeAccess('account',account);
+    form.reset();completeNativeAccess('account',account);
   },600);
 }
 // The demo must not depend on a preview host allowing native form submission.
@@ -2630,34 +3116,96 @@ document.addEventListener('submit',e=>{
 });
 document.addEventListener('keydown',e=>{
   if(route.name!=='login'||$('.overlay')||e.key!=='Enter'||e.isComposing||e.keyCode===229||!e.target.matches('#username,#password'))return;
-  e.preventDefault();e.stopImmediatePropagation();submitNativeLogin();
+  e.preventDefault();e.stopImmediatePropagation();
+  if(e.target.id==='username'){
+    if(validate(e.target))focus('password');
+    return;
+  }
+  submitNativeLogin();
 },true);
 
 function nativeDetailLoading(a){
-  // Mobile retains its existing loading layout. TV never skeletonizes hidden details.
-  if(!isCompactUI())return `<div class="detail-page" aria-busy="true"><h1 class="anime-title detail-title">${esc(a.title)}</h1><p role="status">Загружаем серии…</p></div>`;
-  return `<div class="detail-page native-detail-loading" aria-busy="true"><h1 class="anime-title detail-title">${esc(a.title)}</h1><div class="detail-intro"><div class="detail-poster">${poster(a)}</div><div class="detail-overview od-stack"><div class="native-skeleton-line wide"></div><div class="native-skeleton-line"></div><div class="native-skeleton-line short"></div><p class="sr-only" role="status">Загружаем аниме…</p></div></div><div class="native-skeleton-copy od-stack"><div class="native-skeleton-line wide"></div><div class="native-skeleton-line wide"></div><div class="native-skeleton-line"></div></div></div>`;
+  // Render the same title, button metrics and grid as the collapsed screen.
+  const placeholder=(glyph,label,extra='')=>`<span class="btn detail-skeleton ${extra}">${icon(glyph)}<span>${label}</span></span>`;
+  const favorite=detailFavoriteSlot();
+  return `<div class="detail-page" data-art="${esc(a.id)}" style="--series-art:url(assets/${esc(a.id)}.jpg)" aria-busy="true">
+    ${tvRelease(catalogRecord(a))}
+    <h1 class="anime-title detail-title ${titleSize(a.title)}">${esc(displayTitle(a.title))}</h1>
+    <div class="actions detail-actions" aria-hidden="true" inert>
+      ${placeholder('chevron-right','Об аниме','detail-more')}${favorite}
+    </div>
+    <section class="detail-episodes">
+      <div class="section-head"><h2>Серии</h2><span class="detail-skeleton episode-order" aria-hidden="true"></span></div>
+      <span class="sr-only" role="status">Загружаем серии…</span>
+      <div class="od-grid episode-card-grid episode-loading" aria-hidden="true" inert>
+        ${'<div class="episode-placeholder detail-skeleton"></div>'.repeat(4)}
+      </div>
+    </section>
+  </div>`;
 }
 function nativeDetailError(a){return `<div class="catalog-feedback" role="alert">${icon('alert')}<h2>Не удалось загрузить аниме</h2><p>Проверьте подключение и попробуйте ещё раз.</p>${button('retry-detail','Повторить','refresh','btn primary',`data-id="${a.id}"`)}</div>`;}
+// Один незавершённый ответ на тайтл в текущем контексте. Вход и возврат
+// могут временно скрыть экран и снова показать его до готовности данных.
+const loadingDetails=new Map();
 function nativeLoadDetail(id){
-  const origin=route;nativeState.detailStatus='loading';
-  setTimeout(()=>{
-    if(route!==origin||route.name!=='detail')return;
-    nativeState.detailStatus=nativeState.failDetail?'error':'ready';
-    if(nativeState.detailStatus==='ready')nativeState.detailCache.add(id);
+  nativeState.detailStatus='loading';
+  if(loadingDetails.has(id))return;
+  const request=setTimeout(()=>{
+    if(loadingDetails.get(id)!==request)return;
+    loadingDetails.delete(id);
+    const status=nativeState.failDetail?'error':'ready';
+    if(status==='ready')nativeState.detailCache.add(id);
+    if(route.name!=='detail'||route.id!==id)return;
+    nativeState.detailStatus=status;
     const key=currentKey(),scroll=$('#main')?.scrollTop||0;
-    // Do not scroll the phone down to the watch action when the future completes.
-    const target=nativeState.detailStatus==='error'?'retry-detail':isCompactUI()?key:key||detailInitialFocus();
+    const target=key.startsWith('nav-')?key:status==='error'?'retry-detail':
+      route.focusFavorite?'favorite-toggle':key;
+    delete route.focusFavorite;
+    if($('.overlay')){route.showDetailsOnClose=true;return;}
     render(target,scroll);
   },450);
+  loadingDetails.set(id,request);
 }
 function nativeGridColumns(grid){
   const value=getComputedStyle(grid).gridTemplateColumns;
   return /^\d/.test(value)?value.split(' ').filter(Boolean).length:parseInt(getComputedStyle(grid).getPropertyValue('--od-cols'))||1;
 }
 
-// Viewing state mirrors the server flag, not local playback progress.
-testVideo.addEventListener('playing',()=>{if(route.name!=='player'||!nativeAccount()||simulatedVideoFailure)return;const id=route.id,n=route.episode;setTimeout(()=>{if(route.name==='player'&&route.id===id&&route.episode===n){watched.add(id+':'+n);save();try{localStorage.setItem('anistar-native-viewing:'+nativeState.user,JSON.stringify([...watched]));}catch{}}},300);});
+// One simulated confirmation per account and episode, only after playback.
+const pendingViews=new Set();
+testVideo.addEventListener('playing',()=>{
+  if(route.name!=='player'||!nativeAccount()||simulatedVideoFailure||testVideo.paused)return;
+  const {id,episode:n}=route,scope=watched,key=id+':'+n;
+  if(pendingViews.has(key)||episodeWatched(item(id),n))return;
+  pendingViews.add(key);
+  setTimeout(()=>{
+    if(watched!==scope||!nativeAccount())return;
+    pendingViews.delete(key);
+    watched.add(key);
+    try{localStorage.setItem('anistar-native-viewing:'+nativeState.user,JSON.stringify([...watched]));}catch{}
+    // Update marks in place, including an already-open picker. Do not remount video.
+    if(route.id!==id)return;
+    const card=document.querySelector(`[data-episode="${n}"]`);
+    if(card){
+      // Сохранить DOM изображения и фокус при подтверждении просмотра.
+      card.classList.add('is-watched');
+      card.setAttribute('aria-label',card.getAttribute('aria-label')+', просмотрено');
+      if(!card.querySelector('.ep-seen'))card.insertAdjacentHTML('beforeend',`<span class="ep-seen" aria-hidden="true">${icon('check')}</span>`);
+    }
+    const numbers=episodeNumbersDescending(item(id));
+    const count=numbers.filter(k=>episodeWatched(item(id),k)).length;
+    const summary=$('.picker-summary');
+    if(summary){
+      summary.querySelector('[data-count]')?.remove();
+      summary.insertAdjacentHTML('beforeend',`<span data-count aria-label="Просмотрено ${count} из ${numbers.length}">${icon('check')}${count} из ${numbers.length}</span>`);
+    }
+    const head=$('.detail-episodes .section-head');
+    if(head){
+      head.querySelector('.tv-seen')?.remove();
+      head.querySelector('h2').insertAdjacentHTML('afterend',`<span class="tv-seen">${icon('check')}Просмотрено ${count} из ${numbers.length}</span>`);
+    }
+  },260);
+});
 document.addEventListener('click',e=>{const b=e.target.closest('[data-action]');if(!b)return;if(b.dataset.action==='startup-retry'){e.preventDefault();e.stopImmediatePropagation();nativeState.failStartup=false;nativeBeginStartup();}else if(b.dataset.action==='retry-detail'){e.preventDefault();e.stopImmediatePropagation();nativeState.failDetail=false;nativeState.detailCache.delete(route.id);nativeState.detailStatus='loading';render();nativeLoadDetail(route.id);}},true);
 document.addEventListener('keydown',e=>{
  if($('.overlay'))return;
@@ -2666,33 +3214,65 @@ document.addEventListener('keydown',e=>{
    const filters=[...document.querySelectorAll('.detail-information [data-action="filter"]')].filter(n=>!n.closest('[hidden],[inert]'));
    const parts=[...document.querySelectorAll('.watch-order-list button')].filter(n=>!n.closest('[hidden],[inert]'));
    const cards=[...document.querySelectorAll('.episode-card-grid .anime-card')];
-   const more=$('[data-focus="detail-more"]'),favorite=$('.detail-actions [data-action="favorite-toggle"]');
-   const emptyAction=$('.detail-episodes .catalog-feedback button');
+   const more=$('[data-focus="detail-more"],.detail-actions [data-focus="return-from-empty"]'),favorite=$('.detail-actions [data-action="favorite-toggle"]');
+   const emptyAction=$('.detail-episodes .catalog-feedback button'),order=$('.episode-order');
    const index=cards.indexOf(active),filter=filters.indexOf(active),part=parts.indexOf(active);
    const columns=cards.length?nativeGridColumns(cards[0].closest('[data-grid]')):3;
-   const lower=parts[0]||cards[0]||emptyAction||more;
-   const upper=filters.at(-1)||more;
-   const consume=target=>{e.preventDefault();e.stopImmediatePropagation();if(target)focus(typeof target==='string'?target:target.dataset.focus);};
+   const story=$('.detail-information:not([hidden]):not([inert]) .detail-description[tabindex="0"]');
+   const beyondStory=parts[0]||cards[0]||emptyAction;
+   const lower=story||beyondStory;
+   const aboveStory=filters.at(-1)||more||favorite;
+   const upper=story||aboveStory;
+   const consume=target=>{
+     e.preventDefault();e.stopImmediatePropagation();
+     if(!target)return;
+     if(detailDisclosureMotion){syncDetailDisclosureLayout();syncStory();}
+     const main=$('#main');
+     focus(typeof target==='string'?target:target.dataset.focus);
+     if(target===more||target===favorite||(!more&&!favorite&&target===filters[0]))main.scrollTop=0;
+     else if(target===story){
+       const box=story.getBoundingClientRect();
+       if(box.height>main.clientHeight*.82){
+         main.scrollTop+=e.key==='ArrowUp'?box.bottom-main.clientHeight*.91:box.top-main.clientHeight*.09;
+       }
+     }else if(target===emptyAction)main.scrollTop=main.scrollHeight;
+   };
    // Wrap navigation uses visual rows, not an assumed count of chips per row.
    const vertical=(nodes,direction)=>{
      const r=active.getBoundingClientRect(),sign=direction==='ArrowUp'?-1:1;
      return nodes.filter(n=>n!==active).map(node=>{const q=node.getBoundingClientRect();return {node,dy:(q.top-r.top)*sign,dx:Math.abs(q.left+q.width/2-r.left-r.width/2)};}).filter(n=>n.dy>8).sort((a,b)=>a.dy-b.dy||a.dx-b.dx)[0]?.node;
    };
    if(e.key==='ArrowLeft'&&(active===more||filter===0||index>=0&&index%columns===0))consume('nav-'+nativeState.destination);
-   else if(active===more&&e.key==='ArrowRight')consume(favorite||more);
-   else if(active===favorite&&e.key==='ArrowLeft')consume(more);
+   else if(active===story&&e.key.startsWith('Arrow')){
+     if(e.key==='ArrowLeft')consume('nav-'+nativeState.destination);
+     else if(e.key==='ArrowRight')consume();
+     else if(moveStory(e.key==='ArrowUp'?-1:1))consume();
+     else consume(e.key==='ArrowUp'?aboveStory:beyondStory);
+   }
+   else if(active===order&&e.key.startsWith('Arrow')){
+     if(e.key==='ArrowDown')consume(cards[0]);
+     else if(e.key==='ArrowRight')consume(order);
+     else consume(parts.at(-1)||story||filters.at(-1)||favorite||more);
+   }
+   else if(active===more&&e.key==='ArrowRight')consume(favorite||filters[0]||order||more);
+   else if(active===favorite&&e.key==='ArrowRight')consume(filters[0]||order||active);
+   else if(active===favorite&&e.key==='ArrowLeft')consume(more||'nav-'+nativeState.destination);
    else if((active===more||active===favorite)&&e.key==='ArrowUp')consume(active);
-   else if((active===more||active===favorite)&&e.key==='ArrowDown')consume(filters[0]||lower);
+   else if((active===more||active===favorite)&&e.key==='ArrowDown')consume(filters[0]||lower||active);
    else if(filter>=0&&['ArrowLeft','ArrowRight'].includes(e.key))consume(filters[Math.max(0,Math.min(filters.length-1,filter+(e.key==='ArrowRight'?1:-1)))]);
-   else if(filter>=0&&e.key==='ArrowUp')consume(vertical(filters,e.key)||more);
-   else if(filter>=0&&e.key==='ArrowDown')consume(vertical(filters,e.key)||lower);
+   else if(filter>=0&&e.key==='ArrowUp')consume(vertical(filters,e.key)||more||favorite||active);
+   else if(filter>=0&&e.key==='ArrowDown')consume(vertical(filters,e.key)||lower||active);
    else if(part>=0&&['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)){
      if(e.key==='ArrowLeft')consume(parts[part-1]||'nav-'+nativeState.destination);
      else if(e.key==='ArrowRight')consume(parts[part+1]||active);
      else consume(vertical(parts,e.key)||(e.key==='ArrowUp'?upper:(cards[0]||emptyAction||active)));
    }
-   else if(index>=0&&index<columns&&e.key==='ArrowUp')consume(parts.at(-1)||upper);
-   else if(active===emptyAction&&e.key==='ArrowUp')consume(parts.at(-1)||upper);
+   else if(index>=0&&index<columns&&e.key==='ArrowUp'){
+     const target=order&&index===Math.min(columns,cards.length)-1?order:parts.at(-1)||upper;
+     consume(target);
+   }
+   else if(active===emptyAction&&e.key==='ArrowUp')consume(parts.at(-1)||upper||favorite||active);
+   else if(active===emptyAction&&e.key==='ArrowLeft')consume('nav-'+nativeState.destination);
  }
  if(route.name==='search'&&!isCompactUI()&&e.key==='ArrowDown'){
   const active=document.activeElement,grid=active?.closest('.search-results [data-grid]');
@@ -2704,9 +3284,12 @@ document.addEventListener('keydown',e=>{
 
 function nativeRouteError(){return `<div class="catalog-feedback" role="alert">${icon('alert')}<h2>Не удалось открыть страницу</h2><p>Вернитесь на главную и выберите аниме заново.</p>${button('home','На главную','home','btn primary')}</div>`;}
 function nativeResetSearchContext(){
+  tvSectionFocus.clear();pendingViews.clear();pendingFavorites.clear();loadingDetails.clear();
+  selectedFavoritesId=null;favoritesOffset=0;searchState.railOffset=0;
   // SearchBloc/history repositories are rebuilt when guest/account context changes.
   const generation=searchState.requestId+1;
-  Object.assign(searchState,{draft:'',query:'',items:[],allItems:[],selectedId:null,status:'idle',hasNext:false,loadingMore:false,moreError:false,error:'',requestId:generation});
+  searchState.scroll=0;searchState.advanceFrom=null;
+  Object.assign(searchState,{draft:'',query:'',validation:'',items:[],allItems:[],selectedId:null,status:'idle',hasNext:false,loadingMore:false,moreError:false,error:'',requestId:generation});
 }
 function nativeAdjacentEpisode(a,current,direction){
   const ordered=episodeNumbersDescending(a).sort((x,y)=>x-y);
@@ -2715,6 +3298,18 @@ function nativeAdjacentEpisode(a,current,direction){
 homeFeed.items=[...catalogPages[0].items];
 homeFeed.page=1;
 homeFeed.hasNext=catalogPages[0].hasNext;
-nativeBeginStartup();
+function previewPlayer(){
+  // Изолированный гостевой просмотр. Не менять вход и отметки демо-аккаунта.
+  const id='site-11072',episode=6;
+  nativeState.access='guest';nativeState.user='';nativeLoadHistory();
+  nativeState.detailCache.add(id);
+  history=[{route:{name:'home'},key:'card-'+id,scroll:0},
+    {route:{name:'detail',id},key:'episode-'+episode,scroll:0}];
+  route={name:'player',id,episode};
+  render();
+}
+
+if(demoCases.has('seek'))previewPlayer();
+else nativeBeginStartup();
 
 })();

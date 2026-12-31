@@ -1,0 +1,680 @@
+/* AniStar — viewing-distance type, touch targets and remote focus. */
+:root {
+  --as-inset:clamp(36px,4vw,88px);
+  --as-title:clamp(32px,3.6vw,76px);
+  --as-section:var(--size-heading-s);
+  --as-body:var(--size-l);
+  --as-label:var(--size-m);
+  --as-gap:var(--content-gap);
+  --as-focus:var(--ink-accent);
+  --as-highlight:var(--ink-accent);
+  --as-mobile:var(--surface-base);
+  --as-ink:var(--surface-base);
+  --as-panel:var(--surface-raised);
+  --as-light:var(--ink-primary);
+  --as-quiet:var(--ink-secondary);
+  --as-line:rgba(255,255,255,.12);
+  --as-glint:var(--surface-edge);
+  --as-shadow:rgba(6,7,12,.92);
+  --as-radius:var(--field-radius);
+  --as-control:var(--action-height);
+  --as-ring:clamp(3px,.25vw,5px);
+}
+.shell,.native-intro,.native-startup,.tv-login,.side-sheet {
+  --accent:var(--as-highlight);--bg:var(--as-ink);--text:var(--as-light);--muted:var(--as-quiet);
+  --surface:var(--as-panel);--line:var(--as-line);--radius-control:var(--as-radius);
+}
+.shell, .shell #main, .shell .home-poster-rail, .shell .home-feature-copy, .shell .menu, .shell #search-body {
+  scrollbar-width:none;
+}
+.shell ::-webkit-scrollbar {width:0;height:0}
+.shell #main {scroll-padding-block:24px;}
+:is(.shell,.native-intro,.native-startup,.tv-login,.side-sheet) .btn {font-weight:700}
+:is(.native-intro,.native-startup,.tv-login,.shell,.side-sheet) button {cursor:pointer}
+:is(.native-intro,.native-startup,.tv-login,.shell,.side-sheet) button:disabled {cursor:default}
+/* The guest and sign-in screens share the same local poster wall. */
+.native-intro,.login.tv-login {
+  position:relative;isolation:isolate;display:flex;flex-flow:column;align-items:flex-start;justify-content:safe center;
+  height:100dvh;min-height:0;overflow:auto;background:var(--as-ink);padding:6dvh 8vw;gap:clamp(28px,5dvh,72px);
+}
+.entry-art {
+  position:absolute;inset:0 0 0 auto;width:57%;overflow:hidden;z-index:-1;
+  pointer-events:none;user-select:none;
+  mask-image:linear-gradient(90deg,transparent,#000 45%);-webkit-mask-image:linear-gradient(90deg,transparent,#000 45%);
+}
+.entry-art::after {content:"";position:absolute;inset:0;background:linear-gradient(0deg,var(--as-shadow),transparent 36%, transparent 76%,rgba(9,10,16,.5));}
+.entry-posters {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1.25vw;transform:rotate(10deg) scale(1.1);opacity:.85}
+.entry-posters>div {display:flex;flex-flow:column;gap:1.25vw;min-width:0}
+.entry-posters>div:nth-child(odd){margin-top:-26%}
+.entry-posters>div:nth-child(2){margin-top:-65%}
+.entry-posters img {display:block;width:100%;height:auto;border-radius:var(--as-radius)}
+.native-intro .native-intro-brand,.tv-login .login-copy {display:block;max-width:none;width:auto;}
+.native-intro .native-intro-brand .brand,.tv-login .login-copy .brand {
+  display:flex;flex-direction:row;gap:12px;align-items:center;font-size:clamp(24px,2.25vw,42px);line-height:1.2;
+  height:auto;padding:0;letter-spacing:-.03em;
+}
+.native-intro .native-intro-brand .brand img,.tv-login .login-copy .brand img {width:clamp(52px,5vw,104px);height:auto}
+.native-intro .brand>span,.tv-login .login-copy .brand>span {display:block;color:var(--text)}
+.native-intro .native-intro-actions,.tv-login .login-form {width:min(39vw,720px);max-width:none;text-align:left;padding:0;background:none;border:none;box-shadow:none;}
+.native-intro .native-intro-actions h1,.tv-login .login-form h1 {
+  font:var(--font-display);letter-spacing:-.03em;text-align:left;
+}
+.native-intro .native-intro-actions p {font:var(--font-body);margin-top:var(--space-6);max-width:36ch}
+.native-intro .native-intro-actions>.od-stack {margin-top:clamp(28px,5dvh,60px);gap:16px;max-width:32vw}
+.native-intro .btn,.native-startup .btn,.tv-login .login-actions .btn {
+  font-size:var(--as-body);min-height:var(--as-control);padding:12px 20px;border-radius:999px
+}
+.native-startup {
+  padding:clamp(20px,5vw,72px);height:100dvh;overflow:auto;justify-content:safe center;
+  gap:var(--as-gap);background:var(--as-ink)
+}
+.native-startup>img {flex:none;width:clamp(76px,8vw,144px)}
+.native-startup .catalog-feedback {flex:none;gap:var(--as-gap);width:100%;padding:0}
+.native-startup h1 {font-size:clamp(26px,2.88vw,62px);letter-spacing:-.035em;line-height:1.16;text-wrap:balance}
+.native-startup p {font-size:var(--as-body);line-height:1.45;color:var(--as-quiet);text-wrap:balance;max-width:40ch}
+.native-startup .btn {margin-top:var(--as-gap);padding-inline:1.5em;border-color:transparent}
+.native-startup .native-spinner {--od-icon-size:clamp(30px,2.7vw,48px)}
+.tv-login .login-form h1 {font:var(--font-page)}
+.tv-login .login-form {width:min(35vw,620px)}
+.tv-login .login-form .field label,.tv-login .login-form input {font-size:var(--as-body)}
+.tv-login .login-form input {min-height:var(--as-control);border-radius:var(--as-radius)}
+.tv-login .login-actions {margin-top:24px}
+:is(.native-intro,.tv-login) .btn:focus,.tv-login .field input:focus {
+  outline:var(--as-ring) solid var(--as-focus);outline-offset:4px;
+}
+:is(.native-intro,.tv-login) .btn.primary:focus {background:var(--text);color:var(--as-ink)}
+@media(max-width:1023px) {
+  :root {--as-inset:var(--space-4);--as-body:var(--size-m);--as-section:var(--size-title);--as-title:var(--size-heading-m)}
+  .native-intro,.login.tv-login {gap:24px;padding:32px 6vw}
+  .native-intro .native-intro-actions,.tv-login .login-form {width:min(46vw,440px)}
+  .native-intro .native-intro-actions h1 {font:var(--type-heading-l)}
+  .native-intro .native-intro-actions>.od-stack {max-width:none;margin-top:24px}
+  .native-intro .native-intro-actions p {margin-top:16px}
+}
+@media(max-width:1023px) and (orientation:portrait) {
+  .native-intro,.login.tv-login {padding:clamp(32px,30dvh,42vw) 7vw max(32px,8dvh);justify-content:safe flex-end}
+  .login.tv-login {padding-top:32px}
+  .native-intro .native-intro-actions,.tv-login .login-form {width:100%}
+  .entry-art {width:100%;height:53%;mask-image:linear-gradient(0deg,transparent 0%,black 65%);-webkit-mask-image:linear-gradient(0deg,transparent 0%,black 65%)}
+  .entry-posters,.entry-posters>div{gap:10px}
+  .entry-posters {transform:rotate(9deg) scale(1.2)}
+  .tv-login .entry-art {opacity:.22}
+  .native-intro .native-intro-actions h1 {font-size:clamp(32px,9.5vw,52px);max-width:14ch}
+}
+/* Короткий телефон в портрете. Плакаты угасают перед логотипом.
+   В альбомной ориентации форма и иллюстрация остаются рядом. */
+@media(max-width:1023px) and (orientation:portrait) and (max-height:700px) {
+  .native-intro {padding-block:24px max(24px,5dvh);gap:16px}
+  .native-intro .entry-art {height:clamp(128px,100dvh - 345px,53%)}
+  .native-intro .native-intro-actions p {font-size:15px;line-height:1.45;margin-top:12px;text-wrap:balance}
+  .native-intro .native-intro-actions>.od-stack {margin-top:20px;gap:12px}
+}
+@media(max-height:570px) {
+  .tv-login .login-copy {display:none}
+  .login.tv-login {justify-content:safe center}
+  .native-intro {justify-content:safe center;padding-block:16px;gap:12px}
+}
+@media(orientation:portrait) and (max-height:570px) {
+  .native-intro {justify-content:safe flex-end;padding-bottom:max(24px,5dvh)}
+}
+@media(orientation:landscape) and (max-height:460px), (max-height:440px) {
+  .native-intro .native-intro-actions p {display:none}
+  .native-intro .native-intro-actions>.od-stack {margin-top:18px;gap:12px}
+}
+
+/* A single focus treatment across posters, controls and chips. */
+@media(min-width:1024px){
+  .shell {--rail:clamp(76px,6.6vw,128px);--menu-width:clamp(260px,22vw,420px);--tv-menu-icon:clamp(23px,1.9vw,38px);--tv-control:var(--as-control)}
+  .shell .sidebar .brand {height:clamp(76px,12dvh,144px);font-size:var(--as-section);padding-left:calc((var(--tv-menu-cell) - var(--tv-menu-icon)*1.7)/2)}
+  .shell .sidebar .brand img {width:calc(var(--tv-menu-icon)*1.7)}
+  .shell .sidebar .menu button {font-size:var(--as-label);border-radius:var(--as-radius)}
+  .shell .sidebar .menu {gap:var(--as-gap)}
+  .shell .sidebar .menu button:is([data-action=sign-in],[data-action=signout]) {margin-top:auto}
+  .shell .sidebar .menu-inner::before {background:var(--bg);border-right:1px solid var(--as-glint)}
+  .shell .sidebar .menu button[aria-current=page]:not(:focus) {background:rgba(255,146,185,.12)}
+  .shell .sidebar .menu button:focus {background:var(--as-highlight);color:var(--as-ink)}
+  .shell .sidebar .account {margin:0;min-height:56px}
+  .shell .sidebar .account-picture {border-radius:50%}
+  .shell .sidebar .account-name {font-size:var(--as-label)}
+  .shell .sidebar.is-expanded .menu button>span:not(.od-icon) {line-height:1.25}
+  .shell #main button.btn,.side-sheet .sheet-option,.side-sheet .btn {font-size:var(--as-label)}
+  .shell #main button.btn:not(.primary):not(.search-icon-button) {border-color:var(--as-line);background:var(--as-glint)}
+  .shell #main button.btn.primary {border-color:transparent;color:var(--as-ink);background:var(--accent)}
+  .shell #main button.btn:focus, .shell #main button.btn:not(.primary):focus,.overlay .side-sheet :is(button,.sheet-option):focus {
+    background:var(--as-light);color:var(--as-ink);border-color:transparent;outline:var(--as-ring) solid var(--as-focus);outline-offset:3px;box-shadow:none
+  }
+  .home-stage {
+    --home-feature-inset:var(--as-inset);--home-card-width:clamp(112px,20dvh,310px);
+    --home-rail-gap:clamp(18px,1.6vw,36px);
+    --home-card-rest-scale:1;--home-card-selected-scale:1.055;
+    --home-feature-title:var(--as-title);--home-feature-body:var(--as-body);
+    --home-filter-height:clamp(36px,5.4dvh,58px);--home-update-slot:calc(var(--as-label) * 1.6);
+    --home-copy-width:62%;--home-feature-gap:clamp(8px,1.42dvh,20px);
+    --home-feature-pad:clamp(18px,3.1dvh,50px);--home-rail-bottom:clamp(24px,4.6dvh,72px);
+    --home-actions-slot:var(--as-control);--home-focus-gutter:10px;
+  }
+  .home-stage .home-redesign {background:var(--as-ink)}
+  .home-stage .home-feature-backdrop {
+    width:56%;max-width:none;aspect-ratio:auto;
+    mask-image:none;-webkit-mask-image:none;
+  }
+  .home-stage .home-backdrop-image {
+    object-fit:cover;object-position:center 39%;filter:saturate(.98) brightness(.93);
+    mask-image:none;-webkit-mask-image:none;
+  }
+  .home-stage .home-feature-backdrop::after {
+    background:linear-gradient(90deg,var(--as-ink),rgba(16,17,21,.86) 16%,rgba(16,17,21,.13) 56%,transparent 80%),
+               linear-gradient(0deg,var(--as-ink) 6%,rgba(16,17,21,.87) 31%,transparent 60%);
+    mix-blend-mode:normal;mask-image:none;-webkit-mask-image:none
+  }
+  .home-stage .tv-catalog-stage>.home-feature {padding-block:clamp(28px,5.5dvh,80px) 10px}
+  .home-stage .home-feature-copy {padding-bottom:8px;overflow-x:hidden}
+  .home-stage .home-feature .anime-title {line-height:1.1;letter-spacing:-.038em;text-wrap:balance}
+  .home-stage .home-feature-facts {gap:clamp(10px,1.2vw,24px);font-size:var(--as-label);color:var(--as-quiet);font-weight:600;overflow:visible;max-height:none}
+  .home-stage .home-feature-facts .fact {display:flex;align-items:center;gap:clamp(10px,1.2vw,24px)}
+  .home-stage .home-feature-facts .fact+.fact::before {content:'';height:.28em;width:.28em;background:currentColor;opacity:.65;border-radius:50%}
+  .shell .home-feature-rating .od-icon,.shell .detail-rating .od-icon,.shell .media-card-rating .od-icon {fill:currentColor;color:var(--accent)}
+  .home-stage .home-feature-rating .od-icon {--od-icon-size:var(--icon-s)}
+  .home-stage .home-feature-rating strong {font-size:1.09em}
+  .home-stage .home-rating-scale {font-size:.91em}
+  .home-stage .home-feature-tags {padding-block:0;gap:8px}
+  .shell #main .home-feature-tags button.btn, .shell #main .detail-page .metadata-chip.btn,.shell #main .watch-order-link.btn {
+    padding:4px clamp(12px,1.1vw,22px);font-size:var(--as-label);line-height:1.3;min-height:clamp(36px,5.4dvh,58px);
+    font-weight:600;border-radius:var(--as-radius);border-width:1px
+  }
+  .home-stage .home-feature-tags .metadata-chip span::first-letter {text-transform:uppercase}
+  .home-stage .home-feature-description {max-width:62ch;font-weight:500;align-self:start}
+  .home-stage .home-feature-update {display:flex;align-items:center;overflow:hidden}
+  .home-stage .home-update-text {font-size:var(--as-label);color:var(--as-quiet);font-weight:600;line-height:1.4}
+  .home-stage .home-update-text::before {content:'';display:inline-block;background:var(--accent);width:.5em;height:.5em;border-radius:50%;margin:0 .55em .09em 0}
+  .shell #main .home-feature-actions .btn {padding:8px clamp(18px,1.6vw,34px);font-size:var(--as-body);font-weight:800;gap:10px;border-radius:var(--as-radius)}
+  .shell #main .home-feature-actions .btn>.od-icon {--od-icon-size:1.22em}
+  .shell #main .home-watch-action [data-lucide=play] {fill:currentColor}
+  .home-stage .home-shelf-header {padding-block:clamp(12px,2.3dvh,32px) 4px}
+  .home-stage .home-shelf-header h1 {font-size:var(--as-section);letter-spacing:-.023em;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+  .home-stage .home-poster-card {--media-card-title-size:clamp(15px,1.25vw,28px);--media-card-caption-pad:44px 9% 9%}
+  .home-stage .home-poster-card .poster-title {font-weight:700;line-height:1.32}
+  .home-stage .home-poster-rail.od-rail {scrollbar-width:none;overflow-y:hidden}
+  .home-stage .home-poster-rail.od-rail::-webkit-scrollbar {display:none}
+  .home-stage .tv-catalog-stage>.tv-catalog-tools {padding-top:clamp(28px,5.5dvh,80px)}
+  .tv-catalog-tools .catalog-filter-label {display:none}
+  .home-stage .tv-catalog-tools .catalog-filter-row {display:flex}
+  .home-stage .search-form {padding:var(--as-gap) calc(var(--as-inset) + 10px);gap:var(--as-gap)}
+  .home-stage .search-page .home-feature {padding-block:8px}
+  .home-stage .search-page .tv-catalog-stage {
+    --home-card-height:calc(var(--home-card-width) * 1.5);
+    --home-rail-height:calc(var(--home-card-height) + var(--home-feature-pad) + var(--home-rail-bottom));
+    --home-card-width:clamp(104px,17dvh,270px);--home-feature-title:clamp(28px,3vw,64px);--home-feature-gap:8px}
+  .shell .search-page #search-query,.shell #main .search-submit.btn {font-size:var(--as-body)}
+  .shell .search-page #search-query:focus::placeholder {color:var(--muted);opacity:1}
+  .shell .search-input-row:focus-within {border-color:var(--as-focus);box-shadow:0 0 0 1px var(--as-focus)}
+  .shell .home-stage #search-body>.search-history,.shell .home-stage #search-body>.search-feedback,.search-picks {padding:var(--as-gap) calc(var(--as-inset) + 10px);overflow:auto}
+  .shell #main .search-picks .poster-grid {--od-cols:6;padding:0;gap:var(--as-gap);grid-template-columns:repeat(6,minmax(0,1fr))}
+  .shell #main .search-picks .poster-grid .poster-wrap {aspect-ratio:2/3}
+  .shell #main .search-picks .poster-grid .poster-wrap img {width:100%;height:100%;object-fit:cover}
+}
+.shell .ui-media-card .media-card-favorite {right:6%;width:calc(32 * var(--type-unit));height:auto;aspect-ratio:3/4;padding:0;align-items:center;justify-content:center;z-index:2}
+.shell .media-card-favorite .favorite-ribbon-shape {width:100%;height:100%;z-index:0}
+.shell .media-card-favorite .od-icon {position:relative;z-index:1;--od-icon-size:var(--icon-s);bottom:8%}
+.shell #main .media-card-rating {font-weight:800;background:rgba(12,13,17,.81);border-radius:9px}
+.shell #main .poster-title {background:linear-gradient(0deg,rgba(5,6,10,.97),rgba(5,6,10,.72) 52%,transparent)}
+.shell #main .search-picks h2 {margin:0 0 22px;font:var(--font-group);letter-spacing:-.025em}
+.shell #main .search-icon-button:disabled {visibility:hidden}
+/* Keep the scroll surface interactive but outside the visible bottom edge.
+   Mask the strip of the previous poster just to the left of the active one. */
+@media(min-width:1024px){
+  .home-stage .home-redesign>.home-shelf>.home-grid-wrap {height:var(--home-rail-height);overflow:hidden}
+  .home-stage .home-grid-wrap .home-poster-rail.od-rail {
+    height:calc(var(--home-rail-height) + 22px);
+    clip-path:inset(0 0 0 calc(var(--od-rail-pad) - var(--home-rail-gap) + 3px));
+  }
+  .shell #main .genres-catalog,.shell #main.detail-main .detail-page {
+    padding:clamp(28px,5.5dvh,80px) calc(var(--as-inset) + 10px) 6dvh;
+  }
+  .shell .genres-catalog>.section-header {display:block;padding:0;margin:0 0 28px}
+  .shell #main .genres-catalog .section-title,.shell #main .detail-page .detail-title {font-size:clamp(30px,2.7vw,56px);font-weight:800;line-height:1.2;letter-spacing:-.035em}
+  .shell .genre-card-grid {gap:clamp(16px,1.6vw,36px)}
+  .shell .genre-card-grid .poster-title {font-size:var(--as-body);font-weight:700}
+  .detail-main .detail-page {position:relative;isolation:isolate;min-height:100%;background:var(--bg)}
+  .detail-main .detail-page::before {
+    content:'';z-index:-1;pointer-events:none;position:absolute;top:0;right:0;width:54%;height:52dvh;
+    background:linear-gradient(90deg,var(--bg),rgba(16,17,21,.24)),linear-gradient(0deg,var(--bg),transparent 93%),var(--series-art) center 32% / cover no-repeat;
+    opacity:.66
+  }
+  .shell #main .detail-page .detail-title {max-width:80%;margin-bottom:var(--as-gap);text-shadow:0 2px 8px var(--as-shadow)}
+  .shell #main .detail-page .detail-actions {gap:var(--as-gap)}
+  .shell #main .detail-actions .btn {font-size:var(--as-label);min-height:var(--as-control);padding-inline:1.25em}
+  .shell #main .detail-main .detail-information,.shell #main .detail-page .detail-information {gap:clamp(16px,2.8dvh,40px)}
+  .shell #main .detail-information .detail-filter-label,.shell #main .detail-information p,.shell #main .detail-information .detail-rating {font-size:var(--as-label);line-height:1.55}
+  .shell #main .detail-information .detail-filter-row {grid-template-columns:7.2em minmax(0,1fr);font-size:var(--as-label)}
+  .shell #main .detail-page .detail-episodes {margin-top:clamp(24px,5dvh,64px)}
+  .shell #main .detail-page h2 {font:var(--font-group);letter-spacing:-.025em}
+  .shell #main .detail-page .section-head {margin-bottom:var(--as-gap)}
+  .side-sheet {--sheet-body:var(--as-body)}
+  .side-sheet .sheet-option {min-height:var(--as-control);line-height:1.4}
+  .side-sheet .sheet-title {font-size:var(--as-section)}
+}
+@media(max-width:1023px){
+  .shell {--as-control:var(--action-height);--as-gap:var(--content-gap)}
+  /* После касания остаётся только подтверждённый выбор, без свечения пульта. */
+  :is(#main,.side-sheet) :is(.btn,.sheet-option):focus:not(:focus-visible) {box-shadow:none}
+  :is(#main,.side-sheet) :is(.btn,.sheet-option):focus-visible {
+    outline:var(--tile-ring) solid var(--tile-accent);outline-offset:var(--tile-gap);box-shadow:none
+  }
+  .shell #main .detail-page .detail-title {font:var(--font-display);letter-spacing:-.025em;max-width:23em;margin-bottom:0;text-wrap:balance}
+  .shell #main .detail-page .detail-title.title-long {font:var(--type-heading-s)}
+  .shell #main .detail-page .detail-actions {margin-top:16px;gap:10px}
+  .shell #main .detail-page .detail-actions .btn {gap:var(--control-gap);padding-inline:var(--space-3);font:var(--font-action);min-height:var(--action-height);white-space:normal}
+  .shell #main .detail-episodes {margin-top:22px}
+  .shell #main .detail-episodes .section-head {margin-bottom:10px}
+  .shell #main .detail-page .metadata-chip,.shell #main .watch-order-link,.shell #main .browse-sort-button {min-height:44px;border-radius:10px;padding:6px 10px}
+  .shell #main .detail-page .metadata-chip span {overflow-wrap:anywhere}
+  /* История идёт перед уже загруженными карточками. Запрос и удаление
+     имеют раздельные области касания в одной капсуле. */
+  .shell #main #search-body>.search-history {padding:0 var(--as-inset) 8px}
+  .shell #main .search-history-heading {flex-wrap:nowrap;gap:8px;margin-bottom:10px}
+  .shell #main .search-history-heading h2 {flex:1 1 auto}
+  .shell #main :is(.search-history-heading,.search-picks) h2 {font:var(--font-group);letter-spacing:-.025em}
+  .shell #main .search-history-heading .btn {
+    flex:none;padding:0 4px;min-height:44px;margin-right:-4px;
+    border:0;background:transparent;color:var(--as-highlight);font-size:14px
+  }
+  .shell #main .history-track {display:flex;flex-flow:row wrap;gap:10px}
+  .shell #main .search-history-row {
+    max-width:100%;min-width:0;gap:0;border-radius:24px;background:var(--as-panel)
+  }
+  .shell #main .search-history-row :is(.search-recent,.search-icon-button) {
+    border:0;min-height:46px;border-radius:24px;background:none;color:var(--as-light)
+  }
+  .shell #main .search-history-row .search-recent {
+    flex:1 1 auto;min-width:44px;padding:9px 2px 9px 16px;font-size:15px;font-weight:700
+  }
+  .shell #main .search-history-row .search-icon-button {
+    min-width:44px;width:44px;padding:0;color:var(--as-quiet);align-self:stretch
+  }
+  .shell #main .search-history-row .search-icon-button .od-icon {--od-icon-size:var(--icon-s)}
+  .shell #main .search-history-row button:is(:active,:focus-visible) {background:#38313e;color:var(--as-highlight)}
+  .shell #main .search-picks {padding:16px var(--as-inset) 24px}
+  .shell #main .search-picks h2 {margin-bottom:16px}
+  .shell #main .search-picks .poster-grid {--od-cols:2;gap:14px;padding:0}
+  .shell .compact-nav button {border-radius:var(--radius-m)}
+  .shell .compact-nav button[aria-current=page] {background:var(--surface-selected);color:var(--ink-accent)}
+  .shell .compact-nav button[aria-current=page] span {font-weight:700}
+  .shell .compact-nav {background:rgba(18,19,26,.97);box-shadow:0 -9px 28px rgba(5,5,12,.16)}
+  .shell .compact-header {background:rgba(18,19,26,.98)}
+  .shell #main {background:var(--as-mobile)}
+  .shell .compact-heading {letter-spacing:-.025em}
+  .shell #main .compact-header .compact-account {width:var(--control-m);height:var(--control-m);min-width:var(--control-m);min-height:var(--control-m)}
+  .shell #main .poster-card .media-card-rating svg {fill:currentColor}
+  .shell #main .poster-grid .poster-card .poster-title {padding:56px 12px 14px;line-height:1.28}
+  .shell #main .genre-card-grid {gap:13px}
+  .shell #main .genre-card-grid .poster-card .poster-title {padding:30px 12px 10px;font-size:16px;line-height:1.15;letter-spacing:-.015em}
+  .shell #main .catalog-filter-row {display:flex;flex-wrap:wrap;align-items:center}
+  .shell #main .catalog-filter-row .catalog-filter-label {display:none}
+  .shell #main .catalog-filter-row .browse-sort-button {border-radius:24px;min-height:46px;padding-inline:16px;gap:8px;border:none}
+  .shell #main .search-input-row,.shell #main .search-submit.btn {border-radius:24px}
+  .shell #main .search-input-row input {caret-color:var(--accent)}
+  .shell #main .search-page .search-status {overflow-wrap:anywhere;margin-top:8px}
+  .shell #main .search-page .native-search-tail:not(:empty) {padding:12px 16px 26px;display:grid;justify-items:center;gap:12px;text-align:center}
+  .shell #main .search-page .native-search-tail .btn {min-height:46px}
+  .shell #main .search-page #search-sentinel {min-height:1px;flex:none}
+  .shell #main .search-page .search-results {flex:none}
+  .shell #main .poster-grid .poster-title {font-size:15px;font-weight:700}
+  .shell #main .search-page #search-query:focus::placeholder {color:var(--muted);opacity:1}
+  .shell #main .search-submit.btn {padding-inline:14px}
+}
+@media(min-width:600px) and (max-width:1023px){
+  .shell #main .search-picks .poster-grid {--od-cols:3}
+}
+@media(min-width:1024px) and (max-height:650px){
+  .home-stage {--home-card-width:clamp(90px,18dvh,116px);--home-feature-title:clamp(27px,5.7dvh,36px);--home-feature-gap:6px;--home-feature-pad:16px;--home-rail-bottom:22px}
+  .home-stage .tv-catalog-stage>.home-feature {padding-block:22px 4px}
+  .home-stage .home-shelf-header {padding-block:10px 4px}
+  .home-stage .search-page .tv-catalog-stage {--home-feature-gap:5px;--home-feature-title:28px;--home-card-width:16dvh}
+}
+
+/* TV: критерии, порядок и подтверждение помещаются в одну панель на 16:9.
+   Порядок сверху вниз совпадает с маршрутом пульта. При крупном тексте остаётся прокрутка. */
+@media(min-width:1024px){
+  .native-sheet-body:has(.browse-sort-draft) {overflow-x:hidden}
+  .native-sheet-body .browse-sort-draft {gap:clamp(8px,1.7dvh,20px);padding:4px;flex:none}
+  .native-sheet-body .browse-sort-draft .od-stack {--od-gap:clamp(4px,1dvh,12px)}
+  .native-sheet-body .browse-sort-draft .sort-order-title {font-size:var(--as-label);font-weight:700;color:var(--as-quiet);margin:0}
+  .native-sheet-body .browse-sort-draft :is(.sheet-option.choice,.sort-panel-actions .btn) {
+    min-height:clamp(42px,6.9dvh,76px);height:auto;padding:6px 14px;
+    font-size:var(--as-label);line-height:1.35;border-radius:var(--as-radius)
+  }
+}
+
+/* The same two title actions stay aligned when a save or disclosure changes state. */
+.shell #main .save-title[aria-pressed="true"] .od-icon {fill:currentColor}
+.shell #main .save-title[aria-pressed="true"]:not(:focus) .od-icon {color:var(--as-highlight)}
+.shell #main .detail-format {align-items:baseline;line-height:1.45}
+.shell #main .detail-format>span:last-child {overflow-wrap:anywhere}
+@media(min-width:1024px){
+  .home-stage .home-feature-update {flex-direction:row;gap:.7em;align-items:center;font-size:var(--as-label)}
+  .home-stage .home-feature-update .home-update-text {color:var(--as-light);font-weight:700}
+  .home-stage .home-feature-update .home-update-date {color:var(--as-quiet);font-size:inherit}
+  .home-stage .home-update-text+.home-update-date::before {content:"·";margin-right:.7em}
+  .shell #main :is(.detail-actions,.home-feature-actions) .btn {min-height:var(--as-control);padding:8px 1.18em;font-size:var(--as-body);font-weight:700;gap:.58em}
+  .shell #main .detail-actions .btn>.od-icon {--od-icon-size:var(--action-icon)}
+  .shell #main .detail-actions .detail-more {min-width:9em}
+  .shell #main .home-feature-actions .home-watch-action {min-width:9em}
+  .shell #main :is(.detail-actions,.home-feature-actions) .save-title {min-width:10.2em}
+  .shell #main .detail-actions .detail-favorite-slot .btn {justify-self:stretch}
+  .shell #main .detail-information>.detail-update {flex-direction:row;flex-wrap:wrap;align-items:baseline;gap:.75em}
+  .shell #main .detail-information .detail-publication-date {font-size:var(--as-label);color:var(--as-quiet)}
+}
+
+.shell #main .detail-episodes .episode-empty {align-items:flex-start;width:100%;padding:0;text-align:left}
+.shell #main .detail-episodes .episode-empty .btn {min-height:var(--as-control);font-size:var(--as-label)}
+
+/* Одна и та же обложка остаётся узнаваемой при переходе к сериям. */
+:root {color-scheme:dark}
+::selection {color:var(--as-ink);background:var(--as-focus)}
+:where(input,textarea) {caret-color:var(--as-highlight)}
+.native-intro:focus,.native-startup:focus,.login.tv-login:focus,#main:focus,.tv-player:focus {outline:none}
+.shell .poster-card:not(.ui-media-card--landscape) .poster-title {
+  background:linear-gradient(0deg,rgba(5,6,12,.98),rgba(6,7,15,.79) 38%,transparent);
+  text-shadow:0 2px 5px rgba(0,0,0,.58)
+}
+.shell #main .poster-card:not(.ui-media-card--landscape) .poster-title .od-clamp-2 {
+  -webkit-line-clamp:3;text-wrap:pretty;overflow-wrap:normal
+}
+.shell #main .media-card-rating {font-variant-numeric:tabular-nums;gap:.28em;background:rgba(8,9,16,.83);border-radius:.55em}
+.shell .asset-missing img,.home-feature-backdrop.asset-missing img {visibility:hidden}
+.shell .poster-wrap .missing-poster {position:absolute;top:32%;left:35%;width:30%;height:auto;opacity:.65}
+.shell #main .detail-actions[hidden] {display:none}
+.detail-page .detail-title {overflow-wrap:anywhere}
+.shell #main .catalog-feedback :is(h2,p) {text-wrap:balance}
+.shell #main .detail-page .detail-information .metadata-text {line-height:1.5;overflow-wrap:anywhere}
+@media(max-width:1023px){
+  .shell #main.detail-main .detail-page {
+    --art-height:clamp(200px,66vw,324px);
+    position:relative;isolation:isolate;min-height:100%;padding-block:calc(var(--art-height) * .42) 40px
+  }
+  .shell #main.detail-main .detail-page::before {
+    content:'';position:absolute;inset:0 0 auto;z-index:-1;height:var(--art-height);pointer-events:none;
+    background:linear-gradient(0deg,var(--as-mobile) 0%,rgba(14,16,22,.84) 30%,rgba(14,16,22,.5) 55%,rgba(14,16,22,.05) 96%),
+        linear-gradient(90deg,rgba(14,16,22,.56),transparent 80%),var(--series-art) center 27% / cover no-repeat
+  }
+  .shell #main.detail-main .detail-page.no-playlist {padding-top:22px}
+  .shell #main.detail-main .no-playlist::before {opacity:.25}
+  .shell #main .detail-page .tv-release {
+    display:flex;align-items:baseline;gap:5px .72em;flex-wrap:wrap;margin-bottom:10px;
+    color:#f0edf4;font:var(--font-note);font-weight:600;text-shadow:0 1px 5px rgba(0,0,0,.9)
+  }
+  .shell #main .detail-page .tv-release strong {color:var(--ink-accent);font-weight:700}
+  .shell #main .detail-page .unavailable-notice {font-weight:700;color:#dedde6;--od-icon-size:var(--icon-s)}
+  .shell #main .detail-page .unavailable-notice svg {color:var(--as-focus)}
+  .shell #main .detail-page:not(.no-playlist) .detail-information .detail-update {display:none}
+  .shell #main .detail-page .detail-title {text-shadow:0 2px 12px rgba(0,0,0,.65)}
+  .shell #main .detail-page .detail-actions .btn,.shell #main .episode-empty .btn {
+    border-radius:26px;color:var(--as-light);background:rgba(41,43,55,.95);border:1px solid var(--as-line);
+    min-height:var(--action-height);padding:var(--space-2) var(--space-4)
+  }
+  .shell #main .detail-page .detail-actions .btn[aria-pressed=true] {background:#36232e;color:#ffb1cf;border-color:#63374a}
+  .shell #main .detail-page .detail-more {min-width:8.4em}
+  .shell #main .detail-page .detail-more[aria-expanded=true] svg {color:var(--accent)}
+  .shell #main .detail-page .detail-information .detail-poster {width:min(53vw,210px);padding:0;margin-block:8px 20px}
+  .shell #main .detail-page .detail-information .detail-poster img {border-radius:14px}
+  .shell #main .detail-page .detail-information .detail-filter-row {align-items:center}
+  .shell #main .detail-page .detail-information .detail-filter-label {padding:0;color:var(--as-quiet);font-size:15px}
+  .shell #main .detail-page .detail-information .metadata-chip {background:var(--as-panel);border:0;border-radius:22px;min-height:44px;padding-inline:15px}
+  .shell #main .detail-information .metadata-chip span::first-letter {text-transform:uppercase}
+  .shell #main .detail-page .detail-information .detail-description p {font:var(--font-body);color:#dcdee7;max-width:62ch}
+  .shell #main .detail-episodes .section-head {display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+  .shell #main .detail-episodes .section-head h2 {font:var(--font-group);letter-spacing:-.025em}
+  .shell #main .detail-episodes .episode-order {
+    margin-left:auto;min-height:44px;padding:8px 0 8px 12px;background:none;
+    border:0;font:var(--font-chip);color:#d8d9e5;gap:6px;--od-icon-size:var(--icon-s)
+  }
+  .shell #main .detail-episodes .episode-order svg {color:var(--accent)}
+  .shell #main .detail-page .detail-information .detail-intro {padding-top:16px}
+  .shell #main .detail-page .detail-information .detail-overview {gap:12px}
+  .shell #main .detail-page .detail-information .detail-filter-row .od-cluster {gap:var(--space-2)}
+  .shell .compact-nav button>span {letter-spacing:-.01em}
+  .shell button:active:not(:disabled) {filter:brightness(1.13)}
+  .shell .compact-nav button[aria-current=page]>.od-icon {color:var(--as-highlight)}
+}
+@media(max-width:1023px) and (min-width:600px){
+  .shell #main.detail-main .detail-page {--art-height:min(44vw,300px);padding-top:48px}
+  .shell #main.detail-main .detail-page::before {
+    background:linear-gradient(90deg,var(--as-mobile) 5%,rgba(14,16,22,.84) 35%,transparent 90%),
+      linear-gradient(0deg,var(--as-mobile) 2%,transparent 84%),var(--series-art) right 32% / 72% auto no-repeat
+  }
+  .shell #main.detail-main .detail-title {max-width:74%}
+  .shell #main .detail-page .detail-information>.detail-intro {
+    display:grid;grid-template-columns:minmax(118px,25%) minmax(0,1fr);gap:24px
+  }
+  .shell #main .detail-page .detail-intro>.detail-poster {margin:0;width:100%;grid-row:auto}
+  .shell #main .detail-page .detail-intro>.detail-overview {grid-column:auto;grid-row:auto}
+}
+@media(max-width:375px){
+  .shell #main .detail-page .detail-actions .btn {padding-inline:12px;font-size:14px}
+  .shell #main .detail-page .detail-more {min-width:7.85em}
+  .shell #main .detail-page .detail-actions {gap:8px}
+  .shell #main .detail-page .detail-actions .btn {padding-inline:10px;gap:5px}
+  .shell .compact-nav {gap:2px;padding-inline:4px}
+  .shell .compact-nav button>span {font-size:12px}
+  .shell #main .genre-card-grid .poster-card .poster-title {font-size:14px;padding-inline:9px}
+  .shell #main .poster-grid .poster-card .poster-title {font-size:14px;padding-inline:10px}
+}
+/* В списках настроек галочка остаётся у выбранного пункта, даже когда фокус на соседнем. */
+:is(.quality-overlay,.sort-overlay) .side-sheet {background:#14161f;color:var(--as-light)}
+:is(.quality-overlay,.sort-overlay) .sheet-head {display:flex;align-items:center;justify-content:space-between;gap:16px}
+:is(.quality-overlay,.sort-overlay) .sheet-head h2 {padding:0;margin:0;line-height:1.2}
+:is(.quality-overlay,.sort-overlay) .sheet-head .btn.sheet-dismiss {
+  flex:none;display:grid;place-items:center;min-width:44px;min-height:44px;
+  width:2.4em;height:2.4em;padding:0;border-radius:100%;background:#292d39
+}
+:is(.quality-overlay,.sort-overlay) .sheet-dismiss span {display:none}
+:is(.quality-overlay,.sort-overlay) .native-sheet-body {gap:12px;padding:8px;scrollbar-width:none}
+@media (min-width:1024px) {
+  :is(.quality-overlay,.sort-overlay) .side-sheet {
+    width:clamp(400px,34vw,800px);height:auto;max-height:90dvh;align-self:center;
+    margin-right:var(--tv-gutter);padding:clamp(20px,2.2vw,56px);gap:2.4dvh;
+    border:1px solid rgba(255,255,255,.10);border-radius:var(--radius-l);
+    box-shadow:0 24px 80px rgba(0,0,0,.38)
+  }
+  :is(.quality-overlay,.sort-overlay) .sheet-head h2 {font-size:var(--as-section)}
+
+}
+
+.tv-login .login-form h1 {margin-bottom:8px}
+.tv-login .login-note {margin:0 0 clamp(16px,3dvh,36px);font:var(--font-note);color:var(--as-quiet)}
+.tv-login .field .error:empty {display:none}
+.tv-login .field .error,.tv-login .auth-feedback p {font:var(--font-note)}
+.tv-login .auth-feedback:not(:empty) {margin:8px 0 12px;padding:0;border:none;background:none;color:var(--ink-error)}
+.tv-login .field input[aria-invalid=true] {border-color:var(--ink-error)}
+.tv-login .field input:read-only {color:var(--as-quiet)}
+@media (min-width:1024px) {
+  .login.tv-login {padding-block:4dvh;gap:clamp(18px,3.5dvh,54px);justify-content:safe center}
+  .login.tv-login .login-form {width:clamp(388px,36vw,800px)}
+  .tv-login .field {margin-bottom:2.65dvh;gap:1dvh}
+  .tv-login .login-actions {margin-top:2.8dvh;gap:1.25dvh}
+  .tv-login .field input,.tv-login .field .password-visibility {min-height:var(--as-control);height:clamp(48px,7.8dvh,96px)}
+  .tv-login .field .password-visibility {width:clamp(48px,7.8dvh,96px);min-width:0}
+  .tv-login .field .password-field {grid-template-columns:minmax(0,1fr) auto}
+  .tv-login .field .error {margin:0}
+}
+@media (max-height:610px) {
+  .login.tv-login {padding-block:18px;gap:12px}
+  .tv-login .login-note {margin-bottom:12px}
+  .tv-login .field {margin-bottom:12px}
+  .tv-login .login-actions {margin-top:14px}
+}
+
+@media(max-width:1023px) and (orientation:landscape) and (max-height:480px) {
+  .login.tv-login {--login-control:48px;padding-block:12px}
+  .tv-login .login-form {width:clamp(300px,46vw,406px);max-width:100%}
+  .tv-login .login-form h1 {font-size:clamp(24px,7.3dvh,32px);margin-bottom:4px}
+  .tv-login .login-note {font-size:15px;margin-bottom:clamp(8px,2.5dvh,12px)}
+  .tv-login .field {gap:4px;margin-bottom:clamp(8px,2.5dvh,12px)}
+  .tv-login .field input,.tv-login .field .password-visibility {min-height:48px;padding:10px 12px}
+  .tv-login .password-field {gap:10px}
+  .tv-login .login-actions {display:grid;grid-template-columns:1.35fr 1fr;gap:8px;margin-top:12px}
+  .tv-login .login-actions .btn {min-height:48px;padding:8px}
+  .tv-login .login-actions .login-guest {background:var(--as-panel);color:var(--as-light);border-color:var(--as-line)}
+}
+@media(max-width:680px) and (orientation:landscape) {
+  .tv-login .entry-art {width:48%}
+}
+
+/* Удержание не перекрывает заголовок или оценку. */
+.poster-card.is-holding .poster-wrap::after {
+  content:"";position:absolute;z-index:5;inset:auto 0 0;
+  height:clamp(4px,.62dvh,8px);background:var(--as-highlight);
+  transform-origin:left;transform:scaleX(0);pointer-events:none;
+  animation:hold-line var(--hold-time) linear 160ms forwards
+}
+@keyframes hold-line {to{transform:scaleX(1)}}
+@media (prefers-reduced-motion:reduce) {
+  .poster-card.is-holding .poster-wrap::after {animation:none}
+}
+.shell #main .poster-card.asset-missing .poster-wrap {
+  background:#222634 url(assets/anistar-logo.png) center 35% / 38% auto no-repeat
+}
+.overlay .favorite-panel .sheet-head {display:flex;gap:clamp(14px,1.45vw,36px);align-items:center;padding-inline:8px}
+.overlay .favorite-panel .sheet-head h2 {margin:0;padding:0;font-weight:800;text-wrap:pretty}
+.favorite-panel .favorite-cover {width:clamp(66px,7.3vw,168px);aspect-ratio:2/3;border-radius:.65em;object-fit:cover;flex:none}
+.overlay .favorite-panel .sheet-copy {padding:0;margin:0 0 .35em;font-size:var(--as-body);line-height:1.45;color:var(--as-quiet)}
+.overlay .favorite-panel .btn {font-weight:700}
+.overlay .favorite-panel .btn .od-icon {--od-icon-size:var(--action-icon)}
+.overlay .favorite-panel .btn.favorite-action:not(:focus) {background:var(--as-glint)}
+.overlay .favorite-panel .btn[aria-busy=true] {cursor:progress}
+@media (max-width:1023px) {
+  .overlay .favorite-panel .sheet-head {padding-inline:0}
+  .overlay .favorite-panel .sheet-head h2 {font:var(--font-group)}
+  .overlay .favorite-panel .sheet-dismiss {align-self:flex-start}
+  .overlay .favorite-panel .native-sheet-body .btn {justify-content:center;min-height:52px;font-size:16px;height:auto}
+  .overlay .favorite-panel .sheet-copy {font-size:16px}
+}
+
+.shell .detail-information .native-description-toggle[hidden] {display:none}
+@media(max-width:1023px) {
+  .shell #main .detail-information .detail-description:not(.is-expanded) p {
+    display:-webkit-box;-webkit-line-clamp:5;-webkit-box-orient:vertical;overflow:hidden
+  }
+  .shell #main .detail-information .native-description-toggle:not([hidden]) {
+    display:inline-flex;align-items:center;justify-self:start;min-height:44px;padding:0;
+    color:var(--as-focus);font-size:16px;font-weight:700
+  }
+  .shell #main .detail-information .detail-description {scroll-margin-top:70px}
+  .overlay.sort-overlay .side-sheet {gap:var(--space-3)}
+  .sort-overlay .native-sheet-body {padding:4px}
+  .sort-overlay .browse-sort-draft {gap:14px}
+  .sort-overlay .browse-sort-draft .od-stack {gap:8px}
+  .sort-overlay .browse-sort-draft h3 {margin:2px 0 0;color:var(--as-quiet);font-size:15px;font-weight:700}
+  .sort-overlay .browse-sort-draft .sheet-option,.sort-overlay .sort-panel-actions .btn {min-height:48px;font-size:16px;padding:10px 14px}
+  .sort-overlay .sort-panel-actions {margin-top:4px}
+}
+
+.shell #main .detail-page .native-watch-order-unavailable[aria-current=page] {
+  display:inline-flex;align-items:center;color:var(--as-focus);border-color:transparent;background:rgba(244,134,185,.1);
+  font-size:var(--as-label);line-height:1.4;padding:.45em 1em;border-radius:1.35em;white-space:normal
+}
+
+/* Короткое подтверждение не перекрывает фокус и не перехватывает жесты. */
+body>.toast {
+  display:flex;align-items:center;gap:.7em;font-weight:700;line-height:1.35;
+  font-size:var(--as-label);padding:.85em 1.2em;max-width:min(90vw,32em);text-align:left;
+  border:1px solid var(--as-line);border-radius:1.45em;color:var(--as-light);background:#272934;
+  --od-icon-size:1.25em;pointer-events:none;box-shadow:0 6px 30px rgba(0,0,0,.4)
+}
+body>.toast .od-icon {color:var(--tile-accent)}
+@media(min-width:1024px){
+  body>.toast {left:auto;bottom:auto;top:5dvh;right:var(--tv-gutter);transform:none}
+}
+@media(max-width:1023px){
+  .compact-profile .account-summary .account-name {overflow-wrap:anywhere;min-width:0}
+}
+
+/* На низкой панели выбор и подтверждение остаются рядом. */
+@media (max-width:1023px) and (max-height:650px) {
+  .overlay.sort-overlay .side-sheet {padding-block:var(--space-3);gap:var(--space-2)}
+  .sort-overlay .browse-sort-draft {gap:var(--space-2)}
+  .sort-overlay .browse-sort-draft .sort-panel-actions {display:grid;grid-template-columns:1.15fr 1fr;gap:var(--space-2)}
+  .sort-overlay .sort-panel-actions button.btn {padding-inline:var(--space-2);min-width:0}
+}
+@media (min-width:520px) and (max-width:1023px) and (max-height:520px) {
+  .overlay.sort-overlay .side-sheet {
+    width:min(100%,640px);max-height:100dvh;padding-inline:max(var(--space-4),env(safe-area-inset-right));
+    padding-bottom:max(var(--space-3),env(safe-area-inset-bottom))
+  }
+  .sort-overlay .browse-sort-draft {
+    display:grid;grid-template-columns:1fr 1fr;grid-template-rows:auto 1fr auto;column-gap:var(--space-4)
+  }
+  .sort-overlay .sort-criteria {grid-area:1/1/3/2}
+  .sort-overlay .sort-order-title {grid-area:1/2/2/3;align-self:end}
+  .sort-overlay [aria-labelledby=sort-order-title] {grid-area:2/2/3/3;justify-content:end}
+  .sort-overlay .browse-sort-draft .sort-panel-actions {grid-column:1/-1;grid-template-columns:1fr 1fr;gap:var(--space-4)}
+}
+
+
+/* Компактная высота ТВ. Сохраняем линейный маршрут стрелок пульта. */
+@media(min-width:1024px) and (max-height:640px) {
+  .overlay.sort-overlay .side-sheet {
+    padding:var(--space-4);gap:var(--space-1);max-height:96dvh;
+    --action-height:var(--control-m)
+  }
+  .sort-overlay .native-sheet-body {padding:var(--space-1)}
+  .sort-overlay .native-sheet-body .browse-sort-draft {gap:var(--space-2)}
+  .sort-overlay .sort-panel-actions {margin-top:0}
+}
+
+/* При повороте ширина растёт, а высота первого ряда ограничена панелями. */
+@media(min-width:520px) and (max-width:1023px) and (orientation:landscape) and (max-height:500px) {
+  .shell {--compact-columns:4}
+  .shell .compact-nav {
+    min-height:var(--control-l);padding-block:var(--space-1) max(var(--space-1),env(safe-area-inset-bottom))
+  }
+  .shell .compact-nav button {min-height:var(--control-m);gap:var(--space-2)}
+  .shell .compact-header {min-height:var(--control-m);padding-block:0}
+  .shell .compact-header .brand img {width:var(--space-8)}
+  .shell .compact-header :is(.compact-heading,.compact-context-heading) {font:var(--type-title)}
+  .shell #main .home-grid-wrap .poster-grid,.shell #main .search-picks .poster-grid,.shell #main .home-grid {
+    --od-cols:var(--compact-columns);gap:var(--space-3)
+  }
+  .shell #main .poster-grid .poster-card .poster-title {padding:var(--space-12) var(--space-2) var(--space-3)}
+  .shell #main.detail-main .detail-page {padding-top:var(--space-4)}
+  .shell #main.detail-main .detail-page .tv-release {margin-bottom:var(--space-1)}
+  .shell #main.detail-main .detail-page .detail-title {font:var(--type-heading-s)}
+  .shell #main.detail-main .detail-page .detail-actions {margin-top:var(--space-3)}
+  .shell #main.detail-main .detail-episodes {margin-top:var(--space-3)}
+  .shell #main.detail-main .detail-episodes .section-head {margin-bottom:var(--space-2)}
+  @media(min-width:760px) {.shell {--compact-columns:5}}
+  @media(min-width:936px) {.shell {--compact-columns:6}}
+}
+
+
+/* Одна сетка для главной, результатов и начальной подборки. */
+@media(min-width:540px) and (max-width:1023px) and (min-height:501px) {
+  .shell {--compact-columns:3}
+  @media(min-width:740px) {.shell {--compact-columns:4}}
+  @media(min-width:920px) {.shell {--compact-columns:5}}
+  .shell #main .home-grid-wrap .poster-grid,.shell #main .search-picks .poster-grid,.shell #main .home-grid {
+    --od-cols:var(--compact-columns);gap:var(--space-4)
+  }
+  .shell #main .genre-card-grid {--od-cols:3;gap:var(--space-4)}
+}
+/* Поле находится в шапке. Логотип, профиль и единственный input сохраняют место в DOM. */
+@media(min-width:520px) and (max-width:1023px) and (orientation:landscape) and (max-height:500px) {
+  .shell #main:has(>.search-page) {position:relative}
+  .shell #main:has(>.search-page)>.compact-header {
+    position:absolute;inset:0 0 auto;min-height:var(--control-xl);padding-inline:var(--space-4);
+    background:none;pointer-events:none
+  }
+  .shell #main:has(>.search-page)>.compact-header button {pointer-events:auto}
+  .shell #main:has(>.search-page)>.compact-header .compact-heading {
+    position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)
+  }
+  .shell #main .search-page {padding-block:var(--space-2) 0}
+  .shell #main .search-form {margin:0 max(80px,env(safe-area-inset-right)) var(--space-2) max(64px,env(safe-area-inset-left))}
+  .shell #main .search-picks {padding-block:0 var(--space-2)}
+  .shell #main .search-history+.search-picks {padding-top:var(--space-4)}
+  .shell #main .search-page .search-status {margin-top:0;padding-bottom:var(--space-2)}
+  .shell #main .search-page .poster-grid {gap:var(--space-4)}
+  .shell #main .search-results.home-catalog>.home-grid-wrap {padding-top:0}
+  .shell #main .search-picks h2 {margin-bottom:var(--space-2)}
+}

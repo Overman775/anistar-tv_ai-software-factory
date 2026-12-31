@@ -1,0 +1,568 @@
+/* TV 16:9. Один уровень выбора для каталога, второй — для выпусков. */
+:root {--tv-canvas:var(--surface-base)}
+.tv-release,.tv-seen {display:none}
+/* Оба фрагмента имеют общую базовую линию, у даты свой разделитель. */
+.tv-release>span {white-space:nowrap;font-variant-numeric:tabular-nums}
+.tv-release strong+span {position:relative;padding-inline-start:.91em}
+.tv-release strong+span::before {
+  content:"";position:absolute;inset-inline-start:0;top:50%;transform:translateY(-50%);
+  width:.19em;height:.19em;background:currentColor;border-radius:50%
+}
+@media (min-width:1024px) {
+  :root {
+    --tv-gutter:clamp(36px,4.2vw,100px);
+    --tv-stack:clamp(9px,1.62dvh,26px);
+    --tv-meta:var(--size-m);
+    --tv-head:var(--size-display);
+    --tv-tile:clamp(94px,15.5dvh,238px);
+    --tv-curve:cubic-bezier(.215,.61,.355,1);
+    --tv-radius:var(--tile-radius);
+    --tv-round:var(--radius-pill);
+    --tv-button-corner:clamp(16px,2.5dvh,36px);
+    --tv-button-fill:var(--action-fill);
+    --tv-button-edge:var(--action-edge);
+    --tv-button-hover:var(--action-hover);
+    --tv-button-ring:var(--action-ring);
+    --tv-button-enter:var(--action-enter);
+    --tv-button-leave:var(--action-leave);
+    --tv-press-time:220ms;
+    --tv-dim:var(--ink-secondary);
+    --tv-accent:var(--ink-accent);
+  }
+  .home-stage .tv-catalog-stage {
+    --home-feature-inset:var(--tv-gutter);
+    --home-feature-gap:var(--tv-stack);
+    --home-feature-title:var(--tv-head);
+    --home-feature-body:var(--size-l);
+    --home-feature-pad:clamp(16px,3.2dvh,50px);
+    --home-rail-bottom:clamp(25px,5.4dvh,96px);
+    --home-card-width:clamp(126px,min(24dvh,15.8vw),396px);
+    --home-rail-gap:clamp(16px,1.6vw,44px);
+    --home-card-height:calc(var(--home-card-width)*1.5);
+    --home-rail-height:calc(var(--home-card-height) + var(--home-feature-pad) + var(--home-rail-bottom));
+    --home-card-selected-scale:1.045;
+    --home-copy-width:61%;
+    --home-focus-gutter:clamp(10px,.9vw,22px);
+    background:var(--tv-canvas)
+  }
+  .home-stage .search-page .tv-catalog-stage {
+    --home-card-width:clamp(106px,min(20dvh,14vw),340px);
+    --home-feature-gap:clamp(6px,1.2dvh,18px);
+    --home-feature-title:clamp(30px,5.95dvh,76px);
+  }
+  .home-stage .tv-catalog-stage>.home-feature {padding:5.8dvh var(--home-feature-inset) 0}
+  .home-stage .search-page .tv-catalog-stage>.home-feature {padding-top:2.2dvh}
+  /* Фон и повторный вход в карточку сохраняют точку кадрирования.
+     У локальных обложек есть оптическая поправка, по умолчанию — верхняя треть. */
+  [data-art="site-11072"] {--art-y:27%}
+  [data-art="site-10989"] {--art-y:36%}
+  [data-art="site-11039"] {--art-y:19%}
+  [data-art="site-10933"] {--art-y:40%}
+  [data-art="frieren"] {--art-y:43%}
+  [data-art="spy"] {--art-y:22%}
+  .home-stage .home-feature-backdrop {width:68%;height:100%;mask-image:linear-gradient(90deg,transparent 0%,black 9%)}
+  .home-stage .home-feature-backdrop .home-backdrop-image {object-position:center var(--art-y,32%);filter:saturate(1.06)}
+  .home-stage .home-feature-backdrop::after {
+    background:linear-gradient(90deg,var(--tv-canvas) 1%,rgba(12,14,20,.92) 15%,rgba(12,14,20,.72) 32%,rgba(12,14,20,.22) 58%,transparent 80%),
+               linear-gradient(0deg,var(--tv-canvas) 4%,rgba(12,14,20,.98) 24%,rgba(12,14,20,.71) 39%,rgba(12,14,20,.08) 66%,transparent);
+  }
+  .home-stage .home-feature-copy {
+    grid-template-rows:auto auto auto minmax(0,1fr) auto;
+    padding:0 0 var(--home-focus-gutter);gap:var(--home-feature-gap);
+    text-shadow:0 2px 12px rgba(0,0,0,.23)
+  }
+  .shell .tv-release {
+    display:flex;flex-wrap:wrap;align-items:baseline;gap:0 .72em;
+    font:var(--font-note);font-weight:600;color:var(--tv-dim)
+  }
+  /* Опорная линия у обоих текстов одна. Декоративные точки не участвуют
+     в расчёте baseline и не меняют высоту строки при смене шрифта. */
+  .tv-release strong {position:relative;padding-inline-start:1.01em;font-weight:700;color:var(--tv-accent)}
+  .tv-release strong::before {
+    content:"";position:absolute;inset-inline-start:0;top:50%;transform:translateY(-50%);
+    width:.46em;height:.46em;background:currentColor;border-radius:50%
+  }
+  .tv-release>span {color:#d0d2db}
+  .shell .detail-page .unavailable-notice {align-items:center;gap:.55em;color:var(--tv-dim)}
+  .unavailable-notice .od-icon {--od-icon-size:var(--icon-s);color:var(--tv-accent)}
+  .home-stage .home-feature-copy .anime-title.title-medium {font-size:calc(var(--home-feature-title)*.88)}
+  .home-stage .home-feature-copy .anime-title.title-long {font-size:calc(var(--home-feature-title)*.78)}
+  .shell #main.detail-main .detail-page .detail-title.title-medium {font-size:calc(var(--tv-head)*.82);max-width:74%}
+  .shell #main.detail-main .detail-page .detail-title.title-long {font-size:calc(var(--tv-head)*.66);max-width:78%;line-height:1.16}
+  .home-stage .home-feature-copy.no-synopsis .anime-title {align-self:end}
+  .home-stage .home-feature-copy.no-synopsis .home-feature-facts {margin-top:.23em}
+  .home-stage .home-feature-copy.no-synopsis:not(:has(.tv-release)) {grid-template-rows:minmax(0,1fr) auto auto minmax(0,1fr) auto}
+  .home-stage .home-feature-copy:not(:has(.tv-release,.anime-title.title-long)) .anime-title {margin-top:.1em}
+  .home-stage .home-feature-copy .tv-release {grid-row:1;padding-inline:var(--home-focus-gutter)}
+  .home-stage .home-feature-copy .anime-title {
+    grid-row:2;font:var(--font-display);font-size:var(--home-feature-title);letter-spacing:-.03em;
+    max-height:2.25em;text-wrap:balance
+  }
+  .home-stage .home-feature-copy .home-feature-facts {grid-row:3;font-size:var(--tv-meta);color:var(--tv-dim);gap:.8em}
+  .home-stage .home-feature-copy .home-feature-facts .fact {gap:.8em}
+  .home-feature-facts .home-feature-rating+.fact::before {content:"";height:1em;width:1px;background:rgba(255,255,255,.36)}
+  .home-stage .home-feature-copy .home-feature-description {
+    grid-row:4;font:var(--font-body);max-width:52ch;max-height:4.67em;
+    color:#d6d6de;text-shadow:0 1px 6px #090a10
+  }
+  .home-stage .home-feature-copy .home-feature-tags {grid-row:5;gap:clamp(8px,.9vw,18px)}
+  .shell #main .home-feature-copy .home-feature-tags button.metadata-chip.btn {
+    min-height:var(--small-height);padding:4px .97em;border:0;border-radius:var(--tv-round);font:var(--font-chip)
+  }
+  .shell #main .home-feature-copy .metadata-chip.btn:not(:focus) {background:var(--tv-button-fill);color:#f0f1f6}
+  .home-stage .tv-catalog-stage .home-shelf-header {padding-block:2.3dvh .25dvh}
+  .home-stage .home-shelf-header h1 {min-width:0;font:var(--font-group);letter-spacing:-.025em}
+  .home-stage .home-shelf-header {min-width:0;overflow:hidden}
+  .home-stage .home-shelf-header h1 {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+  .home-stage .home-feature-copy {scrollbar-width:none}
+  .home-stage .home-feature-copy::-webkit-scrollbar {display:none}
+  .home-stage .home-grid-wrap .home-poster-rail.od-rail {
+    clip-path:inset(0 0 0 calc(var(--od-rail-pad) - var(--home-rail-gap) + 3px))
+  }
+  /* В короткой выдаче нет пустого хвоста для доводки постера к левому краю. */
+  .home-stage .home-poster-rail.short-rail::after {display:none}
+  .overlay .side-sheet.favorite-panel {
+    align-self:center;height:auto;margin-right:4vw;width:clamp(416px,36vw,840px);max-height:86dvh;
+    padding:clamp(24px,2.25vw,56px);gap:3dvh;border-radius:var(--tv-radius);background:#1c1f28
+  }
+  .overlay .favorite-panel .sheet-head h2 {font:var(--font-group)}
+  .overlay .favorite-panel .native-sheet-body {gap:1.6dvh;padding:8px}
+  .overlay .favorite-panel .native-sheet-body .btn {justify-content:center;min-height:var(--as-control);height:auto;white-space:normal}
+  .home-stage .home-poster-card {
+    --media-card-title-size:var(--size-m);
+    --media-card-caption-pad:52px 8% 9%
+  }
+  /* Подпись и оценка остаются видимыми, пока сведения над лентой обновляются. */
+  .home-stage .home-poster-card:not(.is-selected) .od-media {filter:brightness(.87)}
+  .shell #main .search-page .home-poster-card {
+    --media-card-caption-pad:3em 6.3% 8%
+  }
+  .home-stage .home-poster-card .od-media {transition:filter 180ms ease-out}
+  .shell #main .tv-catalog-stage .home-rail-error {
+    justify-content:center;align-items:center;text-align:center;gap:1em;min-width:0;
+    width:max(var(--home-card-width),12em);height:var(--home-card-height);
+    padding:.8em;margin:0;border-radius:var(--tv-radius);border:0;background:var(--as-panel);
+    font-size:var(--as-label);scroll-margin:16px
+  }
+  .shell #main .home-rail-error p {font-size:inherit;line-height:1.36;color:var(--tv-dim);margin:0}
+  .shell #main .home-rail-error .btn {min-width:0;min-height:2.8em;gap:.55em;padding:.56em .85em;white-space:normal}
+  .home-stage .home-poster-rail .native-search-tail:empty {display:none}
+  .shell #main .tv-catalog-tools .catalog-filter-row .browse-sort-button {
+    font-size:var(--as-label);min-height:clamp(40px,6dvh,72px);padding:.45em 1.1em;
+    border-radius:var(--tv-round);line-height:1.35;font-weight:700
+  }
+  .shell #main .tv-catalog-tools .catalog-filter-row .browse-sort-button:not(:focus) {background:rgba(29,31,42,.94)}
+  .shell #main .tv-catalog-tools .browse-sort-button:not(:focus) svg {color:var(--tv-accent)}
+  /* Заголовок и действия остаются на месте при раскрытии подробностей. */
+  .shell #main.detail-main .detail-page {
+    padding:6dvh calc(var(--tv-gutter) + .9vw) 6dvh;background:var(--tv-canvas);
+  }
+  .shell #main.detail-main .detail-page:has(.detail-information:not([hidden]))::before {opacity:.45}
+  .shell #main.detail-main .detail-page::before {
+    transition:opacity 220ms var(--tv-curve);
+    width:68%;height:83dvh;opacity:1;mask-image:linear-gradient(90deg,transparent,black 10%),linear-gradient(0deg,transparent,black 8%);mask-composite:intersect;
+    background:linear-gradient(90deg,var(--tv-canvas),rgba(12,14,20,.85) 18%,rgba(12,14,20,.08) 73%),
+      linear-gradient(0deg,var(--tv-canvas) 1%,rgba(12,14,20,.79) 28%,rgba(12,14,20,.08) 72%),var(--series-art) center var(--art-y,30%) / cover no-repeat;
+  }
+  .shell #main.detail-main .detail-page .detail-title {
+    max-width:65%;font:var(--font-display);letter-spacing:-.03em;
+    margin:0 0 3.25dvh;text-wrap:balance
+  }
+  .shell .detail-page .tv-release {margin-bottom:var(--tv-stack)}
+  .shell #main.detail-main .detail-actions {margin:0;gap:var(--as-gap)}
+  .shell #main.detail-main .detail-actions .btn {
+    min-height:var(--action-height);font:var(--font-action);border:0;
+    border-radius:var(--tv-round);padding-inline:1.3em;gap:var(--control-gap)
+  }
+  .shell #main.detail-main .detail-actions .btn:not(:focus) {background:var(--tv-button-fill)}
+  /* Изменение подписи не сдвигает соседнюю кнопку и не меняет центр фокуса. */
+  .shell #main.detail-main .detail-actions>.btn {min-width:9.6em}
+  .shell #main.detail-main .detail-favorite-slot .btn {min-width:11.4em;justify-self:stretch}
+  .shell #main.detail-main .detail-actions .save-title[aria-pressed=true]:not(:focus) {
+    color:#ffdeeb;background:rgba(235,99,153,.18);box-shadow:inset 0 0 0 1px rgba(255,154,196,.32)
+  }
+  .shell #main.detail-main .detail-actions .btn>.od-icon {--od-icon-size:var(--action-icon)}
+  .shell #main.detail-main .detail-page:not(.no-playlist) .detail-information .detail-update {display:none}
+  .shell #main.detail-main .no-playlist .detail-actions:empty {display:none}
+  .shell #main.detail-main .detail-page.no-playlist .detail-episodes {margin-top:3dvh}
+  .shell #main.detail-main .detail-episodes {margin-top:4.65dvh}
+  .shell #main.detail-main .detail-episodes .section-head {display:flex;align-items:center;justify-content:start;gap:1.2em;margin:0 0 2.25dvh}
+  .detail-episodes .tv-seen {display:inline-flex;align-items:center;gap:.45em;font-size:var(--as-label);color:var(--tv-dim)}
+  .tv-seen .od-icon {color:var(--tv-accent)}
+  .shell #main.detail-main .detail-episodes .episode-order {
+    --od-icon-size:var(--icon-s);gap:.5em;min-height:clamp(40px,6dvh,72px);margin-inline-start:auto;
+    font-size:var(--tv-meta);font-weight:700;padding:.45em 1.1em;min-width:11.3em;border-radius:var(--tv-round)
+  }
+  .shell #main.detail-main .detail-episodes .episode-order:not(:focus) {
+    color:var(--as-light);background:rgba(35,38,48,.89);border:1px solid var(--tv-button-edge)
+  }
+  .shell #main.detail-main .detail-episodes .episode-order:not(:focus) svg {color:var(--tv-accent)}
+  .shell #main.detail-main .detail-episodes .episode-order:is(:focus,:hover) {--tv-lift:1.025}
+  .shell #main.detail-main .detail-page .detail-actions[hidden] {display:none}
+  .shell #main.detail-main .detail-episodes .episode-empty .btn {padding:.68em 1.35em;gap:.65em}
+  .shell #main.detail-main .detail-page .detail-poster {max-width:min(19vw,31dvh)}
+}
+
+/* Постоянная ось иконок. Затемнение раскрывается поверх содержимого,
+   не меняя геометрию постеров и страницы сериала. */
+@media (min-width:1024px) {
+  .shell {
+    --tv-menu-icon:var(--icon-m);
+
+    --menu-width:clamp(256px,22.5vw,480px);
+    --tv-nav-gap:clamp(12px,2.15dvh,36px);
+    --tv-avatar:clamp(38px,3.1vw,68px);
+    --tv-nav-size:var(--size-title);
+    --tv-nav-pad:calc((var(--tv-menu-cell) - var(--tv-menu-icon))/2);
+    --tv-active:var(--ink-accent)
+  }
+  .shell.home-shell .sidebar {--tv-control:clamp(50px,7.9dvh,88px);background:var(--tv-canvas);border:none}
+  .shell .sidebar .menu-inner::before {content:none}
+  .shell .sidebar .menu-inner,.shell .sidebar:focus-within .menu-inner {background:none;box-shadow:none;padding-bottom:3.3dvh}
+  .shell>.menu-scrim {
+    background:linear-gradient(90deg,var(--tv-canvas) var(--rail),rgba(12,14,20,.98) 19%,rgba(12,14,20,.84) 29%,rgba(12,14,20,.32) 54%,rgba(12,14,20,.12) 100%)
+  }
+  .shell.menu-is-open>.menu-scrim {opacity:1}
+  .shell .sidebar .brand {height:14dvh;padding-left:calc((var(--tv-menu-cell) - var(--tv-menu-icon)*1.6)/2);gap:var(--as-gap)}
+  .shell .sidebar .brand img {width:calc(var(--tv-menu-icon)*1.6)}
+  .shell .sidebar .menu {min-height:0;margin-top:2dvh;gap:var(--tv-nav-gap);padding-block:4px;overscroll-behavior:contain}
+  .shell .sidebar .menu button {
+    font-size:var(--tv-nav-size);font-weight:700;letter-spacing:-.015em;
+    border:0;box-shadow:none;line-height:1.25;color:var(--tv-dim);
+    border-radius:var(--tv-button-corner);scroll-margin-block:10px
+  }
+  .shell .sidebar.is-expanded .menu button {gap:1.35vw;padding-inline:var(--tv-nav-pad) 10px}
+  .shell .sidebar .menu button[aria-current=page]:not(:focus) {background:transparent;color:var(--as-light)}
+  .shell .sidebar .menu button[aria-current=page]:not(:focus)>.od-icon {color:var(--tv-active);stroke-width:2.5}
+  .shell .sidebar .menu button[aria-current=page]:not(:focus)::before {
+    content:'';position:absolute;left:0;top:27%;height:46%;width:clamp(3px,.27vw,6px);
+    background:var(--tv-active);border-radius:8px
+  }
+  .shell .sidebar .menu button[aria-current=page]:focus>.od-icon {color:#9c2350;stroke-width:2.5}
+  .shell .sidebar .menu button:is(:focus,:focus-visible) {
+    color:var(--tv-canvas);background:var(--as-light);outline:none;box-shadow:none
+  }
+  .shell .sidebar .menu .tv-profile {margin-top:auto;min-height:clamp(58px,9.5dvh,106px)}
+  .shell .sidebar.is-expanded .menu .tv-profile[data-action=account] {
+    padding-left:calc((var(--tv-menu-cell) - var(--tv-avatar))/2);
+    gap:calc(1.35vw - (var(--tv-avatar) - var(--tv-menu-icon))/2)
+  }
+  .tv-profile .tv-avatar,.profile-panel .account-picture {
+    display:grid;place-items:center;flex:none;width:var(--tv-avatar,3.5vw);aspect-ratio:1;
+    border-radius:50%;background:#363342;color:#ffcbdd;font-weight:800;font-size:var(--as-label)
+  }
+  .tv-profile:focus .tv-avatar {background:var(--as-highlight);color:var(--tv-canvas)}
+  .tv-profile .tv-account-label {min-width:0;text-align:left}
+  .tv-profile .tv-account-label>* {display:block;line-height:1.3}
+  .tv-profile .tv-account-label small {font-size:var(--as-label);font-weight:500}
+  .overlay .side-sheet.profile-panel {
+    align-self:center;height:auto;max-height:88dvh;width:clamp(380px,32vw,760px);margin-right:4vw;
+    background:#1c1f28;border-radius:var(--tv-radius);padding:clamp(24px,2.2vw,56px);gap:2.5dvh
+  }
+  .profile-panel .tv-profile-summary .account-summary {
+    display:flex;align-items:center;gap:var(--as-gap);width:100%;padding:0 0 2dvh
+  }
+  .profile-panel .tv-profile-summary .account-name {display:block;white-space:normal;overflow-wrap:anywhere;font-size:var(--as-body)}
+  .overlay .profile-panel .native-sheet-body {padding:10px}
+  .overlay .profile-panel .btn {width:100%;min-height:var(--as-control)}
+  .overlay .profile-panel .sheet-head h2 {font-size:var(--as-section)}
+  @media(hover:hover) {
+    .shell .sidebar .menu button:hover:not(:focus){background:var(--as-glint)}
+  }
+}
+
+/* До первого запроса подборка доступна независимо от количества записей истории. */
+@media(min-width:1024px){
+  .shell #main .search-page,.shell #main.genres-main {
+    --tv-page-inset:calc(var(--as-inset) + 10px);
+    --tv-section-gap:clamp(18px,3dvh,48px);
+    --tv-page-title:var(--size-heading-l);
+    --tv-chip:clamp(44px,6.5dvh,78px)
+  }
+  .shell #main .search-page:has(.search-start)>.search-title {
+    position:static;display:block;clip-path:none;white-space:normal;width:auto;height:auto;
+    margin:0;padding:5dvh var(--tv-page-inset) 0;font:var(--font-page);
+    letter-spacing:-.035em
+  }
+  .shell #main .search-page:has(.search-start)>.search-form {padding-block:var(--tv-section-gap) 0}
+  .shell #main .search-page .search-form :is(.search-input-row,.search-submit) {border-radius:var(--tv-round)}
+  .shell #main .search-page .search-form .search-submit {padding-inline:1.4em;gap:.6em}
+  .shell #main .search-page .search-form #search-query {padding-inline:1.18em .5em}
+  .shell #main .search-page .search-form .search-submit:not(:focus) {background:#303340;color:var(--as-light)}
+  .shell #main .search-page .search-form .search-submit:focus {background:var(--as-light);color:var(--as-ink)}
+  .shell #main .search-input-row:has(input:focus) {border-color:var(--tv-active);box-shadow:0 0 0 1px var(--tv-active)}
+  .shell #main .search-start {
+    display:flex;flex-direction:column;gap:var(--tv-section-gap);min-height:0;
+    padding:var(--tv-section-gap) var(--tv-page-inset) 5dvh;overflow:auto;scrollbar-width:none
+  }
+  .shell #main .search-start .search-history,.shell #main .search-start .search-picks {padding:0;flex:none;overflow:visible}
+  .shell #main .search-start h2 {font:var(--font-group);margin:0;letter-spacing:-.025em}
+  .shell #main .search-start .search-picks h2 {margin-bottom:var(--tv-section-gap)}
+  .shell #main .search-start:not(:has(.search-history)) {padding-top:5dvh}
+  .shell #main .search-start:not(:has(.search-history)) .poster-grid {--od-cols:5;grid-template-columns:repeat(5,minmax(0,1fr))}
+  .shell #main .search-start .search-history-heading {margin:0;display:flex;align-items:center;justify-content:space-between}
+  .shell #main .search-history-heading .btn {font-size:var(--as-label);min-height:var(--tv-chip);padding:0 1em}
+  .shell #main .search-history-heading .btn:not(.primary):not(.search-icon-button):not(:focus) {border-color:transparent;background:transparent;color:var(--tv-dim)}
+  .shell #main .search-start .history-track {
+    display:flex;flex-flow:row nowrap;align-items:center;gap:var(--as-gap);overflow:hidden;
+    padding:1.7dvh 0 4px;scrollbar-width:none;overscroll-behavior-inline:contain
+  }
+  .shell #main .search-start .search-history-row {
+    flex:0 0 auto;width:auto;max-width:45%;display:flex;gap:0;align-items:center;
+    background:var(--as-panel);border-radius:var(--tv-round)
+  }
+  .shell #main .history-track .search-recent,.shell #main .history-track .search-icon-button {
+    font-size:var(--as-body);font-weight:700;height:var(--tv-chip);min-height:var(--tv-chip);
+    white-space:nowrap;border:none;display:flex;align-items:center;justify-content:center;outline-offset:-3px;
+    border-radius:var(--tv-round);padding:0 1em;flex:0 1 auto;width:auto;min-width:0
+  }
+  .shell #main .history-track .search-recent span {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .shell #main .history-track .search-icon-button {width:var(--tv-chip);flex:none;padding:0}
+  .shell #main .history-track .search-icon-button>.od-icon {--od-icon-size:var(--icon-s)}
+  .shell #main .history-track .search-icon-button:not(:focus) {color:var(--tv-dim);background:transparent}
+  .shell #main .history-track button:focus {background:var(--as-light);color:var(--as-ink);outline:none;box-shadow:none}
+  .shell #main .search-start .poster-grid {gap:clamp(16px,1.5vw,32px)}
+  .shell #main .search-start .poster-card {
+    --media-card-title-size:var(--as-label);--media-card-caption-pad:3em .6em .8em;
+    scroll-margin-block:var(--tv-section-gap)
+  }
+  .shell #main .search-start .poster-card .poster-wrap img {aspect-ratio:2/3}
+  .shell #main .search-start .poster-card .poster-title {padding-inline:.72em}
+  .shell #main .search-start .poster-card .poster-wrap {aspect-ratio:2/3}
+  .shell #main .search-page .search-input-row input {caret-color:var(--tv-accent)}
+  .shell #main .search-page .search-input-row:has(input[aria-invalid=true]) {border-color:var(--ink-error)}
+  .shell #main .search-input-error {font-size:var(--as-label);line-height:1.4}
+  .shell #main .search-page .search-form :is(.search-submit,.search-icon-button)>.od-icon {
+    --od-icon-size:var(--action-icon)
+  }
+  .shell #main .search-input-error:empty {display:none}
+  .shell #main .search-start::-webkit-scrollbar,.shell #main .history-track::-webkit-scrollbar,
+  .shell #main.genres-main::-webkit-scrollbar {display:none}
+}
+
+@media (min-width:1024px) {
+  .shell:has(>#main:is(.genres-main,.detail-main)) {overflow:clip}
+  .shell #main.genres-main {
+    background:var(--tv-canvas);scrollbar-width:none;
+    --genres-top:calc(8.5dvh + var(--tv-page-title) * 1.2);
+    scroll-padding-block:var(--genres-top) var(--tv-section-gap);
+  }
+  .shell #main:is(.genres-main,.detail-main) {
+    scrollbar-width:none;
+    /* Системная полоса WebKit рисуется поверх контента и не входит в clientWidth.
+       Выносим только полосу за границу экрана, оставляя жесты и колесо браузеру. */
+    width:calc(100% + 24px);padding-right:24px;max-width:none
+  }
+  .shell #main .genres-catalog {padding:0 0 6dvh}
+  .shell #main .genres-catalog .section-title {font:var(--font-page);letter-spacing:-.035em}
+  .shell #main .genres-catalog .section-header {
+    position:sticky;top:0;z-index:3;margin:0;padding:4dvh var(--tv-page-inset) 2.5dvh;
+    background:var(--tv-canvas);box-shadow:0 1dvh 1dvh var(--tv-canvas)
+  }
+  .shell #main .genre-card-grid {
+    padding:2dvh var(--tv-page-inset) 0;--od-cols:3;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));
+    gap:clamp(20px,1.95vw,44px)
+  }
+  .shell #main .genre-card-grid .poster-card {
+    --media-card-caption-pad:3em 6% 5%;
+    --media-card-title-size:var(--size-heading-s);
+    scroll-margin-block:1.5dvh
+  }
+  .shell #main .genre-card-grid .poster-title {
+    font-size:var(--media-card-title-size);letter-spacing:-.02em;font-weight:800;
+    line-height:1.25;text-align:left;
+    background:linear-gradient(0deg,rgba(7,9,14,.96),rgba(7,9,14,.64) 42%,transparent)
+  }
+  @media(prefers-reduced-motion:reduce) {
+    .shell .sidebar .menu button,.shell .sidebar .menu button:focus {transition:none}
+  }
+}
+
+/* Действия TV. Контур и подсветка не участвуют в раскладке.
+   Для плеера и его панелей действует отдельная схема фокуса. */
+@media (min-width:1024px) {
+  :is(.shell #main,.tv-login,.native-intro,.native-startup,.app-controls .side-sheet) button.btn {
+    border-radius:var(--tv-round);
+    --od-icon-size:var(--icon-s)
+  }
+  .shell #main .detail-page .detail-overview .metadata-chip>span::first-letter {text-transform:uppercase}
+  .shell #main .detail-page .detail-overview .detail-filter-row {align-items:center}
+  .shell #main .detail-page .detail-overview .detail-filter-label {padding-block:0}
+  .shell #main .detail-page .watch-order-list {align-items:center;gap:var(--as-gap)}
+  .shell #main .detail-page .native-watch-order-unavailable {
+    min-height:clamp(36px,5.4dvh,58px);padding:4px 1em;border-radius:var(--tv-round);
+    color:var(--tv-dim);background:transparent;border-color:var(--as-line);line-height:1.3
+  }
+  .shell #main .detail-page :is(.metadata-chip,.watch-order-link).btn,
+  .shell #main .catalog-filter-row button.browse-sort-button {
+    padding-inline:1em;gap:.5em;border-radius:var(--tv-round)
+  }
+  .shell #main .detail-page :is(.metadata-chip,.watch-order-link).btn:not(:focus):not([aria-current=page]) {
+    background:var(--tv-button-fill);border-color:transparent;color:var(--as-light)
+  }
+  .shell #main .catalog-filter-row .browse-sort-button:not(:focus) {
+    background:var(--color-favorite-ribbon-bg);border-color:transparent
+  }
+  .shell #main .catalog-filter-row button.browse-sort-button>.od-icon {--od-icon-size:var(--icon-s)}
+  .app-controls .side-sheet .native-sheet-body .btn {padding-inline:1.25em;gap:.65em}
+  .app-controls .side-sheet .native-sheet-body .btn:not(.primary,.danger,:focus) {
+    background:var(--tv-button-fill);color:var(--as-light);border-color:transparent
+  }
+  .app-controls .side-sheet .native-sheet-body .btn.danger:not(:focus) {
+    background:rgba(255,114,134,.12);color:#ffb9c4;border-color:transparent
+  }
+  /* Контраст текста меняется сразу. Движение и свет затухают независимо. */
+  :is(.shell #main,.shell .sidebar,.tv-login,.native-intro,.native-startup,.app-controls .side-sheet)
+    button:is(.btn,.sheet-option,.search-recent,.menu button) {
+    --tv-lift:1;
+    transform-origin:center;
+    transition:transform var(--tv-button-leave) var(--tv-curve),
+      box-shadow var(--tv-button-leave) ease-out,border-color var(--tv-button-leave) ease-out,
+      background-color 105ms ease-out;
+  }
+  .shell #main :is(.detail-actions,.catalog-feedback-actions) button.btn {--tv-lift:1.035}
+  .shell #main button.btn:is(.metadata-chip,.watch-order-link,.browse-sort-button,.search-submit) {--tv-lift:1.025}
+  .shell #main .browse-sort-button {transform-origin:right center}
+  .shell #main .detail-page .watch-order-link.btn {--tv-lift:1.012}
+  :is(.shell #main,.native-intro,.native-startup,.tv-login,.app-controls .side-sheet)
+    button.btn:is(.metadata-chip,.detail-more,.save-title,.browse-sort-button,.search-submit,.watch-order-link):not(:focus):not(:disabled) {
+    box-shadow:inset 0 0 0 1px var(--tv-button-edge)
+  }
+  :is(.shell #main,.tv-login,.native-intro,.native-startup,.app-controls .side-sheet)
+    button:is(.btn,.sheet-option):enabled:is(:focus,:focus-visible) {
+    outline:none;outline-offset:0;border-color:transparent;
+    background:var(--as-light);color:var(--tv-canvas);
+    box-shadow:var(--action-highlight);
+    transform:scale(var(--tv-lift));
+    transition-duration:var(--tv-button-enter),var(--tv-button-enter),var(--tv-button-enter),90ms
+  }
+  .shell #main .detail-page .detail-more[aria-expanded=true]:not(:focus) .od-icon {color:var(--tv-accent)}
+  .shell #main .detail-page .detail-more .od-icon {transition:transform var(--tv-button-enter) var(--tv-curve)}
+  .shell #main .history-track button:is(.btn,.search-recent):enabled:focus,
+  .shell #main .search-page .search-input-row button.search-icon-button:enabled:focus {
+    color:var(--tv-canvas);background:var(--as-light);box-shadow:inset 0 0 0 var(--tv-button-ring) var(--tv-accent)
+  }
+  .shell #main .search-page .search-input-row:has(button:focus) {border-color:var(--as-line);box-shadow:none}
+  .shell .sidebar .menu button:focus {transition-duration:var(--tv-button-enter),var(--tv-button-enter),var(--tv-button-enter),90ms}
+  .shell .sidebar .menu button>.od-icon {transition:transform var(--tv-button-leave) var(--tv-curve)}
+  .shell .sidebar .menu button:focus>.od-icon {transform:scale(1.08);transition-duration:var(--tv-button-enter)}
+  @media(hover:hover) {
+    :is(.shell #main,.native-intro,.native-startup,.tv-login,.app-controls .side-sheet)
+      button:is(.btn,.sheet-option,.search-recent):enabled:not(:focus,.primary,.danger,[aria-disabled=true]):hover {
+      background-color:var(--tv-button-hover);color:var(--as-light)
+    }
+  }
+  @media(prefers-reduced-motion:reduce) {
+    :is(.shell #main,.shell .sidebar,.tv-login,.native-intro,.native-startup,.app-controls .side-sheet)
+      button:is(.btn,.sheet-option,.menu button,.search-recent):enabled:is(:focus,:active,:hover),
+    .shell .sidebar .menu button:enabled:focus>.od-icon {
+      transition:none;transform:none
+    }
+    .shell #main .detail-page .detail-more .od-icon {transition:none}
+  }
+}
+
+/* Выбор выпуска в плеере. Шапка и текущий номер остаются видимыми,
+   прокручивается только сетка. Фокус и текущий выпуск независимы. */
+@media (min-width:1024px) {
+  body:has(.episode-overlay) .tv-player .player-chrome {opacity:0;pointer-events:none}
+  .episode-overlay .panel-scrim {background:linear-gradient(90deg,rgba(6,8,14,.28),#070910 90%)}
+  .episode-overlay .side-sheet.episode-panel {
+    --picker-pad:clamp(22px,2.35vw,56px);
+    --picker-gap:clamp(12px,1.1vw,28px);
+    --picker-inset:clamp(8px,.75vw,18px);
+    --picker-close:var(--small-height);
+    --tv-tile:clamp(72px,11.8dvh,160px);
+    --tile-number:clamp(28px,4.4dvh,64px);
+    --tile-padding:1dvh 1vw;
+    --tile-icon:clamp(28px,4.4dvh,64px);
+    align-self:center;gap:0;
+    width:clamp(448px,42.5vw,1024px);height:auto;max-height:90dvh;
+    margin-right:var(--tv-gutter);padding:var(--picker-pad);
+    background:rgba(20,22,31,.97);color:var(--as-light);
+    border:1px solid rgba(255,255,255,.10);border-radius:var(--radius-l);
+    box-shadow:0 24px 80px rgba(0,0,0,.38)
+  }
+  .episode-panel .episode-picker.dense-picker {
+    --od-cols:4;
+    --tv-tile:clamp(54px,9.2dvh,144px);
+    --tile-number:clamp(25px,3.65dvh,56px);
+    --tile-padding:1dvh .65vw;
+    --tile-icon:clamp(25px,3.75dvh,56px)
+  }
+  .episode-overlay .episode-panel .sheet-head {
+    display:flex;align-items:center;justify-content:space-between;gap:var(--picker-gap)
+  }
+  .episode-overlay .episode-panel .sheet-head h2 {
+    margin:0;font:var(--font-group);letter-spacing:-.025em
+  }
+  .episode-overlay .episode-panel .sheet-head .btn.sheet-dismiss {
+    display:grid;place-items:center;flex:none;height:var(--picker-close);width:var(--picker-close);
+    min-height:0;min-width:0;border-radius:50%;border:0;outline:none;
+    padding:0;--od-icon-size:var(--action-icon);
+    background:var(--as-glint);color:var(--as-light);transition:background-color 160ms,transform 180ms var(--tv-curve)
+  }
+  .episode-panel .sheet-dismiss span {display:none}
+  .episode-overlay .episode-panel .sheet-head .btn.sheet-dismiss:focus {
+    background:var(--as-light);color:var(--tv-canvas);box-shadow:0 0 0 var(--tv-button-ring) var(--tv-accent)
+  }
+  .episode-panel .picker-title {
+    display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+    overflow-wrap:anywhere;flex:none;margin:.8dvh 0 2.1dvh;
+    font:var(--font-note);color:var(--tv-dim);font-weight:600
+  }
+  .episode-panel .native-sheet-body {
+    flex:0 1 auto;min-height:0;padding:var(--picker-inset) 0;overflow-x:hidden;overflow-y:auto;
+    scroll-padding:var(--picker-inset);scrollbar-width:none
+  }
+  .episode-panel .native-sheet-body::-webkit-scrollbar {display:none}
+  .episode-panel .episode-picker {
+    --od-cols:3;--od-gap:var(--picker-gap);display:grid;
+    grid-template-columns:repeat(var(--od-cols),minmax(0,1fr));align-items:stretch;
+    gap:var(--picker-gap);padding:0 var(--picker-inset)
+  }
+  .episode-panel .picker-summary {
+    flex:none;display:flex;align-items:center;justify-content:space-between;gap:var(--picker-gap);flex-wrap:wrap;
+    margin-top:2dvh;padding-top:2.45dvh;border-top:1px solid var(--as-line);
+    color:var(--tv-dim);font-size:var(--as-label);line-height:1.4;font-weight:700
+  }
+  .episode-panel .picker-summary span {display:flex;align-items:center;gap:.55em}
+  .episode-panel .picker-summary span:first-child {color:var(--tv-accent)}
+  .episode-panel .picker-summary .od-icon {--od-icon-size:var(--icon-s)}
+  @media (prefers-reduced-motion:reduce) {
+    .episode-overlay .episode-panel .sheet-head .btn.sheet-dismiss {transition:none}
+  }
+}
+
+@media (min-width:1024px) and (max-height:650px) {
+  .home-stage .tv-catalog-stage {
+    --home-feature-title:clamp(28px,6.5dvh,40px);--home-feature-gap:5px;
+    --home-card-width:clamp(104px,23dvh,138px);--home-feature-pad:17px;
+    --home-rail-bottom:clamp(21px,4.8dvh,30px);--home-copy-width:65%
+  }
+  .home-stage .tv-catalog-stage>.home-feature {padding-top:4dvh}
+  .home-stage .tv-catalog-stage .home-shelf-header {padding-block:1.2dvh 0}
+  .home-stage .search-page .tv-catalog-stage {--home-card-width:clamp(121px,22dvh,138px);--home-feature-title:clamp(24px,5.3dvh,36px);--home-feature-gap:4px}
+  .shell #main .home-feature-copy .home-feature-tags button.metadata-chip.btn {min-height:32px;padding:3px .8em}
+  .shell #main .home-feature-description {line-height:1.4}
+  .shell #main .home-poster-card {--media-card-title-size:15px;--media-card-caption-pad:42px 6% 8%}
+}
+@media (min-width:1024px) and (prefers-reduced-motion:reduce){
+  .shell #main.detail-main .detail-page::before,.home-stage .home-poster-card .od-media {transition:none}
+}
+
+@media(min-width:1024px){
+  .shell #main.detail-main {overflow-anchor:none}
+  .detail-main .detail-information .detail-description {scroll-margin-block:8dvh}
+  .detail-main .detail-information .detail-description:focus {
+    outline:none;position:relative
+  }
+  .detail-main .detail-information .detail-description:focus::before {
+    content:"";position:absolute;left:-1.3vw;inset-block:.25em;
+    width:clamp(3px,.3vw,8px);border-radius:2em;background:var(--tv-accent)
+  }
+  .shell #main .detail-page .detail-information>.detail-description p {font:var(--font-body);max-width:75ch}
+  .shell #main .detail-page .detail-publication-date {color:var(--tv-dim);font-size:var(--as-label)}
+  .shell #main .detail-page .detail-information .detail-update {gap:.55em}
+  .shell #main .home-feature-tags .metadata-text {align-self:center;font-size:var(--tv-meta);color:var(--tv-dim)}
+}

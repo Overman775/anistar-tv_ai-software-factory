@@ -1,0 +1,103 @@
+/* AniStar · Основы. Справочник показывает эти же роли в базовом масштабе.
+   Отдельный экран выбирает роль. Пропорции букв и строк задаются здесь. */
+:root, .type-scale, .icon-sizes, .base-dimensions {
+  --type-unit:1px;
+  --radius-s:calc(10 * var(--type-unit));
+  --radius-m:calc(14 * var(--type-unit));
+  --radius-l:calc(20 * var(--type-unit));
+  --radius-pill:999px;
+  --control-s:calc(44 * var(--type-unit));
+  --control-m:calc(48 * var(--type-unit));
+  --control-l:calc(56 * var(--type-unit));
+  --control-xl:calc(64 * var(--type-unit));
+  --control-xxl:calc(88 * var(--type-unit));
+  --focus-width:2px;--focus-gap:2px;
+  --focus-wide:clamp(3px,3 * var(--type-unit),6px);
+  --focus-air:clamp(3px,4 * var(--type-unit),6px);
+  --icon-xs:calc(16 * var(--type-unit));
+  --icon-s:calc(20 * var(--type-unit));
+  --icon-m:calc(24 * var(--type-unit));
+  --icon-l:calc(32 * var(--type-unit));
+  --icon-xl:calc(40 * var(--type-unit));
+  --family:Manrope,system-ui,sans-serif;
+  --size-display:calc(52 * var(--type-unit));
+  --size-heading-l:calc(36 * var(--type-unit));
+  --size-heading-m:calc(28 * var(--type-unit));
+  --size-heading-s:calc(24 * var(--type-unit));
+  --size-title:calc(20 * var(--type-unit));
+  --size-l:calc(18 * var(--type-unit));
+  --size-m:calc(16 * var(--type-unit));
+  --size-s:calc(14 * var(--type-unit));
+  --type-display:800 var(--size-display)/calc(58/52) var(--family);
+  --type-heading-l:800 var(--size-heading-l)/calc(44/36) var(--family);
+  --type-heading-m:800 var(--size-heading-m)/calc(34/28) var(--family);
+  --type-heading-s:800 var(--size-heading-s)/calc(30/24) var(--family);
+  --type-title:800 var(--size-title)/calc(26/20) var(--family);
+  --type-body-l:400 var(--size-l)/calc(28/18) var(--family);
+  --type-body-m:400 var(--size-m)/calc(24/16) var(--family);
+  --type-body-s:400 var(--size-s)/calc(20/14) var(--family);
+  --type-label-l:700 var(--size-l)/calc(24/18) var(--family);
+  --type-label-m:700 var(--size-m)/calc(22/16) var(--family);
+  --type-label-s:700 var(--size-s)/calc(20/14) var(--family);
+}
+:root {
+  --space-1:4px;--space-2:8px;--space-3:12px;--space-4:16px;
+  --space-5:20px;--space-6:24px;--space-8:32px;--space-12:48px;--space-16:64px;
+  --ink-accent:#ff94bc;--ink-primary:#fafafa;--ink-secondary:#c4c5d0;--ink-error:#ffb7b0;
+  --surface-base:#0c0e14;--surface-raised:#21232b;--surface-selected:#362435;
+  --surface-muted:#232630;--surface-edge:rgb(255 255 255 / 8.5%);
+  --overlay-ink:13 15 24;
+  --overlay-normal:rgb(var(--overlay-ink) / 62%);
+  --overlay-active:rgb(var(--overlay-ink) / 78%);
+  --overlay-caption:rgb(var(--overlay-ink) / 72%);
+  --time-in:240ms;--time-out:170ms;
+  --scale-poster:1.045;--scale-wide:1.028;
+}
+@media (min-width:1024px) {
+  :root {--type-unit:clamp(.91px,min(100vw / 1280,100dvh / 720),2px)}
+}
+
+/* Назначение ролей и размеров для адаптивной компоновки. */
+:root {
+  --font-display:var(--type-heading-m);
+  --font-page:var(--type-heading-s);
+  --font-group:var(--type-title);
+  --font-body:var(--type-body-m);
+  --font-note:var(--type-body-s);
+  --font-action:var(--type-label-m);
+  --font-chip:var(--type-label-s);
+  --font-poster:var(--type-label-m);
+  --type-field-label:600 var(--size-m)/1.5 var(--family);
+  --action-height:var(--control-m);
+  --small-height:var(--control-s);
+  --action-icon:var(--icon-s);
+  --button-radius:var(--radius-pill);
+  --field-radius:var(--radius-m);
+  --action-fill:rgb(201 211 239 / 13%);
+  --action-hover:rgb(225 232 255 / 21%);
+  --action-edge:rgb(234 239 255 / 12%);
+  --action-danger:rgb(255 114 134 / 12%);
+  --action-ring:2px;
+  --action-highlight:0 0 0 var(--action-ring) var(--ink-accent),0 4px 18px rgb(245 100 158 / 24%);
+  --action-enter:220ms;--action-leave:150ms;
+  --control-gap:var(--space-2);
+  --content-gap:var(--space-3);
+}
+@media (min-width:1024px) {
+  :root {
+    --font-display:var(--type-display);
+    --font-page:var(--type-heading-l);
+    --font-group:var(--type-heading-s);
+    --font-body:var(--type-body-l);
+    --font-note:var(--type-body-m);
+    --font-action:var(--type-label-l);
+    --font-chip:var(--type-label-m);
+    --type-field-label:600 var(--size-l)/calc(28/18) var(--family);
+    --action-height:clamp(48px,var(--control-l),96px);
+    --small-height:clamp(40px,var(--control-s),80px);
+    --action-icon:var(--icon-m);
+    --action-ring:clamp(2px,2 * var(--type-unit),4px);
+    --control-gap:calc(8 * var(--type-unit));
+    --content-gap:calc(16 * var(--type-unit))
+  }
+}

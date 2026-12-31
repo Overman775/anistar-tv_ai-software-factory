@@ -1,0 +1,276 @@
+/* AniStar TV · Общий контур карточек и управления плеера.
+   Один радиус у кнопки, контура, изображения и градиента. Внешнее кольцо
+   повторяет контур на расстоянии --tile-gap. Для примеров см. components.html. */
+:root {
+  --tile-radius:var(--radius-m);
+  --tile-edge:var(--surface-edge);
+  --tile-keyline:inset 0 0 0 var(--tile-stroke) var(--tile-edge);
+  --tile-stroke:1px;
+  --tile-ring:var(--focus-width);
+  --tile-gap:var(--focus-gap);
+  --tile-accent:var(--ink-accent);
+  --tile-radius-outer:calc(var(--tile-radius) + var(--tile-gap) + var(--tile-ring));
+  --tile-lift:var(--scale-poster);
+  --tile-lift-wide:var(--scale-wide);
+  --episode-ratio:16 / 9;
+  --episode-bg:var(--surface-muted);
+  --episode-fg:#f7f7fb;
+  --episode-playing:var(--surface-selected);
+  --episode-space:var(--content-gap);
+  --tile-enter:var(--time-in);
+  --tile-leave:var(--time-out);
+  --tile-curve:cubic-bezier(.215,.61,.355,1)
+}
+@media(min-width:1024px){
+  :root {
+    --tile-stroke:clamp(1px,.13vw,3px);
+    --tile-ring:var(--focus-wide);
+    --tile-gap:var(--focus-air);
+    --episode-space:clamp(16px,20 * var(--type-unit),40px)
+  }
+}
+/* Начертание подписи едино для ленты, поиска и сетки. */
+:is(#main,#kit) .poster-card:not(.ui-media-card--landscape) .poster-title {font:var(--font-poster)}
+:is(#main,#kit) .poster-card.ui-media-card--landscape .poster-title {font:var(--font-group);line-height:1.2}
+@media(max-width:1023px) {
+  :is(#main,#kit) .poster-card.ui-media-card--landscape .poster-title {font:var(--type-label-m);line-height:1.2}
+}
+/* Два слоя без изменения размеров. У неподсвеченной карточки поверх
+   изображения только тонкий внутренний кант. */
+:is(#main,.overlay,#kit) button.anime-card.media-tile {
+  --media-card-radius:var(--tile-radius);
+  --radius-card:var(--tile-radius);
+  --tile-zoom:var(--tile-lift);
+  position:relative;isolation:isolate;z-index:0;
+  box-sizing:border-box;min-width:0;border:0;border-radius:var(--tile-radius);
+  outline:none;overflow:visible;box-shadow:none;
+  transform:none;transform-origin:center;cursor:pointer;
+  -webkit-tap-highlight-color:transparent;
+  transition:transform var(--tile-leave) var(--tile-curve),background-color var(--tile-leave),box-shadow var(--tile-leave)
+}
+:is(#main,.overlay,#kit) button.anime-card.media-tile:is(.ui-media-card--landscape,.episode-tile) {--tile-zoom:var(--tile-lift-wide)}
+:is(#main,.overlay,#kit) button.media-tile .poster-wrap {
+  position:relative;isolation:isolate;overflow:hidden;border-radius:inherit;outline:none
+}
+:is(#main,.overlay,#kit) button.media-tile .poster-wrap>img.od-media {border-radius:inherit}
+:is(#main,.overlay,#kit) button.media-tile .poster-wrap .poster-title {border-radius:0}
+/* Рамка фокуса и внутренний кант одинаковы у всех форм. Круг и капсула
+   плеера переопределяют только внешний радиус. */
+:is(#main,.overlay,#app,#kit) :is(button.anime-card.media-tile,button.player-frame)::after,
+:is(#main,.overlay,#app,#kit) :is(button.anime-card.media-tile,button.player-frame)::before {
+  content:"";display:block;position:absolute;z-index:5;inset:0;
+  border-radius:inherit;pointer-events:none;border:0;transition:opacity var(--tile-leave) ease-out
+}
+:is(#main,.overlay,#app,#kit) :is(button.anime-card.media-tile,button.player-frame)::after {
+  box-shadow:var(--tile-keyline)
+}
+:is(#main,.overlay,#app,#kit) :is(button.anime-card.media-tile,button.player-frame)::before {
+  inset:calc(0px - var(--tile-gap) - var(--tile-ring));
+  border:var(--tile-ring) solid var(--tile-accent);
+  border-radius:var(--frame-outer,var(--tile-radius-outer));opacity:0
+}
+:is(#main,.overlay,#app,#kit) :is(button.anime-card.media-tile,button.player-frame):focus-visible::before,
+:is(#app,#kit) button.player-frame.is-stepping::before {opacity:1;transition-duration:120ms}
+@media(min-width:1024px) {
+  :is(#main,.overlay,#app,#kit) :is(button.anime-card.media-tile,button.player-frame):focus {
+    z-index:2;transform:scale(var(--tile-zoom));box-shadow:0 7px 19px rgba(0,0,0,.35);
+    transition-duration:var(--tile-enter)
+  }
+  :is(#main,.overlay,#app,#kit) :is(button.anime-card.media-tile,button.player-frame):focus::before {opacity:1;transition-duration:120ms}
+  :is(#main,.overlay,#app,#kit) :is(button.anime-card.media-tile,button.player-frame):focus::after {opacity:0}
+}
+@media (hover:hover) and (max-width:1023px) {
+  :is(#main,.overlay,#kit) button.anime-card.media-tile:hover:not(:focus)::after {
+    box-shadow:inset 0 0 0 var(--tile-stroke) rgba(255,255,255,.28)
+  }
+}
+:is(#main,.overlay,#kit) button.anime-card.media-tile:active {transform:scale(.978);transition-duration:95ms}
+/* Шрифт подписи зависит от реальной ширины постера в ряду. */
+:is(#main,.overlay,#kit) button.media-tile.poster-card:not(.ui-media-card--landscape) .poster-wrap {
+  container-type:inline-size
+}
+:is(#main,.overlay,#kit) button.media-tile.poster-card:not(.ui-media-card--landscape) .poster-title .od-clamp-2 {
+  -webkit-line-clamp:3;text-wrap:balance;overflow-wrap:anywhere;hyphens:auto;-webkit-hyphens:auto;
+  hyphenate-limit-chars:13 5 5;word-break:normal;
+  font:var(--font-poster);font-size:min(var(--size-m),max(14px,10.5cqi));line-height:1.28;letter-spacing:-.012em
+}
+:is(#main,.overlay,#kit) .skeleton-poster,
+:is(#main,.overlay,#kit) .episode-placeholder {border-radius:var(--tile-radius)}
+/* Состояния одной серии для двух мест. Загрузка и ошибка картинки не
+   меняют пропорции ячейки, её номер или точку фокуса. */
+:is(#main,.overlay,#kit) button.episode-tile {
+  display:grid;width:100%;height:auto;min-height:0;align-items:center;justify-items:start;
+  text-align:left;line-height:1.25;white-space:normal;padding:0;gap:0;
+  background:var(--episode-bg);color:var(--episode-fg);
+  font-variant-numeric:tabular-nums;font-weight:700;scroll-margin-block:var(--episode-space)
+}
+.episode-tile :is(.ep-still,.ep-name) {min-width:0;display:block}
+.episode-tile .ep-still {position:relative;width:100%;aspect-ratio:var(--episode-ratio);overflow:hidden;background:#1c1e29}
+.episode-tile .ep-still img {display:block;position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.episode-tile.no-image .ep-still {
+  background:#1c1e29 url(assets/anistar-logo.png) center / auto 46% no-repeat
+}
+.episode-tile .ep-id {display:block;white-space:nowrap;line-height:1.1;font-weight:800}
+.episode-tile .ep-caption {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;line-height:1.3;margin-top:.35em;font-weight:600}
+.episode-tile :is(.ep-icon,.ep-seen) {
+  display:grid;place-items:center;aspect-ratio:1;width:var(--ep-icon);border-radius:50%;
+  color:var(--episode-fg);background:#343846;transition:background-color 180ms,color 180ms,opacity 160ms
+}
+.media-tile.episode-tile :is(.ep-icon,.ep-seen)>svg.od-icon {
+  --od-icon-size:var(--icon-s);display:block;min-width:0;min-height:0
+}
+.media-tile.episode-tile .ep-seen>svg.od-icon {--od-icon-size:var(--icon-xs);stroke-width:2.7}
+@media(min-width:1024px) {
+  .episode-panel .episode-tile .ep-icon>svg.od-icon {--od-icon-size:var(--icon-xs)}
+}
+.episode-tile .ep-icon [data-lucide="play"] {fill:currentColor;margin-left:5%}
+.episode-tile .ep-seen {position:absolute;width:calc(24 * var(--type-unit));top:8%;right:5%;color:var(--tile-accent);background:#14161f}
+:is(#main,.overlay,#kit) button.episode-tile.is-current-episode {background:var(--episode-playing)}
+:is(#main,.overlay,#kit) button.media-tile.episode-tile.is-current-episode::after {box-shadow:inset 0 0 0 2px var(--tile-accent)}
+.episode-tile.is-current-episode .ep-icon {color:#12131c;background:var(--tile-accent)}
+/* На ТВ серия с кадром — 16:9. Пустые плейлисты сюда не попадают.
+   Место в панели и на странице различается, сама плитка одна. */
+@media(min-width:1024px) {
+  :is(#main,#kit) .episode-card-grid {
+    --od-cols:5;display:grid;grid-template-columns:repeat(var(--od-cols),minmax(0,1fr));gap:var(--episode-space);
+    padding:0;align-items:stretch
+  }
+  :is(#main,#kit) .episode-card-grid:has(.episode-tile:nth-child(11)) {--od-cols:6;--tv-tile:clamp(76px,13.65dvh,190px)}
+  :is(#main,#kit) .episode-card-grid:has(.with-still) {--od-cols:4}
+  :is(#main,#kit) .episode-card-grid:has(.with-still):has(.episode-tile:nth-child(11)) {--od-cols:5}
+  .episode-overlay .side-sheet.episode-panel:has(.with-still) {width:clamp(448px,46vw,1100px)}
+  .episode-panel .episode-picker:has(.with-still) {
+    --od-cols:3;--picker-gap:clamp(14px,1.34vw,32px);--picker-inset:clamp(11px,1vw,24px);
+    --tile-icon:clamp(28px,4.3dvh,56px);--tile-number:clamp(26px,4.2dvh,66px)
+  }
+  .episode-panel .episode-picker:not(:has(.with-still)) {--picker-inset:clamp(10px,.88vw,24px)}
+  :is(#main,.overlay,#kit) button.episode-tile {
+    --ep-icon:var(--tile-icon,clamp(32px,5dvh,78px));
+    --ep-inset:clamp(10px,1vw,26px);
+    scroll-margin-block:clamp(10px,1.7dvh,28px);
+    min-height:var(--tv-tile);grid-template-columns:1fr auto;justify-items:center;
+    padding:var(--tile-padding,1.1vw 1.3vw)
+  }
+  .episode-panel button.episode-tile {--episode-space:var(--picker-gap)}
+  .episode-tile .ep-word {display:none}
+  .episode-tile .ep-id {font-size:var(--tile-number,clamp(30px,5.05dvh,78px));letter-spacing:-.03em}
+  .episode-tile .ep-caption {font-size:var(--as-label)}
+  .episode-tile.number-only .ep-seen {right:auto;left:5%;top:8%}
+  .episode-tile.number-only .ep-name {text-align:center;transition:transform 190ms var(--tile-curve)}
+  .episode-tile.number-only:not(:focus,.is-current-episode) .ep-name {transform:translateX(calc(var(--ep-icon)*.5))}
+  .episode-tile:not(:focus,.is-current-episode) .ep-icon {opacity:0}
+  :is(#main,.overlay,#kit) button.episode-tile.number-only.is-watched:not(.is-current-episode,:focus) {background:#1b1d27;color:var(--tv-dim)}
+  /* Вариант без картинки использует ту же внешнюю рамку. */
+  :is(#main,.overlay,#kit) button.episode-tile.number-only:focus {
+    background:var(--episode-playing);color:var(--episode-fg)
+  }
+  .episode-tile:focus .ep-icon {background:var(--tile-accent);color:var(--tv-canvas)}
+  :is(#main,.overlay,#kit) button.episode-tile.with-still,
+  :is(#main,#kit) .episode-card-grid:has(.with-still) button.episode-tile.number-only {
+    min-height:0;aspect-ratio:var(--episode-ratio)
+  }
+  :is(#main,.overlay,#kit) button.episode-tile.with-still {
+    padding:0;display:grid;grid-template-columns:1fr;align-items:end;justify-items:start;container-type:inline-size
+  }
+  .episode-tile.with-still .ep-still {position:absolute;inset:0;height:100%;border-radius:inherit}
+  /* Повторяющиеся титры не должны перетягивать внимание с фокуса. */
+  .episode-tile.with-still .ep-still img {opacity:.81;transition:opacity 180ms var(--tile-curve)}
+  :is(.episode-card-grid,.episode-picker):has(>.episode-tile:nth-child(11)) {--still-dense:.50}
+  :is(.episode-card-grid,.episode-picker) .episode-tile.with-still:not(:focus) .ep-still img {
+    opacity:var(--still-dense,.81)
+  }
+  .episode-tile.with-still:focus .ep-still img {opacity:1}
+  :is(#main,.overlay,#kit) button.media-tile.episode-tile.is-current-episode:not(:focus)::after {
+    box-shadow:inset 0 0 0 var(--tile-stroke) rgba(255,148,188,.48)
+  }
+  .episode-tile.with-still .ep-still::after {
+    content:'';position:absolute;inset:0;
+    background:linear-gradient(0deg,rgba(5,6,13,.88),rgba(5,6,13,.48) 29%,transparent 65%)
+  }
+  .episode-panel .episode-picker .episode-tile.with-still {--ep-inset:clamp(8px,.78vw,20px)}
+  .episode-tile.with-still .ep-name {
+    position:relative;padding:var(--ep-inset);display:flex;gap:.64em;align-items:baseline;
+    color:#fff;text-shadow:0 2px 6px #070810
+  }
+  .episode-tile.with-still .ep-id {font-size:clamp(23px,15cqi,72px)}
+  .episode-tile.with-still .ep-icon {
+    position:absolute;bottom:var(--ep-inset);right:var(--ep-inset);
+    color:#fff;background:rgba(10,12,19,.9);width:min(var(--ep-icon),18cqi)
+  }
+  .episode-tile.with-still:is(.is-current-episode,:focus) .ep-icon {
+    color:#11131b;background:var(--tile-accent)
+  }
+  .episode-tile.with-still .ep-caption {font-size:clamp(14px,7.1cqi,30px);margin:0;padding-right:20cqi}
+  .episode-panel .episode-picker .episode-tile {scroll-margin-block:var(--picker-inset)}
+  /* Нейтральный первый ряд до ответа. Размер сезона не запрашиваем заранее. */
+  #main .episode-card-grid.episode-loading {--od-cols:4}
+  #main .episode-card-grid .episode-placeholder {min-height:0;aspect-ratio:var(--episode-ratio)}
+}
+.native-sheet-body:has(.episode-picker) {
+  --scroll-start:0px;--scroll-end:0px;
+  mask-image:linear-gradient(to bottom,transparent,#000 var(--scroll-start),#000 calc(100% - var(--scroll-end)),transparent)
+}
+.native-sheet-body.more-above:has(.episode-picker) {--scroll-start:clamp(12px,2.7dvh,40px)}
+.native-sheet-body.more-below:has(.episode-picker) {--scroll-end:clamp(12px,2.7dvh,40px)}
+/* На телефоне кадр занимает часть строки. Площадь касания — вся ширина.
+   Для планшета в альбомной ориентации две колонки вместо растянутой строки. */
+@media(max-width:1023px){
+  :is(#main,.overlay,#kit) :is(.episode-card-grid,.episode-picker) {
+    --od-cols:1;grid-template-columns:repeat(var(--od-cols),minmax(0,1fr));gap:var(--episode-space)
+  }
+  :is(#main,.overlay,#kit) button.episode-tile {
+    --ep-icon:36px;--ep-pad:clamp(10px,3vw,16px);
+    min-height:72px;grid-template-columns:minmax(0,1fr) auto;gap:var(--ep-pad);
+    padding-inline:calc(var(--ep-pad) + 4px);touch-action:manipulation
+  }
+  :is(#main,.overlay,#kit) button.episode-tile.with-still {
+    padding-left:0;grid-template-columns:clamp(112px,42%,190px) minmax(0,1fr) auto;
+    min-height:0;container-type:inline-size
+  }
+  .episode-tile .ep-still {border-radius:var(--tile-radius) 0 0 var(--tile-radius)}
+  :is(.episode-card-grid,.episode-picker):has(>.episode-tile:nth-child(11)) .episode-tile:not(:focus,.is-current-episode) .ep-still img {opacity:.73}
+  .episode-tile .ep-id {font-size:var(--size-l);letter-spacing:-.012em}
+  .episode-tile .ep-name {padding-block:10px}
+  .episode-tile .ep-zero {display:none}
+  .episode-tile .ep-caption {font-size:var(--size-s);color:var(--as-quiet)}
+  .episode-tile.is-current-episode .ep-id {color:var(--tile-accent)}
+  .episode-tile .ep-seen {right:calc(var(--ep-icon) + var(--ep-pad) + 12px);top:calc(50% - 10px);width:20px}
+  .episode-tile.with-still .ep-seen {top:8px;left:8px;right:auto;background:#14161f}
+  .episode-tile.number-only.is-watched .ep-name {padding-right:24px}
+  .episode-tile:is(:focus-visible,:active) .ep-icon {color:#12131c;background:var(--tile-accent)}
+  :is(#main,.overlay,#kit) button.episode-tile:is(:active,:focus-visible) {background:var(--episode-playing)}
+  :is(#main,.overlay,#kit) button.media-tile.episode-tile.is-current-episode::after {
+    box-shadow:inset 0 0 0 var(--tile-stroke) rgba(255,148,188,.55)
+  }
+  #main .episode-card-grid .episode-placeholder {min-height:clamp(72px,21vw,96px);aspect-ratio:auto}
+}
+@media(min-width:680px) and (max-width:1023px){
+  :is(#main,#kit) .episode-card-grid {--od-cols:2}
+  :is(#main,.overlay,#kit) button.episode-tile {--ep-pad:12px}
+}
+@media(max-width:360px){
+  :is(#main,.overlay,#kit) button.episode-tile {--ep-icon:32px;--ep-pad:9px}
+  .episode-tile .ep-id {font-size:var(--size-m)}
+}
+@media(prefers-reduced-motion:reduce){
+  :is(#main,.overlay,#kit) button.anime-card.media-tile,
+  :is(#main,.overlay,#kit) button.anime-card.media-tile:is(:hover,:focus,:active,.is-selected),
+  :is(#main,.overlay,#kit) button.episode-tile.number-only .ep-name {
+    transition:none;transform:none
+  }
+  :is(#main,.overlay,#kit) button.anime-card.media-tile::before,
+  :is(#main,.overlay,#kit) button.anime-card.media-tile::after,
+  .episode-tile .ep-icon,.episode-tile.with-still .ep-still img {transition:none}
+  /* В покое номер отцентрирован. При уменьшении движения для значка
+     всегда зарезервировано место, чтобы цифры не прыгали при навигации. */
+  :is(#main,.overlay,#kit) button.episode-tile.number-only:not(:focus,.is-current-episode) .ep-name {
+    transform:none
+  }
+  @media(min-width:1024px) {
+    :is(#main,.overlay,#kit) button.episode-tile.number-only {grid-template-columns:1fr}
+    .episode-tile.number-only .ep-icon {position:absolute;right:6%;width:min(20%,var(--ep-icon))}
+  }
+}
+@media (forced-colors:active){
+  :is(#main,.overlay,#kit) button.anime-card.media-tile:focus {outline:3px solid Highlight;outline-offset:3px}
+}
