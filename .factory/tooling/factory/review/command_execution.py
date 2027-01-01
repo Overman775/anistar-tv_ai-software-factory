@@ -60,6 +60,7 @@ from factory.runtime.commands import verification
 from factory.runtime.commands.boundary import make_for_project, run_project_process
 from factory.runtime.commands.conditions import VerificationEnvironment, uses_make_checker
 from factory.runtime.commands.process import ProcessResult
+from factory.runtime.commands.workspace import check_workspace
 from factory.runtime.workflow_core import (
     atomic_json,
     digest,
@@ -342,6 +343,7 @@ def _physical_stage(
     baseline_runtime: Path | None = None,
     baseline_revision: str | None = None,
     report_output: Path | None = None,
+    exported_files: set[str] | None = None,
 ) -> tuple[CheckStageResult, CommandResult]:
     scope, current_hash = _inputs(root, plan, revision)
     require(state["input_hash"] == current_hash, "Review command inputs drifted before launch")
@@ -357,7 +359,6 @@ def _physical_stage(
         state["pending"]["pid"] = pid
         atomic_json(journal, state)
 
-    start = time.time()
     provenance: PreparedProvenance = {**(prepared_provenance or {})}
     trusted_checker = execution.get("runner") == "factory-check"
     report_dir = report_output or journal.parent / stage_id / "factory-check"
@@ -365,13 +366,23 @@ def _physical_stage(
     filtered = verification.is_filtered_make(execution)
     state["pending"] = {"id": stage_id, "pid": None}
     atomic_json(journal, state)
-    if filtered:
-        result, selection, observed = _run_filtered_stage(
-            root, directory, spec, journal.parent / stage_id, started
-        )
-    else:
-        with ExitStack() as stack:
+    with ExitStack() as stack:
+        workspace = None
+        if filtered:
+            result, selection, observed = _run_filtered_stage(
+                root, directory, spec, journal.parent / stage_id, started
+            )
+        else:
             try:
+                workspace = stack.enter_context(
+                    check_workspace(
+                        root,
+                        directory,
+                        execution.get("sandbox"),
+                        scope,
+                        exported_files=exported_files,
+                    )
+                )
                 if trusted_checker:
                     accepted = baseline_revision if baseline_runtime else revision
                     if accepted is None:
@@ -401,9 +412,10 @@ def _physical_stage(
                     )
             except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as exc:
                 raise PreparationFailed(str(exc)) from exc
+            start = time.time()
             result = run_command(
                 effective,
-                str(directory),
+                str(workspace.cwd if workspace else directory),
                 execution["timeout_seconds"],
                 log_dir=journal.parent / stage_id,
                 on_started=started,
@@ -411,6 +423,7 @@ def _physical_stage(
                 env=factory_check.make_environment() if trusted_checker else None,
                 project_root=root,
                 writable=(temporary_reports,) if trusted_checker else (),
+                workspace=workspace,
             )
             if trusted_checker:
                 try:
@@ -419,19 +432,21 @@ def _physical_stage(
                     result["error"] = (
                         result["error"] or f"Could not retain factory check report: {exc}"
                     )
-    ended_at = time.time()
-    pid = state["pending"]["pid"]
-    _require_process_exit(pid)
-    result["argv"] = argv
-    logs = [Path(result[name]) for name in ("stdout_path", "stderr_path")]
-    if filtered:
+        ended_at = time.time()
+        pid = state["pending"]["pid"]
+        _require_process_exit(pid)
+        result["argv"] = argv
+        logs = [Path(result[name]) for name in ("stdout_path", "stderr_path")]
         report_error = None
-    elif trusted_checker:
-        observed, report_error = _checker_observations(report_path, directory, provenance, result)
-        selection = None
-    else:
-        selection, observed = capture_evidence(logs, directory, start, result["exit_code"], spec)
-        report_error = None
+        if trusted_checker:
+            observed, report_error = _checker_observations(
+                report_path, directory, provenance, result
+            )
+            selection = None
+        elif not filtered:
+            selection, observed = capture_evidence(
+                logs, workspace.cwd if workspace else directory, start, result["exit_code"], spec
+            )
     observations = reported_stages(
         observed,
         reported_ids(spec),

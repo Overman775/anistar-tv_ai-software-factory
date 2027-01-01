@@ -23,6 +23,39 @@ Name = Annotated[str, StringConstraints(min_length=1)]
 CommandKind = Literal["tests", "static", "docs", "build", "codegen"]
 
 
+def _sandbox_path(name: str) -> str:
+    path = PurePosixPath(name)
+    if (
+        not path.parts
+        or path.is_absolute()
+        or str(path) != name
+        or any(c in name for c in "\x00\\*?[]")
+        or any(part.lower() in {"..", ".git", ".factory"} for part in path.parts)
+    ):
+        raise PydanticCustomError("sandbox_path", "Expected a literal relative sandbox path")
+    return name
+
+
+SandboxPath = Annotated[Name, AfterValidator(_sandbox_path)]
+
+
+@with_config(ConfigDict(strict=True, extra="forbid"))
+class CommandSandbox(TypedDict, total=False):
+    home: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
+    home_links: Annotated[dict[SandboxPath, SandboxPath], Field(min_length=1)]
+    writable: Annotated[list[SandboxPath], Field(min_length=1)]
+    writable_files: Annotated[list[SandboxPath], Field(min_length=1)]
+    local_services: bool
+
+
+def sandbox_paths(options: CommandSandbox) -> list[str]:
+    return [
+        *options.get("writable", []),
+        *options.get("writable_files", []),
+        *options.get("home_links", {}),
+    ]
+
+
 @with_config(ConfigDict(strict=True, extra="forbid"))
 class Execution(TypedDict):
     argv: list[Argument]
@@ -35,9 +68,31 @@ class Execution(TypedDict):
     selection_files: NotRequired[Literal[True]]
     result_format: NotRequired[Literal["anistar-quality"]]
     runner: NotRequired[Literal["factory-check"]]
+    sandbox: NotRequired[CommandSandbox]
 
 
 def execution_shape(value: Execution) -> Execution:
+    if "sandbox" in value:
+        options = value["sandbox"]
+        if (
+            not options
+            or any(key in value for key in ("runner", "outputs", "stages"))
+            or value.get("mode") == "update"
+            or (value["argv"][:2] == ["make", "test"] and value.get("mode") == "filtered")
+        ):
+            raise PydanticCustomError(
+                "sandbox_execution", "Sandbox options require a physical read-only project check"
+            )
+        if "home_links" in options and "home" not in options:
+            raise PydanticCustomError("sandbox_home", "Home links require a prepared home")
+        if options.get("local_services") is False:
+            raise PydanticCustomError("sandbox_services", "Omit local_services to deny network")
+        seen: set[PurePosixPath] = set()
+        for name in sandbox_paths(options):
+            path = PurePosixPath(name.casefold())
+            if any(path.is_relative_to(p) or p.is_relative_to(path) for p in seen):
+                raise PydanticCustomError("sandbox_path", "Expected disjoint private paths")
+            seen.add(path)
     if value.get("runner") == "factory-check" and (
         value["argv"] != ["make", "all"]
         or any(

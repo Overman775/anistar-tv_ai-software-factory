@@ -181,17 +181,25 @@ def _archive_filter(member: tarfile.TarInfo, destination: str) -> tarfile.TarInf
     return tarfile.data_filter(member, destination)
 
 
-def _export(root: Path, baseline: str, scratch: Path) -> Path:
+def _export(root: Path, baseline: str, scratch: Path) -> tuple[Path, set[str]]:
     prefix = _git(root, "rev-parse", "--show-prefix").decode().strip().rstrip("/")
     tree = f"{baseline}:{prefix}" if prefix else baseline
     archive = scratch / "baseline.tar"
     _git(root, "archive", "--format=tar", "--output=" + str(archive), tree)
     checkout = scratch / "checkout"
     checkout.mkdir()
+    files: set[str] = set()
+
+    def inventory(member: tarfile.TarInfo, destination: str) -> tarfile.TarInfo | None:
+        accepted = _archive_filter(member, destination)
+        if accepted is not None and not accepted.isdir():
+            files.add(accepted.name)
+        return accepted
+
     with tarfile.open(archive) as bundle:
-        bundle.extractall(checkout, filter=_archive_filter)
+        bundle.extractall(checkout, filter=inventory)
     archive.unlink()
-    return checkout
+    return checkout, files
 
 
 def _baseline_manifest(
@@ -422,7 +430,7 @@ def _run(
         {"kind": "review", "owner": evidence["baseline_attempt_id"], "journal": str(journal)},
     )
     try:
-        checkout = _export(root, evidence["baseline_sha"], scratch)
+        checkout, exported_files = _export(root, evidence["baseline_sha"], scratch)
         baseline = _baseline_manifest(checkout, manifest, evidence, spec, candidate_scope)
         key = evidence["stage"]
         plan = resolve_command(baseline, key)
@@ -465,6 +473,7 @@ def _run(
             baseline_runtime=root if trusted_checker else None,
             baseline_revision=evidence["baseline_sha"] if trusted_checker else None,
             report_output=journal.with_suffix(".factory-check") if trusted_checker else None,
+            exported_files=exported_files,
         )
     except command_execution.PreparationFailed as exc:
         result = _publish(

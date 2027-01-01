@@ -1,0 +1,421 @@
+"""Registered workspace capabilities, physical containment and sealed observations."""
+
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from factory.checks.command import validate_execution
+from factory.project.profile_rules import required_checks, validate
+from factory.review.check_receipts import receipt_errors
+from factory.review.protocol.plan import review_checks
+from factory.runtime import command_worker, final_review, verification
+from factory.runtime.commands.boundary import (
+    BoundaryUnavailable,
+    run_project_process,
+    sandbox_command,
+)
+from factory.runtime.commands.conditions import VerificationEnvironment
+from factory.runtime.commands.workspace import check_workspace
+from factory.runtime.workflow import Ledger
+from tests.factory.review.test_cycle_checks import CheckFixture
+from tests.factory.runtime.commands.test_programmatic_verification import (
+    CHECK,
+    NODE,
+    assert_receipt,
+    ready,
+)
+from tests.factory.runtime.workflow_fixture import WorkflowFixture
+
+macos = pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt")
+BASE = {"argv": ["tool"], "cwd": ".", "timeout_seconds": 10}
+
+
+@pytest.mark.level("unit")
+@pytest.mark.parametrize(
+    "sandbox",
+    [
+        {},
+        {"home": "../real"},
+        {"home": "/tmp"},
+        {"home_links": {"sdk": "cache"}},
+        {"home": "tool", "home_links": {"sdk": "../cache"}},
+        {"home": "tool", "home_links": {"sdk": "bin"}, "writable": ["SDK/lib"]},
+        {"local_services": "true"},
+        {"local_services": 1},
+        {"local_services": False},
+        {"writable": [""]},
+        {"writable": ["."]},
+        {"writable": ["../escape"]},
+        {"writable": ["/tmp"]},
+        {"writable": [".Git/objects"]},
+        {"writable": [".factory/memory"]},
+        {"writable": ["out", "out/sub"]},
+        {"writable": ["out/", "out"]},
+        {"writable_files": ["build/output"], "writable": ["build"]},
+        {"writable_files": ["../file"]},
+        {"writable_files": [".factory/history"]},
+        {"env": {"HOME": "/"}},
+    ],
+)
+def test_invalid_options(sandbox: object) -> None:
+    with pytest.raises(ValueError):
+        validate_execution({**BASE, "sandbox": sandbox})
+
+
+@pytest.mark.level("unit")
+def test_sandbox_requires_registered_physical_check() -> None:
+    execution = {**BASE, "sandbox": {"writable": ["build"]}}
+    for other in (
+        {"runner": "factory-check", "argv": ["make", "all"]},
+        {"outputs": ["product"]},
+        {"stages": ["child"], "argv": []},
+        {"mode": "update"},
+        {"mode": "filtered", "argv": ["make", "test"]},
+    ):
+        with pytest.raises(ValueError, match="physical"):
+            validate_execution({**execution, **other})
+    check = dict(id="test", kind="tests", level="slice", method="test", execution=execution)
+    gate = dict(id="tests", at=["implement.verify"], checks=[check])
+    validate({"id": "project", "gates": [gate]})
+    with pytest.raises(ValueError, match="registered Verify"):
+        validate({"id": "project", "gates": [{**gate, "at": ["implement.work"]}]})
+
+
+@pytest.mark.level("integration")
+def test_final_review_keeps_registered_permissions(request: pytest.FixtureRequest) -> None:
+    fixture = WorkflowFixture(request.addfinalizer)
+    fixture.enable_verifier()
+    fixture.config["implement"] = {"review_launch": "disabled"}
+    state = fixture.init()
+    task = state["graph"]["tasks"]["label"]
+    node = next(item for item in state["graph"]["nodes"] if item["id"] == "verifier-label")
+    execution = {**BASE, "sandbox": {"writable": ["build"]}, "inputs": ["package.lock"]}
+    definitions: list[dict[str, Any]] = [
+        {
+            "id": level,
+            "level": level,
+            "method": "check",
+            "kind": "static",
+            "for": {"paths_any": task["scope"]},
+            "execution": execution,
+        }
+        for level in ("slice", "final")
+    ]
+    definitions[1]["after"] = ["slice"]
+    profile = validate(
+        {
+            "id": "profile",
+            "gates": [{"id": "commands", "at": ["implement.verify"], "checks": definitions}],
+        }
+    )
+    state["config"]["_project"]["data"] = profile
+    task["required_checks"] = required_checks(profile, task, final=True)
+    raw = final_review.request(state, node)
+    raw["local_snapshot"] = {"observed": dict.fromkeys(raw["scope_files"])}
+    raw["scope_files"] = []
+    first = raw["additional_checks"][0]
+    first["execution"]["inputs"] = ["package.lock", "script"]
+    accepted = review_checks(raw, profile=profile)
+    assert [check["id"] for check in accepted] == ["slice", "final"]
+    assert accepted[0]["execution"] == first["execution"]
+    assert accepted[1]["after"] == ["slice"]
+    first["execution"]["sandbox"] = {"local_services": True}
+    with pytest.raises(ValueError, match="changes registered"):
+        review_checks(raw, profile=profile)
+    first["id"] = "invented"
+    with pytest.raises(ValueError, match="require a registered"):
+        review_checks(raw, profile=profile)
+
+
+@pytest.mark.level("integration")
+@macos
+def test_conditions_distinguish_sandboxes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    observed = VerificationEnvironment(tmp_path)
+    policies = [
+        observed.conditions(tmp_path, validate_execution({**BASE, **extra}), launcher="tool")
+        for extra in (
+            {},
+            {"sandbox": {"writable": ["out"]}},
+            {"sandbox": {"local_services": True}},
+            {"sandbox": {"home": "prepared"}},
+        )
+    ]
+    assert len({str(p["boundary"]) for p in policies}) == len(policies)
+    tool = tmp_path / ".factory/check-homes/prepared/bin/tool"
+    tool.parent.mkdir(parents=True)
+    for version in ("one", "two"):
+        tool.write_text(version)
+        current = VerificationEnvironment(tmp_path).conditions(
+            tmp_path, validate_execution({**BASE, "sandbox": {"home": "prepared"}}), launcher="tool"
+        )
+        assert current != policies[-1]
+        policies.append(current)
+
+
+@pytest.mark.level("integration")
+@macos
+def test_declared_check_inputs_cannot_be_silently_omitted(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    private = "nested/.factory/module.py"
+    (root / private).parent.mkdir(parents=True)
+    (root / private).write_text("raise RuntimeError()")
+    with (
+        pytest.raises(ValueError, match="protected check input"),
+        check_workspace(root, root, {"writable": ["build"]}, [private]),
+    ):
+        pytest.fail("a discovery check would miss a required file")
+    with (
+        pytest.raises(ValueError, match="overlaps pinned input"),
+        check_workspace(root, root, {"writable": ["out"]}, ["OUT/deleted.py"]),
+    ):
+        pytest.fail("a deleted pinned file must stay deleted")
+
+
+@pytest.mark.level("integration")
+@macos
+def test_launcher_must_match_original_path_and_bytes(tmp_path: Path) -> None:
+    root = tmp_path.resolve() / "project"
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    for path in ("first/check", "second/check"):
+        launcher = root / path
+        launcher.parent.mkdir()
+        launcher.write_text("#!/bin/sh\nexit 0\n")
+        launcher.chmod(0o755)
+    with check_workspace(root, root, {"writable": ["build"]}, ["second/check"]) as view:
+        assert view is not None
+        scratch = tmp_path.resolve() / "scratch"
+        scratch.mkdir()
+        sandbox_command(["./second/check"], view.cwd, scratch, workspace=view)
+        with pytest.raises(BoundaryUnavailable, match="launcher differs"):
+            sandbox_command(
+                ["check"], view.cwd, scratch, env={"PATH": "first:second"}, workspace=view
+            )
+        (view.cwd / "second/check").write_text("#!/bin/sh\nexit 1\n")
+        with pytest.raises(BoundaryUnavailable, match="launcher differs"):
+            sandbox_command(["./second/check"], view.cwd, scratch, workspace=view)
+
+
+@pytest.mark.level("integration")
+@macos
+def test_private_home_does_not_grant_network(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    execution = validate_execution(
+        {
+            **BASE,
+            "argv": [
+                sys.executable,
+                "-c",
+                """
+import socket
+with socket.socket() as server:
+    try: server.bind(('127.0.0.1', 0))
+    except PermissionError: pass
+    else: raise AssertionError('implicit network permission')
+""",
+            ],
+            "sandbox": {"writable": ["build"]},
+        }
+    )
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    with check_workspace(root, root, execution["sandbox"], []) as view:
+        assert view is not None
+        log = root / "output"
+        result = run_project_process(execution, view.cwd, log, project_root=root, workspace=view)
+        assert result["exit_code"] == 0, log.read_text()
+
+
+@pytest.mark.level("integration")
+@macos
+def test_private_toolchain_and_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tmp_path = tmp_path.resolve()
+    root = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PRIVATE_TEST_VARIABLE", "host")
+    seed = tmp_path / ".factory/check-homes/sdk1"
+    seed.mkdir(parents=True)
+    (seed / "tools").mkdir()
+    (seed / "tools/sdk").write_text("original")
+    (root / "app").mkdir()
+    (root / "app/source").write_text("base")
+    subprocess.run(["git", "add", "app/source"], cwd=root, check=True)
+    (root / "app/source").write_text("candidate")
+    (root / "app/untracked").write_text("new")
+    (root / "app/build").mkdir()
+    (root / "app/build/old").touch()
+    state = root / ".factory/memory"
+    state.mkdir(parents=True)
+    (state / "private").touch()
+    code = """
+import os, socket, subprocess, sys
+from pathlib import Path
+assert 'PRIVATE_TEST_VARIABLE' not in os.environ
+assert Path('source').read_text() == 'candidate' and Path('untracked').read_text() == 'new'
+assert not Path('build/old').exists()
+sdk = Path('local/sdk')
+assert sdk.resolve() == Path.home() / 'tools/sdk'
+assert sdk.read_text() == 'original'
+sdk.write_text('changed')
+Path('build/log').write_text('written')
+assert not Path('generated/file').exists()
+Path('generated/file').write_text('generated')
+for target in [Path('source'), Path(sys.argv[1]) / 'app/build/host', Path(sys.argv[2]), Path('generated/other')]:
+    try: target.write_text('forbidden')
+    except PermissionError: pass
+    else: raise AssertionError(target)
+try: (Path(sys.argv[1]) / '.factory/memory/private').read_bytes()
+except PermissionError: pass
+else: raise AssertionError('control state exposed')
+with socket.socket() as server:
+    server.bind(('127.0.0.1', 0))
+    server.listen()
+    with socket.create_connection(server.getsockname(), timeout=2) as client, server.accept()[0] as peer:
+        client.sendall(b'local')
+        assert peer.recv(5) == b'local'
+with subprocess.Popen([sys.executable,'-c','import time;time.sleep(5)']) as child:
+    child.terminate()
+    assert child.wait(timeout=2) < 0
+print('completed')
+"""
+    execution = validate_execution(
+        {
+            **BASE,
+            "cwd": "app",
+            "argv": [sys.executable, "-c", code, str(root), str(seed / "tools/sdk")],
+            "sandbox": {
+                "home": "sdk1",
+                "home_links": {"app/local": "tools"},
+                "writable": ["app/build"],
+                "writable_files": ["app/generated/file"],
+                "local_services": True,
+            },
+        }
+    )
+    log = tmp_path / "output"
+    with check_workspace(root, root / "app", execution["sandbox"], ["app/untracked"]) as view:
+        assert view is not None
+        result = run_project_process(execution, view.cwd, log, project_root=root, workspace=view)
+        assert result == {"exit_code": 0, "error": None}, log.read_text()
+        assert (view.cwd / "build/log").read_text() == "written"
+        assert (view.cwd / "generated/file").read_text() == "generated"
+    assert not view.home.exists() and not view.cwd.exists()
+    assert log.read_text().strip() == "completed"
+    assert (seed / "tools/sdk").read_text() == "original"
+    assert (root / "app/source").read_text() == "candidate"
+    assert not (root / "app/build/host").exists()
+    assert not (root / "app/generated").exists()
+    for opts in ({"writable": ["app"]}, {"home": "missing"}, {"writable_files": ["app/source"]}):
+        with (
+            pytest.raises((ValueError, OSError)),
+            check_workspace(
+                root, root, validate_execution({**BASE, "sandbox": opts})["sandbox"], []
+            ),
+        ):
+            pytest.fail("must refuse before execution")
+
+
+REPORT = """
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+directory = Path('build/quality/run').resolve()
+directory.mkdir(parents=True)
+report = dict(suite='analyze',scope='full',phase='analyze',exit_code=0,
+              started_at=datetime.now(timezone.utc).isoformat())
+(directory/'summary.json').write_text(json.dumps(report))
+print('OK suite=analyze scope=full report=' + str(directory))
+"""
+
+
+@pytest.mark.level("integration")
+@macos
+@pytest.mark.parametrize("stale", [False, True])
+def test_verify_private_reports(
+    tmp_path: Path, request: pytest.FixtureRequest, stale: bool
+) -> None:
+    root = tmp_path / "project"
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    code = (
+        REPORT.replace("datetime.now(timezone.utc)", "datetime.fromtimestamp(0,timezone.utc)")
+        if stale
+        else REPORT
+    )
+    ledger = ready(
+        root,
+        request,
+        tmp_path,
+        execution={
+            **BASE,
+            "argv": [sys.executable, "-c", code],
+            "result_format": "anistar-quality",
+            "sandbox": {"writable": ["build"]},
+        },
+    )
+    operation = verification.prepare(ledger, NODE, CHECK)
+    result = verification.execute(ledger, operation)
+    record = ledger.read()["executions"][result["execution_id"]]
+    assert result["result"] == ("BLOCKED" if stale else "PASS"), (
+        record.get("error"),
+        command_worker.artifact(root, record, "").read_text(),
+    )
+    assert not (root / "build").exists()
+    assert verification.execute(Ledger(root), operation) == result
+    if not stale:
+        assert_receipt(ledger, result["execution_id"])
+
+
+@pytest.mark.level("integration")
+@macos
+def test_missing_home_blocks_verify_before_launch(
+    tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    root = tmp_path / "project"
+    root.mkdir()
+    ledger = ready(
+        root,
+        request,
+        tmp_path,
+        execution={
+            **BASE,
+            "argv": [sys.executable, "-c", "print('must not run')"],
+            "sandbox": {"home": "missing"},
+        },
+    )
+    result = verification.execute(ledger, verification.prepare(ledger, NODE, CHECK))
+    assert result["result"] == "BLOCKED"
+    record = ledger.read()["executions"][result["execution_id"]]
+    log = command_worker.artifact(root, record, "").read_text()
+    assert "owner-provisioned" in log and "must not run" not in log
+
+
+@pytest.mark.level("integration")
+@macos
+def test_review_private_reports(tmp_path: Path) -> None:
+    class PrivateCheck(CheckFixture):
+        def _declarations(
+            self,
+            zero: bool,
+            scenario: str,
+            overrides: dict[str, list[str]],
+            timeout: int,
+        ) -> list[dict[str, Any]]:
+            checks = super()._declarations(zero, scenario, overrides, timeout)
+            checks[1]["execution"].update(
+                sandbox={"writable": ["build"]},
+                result_format="anistar-quality",
+            )
+            return checks
+
+    fixture = PrivateCheck(tmp_path, overrides={"format": [sys.executable, "-c", REPORT]})
+    check = fixture.run("check", "private")
+    assert check["status"] == "PASS", check["stages"]
+    assert check["stages"][0]["observations"][0]["id"] == "analyze"
+    assert receipt_errors(fixture.manifest, check) == []
+    assert not (fixture.root / "build").exists()
+    assert fixture.run("check", "private") == check

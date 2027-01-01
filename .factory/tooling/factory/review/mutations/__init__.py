@@ -199,6 +199,7 @@ def command_plan(manifest: dict[str, Any], scenario: MutationScenario) -> Mutati
 
 def require_mutation_runner(spec: dict[str, Any]) -> None:
     execution = spec["execution"]
+    require("sandbox" not in execution, "Mutation runner cannot reproduce a project sandbox")
     require(
         execution.get("runner") != "factory-check" and not is_filtered_make(execution),
         f"Mutation stage {spec['id']} requires a verified checker report unavailable in disposable copies",

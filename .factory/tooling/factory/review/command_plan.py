@@ -14,7 +14,14 @@ from factory.checks.ordering import command_dependencies
 from factory.decisions.decision_contract import validate_answers
 from factory.project.contracts import ProjectData
 from factory.project.profile_io import validate_snapshot
-from factory.project.profile_rules import matches, relative, require, review_followup_commands
+from factory.project.profile_rules import (
+    matches,
+    project_checks,
+    relative,
+    require,
+    required_checks,
+    review_followup_commands,
+)
 from factory.review.protocol.shapes import AdditionalCheck
 from factory.runtime.workflow_core import graph_identity
 from factory.validation import validation_message
@@ -97,11 +104,39 @@ def active_commands(manifest: Mapping[str, Any], profile: ProjectData) -> list[d
         ids.isdisjoint(check["id"] for check in review_followup_commands(profile)),
         "additional checks cannot reuse a registered Review follow-up ID",
     )
+    # Implement forwards its slice checks to final Review as additional checks.
+    # Resolve capabilities from the frozen profile, never from the request.
+    forwarded = {
+        item["id"]: item
+        for item in project_checks(profile, all_processes=False)
+        if item["kind"] != "observation"
+        and "sandbox" in item["execution"]
+        and item["id"] in ids
+        and item["id"] not in by_id
+    }
+    if forwarded:
+        local = manifest.get("local_snapshot")
+        task = {
+            "scope": list(local["observed"]) if local else manifest["scope_files"],
+            "policy_decisions": manifest.get("policy_decisions", {}),
+        }
+        final = any(item["level"] == "final" for item in forwarded.values())
+        applicable = {item["id"] for item in required_checks(profile, task, final=final)}
+        require(forwarded.keys() <= applicable, "Inapplicable sandboxed Implement check")
+        verified = set(manifest.get("implement_verified_checks", []))
+        for key, item in forwarded.items():
+            registered = normalize(dict(item))
+            if "after" in registered:
+                registered["after"] = [dep for dep in registered["after"] if dep not in verified]
+            by_id[key] = registered
     for raw in extra:
         check = normalize(dict(raw))
         key = check["id"]
         original = by_id.get(key)
         if original is None:
+            require(
+                "sandbox" not in check["execution"], "Sandbox options require a registered check"
+            )
             by_id[key] = check
             continue
         old, new = original["execution"], check["execution"]

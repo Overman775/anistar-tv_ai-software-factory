@@ -602,6 +602,43 @@ actual coverage even on exit zero. Local logs and before/after hashes
 cannot prove host isolation, transient changes, external service state
 or a reproducible environment. Verify live integrations in the consumer project.
 
+### Registered macOS checks
+
+For a trusted physical Verify or Review command, add only the needed
+`execution.sandbox` fields. Omit the block to keep the existing policy.
+
+```yaml
+sandbox:
+  home: sdk-1
+  home_links:
+    .tools/sdk: sdk/1
+  writable: [build, coverage]
+  writable_files: [android/local.properties]
+  local_services: true
+```
+
+Prepare `~/.factory/check-homes/sdk-1/sdk/1` and any offline caches under
+that template before admission. Use a real user-owned directory with no
+group or other write access. Exclude credentials and personal settings.
+Each command gets a fresh home. Links point into that copy. Links or
+writable paths request a private project tree with current tracked
+files and pinned inputs. Declare new dependencies in `inputs`. The runner
+creates empty `writable` directories and only the parents of `writable_files`.
+List exact root-relative paths, including nested packages. Keep them disjoint from
+inputs and the command directory's ancestors. The private tree excludes
+`.git` and `.factory` directories. Pinned paths under them stop the launch.
+The launcher must resolve to the same executable as in the original checkout.
+The runner captures fresh reports before deleting the tree. Only the command
+log and observations survive. Build products and golden comparison files
+are discarded.
+
+Enable `local_services` only for trusted local TCP tests. Bind explicitly
+to `127.0.0.1`. The host shares its local services with the check and
+macOS may accept wildcard binds. The policy grants no external network
+access. Processes in this sandbox can signal each other. Verify device,
+signing and license requirements separately. Missing prerequisites or an
+unsupported platform stop the command.
+
 ## Judge finding history
 
 `review_findings[task_id][REV-ID]` keeps [finding history](../contracts/common/review-findings.md)

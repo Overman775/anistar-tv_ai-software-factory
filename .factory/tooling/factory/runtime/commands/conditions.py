@@ -28,7 +28,8 @@ class VerificationEnvironment:
     """Fingerprint each launcher once per decision, never across separate commands or reads."""
 
     root: Path
-    _observed: dict[tuple[Path, str | None, bool], CommandConditions] = field(
+    _homes: dict[str, str] = field(default_factory=dict, init=False)
+    _observed: dict[tuple[Path, str | None, bool, str], CommandConditions] = field(
         default_factory=dict, init=False
     )
 
@@ -37,7 +38,13 @@ class VerificationEnvironment:
     ) -> CommandConditions:
         checker = uses_make_checker(execution)
         program = "make" if checker else launcher
-        key = (cwd.resolve(), program, checker)
+        sandbox = execution.get("sandbox")
+        key = (
+            cwd.resolve(),
+            program,
+            checker,
+            json.dumps(sandbox, sort_keys=True) if sandbox else "",
+        )
         if key not in self._observed:
             self._observed[key] = command_conditions(
                 self.root,
@@ -45,6 +52,8 @@ class VerificationEnvironment:
                 program,
                 env=make_environment() if checker else None,
                 checker=checker,
+                sandbox=sandbox,
+                homes=self._homes,
             )
         return self._observed[key]
 

@@ -15,7 +15,9 @@ from typing import TYPE_CHECKING, BinaryIO, TypedDict
 from factory.runtime.commands.process import Process, ProcessResult, run_process, start_process
 
 if TYPE_CHECKING:
+    from factory.checks.command import CommandSandbox
     from factory.locations import ProjectLocations
+    from factory.runtime.commands.workspace import CheckWorkspace
 
 
 SANDBOX = Path("/usr/bin/sandbox-exec")
@@ -34,6 +36,18 @@ _MACOS_POLICY = (
 _WRITE_RULE = '(allow file-write* (subpath (param "{}")))'
 _OUTPUT_RULE = '(allow file-write* (literal (param "{}")))'
 _PROTECTED_RULE = '(deny file-read-data file-write* (subpath (param "{}")))'
+_TOOL_RULES = (
+    '(allow sysctl-write (sysctl-name "kern.argmax"))',  # sysconf(_SC_ARG_MAX), e.g. xargs
+    "(allow signal (target same-sandbox))",
+)
+_LOCAL_SERVICES = (
+    '(allow network-bind network-inbound (local tcp "localhost:*"))',
+    '(allow network-outbound (remote tcp "localhost:*"))',
+)
+
+
+def _tool_rules(local_services: bool) -> tuple[str, ...]:
+    return _TOOL_RULES + (_LOCAL_SERVICES if local_services else ())
 
 
 class BoundaryUnavailable(OSError):
@@ -71,21 +85,41 @@ def sandbox_command(
     writable_files: Sequence[Path] = (),
     protected: Sequence[Path] = (),
     env: Mapping[str, str] | None = None,
+    workspace: CheckWorkspace | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     if sys.platform != "darwin" or not os.access(SANDBOX, os.X_OK):
         raise BoundaryUnavailable("Project command requires the qualified macOS command sandbox")
     if os.geteuid() == 0:
         raise BoundaryUnavailable("Project command sandbox requires an unprivileged macOS user")
     child = _command_environment(os.environ if env is None else env, scratch)
+    if workspace is not None:
+        child["HOME"] = str(workspace.home)
+        child["xcrun_db"] = str(scratch / "xcrun_db")
+        writable = (*writable, workspace.home, *workspace.writable)
+        writable_files = (*writable_files, *workspace.writable_files)
     executable = _command_executable(argv[0], cwd, child)
     if executable is None:
         raise FileNotFoundError(f"Project command executable unavailable: {argv[0]}")
+    if workspace is not None and cwd != workspace.source_cwd:
+        source = _command_executable(argv[0], workspace.source_cwd, child)
+        if source != executable:
+            # A relative PATH entry must select the same launcher in the private tree.
+            digest = _resolved_executable(source)[1]
+            if (
+                source is None
+                or os.path.relpath(source, workspace.source_cwd) != os.path.relpath(executable, cwd)
+                or digest is None
+                or _resolved_executable(executable)[1] != digest
+            ):
+                raise BoundaryUnavailable("Private command launcher differs from the checkout")
     effective = [
         str(SANDBOX),
         "-D",
         f"SCRATCH={scratch}",
     ]
     policy = list(_MACOS_POLICY)
+    if workspace is not None:
+        policy.extend(_tool_rules(workspace.local_services))
     for index, folder in enumerate(writable):
         path_to_write = folder.resolve(strict=True)
         if path_to_write != folder or not folder.is_dir() or cwd.is_relative_to(folder):
@@ -439,6 +473,8 @@ def command_conditions(
     *,
     env: Mapping[str, str] | None = None,
     checker: bool = False,
+    sandbox: CommandSandbox | None = None,
+    homes: dict[str, str] | None = None,
 ) -> CommandConditions:
     """Describe the Local launch semantics without allocating scratch or granting authority."""
     from factory.project.profile_io import detached_config_project
@@ -461,6 +497,19 @@ def command_conditions(
             _OUTPUT_RULE,
             _PROTECTED_RULE,
         ]
+    if sandbox is not None:
+        from factory.runtime.commands.workspace import home_identity
+
+        child["HOME"] = "<private-home>"
+        child["xcrun_db"] = "<private-scratch>/xcrun_db"
+        seed = None
+        if name := sandbox.get("home"):
+            if homes is None:
+                homes = {}
+            if name not in homes:
+                homes[name] = home_identity(name)
+            seed = homes[name]
+        policy = [policy, sandbox, list(_tool_rules(sandbox.get("local_services", False))), seed]
     launcher, digest = _resolved_executable(executable)
     return {
         "environment": child,
@@ -486,6 +535,7 @@ def run_project_process(
     writable: Sequence[Path] = (),
     writable_files: Sequence[Path] = (),
     ocr_context: Path | None = None,
+    workspace: CheckWorkspace | None = None,
 ) -> ProcessResult:
     from factory.project.profile_io import detached_config_project
 
@@ -506,6 +556,10 @@ def run_project_process(
             ):
                 raise BoundaryUnavailable("Project command outputs require a private working copy")
             protected = (*state_paths(project_root), *logs)
+            if isinstance(execution, dict) and "sandbox" in execution and workspace is None:
+                raise BoundaryUnavailable("Registered sandbox requires a prepared check workspace")
+            if workspace is not None and (sys.platform != "darwin" or cwd != workspace.cwd):
+                raise BoundaryUnavailable("Registered check workspace differs from launch")
             if _source_checkout(project_root):
                 environment = _command_environment(os.environ if env is None else env, scratch)
                 executable = _command_executable(argv[0], cwd, environment)
@@ -540,6 +594,7 @@ def run_project_process(
                     writable_files=writable_files,
                     protected=protected,
                     env=env,
+                    workspace=workspace,
                 )
             else:
                 raise BoundaryUnavailable("Unsupported installed project command platform")

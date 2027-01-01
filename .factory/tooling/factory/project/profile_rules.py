@@ -438,6 +438,7 @@ def check_task(
             or (
                 cid not in registered
                 and check["category"] != "project"
+                and (check["kind"] == "observation" or "sandbox" not in check["execution"])
                 and (not registered_only or check["kind"] == "observation")
             ),
             f"Unregistered or inapplicable Implement check: {cid}",
@@ -585,6 +586,13 @@ def validate_gate_containers(profile: ProjectData) -> None:
         key = next(iter(choices))
         allowed = CHECK_BOUNDARIES if key == "checks" else REVIEW_BOUNDARIES
         require(set(gate["at"]) <= allowed, "unsupported gate boundary/type")
+        for item in gate.get("checks", []):
+            if item["kind"] != "observation" and "sandbox" in item["execution"]:
+                require(
+                    set(gate["at"]) <= {"implement.verify", "code-review.complete"}
+                    and item["kind"] != "codegen",
+                    "Sandbox options require a registered Verify or Review command",
+                )
         if REVIEW_FOLLOWUP_BOUNDARY in gate["at"]:
             _validate_review_followup(gate)
         if "code-review.complete" in gate["at"] and key == "checks":

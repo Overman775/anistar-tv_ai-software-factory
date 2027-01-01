@@ -29,6 +29,10 @@ and captures logs. The engine checks selection, completion, declared inputs and 
 Judge inspects assertions when independent review is required. Register all applicable
 mandatory project commands in `required_checks`; additional results cannot replace them.
 
+For registered macOS checks, preserve the profile's
+[`execution.sandbox`](../../workflow/README.md#registered-macos-checks)
+exactly. Only the project profile can grant these capabilities.
+
 The runner records exact selection, available counts and completion evidence
 for selected tests. Missing or empty selection, incomplete execution and late
 runner errors block the check. A filtered receipt cannot satisfy a full-suite

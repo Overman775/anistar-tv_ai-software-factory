@@ -376,7 +376,10 @@ def verify_combined_result(root: Path, run_id: str, check_id: str) -> CombinedCh
     assert spec["kind"] != "observation"
     execution = spec["execution"]
     require(
-        not any(execution.get(field) for field in ("stages", "outputs", "runner", "result_format"))
+        not any(
+            execution.get(field)
+            for field in ("stages", "outputs", "runner", "result_format", "sandbox")
+        )
         and execution.get("mode") != "update"
         and not verification.is_filtered_make(execution),
         "This check requires its normal runner, outputs or composite stages",

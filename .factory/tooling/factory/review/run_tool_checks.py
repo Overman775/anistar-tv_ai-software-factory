@@ -22,6 +22,7 @@ from factory.review.protocol.shapes import CommandResult, Manifest, ReviewComman
 from factory.review.retained_evidence import EXCERPT_BYTES as EXCERPT_BYTES
 from factory.review.retained_evidence import excerpt as excerpt
 from factory.runtime.commands.boundary import run_project_process
+from factory.runtime.commands.workspace import CheckWorkspace
 from factory.runtime.workflow_core import graph_identity
 from factory.validation import validation_message
 
@@ -85,6 +86,7 @@ def run_command(
     env: Mapping[str, str] | None = None,
     project_root: Path | None = None,
     writable: Sequence[Path] = (),
+    workspace: CheckWorkspace | None = None,
 ) -> CommandResult:
     log_dir = (
         Path(log_dir).resolve()
@@ -103,6 +105,7 @@ def run_command(
         env=env,
         project_root=project_root or Path(cwd).resolve(),
         writable=writable,
+        workspace=workspace,
     )
     # Bound memory as well as the report; full output remains in the log files.
     with file_reader.open_binary(stdout) as stream:

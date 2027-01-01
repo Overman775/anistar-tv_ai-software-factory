@@ -44,15 +44,15 @@ print_result() {
   local exit_code=$3
   local log_file=$4
   local label
-  label=$(python3 - "$directory/summary.json" <<'PY'
+  label=$(python3 -c '
 import json
 import sys
-summary = json.load(open(sys.argv[1]))
-print(f"scope={summary['scope']} completed={summary.get('completed_test_count', 0)} "
-      f"passed={summary.get('passed', 0)} failures={summary.get('failures', 0)} "
-      f"errors={summary.get('errors', 0)}")
-PY
-)
+with open(sys.argv[1], encoding="utf-8") as stream:
+    summary = json.load(stream)
+print("scope={} completed={} passed={} failures={} errors={}".format(
+    summary["scope"], summary.get("completed_test_count", 0), summary.get("passed", 0),
+    summary.get("failures", 0), summary.get("errors", 0)))
+' "$directory/summary.json")
   if [[ $exit_code == 0 ]]; then
     echo "OK suite=$suite $label report=$directory"
     return

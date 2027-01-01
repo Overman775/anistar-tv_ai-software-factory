@@ -44,6 +44,9 @@ if rule == "pwd":
 state = Path(".factory/memory/fixture-state").is_file()
 print("fixture check: " + json.dumps([name, content, state]), flush=True)
 if name == "unit":
+    if rule == "private":
+        assert Path("AGENTS.md").is_file()
+        Path("build/result").write_text(content, encoding="utf-8")
     scenario = "another operation" if rule == "selection-change" and content == "before" else "return history"
     print("FACTORY_TEST_SELECTION " + json.dumps(
         {"mode":"full","selected":1,"completed":1,"tests":[scenario]}
@@ -106,6 +109,11 @@ class FailureFixture:
                                             "cwd": ".",
                                             "timeout_seconds": 10,
                                             "inputs": inputs if name == "unit" else [],
+                                            **(
+                                                {"sandbox": {"writable": ["build"]}}
+                                                if rule == "private" and name == "unit"
+                                                else {}
+                                            ),
                                         },
                                     }
                                     for name in ("prepare", "unit", "finalize")
@@ -227,6 +235,17 @@ class FailureComparisonTests(unittest.TestCase):
                 self.assertEqual(result["baseline_status"], status)
                 self.assertEqual(result["next_action"], action)
                 self.assertEqual([run[0] for run in fixture.runs()], expected)
+
+    @pytest.mark.level("integration")
+    @pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt")
+    def test_private_check_uses_exported_baseline_files(self) -> None:
+        fixture = self.case("private")
+        result = check_failure_origin.compare(
+            fixture.root, fixture.manifest, "check", fixture.fail()
+        )
+        self.assertEqual(result["baseline_status"], "PASS", result)
+        self.assertEqual(result["next_action"], "repair_candidate")
+        self.assertFalse((fixture.root / "build").exists())
 
     @pytest.mark.level("integration")
     def test_green_baseline_confirms_candidate_regression_once(self) -> None:

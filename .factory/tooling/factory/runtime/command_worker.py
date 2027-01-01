@@ -60,6 +60,7 @@ from factory.runtime.commands.boundary import (
 from factory.runtime.commands.conditions import environment_current
 from factory.runtime.commands.execution import CheckExecution
 from factory.runtime.commands.process import ProcessResult, exit_error
+from factory.runtime.commands.workspace import CheckWorkspace, check_workspace
 from factory.runtime.contracts import (
     ExecutionReceipt,
     ProcessFacts,
@@ -169,6 +170,7 @@ def timed_process(
     env: dict[str, str] | None = None,
     writable: Sequence[Path] = (),
     writable_files: Sequence[Path] = (),
+    workspace: CheckWorkspace | None = None,
 ) -> ProcessResult:
     owner = {"kind": "implement", "owner": execution_id, "pid": os.getpid()}
 
@@ -195,6 +197,7 @@ def timed_process(
             project_root=project_root,
             writable=writable,
             writable_files=writable_files,
+            workspace=workspace,
         )
     finally:
         atomic_json(marker, owner)
@@ -711,6 +714,49 @@ def _registered_formatting_paths(
     }
 
 
+def _run_project_check(
+    root: Path,
+    marker: Path,
+    execution_id: str,
+    spec: ExecutableCheck,
+    cwd: Path,
+    log: Path,
+    before: dict[str, str],
+) -> tuple[ProcessResult, list[verification.Verification] | None]:
+    execution = spec["execution"]
+    try:
+        with check_workspace(root, cwd, execution.get("sandbox"), before) as view:
+            started = time.time()
+            result = timed_process(
+                marker,
+                execution_id,
+                spec["id"],
+                execution,
+                view.cwd if view else cwd,
+                log,
+                project_root=root,
+                workspace=view,
+            )
+            # Only structured checks need the private files. Log checks use the post-check snapshot.
+            if view is None or not execution.get("result_format"):
+                return result, None
+            return result, verification.capture(
+                log,
+                view.cwd,
+                started,
+                result["exit_code"],
+                result_format=execution.get("result_format"),
+            )
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if "sandbox" not in execution:
+            raise
+        error = f"Project check workspace failed: {exc}"
+        if not log.exists():
+            with log.open("x", encoding="utf-8") as stream:
+                stream.write(error + "\n")
+        return {"exit_code": None, "error": error}, [verification.invalid_report(error)]
+
+
 def _execute(
     ledger: RunJournal,
     execution_id: str,
@@ -749,6 +795,7 @@ def _execute(
             filtered_make = verification.is_filtered_make(execution)
             filtered_observations: list[verification.Verification] = []
             verified_selection = None
+            private_observations: list[verification.Verification] | None = None
             report = None
             generated = None
             if launch_error:
@@ -781,14 +828,8 @@ def _execute(
                     ledger, execution_id, record, marker, cwd, log, before
                 )
             else:
-                result = timed_process(
-                    marker,
-                    execution_id,
-                    spec["id"],
-                    execution,
-                    cwd,
-                    log,
-                    project_root=ledger.root,
+                result, private_observations = _run_project_check(
+                    ledger.root, marker, execution_id, spec, cwd, log, before
                 )
             after = snapshot(ledger.root, scope)
             if any(before[p] != after[p] for p in scope if p not in execution.get("outputs", [])):
@@ -798,7 +839,9 @@ def _execute(
             ):
                 result["error"] = "Generated outputs changed after publication"
             verification_result = (
-                filtered_observations
+                private_observations
+                if private_observations is not None
+                else filtered_observations
                 if filtered_make
                 else verification.factory_check_observations(report)
                 if report
