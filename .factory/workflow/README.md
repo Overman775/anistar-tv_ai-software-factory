@@ -620,6 +620,11 @@ sandbox:
 Prepare `~/.factory/check-homes/sdk-1/sdk/1` and any offline caches under
 that template before admission. Use a real user-owned directory with no
 group or other write access. Exclude credentials and personal settings.
+Use only directories, regular files and symbolic links. Keep the template
+stable while a run depends on it. Verify and Review bind receipts to file
+contents, link targets, file identity, permissions and modification times.
+A change to status time (`ctime`) alone triggers a new content hash and
+keeps the receipt valid if the file still matches.
 Each command gets a fresh home. Links point into that copy. Links or
 writable paths request a private project tree with current tracked
 files and pinned inputs. Declare new dependencies in `inputs`. The runner

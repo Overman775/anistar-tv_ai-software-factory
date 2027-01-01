@@ -11,7 +11,8 @@ import tempfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from hashlib import sha256
+from functools import lru_cache
+from hashlib import file_digest, sha256
 from pathlib import Path
 
 from factory.checks.command import CommandSandbox, sandbox_paths
@@ -42,37 +43,73 @@ def _home_template(name: str) -> Path:
     return seed
 
 
-def home_identity(name: str) -> str:
-    """Detect replacement and in-place edits without rereading gigabytes of SDK data."""
+def _file_version(info: os.stat_result) -> tuple[int, ...]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=65_536)
+def _file_digest(path: str, version: tuple[int, ...]) -> bytes:
+    """Reuse only file bytes' digests. Each decision still observes the entire tree."""
+    if sys.platform != "darwin":
+        raise OSError("The registered command sandbox requires macOS")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW_ANY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or _file_version(info) != version:
+            raise OSError(f"Check home file changed before reading: {path}")
+        result = file_digest(stream, "sha256").digest()
+        if _file_version(os.fstat(fd)) != version:
+            raise OSError(f"Check home file changed while reading: {path}")
+        return result
+
+
+def _inspect_home(name: str) -> tuple[Path, str]:
+    """A ctime change requires rehashing, but alone does not change the toolchain."""
+    seed = _home_template(name)
     digest = sha256()
 
-    def visit(path: Path) -> None:
-        info = path.lstat()
+    def visit(path: str, info: os.stat_result) -> None:
         identity = (
-            str(path),
+            path,
             info.st_dev,
             info.st_ino,
             info.st_mode,
+            info.st_uid,
+            info.st_gid,
+            info.st_nlink,
+            info.st_flags if sys.platform == "darwin" else None,
             info.st_size,
-            info.st_ctime_ns,
+            info.st_mtime_ns,
         )
         digest.update(repr(identity).encode())
         if stat.S_ISDIR(info.st_mode):
-            for child in sorted(path.iterdir()):
-                visit(child)
+            with os.scandir(path) as entries:
+                for child in sorted(entries, key=lambda entry: entry.name):
+                    visit(child.path, child.stat(follow_symlinks=False))
+        elif stat.S_ISLNK(info.st_mode):
+            digest.update(repr(os.readlink(path)).encode())
+        elif stat.S_ISREG(info.st_mode):
+            digest.update(_file_digest(path, _file_version(info)))
+        else:
+            raise OSError(f"Unsupported check home entry: {path}")
 
+    visit(str(seed), seed.lstat())
+    return seed, digest.hexdigest()
+
+
+def home_identity(name: str) -> str:
+    # Verify and Review need a recordable intent even when preparation will fail.
     try:
-        visit(_home_template(name))
+        return _inspect_home(name)[1]
     except OSError:
         return "unavailable"
-    return digest.hexdigest()
 
 
 def _prepare_home(target: Path, name: str | None) -> None:
     if name is None:
         target.mkdir()
         return
-    seed = _home_template(name)
+    seed, _ = _inspect_home(name)
     # Clone regular files on APFS. Preserve symbolic links without copying their targets.
     subprocess.run(
         ["/bin/cp", "-cR", str(seed), str(target)],

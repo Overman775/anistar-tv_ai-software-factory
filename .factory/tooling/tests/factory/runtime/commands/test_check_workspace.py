@@ -1,15 +1,21 @@
 """Registered workspace capabilities, physical containment and sealed observations."""
 
+import os
 import subprocess
 import sys
+from contextlib import chdir
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
 from factory.checks.command import validate_execution
 from factory.project.profile_rules import required_checks, validate
+from factory.project.project import review_snapshot
+from factory.review import review_run
 from factory.review.check_receipts import receipt_errors
+from factory.review.command_execution import stale_evidence
 from factory.review.protocol.plan import review_checks
 from factory.runtime import command_worker, final_review, verification
 from factory.runtime.commands.boundary import (
@@ -18,8 +24,10 @@ from factory.runtime.commands.boundary import (
     sandbox_command,
 )
 from factory.runtime.commands.conditions import VerificationEnvironment
-from factory.runtime.commands.workspace import check_workspace
+from factory.runtime.commands.workspace import check_workspace, home_identity
+from factory.runtime.transitions import checks
 from factory.runtime.workflow import Ledger
+from factory.runtime.workflow_core import Invalid
 from tests.factory.review.test_cycle_checks import CheckFixture
 from tests.factory.runtime.commands.test_programmatic_verification import (
     CHECK,
@@ -154,6 +162,21 @@ def test_conditions_distinguish_sandboxes(tmp_path: Path, monkeypatch: pytest.Mo
         )
         assert current != policies[-1]
         policies.append(current)
+
+
+@pytest.mark.level("integration")
+@macos
+def test_home_links(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    seed = tmp_path / ".factory/check-homes/sdk"
+    seed.mkdir(parents=True)
+    link = seed / "current"
+    link.symlink_to("one")
+    initial = home_identity("sdk")
+    assert initial != "unavailable"
+    link.unlink()
+    link.symlink_to("two")
+    assert home_identity("sdk") != initial
 
 
 @pytest.mark.level("integration")
@@ -371,6 +394,63 @@ def test_verify_private_reports(
 
 @pytest.mark.level("integration")
 @macos
+@pytest.mark.parametrize("change", ["ctime", "content", "permissions"])
+def test_verify_reconciles_private_toolchain(
+    tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    stamp = tmp_path / ".factory/check-homes/sdk/engine.stamp"
+    stamp.parent.mkdir(parents=True)
+    stamp.write_text("one")
+    root = tmp_path / "project"
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    code = "from pathlib import Path\nassert (Path.home() / 'engine.stamp').read_text() == 'one'\n"
+    ledger = ready(
+        root,
+        request,
+        tmp_path,
+        execution={
+            **BASE,
+            "argv": [sys.executable, "-c", code + REPORT],
+            "result_format": "anistar-quality",
+            "sandbox": {"home": "sdk", "writable": ["build"]},
+        },
+    )
+    operation = verification.prepare(ledger, NODE, CHECK)
+    # Pause only the caller after the real worker has captured a passing private report.
+    with (
+        patch.object(checks, "reconcile_check", side_effect=InterruptedError),
+        pytest.raises(InterruptedError),
+    ):
+        verification.execute(ledger, operation)
+    (rid,) = ledger.read()["executions"]
+    before = stamp.stat()
+    if change == "content":
+        stamp.write_text("two")
+        os.utime(stamp, ns=(before.st_atime_ns, before.st_mtime_ns))
+    else:
+        stamp.chmod(before.st_mode ^ 0o100)
+        if change == "ctime":
+            stamp.chmod(before.st_mode)
+    assert stamp.stat().st_ctime_ns != before.st_ctime_ns
+    assert stamp.stat().st_mtime_ns == before.st_mtime_ns
+    outcome = checks.reconcile_check(Ledger(root), rid)
+    record = ledger.read()["executions"][rid]
+    assert record["verification"][0]["result"] == "PASS"
+    if change == "ctime":
+        assert outcome["result"] == "PASS", record.get("error")
+        assert_receipt(Ledger(root), rid)
+        stamp.write_text("two")
+        os.utime(stamp, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with pytest.raises(Invalid, match="environment changed"):
+            assert_receipt(Ledger(root), rid)
+    else:
+        assert outcome["result"] == "BLOCKED"
+        assert record["error"] == "Verification environment changed"
+
+
+@pytest.mark.level("integration")
+@macos
 def test_missing_home_blocks_verify_before_launch(
     tmp_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -394,23 +474,53 @@ def test_missing_home_blocks_verify_before_launch(
     assert "owner-provisioned" in log and "must not run" not in log
 
 
+class PrivateCheck(CheckFixture):
+    def _declarations(
+        self,
+        zero: bool,
+        scenario: str,
+        overrides: dict[str, list[str]],
+        timeout: int,
+    ) -> list[dict[str, Any]]:
+        checks = super()._declarations(zero, scenario, overrides, timeout)
+        checks[1]["execution"].update(
+            sandbox={"home": "sdk", "writable": ["build"]},
+            result_format="anistar-quality",
+        )
+        return checks
+
+
 @pytest.mark.level("integration")
 @macos
-def test_review_private_reports(tmp_path: Path) -> None:
-    class PrivateCheck(CheckFixture):
-        def _declarations(
-            self,
-            zero: bool,
-            scenario: str,
-            overrides: dict[str, list[str]],
-            timeout: int,
-        ) -> list[dict[str, Any]]:
-            checks = super()._declarations(zero, scenario, overrides, timeout)
-            checks[1]["execution"].update(
-                sandbox={"writable": ["build"]},
-                result_format="anistar-quality",
-            )
-            return checks
+def test_invalid_template_finishes_unstarted_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    seed = tmp_path / ".factory/check-homes/sdk"
+    seed.mkdir(parents=True)
+    os.mkfifo(seed / "pipe")
+    fixture = PrivateCheck(tmp_path)
+    with chdir(fixture.root):
+        fixture.use_mode("feature")
+        raw = dict(fixture.manifest)
+        raw["project_policy"] = review_snapshot(fixture.root, fixture.candidate.base_sha)
+        run = review_run.initialize_request(raw, "template")["run_id"]
+        review_run.check(run, "check", "invalid-home")
+        facts = review_run.record(run).state.facts
+        assert not facts.get("executing")
+        stage = facts["checks"]["check"][-1]["stages"][0]
+        assert stage["status"] == "BLOCKED" and stage["launched"] is False
+        assert "Unsupported check home entry" in stage["reason"]
+        assert not fixture.commands.runs()
+
+
+@pytest.mark.level("integration")
+@macos
+def test_review_private_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    tool = tmp_path / ".factory/check-homes/sdk/tool"
+    tool.parent.mkdir(parents=True)
+    tool.write_text("one")
 
     fixture = PrivateCheck(tmp_path, overrides={"format": [sys.executable, "-c", REPORT]})
     check = fixture.run("check", "private")
@@ -419,3 +529,9 @@ def test_review_private_reports(tmp_path: Path) -> None:
     assert receipt_errors(fixture.manifest, check) == []
     assert not (fixture.root / "build").exists()
     assert fixture.run("check", "private") == check
+    before = tool.stat()
+    tool.chmod(before.st_mode)
+    assert not stale_evidence(fixture.root, fixture.manifest, None, {"check": check})
+    tool.write_text("two")
+    os.utime(tool, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert "check" in stale_evidence(fixture.root, fixture.manifest, None, {"check": check})
