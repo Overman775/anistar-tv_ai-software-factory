@@ -1731,7 +1731,7 @@ function episodeNumbersDescending(a){
   // Только старые демонстрационные карточки без записей используют счётчик для макета списка.
   const supplied=Array.isArray(a.episodeRecords)?a.episodeRecords.map(e=>e.number):a.episodeNumbers;
   const numbers=Array.isArray(supplied)?supplied:Array.from({length:Math.max(0,Number(a.episodes)||0)},(_,i)=>i+1);
-  return [...new Set(numbers.filter(n=>Number.isInteger(n)&&n>0))].sort((a,b)=>b-a);
+  return [...new Set(numbers.filter(n=>Number.isFinite(n)&&n>0))].sort((a,b)=>b-a);
 }
 // Один источник номера, подписи и отметки просмотра для страницы аниме и плеера.
 function episodeWatched(a,n){
@@ -1972,7 +1972,7 @@ function toggleDetailDisclosure(open=!detailDisclosureOpen()){
     // No fixed height remains: wrapping, font scaling and mobile stay natural.
   }).catch(()=>{});
 }
-// Initial TV focus is the latest actually available episode, not the planned count.
+// Разворачиваем полученный список локально. Самый ранний выпуск может быть далеко не первым.
 // Descending numbers also handle gaps; explicit history keys take precedence in render().
 function episodeList(a){
   const list=episodeNumbersDescending(a);
@@ -1980,8 +1980,8 @@ function episodeList(a){
 }
 function episodeOrderButton(){
   const first=!!route.firstEpisodes;
-  return button('episode-order',first?'С первой серии':'Сначала новые',first?'up':'down','btn episode-order',
-    `aria-label="Серии. ${first?'С первой серии. Показать новые первыми':'Сначала новые. Начать с первой серии'}"`);
+  return button('episode-order',first?'С начала списка':'С конца списка',first?'up':'down','btn episode-order',
+    `aria-label="Серии. ${first?'С начала списка. Показать с конца':'С конца списка. Показать с начала'}"`);
 }
 function toggleEpisodeOrder(){
   if(route.name!=='detail')return;

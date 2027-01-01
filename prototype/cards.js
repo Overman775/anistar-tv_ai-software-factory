@@ -358,7 +358,7 @@ function genreCard(g,i){
 const stillCounts={'site-11072':7,'site-10989':18};
 function episodePreview(a,n,record){
   if(record?.preview)return record.preview;
-  return n>0&&n<=stillCounts[a.id]?`assets/episodes/${a.id}-${n}.jpg`:'';
+  return Number.isInteger(n)&&n>0&&n<=stillCounts[a.id]?`assets/episodes/${a.id}-${n}.jpg`:'';
 }
 function episodeTile(a,n,{picker=false,current=false,seen=false}={}){
   const record=a.episodeRecords?.find(e=>e.number===n);
@@ -366,7 +366,7 @@ function episodeTile(a,n,{picker=false,current=false,seen=false}={}){
   const action=picker?'select-player-episode':'play';
   const image=episodePreview(a,n,record);
   const classes=['anime-card','media-tile','episode-tile',image?'with-still':'number-only',
-    seen?'is-watched':'',current?'is-current-episode':''].filter(Boolean).join(' ');
+    String(n).length>=4?'long-number':'',seen?'is-watched':'',current?'is-current-episode':''].filter(Boolean).join(' ');
   const label=['Серия '+n,caption,seen?'просмотрено':'',current?'в плеере':''].filter(Boolean).join(', ');
   return `<button type="button" class="${classes}" data-focus="episode-${n}" data-action="${action}"
     data-id="${esc(a.id)}" data-episode="${n}" ${current?'aria-current="step"':''} aria-label="${esc(label)}">

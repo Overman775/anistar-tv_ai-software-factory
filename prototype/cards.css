@@ -202,6 +202,17 @@
   }
   .episode-tile.with-still .ep-caption {font-size:clamp(14px,7.1cqi,30px);margin:0;padding-right:20cqi}
   .episode-panel .episode-picker .episode-tile {scroll-margin-block:var(--picker-inset)}
+  /* Длинный номер задаёт одну ступень для всей сетки, включая 1004.5.
+     Место под Play остаётся и при отключённых анимациях. */
+  :is(.episode-card-grid,.episode-picker):has(>.long-number) .episode-tile .ep-id {
+    font-size:var(--size-heading-s)
+  }
+  .episode-panel .episode-picker:has(>.long-number) .episode-tile .ep-id {
+    font-size:var(--size-title)
+  }
+  :is(#main,.overlay,#kit) :is(.episode-card-grid,.episode-picker):has(>.long-number) button.number-only {
+    grid-template-columns:minmax(0,1fr) var(--ep-icon);column-gap:var(--space-1)
+  }
   /* Нейтральный первый ряд до ответа. Размер сезона не запрашиваем заранее. */
   #main .episode-card-grid.episode-loading {--od-cols:4}
   #main .episode-card-grid .episode-placeholder {min-height:0;aspect-ratio:var(--episode-ratio)}
@@ -232,6 +243,8 @@
   .episode-tile .ep-id {font-size:var(--size-l);letter-spacing:-.012em}
   .episode-tile .ep-name {padding-block:10px}
   .episode-tile .ep-zero {display:none}
+  .episode-tile.long-number .ep-id {white-space:normal}
+  .episode-tile.long-number .ep-word {display:block}
   .episode-tile .ep-caption {font-size:var(--size-s);color:var(--as-quiet)}
   .episode-tile.is-current-episode .ep-id {color:var(--tile-accent)}
   .episode-tile .ep-seen {right:calc(var(--ep-icon) + var(--ep-pad) + 12px);top:calc(50% - 10px);width:20px}
@@ -261,14 +274,9 @@
   :is(#main,.overlay,#kit) button.anime-card.media-tile::before,
   :is(#main,.overlay,#kit) button.anime-card.media-tile::after,
   .episode-tile .ep-icon,.episode-tile.with-still .ep-still img {transition:none}
-  /* В покое номер отцентрирован. При уменьшении движения для значка
-     всегда зарезервировано место, чтобы цифры не прыгали при навигации. */
+  /* Сохраняем две ячейки, номер не сдвигается при появлении значка. */
   :is(#main,.overlay,#kit) button.episode-tile.number-only:not(:focus,.is-current-episode) .ep-name {
     transform:none
-  }
-  @media(min-width:1024px) {
-    :is(#main,.overlay,#kit) button.episode-tile.number-only {grid-template-columns:1fr}
-    .episode-tile.number-only .ep-icon {position:absolute;right:6%;width:min(20%,var(--ep-icon))}
   }
 }
 @media (forced-colors:active){
