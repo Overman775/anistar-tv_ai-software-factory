@@ -142,7 +142,9 @@ for event in ({{"type": "thread.started", "thread_id": dispatch}},
     path.chmod(0o700)
 
 
-def _setup(intake: Intake, *, slots: int, conflict: bool, conjunction: bool) -> None:
+def _setup(
+    intake: Intake, *, slots: int, conflict: bool, conjunction: bool, local_reports: bool = False
+) -> None:
     path = intake.home.method / "factory.yaml"
     settings = yaml.safe_load(path.read_text())
     settings["implement"].pop("review_launch", None)
@@ -182,6 +184,13 @@ def _setup(intake: Intake, *, slots: int, conflict: bool, conjunction: bool) -> 
                 "inputs": inputs,
             },
         }
+        if local_reports and task == "a-two":
+            # The next writer must still integrate after a check leaves ignored files.
+            (intake.root / ".gitignore").write_text("build/\n")
+            check["execution"]["sandbox"] = "trusted-local"
+            check["execution"]["argv"][-1] += (
+                " && mkdir -p build/quality && echo checked > build/quality/summary"
+            )
         gates.append(
             {
                 "level": "slice",
@@ -641,7 +650,13 @@ def test_installed_checkout_grants_and_combined_candidate(
     shell = LocalShell(fixture / "home", fixture)
     interrupted = _install_probes(shell, fixture, mode, handoff)
     intake = Intake(shell.home, fixture)
-    _setup(intake, slots=slots, conflict=conflict, conjunction=conjunction)
+    _setup(
+        intake,
+        slots=slots,
+        conflict=conflict,
+        conjunction=conjunction,
+        local_reports=mode == "worktree" and slots == 1 and not handoff,
+    )
     _client(shell, fixture)
     proposed = shell.invoke(intake.root, "propose", "--file", str(intake.file))["id"]
     selected = resolve_project(shell.home, intake.root)

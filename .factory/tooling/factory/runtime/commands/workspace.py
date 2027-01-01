@@ -1,4 +1,4 @@
-"""Disposable working data for registered macOS checks. Never publish the copy."""
+"""Disposable working data for registered checks. Never publish the copy."""
 
 from __future__ import annotations
 
@@ -15,19 +15,41 @@ from functools import lru_cache
 from hashlib import file_digest, sha256
 from pathlib import Path
 
-from factory.checks.command import CommandSandbox, sandbox_paths
+from factory.checks.command import SandboxPolicy, sandbox_paths
 from factory.git_environment import checkout_environment
-from factory.runtime.workflow_core import relative
+from factory.runtime.workflow_core import relative, snapshot
 
 
 @dataclass(frozen=True)
-class CheckWorkspace:
+class PrivateWorkspace:
     source_cwd: Path
     cwd: Path
     home: Path
     writable: tuple[Path, ...]
     writable_files: tuple[Path, ...]
     local_services: bool
+
+
+@dataclass(frozen=True)
+class WorktreeCopy:
+    source_cwd: Path
+    cwd: Path
+    project: Path
+    inputs: dict[str, str]
+
+    def verify(self) -> None:
+        if snapshot(self.project, list(self.inputs)) != self.inputs:
+            raise ValueError("Files changed during check")
+
+
+type CheckWorkspace = PrivateWorkspace | WorktreeCopy
+
+
+def needs_worktree_copy(root: Path) -> bool:
+    from factory.database.sqlite.adapter import project_store
+
+    selection = project_store(root)
+    return selection is not None and selection.workspace != selection.project.checkout
 
 
 def _home_template(name: str) -> Path:
@@ -120,9 +142,16 @@ def _prepare_home(target: Path, name: str | None) -> None:
     )
 
 
-def _tracked_files(root: Path) -> set[str]:
+def _project_files(root: Path, *, untracked: bool = False) -> set[str]:
     tracked = subprocess.check_output(
-        ["git", "--no-optional-locks", "ls-files", "--cached", "-z"],
+        [
+            "git",
+            "--no-optional-locks",
+            "ls-files",
+            "--cached",
+            *(["--others"] if untracked else []),
+            "-z",
+        ],
         cwd=root,
         env=checkout_environment(),
         stderr=subprocess.PIPE,
@@ -168,15 +197,15 @@ def _materialize(root: Path, draft: Path, files: set[str], pinned: set[str]) -> 
 def check_workspace(
     root: Path,
     cwd: Path,
-    options: CommandSandbox | None,
+    options: SandboxPolicy | None,
     inputs: Iterable[str],
     *,
     exported_files: set[str] | None = None,
 ) -> Iterator[CheckWorkspace | None]:
-    if options is None:
+    if options is None or (options == "trusted-local" and not needs_worktree_copy(root)):
         yield None
         return
-    if sys.platform != "darwin":
+    if options != "trusted-local" and sys.platform != "darwin":
         raise OSError("The registered command sandbox requires macOS")
     root = root.resolve(strict=True)
     source_cwd = cwd.resolve(strict=True)
@@ -184,8 +213,21 @@ def check_workspace(
         area = Path(temp).resolve(strict=True)
         if area.is_relative_to(root):
             raise OSError("Check scratch must be outside the project")
-        home = area / "home"
         draft = area / "project"
+        if options == "trusted-local":
+            # Worktree integration accounts for every file, including ignored
+            # files. Include previous tasks' additions and supplemental inputs.
+            pinned = set(inputs)
+            before = snapshot(root, sorted(pinned))
+            files = (
+                _project_files(root, untracked=True) if exported_files is None else exported_files
+            )
+            _materialize(root, draft, files, pinned)
+            view = WorktreeCopy(source_cwd, draft / source_cwd.relative_to(root), draft, before)
+            view.verify()
+            yield view
+            return
+        home = area / "home"
         writable: list[Path] = []
         writable_files: list[Path] = []
         mounts = [Path(name.casefold()) for name in sandbox_paths(options)]
@@ -197,7 +239,7 @@ def check_workspace(
                     path.is_relative_to(mount) or mount.is_relative_to(path) for mount in mounts
                 ):
                     raise ValueError(f"Private path overlaps pinned input: {name}")
-            files = _tracked_files(root) if exported_files is None else exported_files
+            files = _project_files(root) if exported_files is None else exported_files
             _materialize(root, draft, files, pinned)
             cwd = draft / source_cwd.relative_to(root)
             for name in sandbox_paths(options):
@@ -217,7 +259,7 @@ def check_workspace(
             if not directory.is_dir():
                 raise ValueError(f"Invalid private tool directory: {name}")
             link.symlink_to(directory, target_is_directory=True)
-        yield CheckWorkspace(
+        yield PrivateWorkspace(
             source_cwd,
             cwd,
             home,

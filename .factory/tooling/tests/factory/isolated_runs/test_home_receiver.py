@@ -14,10 +14,11 @@ import time
 import venv
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from threading import Event
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
@@ -46,7 +47,7 @@ from factory.environment import use_environment
 from factory.integrations import acpx
 from factory.integrations.contracts import Installed, load_card
 from factory.integrations.files import RECEIPT, inventory
-from factory.isolated_runs import history, receiver, receiver_prepare, receiver_read
+from factory.isolated_runs import history, host, receiver, receiver_prepare, receiver_read
 from factory.isolated_runs.archive_files import ResultReceipt
 from factory.isolated_runs.binding import CONTROL, Binding, Lease, native_local_route, read_binding
 from factory.isolated_runs.contracts import (
@@ -376,6 +377,39 @@ def test_installed_control_holds_an_existing_remote_request_before_probe(
         assert not held.reserved and held.resource_id is None and held.create_intent is None
         with pytest.raises(Invalid, match="Installed OpenSandbox execution is not qualified"):
             Environment(intake.root, held)
+
+
+def test_readiness_probe_cannot_displace_starting_host(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    owner = _lock_path(root)
+    probing = Event()
+    release = Event()
+
+    @contextmanager
+    def overlap(path: Path, *, wait: bool = False) -> Iterator[None]:
+        # Hold the readiness probe until the starter needs to wait or returns.
+        if probing.is_set() and wait:
+            release.set()
+        with lock(path, wait=wait):
+            if path == owner and not probing.is_set():
+                probing.set()
+                assert release.wait(10)
+            yield
+
+    with (
+        patch.object(host, "lock", overlap),
+        patch.object(Host, "serve") as serve,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        probe = pool.submit(host._host_running, root)
+        try:
+            assert probing.wait(10)
+            host.serve(root)
+        finally:
+            release.set()
+        assert not probe.result()
+        serve.assert_called_once()
+        assert not host._host_running(root)
 
 
 @pytest.mark.usefixtures("installed_local_capacity")

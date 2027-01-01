@@ -423,6 +423,7 @@ def _physical_stage(
                 env=factory_check.make_environment() if trusted_checker else None,
                 project_root=root,
                 writable=(temporary_reports,) if trusted_checker else (),
+                sandbox=execution.get("sandbox"),
                 workspace=workspace,
             )
             if trusted_checker:

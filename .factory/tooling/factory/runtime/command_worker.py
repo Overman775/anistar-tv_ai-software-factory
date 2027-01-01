@@ -260,6 +260,11 @@ def launch(
                 execution_id,
                 *binding,
             ]
+        # A source receiver may be bound only in the parent's ContextVar. Keep
+        # that restriction when the supervisor starts a fresh interpreter.
+        environment = None
+        if selection is None and detached is None and (control := control_directory()) is not None:
+            environment = {**os.environ, CONTROL: str(control)}
         with artifact(root, record, ".supervisor.log").open("ab") as diagnostics:
             process = subprocess.Popen(
                 argv,
@@ -268,6 +273,7 @@ def launch(
                 stderr=diagnostics,
                 start_new_session=os.name == "posix",
                 cwd=root if selection is not None or detached is not None else None,
+                env=environment,
             )
     except (Invalid, OSError) as exc:
         if process is not None:

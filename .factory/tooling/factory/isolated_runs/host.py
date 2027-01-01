@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import stat
 import subprocess
@@ -1234,10 +1235,9 @@ class Host:
                 )
                 recheck_provider(self.root, run, config)
                 return config["execution"].get("max_parallel_runs", 1)
-            if sys.platform == "linux":
-                from factory.runtime.commands.boundary import require_trusted_local_check_host
+            from factory.runtime.commands.boundary import require_trusted_local_check_host
 
-                require_trusted_local_check_host(self.root)
+            require_trusted_local_check_host(self.root)
             if run.mode == "shared":
                 check_shared_checkout(self.root, provision=True)
             check_local_readiness(self.root, graph, config)
@@ -3145,6 +3145,27 @@ def _wake_path(root: Path) -> Path:
     return storage_file(root, f"{MEMORY}/wake.lock", control=True)
 
 
+def _try_host_lock(root: Path, owner: ExitStack | None = None) -> bool:
+    # A readiness probe briefly owns host.lock. Release it before another starter
+    # can mistake the probe for a running Host. A real owner keeps its own lease.
+    gate = storage_file(root, f"{MEMORY}/host-start.lock", control=True)
+    with lock(gate, wait=True), ExitStack() as probe:
+        holder = owner if owner is not None else probe
+        try:
+            holder.enter_context(lock(_lock_path(root)))
+        except Invalid as exc:
+            cause = exc.__cause__
+            # Windows reports a contested nonblocking byte lock as EACCES.
+            if isinstance(cause, BlockingIOError) or (
+                sys.platform == "win32"
+                and isinstance(cause, OSError)
+                and cause.errno == errno.EACCES
+            ):
+                return False
+            raise
+        return True
+
+
 def serve(root: Path, *, persistent: bool = False) -> None:
     with runtime_use(root):
         _serve_owned(root, persistent=persistent)
@@ -3169,13 +3190,8 @@ def _serve_owned(root: Path, *, persistent: bool) -> None:
     else:
         require(service == persistent, "Use systemd for the installed Control service")
     with ExitStack() as ownership:
-        try:
-            ownership.enter_context(lock(_lock_path(root)))
-        except Invalid as exc:
-            if str(exc) != "Ledger locked; retry after the current transaction":
-                raise
-            if persistent:
-                raise Invalid("A Control process already owns the factory") from exc
+        if not _try_host_lock(root, ownership):
+            require(not persistent, "A Control process already owns the factory")
             return
         host._acquire_owned_session()
         if locations is None:
@@ -3228,13 +3244,7 @@ def _spawn_host[T](
 
 
 def _host_running(root: Path) -> bool:
-    try:
-        with lock(_lock_path(root)):
-            return False
-    except Invalid as exc:
-        if not isinstance(exc.__cause__, BlockingIOError):
-            raise
-        return True
+    return not _try_host_lock(root)
 
 
 @contextmanager

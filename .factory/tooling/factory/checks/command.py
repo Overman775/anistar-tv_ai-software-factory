@@ -48,6 +48,9 @@ class CommandSandbox(TypedDict, total=False):
     local_services: bool
 
 
+type SandboxPolicy = CommandSandbox | Literal["trusted-local"]
+
+
 def sandbox_paths(options: CommandSandbox) -> list[str]:
     return [
         *options.get("writable", []),
@@ -68,21 +71,21 @@ class Execution(TypedDict):
     selection_files: NotRequired[Literal[True]]
     result_format: NotRequired[Literal["anistar-quality"]]
     runner: NotRequired[Literal["factory-check"]]
-    sandbox: NotRequired[CommandSandbox]
+    sandbox: NotRequired[SandboxPolicy]
 
 
 def execution_shape(value: Execution) -> Execution:
-    if "sandbox" in value:
-        options = value["sandbox"]
-        if (
-            not options
-            or any(key in value for key in ("runner", "outputs", "stages"))
-            or value.get("mode") == "update"
-            or (value["argv"][:2] == ["make", "test"] and value.get("mode") == "filtered")
-        ):
-            raise PydanticCustomError(
-                "sandbox_execution", "Sandbox options require a physical read-only project check"
-            )
+    options = value.get("sandbox")
+    if options is not None and (
+        not options
+        or any(key in value for key in ("runner", "outputs", "stages"))
+        or value.get("mode") == "update"
+        or (value["argv"][:2] == ["make", "test"] and value.get("mode") == "filtered")
+    ):
+        raise PydanticCustomError(
+            "sandbox_execution", "Sandbox options require a physical read-only project check"
+        )
+    if isinstance(options, dict):
         if "home_links" in options and "home" not in options:
             raise PydanticCustomError("sandbox_home", "Home links require a prepared home")
         if options.get("local_services") is False:

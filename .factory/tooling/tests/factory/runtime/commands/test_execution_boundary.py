@@ -24,7 +24,7 @@ from factory.isolated_runs.host import Host
 from factory.isolated_runs.project import prepare_bound_storage
 from factory.locations import physical_checkout, resolve_project, resolve_runtime
 from factory.project.contracts import ProjectData
-from factory.project.profile_io import use_project_locations
+from factory.project.profile_io import use_detached_project, use_project_locations
 from factory.runtime.command_worker import _capture_generator_outputs, _generator_view
 from factory.runtime.commands.boundary import (
     BoundaryUnavailable,
@@ -32,10 +32,12 @@ from factory.runtime.commands.boundary import (
     run_project_process,
 )
 from factory.runtime.commands.process import ProcessResult
+from factory.runtime.commands.workspace import check_workspace
 from factory.runtime.graph_inputs import load_run_intake
 from factory.runtime.workflow import Ledger
 from factory.runtime.workflow_config import control_config_path, load_config
 from factory.runtime.workflow_core import atomic_json
+from factory.runtime.workspace import worktree_inventory
 from tests.factory.isolated_runs.test_home_receiver import LocalShell, eventually
 from tests.factory.isolated_runs.test_public_intake import Intake
 from tests.ocr_fixture import source as ocr_fixture
@@ -593,29 +595,36 @@ def test_retain_checker_artifacts_and_leave_mypy_cache_private(tmp_path: Path) -
     sys.platform not in {"darwin", "linux"} or not hasattr(os, "geteuid") or os.geteuid() == 0,
     reason="requires a personal Local user",
 )
-def test_trusted_linux_local_executes_registered_command_with_bound_receipts(
+def test_trusted_local_executes_registered_command_with_bound_receipts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     shell = LocalShell(tmp_path / "home", tmp_path)
     intake = Intake(shell.home, tmp_path)
+    developer = tmp_path / "developer"
+    developer.mkdir()
+    (developer / "toolchain").write_text("configured")
     code = """
 set -eu
 test "$(cat lib/example.dart)" = candidate
 test -z "${FACTORY_ISOLATED_CONTROL:-}${FACTORY_TEST_HOST_TOKEN:-}${SSH_AUTH_SOCK:-}"
-test "$HOME" = "$TMPDIR"
-test "$XDG_CONFIG_HOME" = "$HOME"
+test "$(cat "$HOME/toolchain")" = configured
+test "$(cat lib/added.dart)" = added
+mkdir -p build/quality
+echo passed > build/quality/summary
+if test -f "$HOME/edit-input"; then echo altered > lib/example.dart; fi
 printf '%s\n' checked
 """
+    (intake.root / ".gitignore").write_text("build/\n")
     intake.gates.write_text(
         intake.gates.read_text()
         .replace(
             """argv: [sh, -c, 'test "$(cat lib/example.dart)" = label']""",
-            f"argv: {json.dumps(['/bin/sh', '-c', code])}",
+            f"sandbox: trusted-local\n          argv: {json.dumps(['/bin/sh', '-c', code])}",
         )
         .replace("argv: [verify-label]", "argv: [./verify-label]")
     )
     script = intake.root / "verify-label"
-    script.write_text("#!/bin/sh\ntrue\n")
+    script.write_text('#!/bin/sh\ntest "$HOME" = "$TMPDIR" && test "$XDG_CONFIG_HOME" = "$HOME"\n')
     script.chmod(0o755)
     intake.commit()
     intake.approve()
@@ -637,17 +646,17 @@ printf '%s\n' checked
         # Revocation after submission must stop the queued run before reservation.
         approval = selected.control_state / "project-trust.json"
         original = approval.read_bytes()
-        with monkeypatch.context() as platform:
-            platform.setattr(sys, "platform", "linux")
-            approval.unlink()
-            registry.admit(Host(intake.root)._run_limit)
-            queued = registry.get(submit["id"])
-            assert not queued.reserved
-            assert "project approval unavailable" in (queued.reason or "")
-            approval.write_bytes(original)
-            if mode == "worktree":
-                from factory.runtime.workflow_core import Invalid
+        approval.unlink()
+        registry.admit(Host(intake.root)._run_limit)
+        queued = registry.get(submit["id"])
+        assert not queued.reserved
+        assert "project approval unavailable" in (queued.reason or "")
+        approval.write_bytes(original)
+        if mode == "worktree":
+            from factory.runtime.workflow_core import Invalid
 
+            with monkeypatch.context() as platform:
+                platform.setattr(sys, "platform", "linux")
                 setup = queued.model_copy(update={"worktree_setup": ("./setup.sh",)})
                 with pytest.raises(Invalid, match="Worktree setup requires macOS"):
                     Host(intake.root)._run_limit(setup)
@@ -667,7 +676,7 @@ printf '%s\n' checked
         binding = read_binding(environment.directory)
     assert run.intake is not None
     managed = resolve_runtime(selected, workspace, run.id)
-    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("HOME", str(developer))
     monkeypatch.setenv(CONTROL, str(tmp_path / "untrusted-receiver"))
     monkeypatch.setenv("FACTORY_TEST_HOST_TOKEN", "fixture credential")
     monkeypatch.setenv("SSH_AUTH_SOCK", "fixture socket")
@@ -677,58 +686,113 @@ printf '%s\n' checked
         use_environment({CONTROL: str(environment.directory)}),
     ):
         graph = load_run_intake(workspace, run.config_path, run.intake)
-        behavior = next(
-            check["execution"]
+        executions = {
+            check["id"]: check["execution"]
             for task in graph["tasks"].values()
             for check in task["required_checks"]
-            if check["id"] == "behavior" and check["kind"] != "observation"
-        )
+            if check["kind"] != "observation"
+        }
+        behavior = executions["behavior"]
+        with monkeypatch.context() as platform:
+            platform.setattr(sys, "platform", "linux")
+            default = run_project_process(
+                executions["label-check"],
+                workspace,
+                tmp_path / "default.log",
+                project_root=workspace,
+            )
+            assert default == {"exit_code": 0, "error": None}
         (workspace / "lib/example.dart").write_text("candidate\n")
+        (workspace / "lib/added.dart").write_text("added\n")
         log = tmp_path / "registered.log"
         started: list[int] = []
-        actual = run_project_process(
-            behavior, workspace, log, started.append, project_root=workspace
-        )
+
+        def execute(output: Path) -> ProcessResult:
+            with check_workspace(
+                workspace, workspace, behavior.get("sandbox"), ["lib/example.dart"]
+            ) as view:
+                return run_project_process(
+                    behavior,
+                    view.cwd if view else workspace,
+                    output,
+                    started.append,
+                    project_root=workspace,
+                    workspace=view,
+                )
+
+        inventory = worktree_inventory(workspace, "HEAD")
+        actual = execute(log)
         assert actual == {"exit_code": 0, "error": None}, log.read_text()
         assert log.read_text() == "checked\n"
         assert len(started) == 1
+        if mode == "worktree":
+            assert worktree_inventory(workspace, "HEAD") == inventory
+            (developer / "edit-input").touch()
+            changed = execute(tmp_path / "changed.log")
+            assert "Files changed during check" in str(changed["error"])
+            assert (workspace / "lib/example.dart").read_text() == "candidate\n"
+            assert worktree_inventory(workspace, "HEAD") == inventory
+            assert len(started) == 2
+        else:
+            assert (workspace / "build/quality/summary").read_text() == "passed\n"
+        started.clear()
 
         state_path = environment.directory / "start.json"
         atomic_json(
             state_path, binding.model_copy(update={"mode": "container"}).model_dump(mode="json")
         )
-        held = run_project_process(
-            behavior, workspace, tmp_path / "remote.log", started.append, project_root=workspace
-        )
+        held = execute(tmp_path / "remote.log")
         assert "differs from its active Local receiver" in str(held["error"])
-        assert len(started) == 1
+        assert not started
         atomic_json(state_path, binding.model_dump(mode="json"))
 
         active_policy = workspace / ".factory/gates.yaml"
         unchanged_policy = active_policy.read_text()
         active_policy.write_text(unchanged_policy + "# workspace-only edit\n")
-        held = run_project_process(
-            behavior, workspace, tmp_path / "policy.log", started.append, project_root=workspace
-        )
+        held = execute(tmp_path / "policy.log")
         assert "differ from the approval for the pinned base" in str(held["error"])
         active_policy.write_text(unchanged_policy)
 
         active_script = workspace / "verify-label"
         unchanged_script = active_script.read_bytes()
         active_script.write_text("#!/bin/sh\nfalse\n")
-        held = run_project_process(
-            behavior, workspace, tmp_path / "script.log", started.append, project_root=workspace
-        )
+        held = execute(tmp_path / "script.log")
         assert "differ from the approval for the pinned base" in str(held["error"])
         active_script.write_bytes(unchanged_script)
-        assert len(started) == 1
+        assert not started
 
         (selected.control_state / "project-trust.json").unlink()
-        held = run_project_process(
-            behavior, workspace, tmp_path / "approval.log", started.append, project_root=workspace
-        )
+        held = execute(tmp_path / "approval.log")
         assert "differ from the approval for the pinned base" in str(held["error"])
-        assert len(started) == 1
+        assert not started
+
+    with use_detached_project(shell.home, workspace):
+        held = run_project_process(
+            behavior, workspace, tmp_path / "detached.log", started.append, project_root=workspace
+        )
+        assert "requires a local project check" in str(held["error"])
+        assert not started
+
+
+@pytest.mark.skipif(
+    sys.platform not in {"darwin", "linux"} or os.geteuid() == 0,
+    reason="requires a personal Local user",
+)
+def test_trusted_source_needs_direct_context_and_home(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    execution = {
+        "argv": ["/bin/true"],
+        "cwd": ".",
+        "timeout_seconds": 5,
+        "sandbox": "trusted-local",
+    }
+    with use_environment({CONTROL: str(tmp_path / "receiver")}):
+        held = run_project_process(execution, root, tmp_path / "bound", project_root=root)
+        assert "direct invocation" in str(held["error"])
+    with use_environment({}):
+        held = run_project_process(execution, root, tmp_path / "empty", env={}, project_root=root)
+        assert "developer HOME" in str(held["error"])
 
 
 @pytest.mark.parametrize("platform", ["linux", "win32"])

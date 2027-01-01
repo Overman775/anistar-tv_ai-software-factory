@@ -20,29 +20,7 @@ gates:
           cwd: .
           result_format: anistar-quality
           timeout_seconds: 3600
-          sandbox: &offline_flutter
-            home: flutter-3_50_0
-            home_links:
-              .fvm/flutter_sdk: fvm/versions/3.50.0
-            writable:
-              - .dart_tool
-              - build
-              - coverage
-              - ios/Flutter/ephemeral
-              - infrastructure/core/.dart_tool
-              - infrastructure/networking/.dart_tool
-              - infrastructure/storage/.dart_tool
-              - infrastructure/app_logging/.dart_tool
-              - infrastructure/anistar/.dart_tool
-              - lib/packages/ui_kit/.dart_tool
-            writable_files:
-              - .flutter-plugins-dependencies
-              - android/local.properties
-              - android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java
-              - ios/Flutter/Generated.xcconfig
-              - ios/Flutter/flutter_export_environment.sh
-              - ios/Runner/GeneratedPluginRegistrant.h
-              - ios/Runner/GeneratedPluginRegistrant.m
+          sandbox: trusted-local
           inputs:
             - pubspec.yaml
             - pubspec.lock
@@ -74,7 +52,7 @@ gates:
           cwd: .
           result_format: anistar-quality
           timeout_seconds: 3600
-          sandbox: *offline_flutter
+          sandbox: trusted-local
           inputs:
             - pubspec.yaml
             - pubspec.lock
@@ -107,7 +85,7 @@ gates:
           cwd: .
           result_format: anistar-quality
           timeout_seconds: 3600
-          sandbox: *offline_flutter
+          sandbox: trusted-local
           inputs:
             - pubspec.yaml
             - pubspec.lock

@@ -13,11 +13,17 @@ from shutil import which
 from typing import TYPE_CHECKING, BinaryIO, TypedDict
 
 from factory.runtime.commands.process import Process, ProcessResult, run_process, start_process
+from factory.runtime.commands.workspace import (
+    CheckWorkspace,
+    PrivateWorkspace,
+    WorktreeCopy,
+    home_identity,
+    needs_worktree_copy,
+)
 
 if TYPE_CHECKING:
-    from factory.checks.command import CommandSandbox
+    from factory.checks.command import SandboxPolicy
     from factory.locations import ProjectLocations
-    from factory.runtime.commands.workspace import CheckWorkspace
 
 
 SANDBOX = Path("/usr/bin/sandbox-exec")
@@ -85,7 +91,7 @@ def sandbox_command(
     writable_files: Sequence[Path] = (),
     protected: Sequence[Path] = (),
     env: Mapping[str, str] | None = None,
-    workspace: CheckWorkspace | None = None,
+    workspace: PrivateWorkspace | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     if sys.platform != "darwin" or not os.access(SANDBOX, os.X_OK):
         raise BoundaryUnavailable("Project command requires the qualified macOS command sandbox")
@@ -97,21 +103,7 @@ def sandbox_command(
         child["xcrun_db"] = str(scratch / "xcrun_db")
         writable = (*writable, workspace.home, *workspace.writable)
         writable_files = (*writable_files, *workspace.writable_files)
-    executable = _command_executable(argv[0], cwd, child)
-    if executable is None:
-        raise FileNotFoundError(f"Project command executable unavailable: {argv[0]}")
-    if workspace is not None and cwd != workspace.source_cwd:
-        source = _command_executable(argv[0], workspace.source_cwd, child)
-        if source != executable:
-            # A relative PATH entry must select the same launcher in the private tree.
-            digest = _resolved_executable(source)[1]
-            if (
-                source is None
-                or os.path.relpath(source, workspace.source_cwd) != os.path.relpath(executable, cwd)
-                or digest is None
-                or _resolved_executable(executable)[1] != digest
-            ):
-                raise BoundaryUnavailable("Private command launcher differs from the checkout")
+    executable = _check_launcher(argv[0], cwd, child, workspace)
     effective = [
         str(SANDBOX),
         "-D",
@@ -191,28 +183,26 @@ def _personal_local_project(root: Path) -> ProjectLocations:
 
     selection = project_store(root)
     if (
-        sys.platform != "linux"
+        sys.platform not in {"darwin", "linux"}
         or selection is None
         or os.geteuid() == 0
         or selection.installation.is_source
         or selection != bound_project_locations(root)
         or selection.workspace.root.directory != root
     ):
-        raise BoundaryUnavailable("Linux commands require an approved personal Local project")
+        raise BoundaryUnavailable("Host commands require an approved personal Local project")
     return selection
 
 
 def require_trusted_local_check_host(root: Path) -> ProjectLocations:
-    """Check the installed project approval needed before a Linux Local run."""
+    """Check the installed project approval before a personal Local run."""
     from factory.project.initialize import require_trust
 
     selection = _personal_local_project(root)
     try:
         require_trust(selection)
     except (OSError, ValueError) as exc:
-        raise BoundaryUnavailable(
-            f"Trusted Linux Local project approval unavailable: {exc}"
-        ) from exc
+        raise BoundaryUnavailable(f"Trusted Local project approval unavailable: {exc}") from exc
     return selection
 
 
@@ -231,7 +221,7 @@ def _require_trusted_local_launch(root: Path) -> None:
         or directory
         != run_directory(selection.project.checkout.root.directory, run_id) / "receiver"
     ):
-        raise BoundaryUnavailable("Linux commands require the bound Local receiver reservation")
+        raise BoundaryUnavailable("Host commands require the bound Local receiver reservation")
     assert directory is not None
     try:
         protected_directory(directory, os.geteuid(), 0o077)
@@ -265,33 +255,50 @@ def _require_trusted_local_launch(root: Path) -> None:
             or run.copy_grant.token != binding.copy_token
             or (directory / "stop.json").exists()
         ):
-            raise BoundaryUnavailable("Linux command differs from its active Local receiver")
+            raise BoundaryUnavailable("Host command differs from its active Local receiver")
         require_copy_grant(root, binding)
         approved_base = run.original_head or (run.base.commit if run.base is not None else None)
         if approved_base is None:
-            raise BoundaryUnavailable("Linux Local run has no approved Git base")
+            raise BoundaryUnavailable("Local run has no approved Git base")
         require_run_command_trust(selection, approved_base)
     except ValueError as exc:
-        raise BoundaryUnavailable(f"Linux Local reservation unavailable: {exc}") from exc
+        raise BoundaryUnavailable(f"Local reservation unavailable: {exc}") from exc
 
 
-def _trusted_linux_command(
+def _trusted_local_command(
     argv: list[str],
     cwd: Path,
     root: Path,
     scratch: Path,
     protected: Sequence[Path],
     env: Mapping[str, str],
+    *,
+    developer: bool = False,
+    workspace: WorktreeCopy | None = None,
 ) -> tuple[list[str], dict[str, str]]:
-    """Run approved project commands as the user, with a clean environment."""
-    _require_trusted_local_launch(root)
+    """Run on the user's host. Direct source and installed receivers have different authority."""
+    from factory.isolated_runs.binding import control_directory
+
+    if sys.platform not in {"darwin", "linux"} or os.geteuid() == 0:
+        raise BoundaryUnavailable("Trusted Local requires an unprivileged macOS or Linux user")
+    if developer and _unbound_source(root):
+        if control_directory() is not None:
+            raise BoundaryUnavailable("Trusted Local source checks require a direct invocation")
+    else:
+        _require_trusted_local_launch(root)
     private = (root, *(path.resolve() for path in protected))
     if any(scratch.is_relative_to(path) for path in private):
-        raise BoundaryUnavailable("Linux Local command scratch overlaps project or control state")
-    child = _linux_environment(env, scratch, private[1:])
-    executable = _command_executable(argv[0], cwd, child, private[1:])
-    if executable is None:
-        raise FileNotFoundError(f"Project command executable unavailable: {argv[0]}")
+        raise BoundaryUnavailable("Local command scratch overlaps project or control state")
+    if developer:
+        child = _developer_environment(env, private[1:])
+        home = Path(child.get("HOME", ""))
+        if not home.is_absolute() or not home.is_dir() or not child["PATH"]:
+            raise BoundaryUnavailable("Trusted Local requires a developer HOME and absolute PATH")
+        if not (workspace.source_cwd if workspace else cwd).is_relative_to(root):
+            raise BoundaryUnavailable("Trusted Local requires a project working directory")
+    else:
+        child = _linux_environment(env, scratch, private[1:])
+    executable = _check_launcher(argv[0], cwd, child, workspace, private[1:])
     return [executable, *argv[1:]], child
 
 
@@ -381,12 +388,39 @@ def _linux_environment(
     child.update(
         XDG_CONFIG_HOME=str(scratch), XDG_DATA_HOME=str(scratch), XDG_STATE_HOME=str(scratch)
     )
-    child["PATH"] = os.pathsep.join(
+    child["PATH"] = _local_path(child, protected)
+    return child
+
+
+def _local_path(env: Mapping[str, str], protected: Sequence[Path]) -> str:
+    return os.pathsep.join(
         entry
-        for entry in child.get("PATH", os.defpath).split(os.pathsep)
+        for entry in env.get("PATH", os.defpath).split(os.pathsep)
         if Path(entry).is_absolute()
         and not any(Path(entry).resolve().is_relative_to(path) for path in protected)
     )
+
+
+def _developer_environment(env: Mapping[str, str], protected: Sequence[Path]) -> dict[str, str]:
+    # Keep host tool discovery, user settings and caches. Do not forward the
+    # controller's environment wholesale. This is not isolation from the user.
+    keys = (
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    )
+    child = {key: env[key] for key in keys if key in env}
+    child["PATH"] = _local_path(env, protected) if "PATH" in env else ""
+    child["GIT_OPTIONAL_LOCKS"] = "0"
     return child
 
 
@@ -407,6 +441,30 @@ def _command_executable(
     return executable
 
 
+def _check_launcher(
+    argument: str,
+    cwd: Path,
+    child: Mapping[str, str],
+    workspace: CheckWorkspace | None,
+    protected: Sequence[Path] | None = None,
+) -> str:
+    executable = _command_executable(argument, cwd, child, protected)
+    if executable is None:
+        raise FileNotFoundError(f"Project command executable unavailable: {argument}")
+    if workspace is not None and cwd != workspace.source_cwd:
+        source = _command_executable(argument, workspace.source_cwd, child, protected)
+        if source != executable:
+            digest = _resolved_executable(source)[1]
+            if (
+                source is None
+                or os.path.relpath(source, workspace.source_cwd) != os.path.relpath(executable, cwd)
+                or digest is None
+                or _resolved_executable(executable)[1] != digest
+            ):
+                raise BoundaryUnavailable("Private command launcher differs from the checkout")
+    return executable
+
+
 def _resolved_executable(executable: str | None) -> tuple[str | None, str | None]:
     if executable is None:
         return None, None
@@ -420,22 +478,25 @@ def _resolved_executable(executable: str | None) -> tuple[str | None, str | None
         return executable, None
 
 
-def _source_checkout(root: Path) -> bool:
+def _unbound_source(root: Path) -> bool:
     """The source CLI and checker run from .factory/tooling, never an installed engine."""
     from factory.database.sqlite.adapter import project_store
     from factory.paths import TOOLING_ROOT
     from factory.project.profile_io import bound_project_locations
 
     return (
-        sys.platform in {"linux", "win32"}
-        and TOOLING_ROOT.parts[-2:] == (".factory", "tooling")
+        TOOLING_ROOT.parts[-2:] == (".factory", "tooling")
         and bound_project_locations() is None
         and project_store(root) is None
     )
 
 
+def _source_checkout(root: Path) -> bool:
+    return sys.platform in {"linux", "win32"} and _unbound_source(root)
+
+
 def _command_settings(
-    root: Path, env: Mapping[str, str] | None
+    root: Path, env: Mapping[str, str] | None, *, developer: bool = False
 ) -> tuple[dict[str, str], list[Path], list[Path] | None]:
     """Project the physical boundary onto stable paths for receipt comparisons."""
     environment = os.environ if env is None else env
@@ -444,8 +505,10 @@ def _command_settings(
     protected = sorted(
         {path for folder in state_paths(root) for path in (folder, folder.resolve())}
     )
-    if sys.platform == "linux" and not _source_checkout(root):
+    if developer or (sys.platform == "linux" and not _source_checkout(root)):
         resolved = sorted({folder.resolve() for folder in protected})
+        if developer:
+            return _developer_environment(environment, resolved), protected, resolved
         return _linux_environment(environment, scratch, resolved), protected, resolved
     return _command_environment(environment, scratch), protected, None
 
@@ -473,19 +536,27 @@ def command_conditions(
     *,
     env: Mapping[str, str] | None = None,
     checker: bool = False,
-    sandbox: CommandSandbox | None = None,
+    sandbox: SandboxPolicy | None = None,
     homes: dict[str, str] | None = None,
 ) -> CommandConditions:
     """Describe the Local launch semantics without allocating scratch or granting authority."""
     from factory.project.profile_io import detached_config_project
 
-    child, protected, restricted = _command_settings(root, env)
+    child, protected, restricted = _command_settings(
+        root, env, developer=sandbox == "trusted-local"
+    )
     executable = _command_executable(argument, cwd, child, restricted) if argument else None
     # Checker routes launch absolute, resolved Make rather than its PATH entry.
     if checker and executable:
         executable = str(Path(executable).resolve())
     policy: object = "trusted-local"
-    if _source_checkout(root):
+    if sandbox == "trusted-local":
+        policy = [
+            sandbox,
+            "source" if _unbound_source(root) else "installed",
+            needs_worktree_copy(root),
+        ]
+    elif _source_checkout(root):
         policy = "trusted-source"
     elif detached_config_project(root) is not None:
         policy = "detached-docker"
@@ -497,9 +568,7 @@ def command_conditions(
             _OUTPUT_RULE,
             _PROTECTED_RULE,
         ]
-    if sandbox is not None:
-        from factory.runtime.commands.workspace import home_identity
-
+    if isinstance(sandbox, dict):
         child["HOME"] = "<private-home>"
         child["xcrun_db"] = "<private-scratch>/xcrun_db"
         seed = None
@@ -556,17 +625,30 @@ def run_project_process(
             ):
                 raise BoundaryUnavailable("Project command outputs require a private working copy")
             protected = (*state_paths(project_root), *logs)
-            if isinstance(execution, dict) and "sandbox" in execution and workspace is None:
+            policy = execution.get("sandbox") if isinstance(execution, dict) else None
+            if isinstance(policy, dict) and workspace is None:
                 raise BoundaryUnavailable("Registered sandbox requires a prepared check workspace")
-            if workspace is not None and (sys.platform != "darwin" or cwd != workspace.cwd):
+            if workspace is not None and cwd != workspace.cwd:
                 raise BoundaryUnavailable("Registered check workspace differs from launch")
-            if _source_checkout(project_root):
+            developer = policy == "trusted-local"
+            detached = detached_config_project(project_root) is not None
+            if developer and (writable or writable_files or ocr_context or detached):
+                raise BoundaryUnavailable("Trusted Local requires a local project check")
+            if isinstance(workspace, PrivateWorkspace) and (developer or sys.platform != "darwin"):
+                raise BoundaryUnavailable("Private workspace requires the macOS command sandbox")
+            if isinstance(workspace, WorktreeCopy) != (
+                developer and needs_worktree_copy(project_root)
+            ):
+                raise BoundaryUnavailable(
+                    "Trusted Local workspace differs from the selected checkout"
+                )
+            if not developer and _source_checkout(project_root):
                 environment = _command_environment(os.environ if env is None else env, scratch)
                 executable = _command_executable(argv[0], cwd, environment)
                 if executable is None:
                     raise FileNotFoundError(f"Project command executable unavailable: {argv[0]}")
                 command = [executable, *argv[1:]]
-            elif detached_config_project(project_root) is not None:
+            elif detached:
                 command, environment = _detached_linux_command(
                     argv,
                     cwd.resolve(strict=True),
@@ -576,14 +658,16 @@ def run_project_process(
                     os.environ if env is None else env,
                     ocr_context=ocr_context,
                 )
-            elif sys.platform == "linux":
-                command, environment = _trusted_linux_command(
+            elif developer or sys.platform == "linux":
+                command, environment = _trusted_local_command(
                     argv,
                     cwd.resolve(strict=True),
                     project_root,
                     scratch,
                     protected,
                     os.environ if env is None else env,
+                    developer=developer,
+                    workspace=workspace if isinstance(workspace, WorktreeCopy) else None,
                 )
             elif sys.platform == "darwin":
                 command, environment = sandbox_command(
@@ -594,7 +678,7 @@ def run_project_process(
                     writable_files=writable_files,
                     protected=protected,
                     env=env,
-                    workspace=workspace,
+                    workspace=workspace if isinstance(workspace, PrivateWorkspace) else None,
                 )
             else:
                 raise BoundaryUnavailable("Unsupported installed project command platform")
@@ -610,7 +694,7 @@ def run_project_process(
             )
 
         logs = (output,) if stderr is None else (output, stderr)
-        return run_process(
+        result = run_process(
             execution,
             cwd,
             output,
@@ -621,6 +705,12 @@ def run_project_process(
             separate_group=separate_group,
             on_deadline=on_deadline,
         )
+        if isinstance(workspace, WorktreeCopy) and not result["error"]:
+            try:
+                workspace.verify()
+            except (ValueError, OSError) as exc:
+                result["error"] = str(exc)
+        return result
 
 
 def capture_project_command(

@@ -14,6 +14,7 @@ from typing import Any
 from pydantic import TypeAdapter, ValidationError
 
 from factory import file_reader
+from factory.checks.command import SandboxPolicy
 from factory.cli_output import emit_error
 from factory.database.sqlite.adapter import storage_directory
 from factory.review.protocol.contracts import wire_identity
@@ -86,6 +87,7 @@ def run_command(
     env: Mapping[str, str] | None = None,
     project_root: Path | None = None,
     writable: Sequence[Path] = (),
+    sandbox: SandboxPolicy | None = None,
     workspace: CheckWorkspace | None = None,
 ) -> CommandResult:
     log_dir = (
@@ -97,7 +99,12 @@ def run_command(
     folder = Path(tempfile.mkdtemp(prefix="command-", dir=log_dir))
     stdout, stderr = folder / "stdout.log", folder / "stderr.log"
     result = run_project_process(
-        {"argv": argv, "cwd": cwd, "timeout_seconds": timeout_seconds},
+        {
+            "argv": argv,
+            "cwd": cwd,
+            "timeout_seconds": timeout_seconds,
+            **({"sandbox": sandbox} if sandbox is not None else {}),
+        },
         Path(cwd),
         stdout,
         on_started,

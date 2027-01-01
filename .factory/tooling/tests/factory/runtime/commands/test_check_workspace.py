@@ -11,6 +11,8 @@ from unittest.mock import patch
 import pytest
 
 from factory.checks.command import validate_execution
+from factory.environment import ISOLATED_CONTROL, use_environment
+from factory.isolated_runs.binding import Binding
 from factory.project.profile_rules import required_checks, validate
 from factory.project.project import review_snapshot
 from factory.review import review_run
@@ -24,10 +26,10 @@ from factory.runtime.commands.boundary import (
     sandbox_command,
 )
 from factory.runtime.commands.conditions import VerificationEnvironment
-from factory.runtime.commands.workspace import check_workspace, home_identity
+from factory.runtime.commands.workspace import PrivateWorkspace, check_workspace, home_identity
 from factory.runtime.transitions import checks
 from factory.runtime.workflow import Ledger
-from factory.runtime.workflow_core import Invalid
+from factory.runtime.workflow_core import Invalid, atomic_json
 from tests.factory.review.test_cycle_checks import CheckFixture
 from tests.factory.runtime.commands.test_programmatic_verification import (
     CHECK,
@@ -38,6 +40,10 @@ from tests.factory.runtime.commands.test_programmatic_verification import (
 from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
 macos = pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS Seatbelt")
+local = pytest.mark.skipif(
+    sys.platform not in {"darwin", "linux"} or os.geteuid() == 0,
+    reason="requires a personal Local user",
+)
 BASE = {"argv": ["tool"], "cwd": ".", "timeout_seconds": 10}
 
 
@@ -46,6 +52,7 @@ BASE = {"argv": ["tool"], "cwd": ".", "timeout_seconds": 10}
     "sandbox",
     [
         {},
+        "host",
         {"home": "../real"},
         {"home": "/tmp"},
         {"home_links": {"sdk": "cache"}},
@@ -74,8 +81,9 @@ def test_invalid_options(sandbox: object) -> None:
 
 
 @pytest.mark.level("unit")
-def test_sandbox_requires_registered_physical_check() -> None:
-    execution = {**BASE, "sandbox": {"writable": ["build"]}}
+@pytest.mark.parametrize("policy", [{"writable": ["build"]}, "trusted-local"])
+def test_sandbox_requires_registered_physical_check(policy: object) -> None:
+    execution = {**BASE, "sandbox": policy}
     for other in (
         {"runner": "factory-check", "argv": ["make", "all"]},
         {"outputs": ["product"]},
@@ -130,7 +138,7 @@ def test_final_review_keeps_registered_permissions(request: pytest.FixtureReques
     assert [check["id"] for check in accepted] == ["slice", "final"]
     assert accepted[0]["execution"] == first["execution"]
     assert accepted[1]["after"] == ["slice"]
-    first["execution"]["sandbox"] = {"local_services": True}
+    first["execution"]["sandbox"] = "trusted-local"
     with pytest.raises(ValueError, match="changes registered"):
         review_checks(raw, profile=profile)
     first["id"] = "invented"
@@ -210,7 +218,7 @@ def test_launcher_must_match_original_path_and_bytes(tmp_path: Path) -> None:
         launcher.write_text("#!/bin/sh\nexit 0\n")
         launcher.chmod(0o755)
     with check_workspace(root, root, {"writable": ["build"]}, ["second/check"]) as view:
-        assert view is not None
+        assert isinstance(view, PrivateWorkspace)
         scratch = tmp_path.resolve() / "scratch"
         scratch.mkdir()
         sandbox_command(["./second/check"], view.cwd, scratch, workspace=view)
@@ -321,7 +329,7 @@ print('completed')
     )
     log = tmp_path / "output"
     with check_workspace(root, root / "app", execution["sandbox"], ["app/untracked"]) as view:
-        assert view is not None
+        assert isinstance(view, PrivateWorkspace)
         result = run_project_process(execution, view.cwd, log, project_root=root, workspace=view)
         assert result == {"exit_code": 0, "error": None}, log.read_text()
         assert (view.cwd / "build/log").read_text() == "written"
@@ -356,10 +364,20 @@ print('OK suite=analyze scope=full report=' + str(directory))
 
 
 @pytest.mark.level("integration")
-@macos
+@pytest.mark.parametrize(
+    "policy",
+    [
+        pytest.param({"writable": ["build"]}, marks=macos),
+        pytest.param("trusted-local", marks=local),
+    ],
+)
 @pytest.mark.parametrize("stale", [False, True])
-def test_verify_private_reports(
-    tmp_path: Path, request: pytest.FixtureRequest, stale: bool
+def test_verify_registered_reports(
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    stale: bool,
+    policy: object,
 ) -> None:
     root = tmp_path / "project"
     subprocess.run(["git", "init", "-q", str(root)], check=True)
@@ -368,6 +386,22 @@ def test_verify_private_reports(
         if stale
         else REPORT
     )
+    home = tmp_path / "developer"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("FACTORY_TEST_HOST_TOKEN", "synthetic")
+    if policy == "trusted-local":
+        (home / "tool").write_text("ready")
+        code = (
+            """
+import os
+from pathlib import Path
+assert "FACTORY_TEST_HOST_TOKEN" not in os.environ
+assert (Path.home() / "tool").read_text() == "ready"
+(Path.home() / "cache").write_text("built")
+"""
+            + code
+        )
     ledger = ready(
         root,
         request,
@@ -376,7 +410,7 @@ def test_verify_private_reports(
             **BASE,
             "argv": [sys.executable, "-c", code],
             "result_format": "anistar-quality",
-            "sandbox": {"writable": ["build"]},
+            "sandbox": policy,
         },
     )
     operation = verification.prepare(ledger, NODE, CHECK)
@@ -386,10 +420,51 @@ def test_verify_private_reports(
         record.get("error"),
         command_worker.artifact(root, record, "").read_text(),
     )
-    assert not (root / "build").exists()
+    assert (root / "build").exists() == (policy == "trusted-local")
+    assert (home / "cache").exists() == (policy == "trusted-local")
     assert verification.execute(Ledger(root), operation) == result
     if not stale:
         assert_receipt(ledger, result["execution_id"])
+
+
+@pytest.mark.level("integration")
+@local
+def test_managed_source_cannot_launch_direct_verify(
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.delenv(ISOLATED_CONTROL, raising=False)
+    ledger = ready(
+        root,
+        request,
+        tmp_path,
+        execution={
+            **BASE,
+            "argv": ["/usr/bin/touch", "unexpected"],
+            "sandbox": "trusted-local",
+        },
+    )
+    receiver = tmp_path / "receiver"
+    receiver.mkdir()
+    atomic_json(
+        receiver / "start.json",
+        Binding(
+            run_id=ledger.read()["run_id"],
+            workspace=str(root),
+            config_path=".factory/project.yaml",
+            task="fixture",
+            mode="worktree",
+        ).model_dump(mode="json"),
+    )
+    with use_environment({ISOLATED_CONTROL: str(receiver)}):
+        result = verification.execute(ledger, verification.prepare(ledger, NODE, CHECK))
+    assert not (root / "unexpected").exists()
+    assert result["result"] == "BLOCKED"
+    record = ledger.read()["executions"][result["execution_id"]]
+    assert "direct invocation" in str(record.get("error"))
 
 
 @pytest.mark.level("integration")
@@ -474,7 +549,9 @@ def test_missing_home_blocks_verify_before_launch(
     assert "owner-provisioned" in log and "must not run" not in log
 
 
-class PrivateCheck(CheckFixture):
+class ReportCheck(CheckFixture):
+    policy: object = {"home": "sdk", "writable": ["build"]}
+
     def _declarations(
         self,
         zero: bool,
@@ -484,7 +561,7 @@ class PrivateCheck(CheckFixture):
     ) -> list[dict[str, Any]]:
         checks = super()._declarations(zero, scenario, overrides, timeout)
         checks[1]["execution"].update(
-            sandbox={"home": "sdk", "writable": ["build"]},
+            sandbox=self.policy,
             result_format="anistar-quality",
         )
         return checks
@@ -499,7 +576,7 @@ def test_invalid_template_finishes_unstarted_review(
     seed = tmp_path / ".factory/check-homes/sdk"
     seed.mkdir(parents=True)
     os.mkfifo(seed / "pipe")
-    fixture = PrivateCheck(tmp_path)
+    fixture = ReportCheck(tmp_path)
     with chdir(fixture.root):
         fixture.use_mode("feature")
         raw = dict(fixture.manifest)
@@ -522,7 +599,7 @@ def test_review_private_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     tool.parent.mkdir(parents=True)
     tool.write_text("one")
 
-    fixture = PrivateCheck(tmp_path, overrides={"format": [sys.executable, "-c", REPORT]})
+    fixture = ReportCheck(tmp_path, overrides={"format": [sys.executable, "-c", REPORT]})
     check = fixture.run("check", "private")
     assert check["status"] == "PASS", check["stages"]
     assert check["stages"][0]["observations"][0]["id"] == "analyze"
@@ -534,4 +611,20 @@ def test_review_private_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert not stale_evidence(fixture.root, fixture.manifest, None, {"check": check})
     tool.write_text("two")
     os.utime(tool, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert "check" in stale_evidence(fixture.root, fixture.manifest, None, {"check": check})
+
+
+@pytest.mark.level("integration")
+@local
+def test_review_trusted_local_binds_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class LocalCheck(ReportCheck):
+        policy = "trusted-local"
+
+    monkeypatch.setenv("HOME", str(tmp_path.resolve()))
+    fixture = LocalCheck(tmp_path, overrides={"format": [sys.executable, "-c", REPORT]})
+    check = fixture.run("check", "local")
+    assert check["status"] == "PASS", check["stages"]
+    assert (fixture.root / "build/quality/run/summary.json").is_file()
+    assert receipt_errors(fixture.manifest, check) == []
+    monkeypatch.setenv("HOME", str(fixture.root))
     assert "check" in stale_evidence(fixture.root, fixture.manifest, None, {"check": check})
