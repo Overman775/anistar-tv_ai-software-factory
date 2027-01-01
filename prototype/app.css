@@ -653,10 +653,10 @@ button,input,a[href]{
    Крестик справа ВНУТРИ общей поверхности, в нормальном flex-потоке;
    текст не заходит под кнопку. Во Flutter использовать suffixIcon.
    Сохранять отдельную доступную цель очистки и видимый фокус пульта. */
-.search-input-row{--od-gap:0;--focus-ring-duration:var(--focus-fade-out);--focus-ring-ease:var(--motion-exit);outline:var(--focus-ring-width) solid var(--color-transparent);outline-offset:4px;transition:outline-color var(--focus-ring-duration) var(--focus-ring-ease);min-width:0;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--surface)}
-.search-input-row:focus-within{--focus-ring-duration:var(--focus-fade-in);--focus-ring-ease:var(--motion-enter);outline:var(--focus-ring-width) solid var(--accent);outline-offset:4px}
+/* Рамку рисует только контейнер ввода. У кнопки очистки свой фокус. */
+.search-input-row{--od-gap:0;min-width:0;border:1px solid var(--line);border-radius:var(--radius-control);background:var(--surface)}
 .search-input-row input{display:block;width:100%;min-width:0;min-height:var(--search-control);padding:12px 16px;border:0;border-radius:var(--radius-control);background:var(--color-transparent);color:var(--text);font-size:var(--search-font);line-height:1.5;caret-color:var(--accent);appearance:none}
-.search-input-row input:focus{outline:none}
+.search-input-row input,.search-input-row input:focus{outline:none;transition:none}
 .search-input-row .search-icon-button{outline-offset:-6px;background:var(--color-transparent);border:0;box-shadow:none}
 .search-input-row .search-icon-button:focus{outline-offset:-6px}
 .search-input-row input::-webkit-search-cancel-button,.search-input-row input::-webkit-search-decoration{appearance:none}
@@ -884,7 +884,6 @@ button:focus,input:focus,a:focus,.side-sheet .btn:focus,.side-sheet .sheet-optio
 .search-input-row input{min-height:56px;padding:16px;font-size:16px}
 .search-page .search-icon-button{min-width:48px;min-height:56px;padding:8px}
 .search-page .search-submit{min-height:56px;padding:16px;font-weight:800}
-.search-input-row,.search-input-row:focus-within{outline-offset:-2px}
 .search-input-error{font-size:14px;line-height:1.4}
 #search-body{overflow:auto;min-height:0;overscroll-behavior:contain;scroll-padding-block:16px}
 .search-status{padding:0 var(--home-inset) 16px;font-size:16px}

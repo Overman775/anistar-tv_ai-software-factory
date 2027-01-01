@@ -207,7 +207,6 @@
     --home-card-width:clamp(104px,17dvh,270px);--home-feature-title:clamp(28px,3vw,64px);--home-feature-gap:8px}
   .shell .search-page #search-query,.shell #main .search-submit.btn {font-size:var(--as-body)}
   .shell .search-page #search-query:focus::placeholder {color:var(--muted);opacity:1}
-  .shell .search-input-row:focus-within {border-color:var(--as-focus);box-shadow:0 0 0 1px var(--as-focus)}
   .shell .home-stage #search-body>.search-history,.shell .home-stage #search-body>.search-feedback,.search-picks {padding:var(--as-gap) calc(var(--as-inset) + 10px);overflow:auto}
   .shell #main .search-picks .poster-grid {--od-cols:6;padding:0;gap:var(--as-gap);grid-template-columns:repeat(6,minmax(0,1fr))}
   .shell #main .search-picks .poster-grid .poster-wrap {aspect-ratio:2/3}

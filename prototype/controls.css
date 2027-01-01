@@ -60,7 +60,15 @@
 #app #main .search-page .search-input-error,#app .tv-login .field .error,#app .tv-login .auth-feedback p {
   font:var(--font-note);color:var(--ink-error)
 }
-#app .tv-login .field input[aria-invalid=true],#app #main .search-page .search-input-row:has(input[aria-invalid=true]) {border-color:var(--ink-error)}
+#app .tv-login .field input[aria-invalid=true] {border-color:var(--ink-error)}
+.search-input-row:has(input[aria-invalid=true]) {--search-stroke:var(--ink-error);border-color:var(--search-stroke)}
+.search-input-row:has(input:focus) {border-color:var(--search-stroke,var(--ink-accent))}
+@media (min-width:1024px) {
+  .search-input-row:has(input:focus) {box-shadow:0 0 0 1px var(--search-stroke,var(--ink-accent))}
+}
+@media (forced-colors:active) {
+  .search-input-row:has(input:focus) {outline:2px solid Highlight;outline-offset:2px}
+}
 
 
 /* Выбор отмечен галочкой. Фокус перемещается независимо от выбора. */

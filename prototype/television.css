@@ -290,7 +290,6 @@
   .shell #main .search-page .search-form #search-query {padding-inline:1.18em .5em}
   .shell #main .search-page .search-form .search-submit:not(:focus) {background:#303340;color:var(--as-light)}
   .shell #main .search-page .search-form .search-submit:focus {background:var(--as-light);color:var(--as-ink)}
-  .shell #main .search-input-row:has(input:focus) {border-color:var(--tv-active);box-shadow:0 0 0 1px var(--tv-active)}
   .shell #main .search-start {
     display:flex;flex-direction:column;gap:var(--tv-section-gap);min-height:0;
     padding:var(--tv-section-gap) var(--tv-page-inset) 5dvh;overflow:auto;scrollbar-width:none
@@ -330,7 +329,6 @@
   .shell #main .search-start .poster-card .poster-title {padding-inline:.72em}
   .shell #main .search-start .poster-card .poster-wrap {aspect-ratio:2/3}
   .shell #main .search-page .search-input-row input {caret-color:var(--tv-accent)}
-  .shell #main .search-page .search-input-row:has(input[aria-invalid=true]) {border-color:var(--ink-error)}
   .shell #main .search-input-error {font-size:var(--as-label);line-height:1.4}
   .shell #main .search-page .search-form :is(.search-submit,.search-icon-button)>.od-icon {
     --od-icon-size:var(--action-icon)
@@ -442,7 +440,6 @@
   .shell #main .search-page .search-input-row button.search-icon-button:enabled:focus {
     color:var(--tv-canvas);background:var(--as-light);box-shadow:inset 0 0 0 var(--tv-button-ring) var(--tv-accent)
   }
-  .shell #main .search-page .search-input-row:has(button:focus) {border-color:var(--as-line);box-shadow:none}
   .shell .sidebar .menu button:focus {transition-duration:var(--tv-button-enter),var(--tv-button-enter),var(--tv-button-enter),90ms}
   .shell .sidebar .menu button>.od-icon {transition:transform var(--tv-button-leave) var(--tv-curve)}
   .shell .sidebar .menu button:focus>.od-icon {transform:scale(1.08);transition-duration:var(--tv-button-enter)}
