@@ -280,9 +280,9 @@ button,input,a[href]{
   transition-duration:var(--motion-fast),var(--focus-ring-duration);transition-timing-function:var(--motion-enter)}
 .ui-media-card:active{transform:scale(1.01)}
 .episode,.sheet-option,.genre-links button,.menu button,.btn,.back-btn{
-  transition:background-color var(--motion-focus-exit) var(--motion-exit),color var(--motion-focus-exit) var(--motion-exit),border-color var(--motion-focus-exit) var(--motion-exit),outline-color var(--focus-ring-duration) var(--focus-ring-ease)}
+  transition:border-color var(--motion-focus-exit) var(--motion-exit),outline-color var(--focus-ring-duration) var(--focus-ring-ease)}
 .episode:focus,.sheet-option:focus,.genre-links button:focus,.menu button:focus,.btn:focus,.back-btn:focus{
-  transition-duration:var(--motion-fast),var(--motion-fast),var(--motion-fast),var(--focus-ring-duration);transition-timing-function:var(--motion-enter)}
+  transition-duration:var(--motion-fast),var(--focus-ring-duration);transition-timing-function:var(--motion-enter)}
 .overlay,.side-sheet{animation:none}
 .side-sheet{transform:translateX(0)}
 .overlay[data-closing=true]{pointer-events:none}
@@ -1079,7 +1079,7 @@ button:focus,input:focus,a:focus,.side-sheet .btn:focus,.side-sheet .sheet-optio
   border:var(--native-frame) solid var(--control-rest-border,var(--line));
   outline:0; outline-offset:0;
   box-shadow:0 0 12px var(--color-transparent);
-  transition:border-color var(--motion-card-focus-out) var(--motion-exit),box-shadow var(--motion-card-focus-out) var(--motion-exit),background-color var(--motion-card-focus-out) var(--motion-exit),color var(--motion-card-focus-out) var(--motion-exit);
+  transition:border-color var(--motion-card-focus-out) var(--motion-exit),box-shadow var(--motion-card-focus-out) var(--motion-exit);
 }
 :is(#main,.side-sheet,.tv-player) :is(.btn,.sheet-option,.player-control):is(:focus,:focus-visible) {
   border-color:var(--accent); outline:0; outline-offset:0;
@@ -1104,7 +1104,7 @@ button:focus,input:focus,a:focus,.side-sheet .btn:focus,.side-sheet .sheet-optio
   border:var(--native-frame) solid var(--color-transparent);
   padding:14px; outline:0; outline-offset:0;
   box-shadow:0 0 12px var(--color-transparent);
-  transition:border-color var(--motion-card-focus-out) var(--motion-exit),box-shadow var(--motion-card-focus-out) var(--motion-exit),background-color var(--motion-card-focus-out) var(--motion-exit),color var(--motion-card-focus-out) var(--motion-exit);
+  transition:border-color var(--motion-card-focus-out) var(--motion-exit),box-shadow var(--motion-card-focus-out) var(--motion-exit);
 }
 .shell .sidebar .menu button[aria-current=page]:not(:focus) {
   border-color:var(--color-transparent); color:var(--accent); background:var(--color-menu-control);

@@ -409,14 +409,13 @@
   .app-controls .side-sheet .native-sheet-body .btn.danger:not(:focus) {
     background:rgba(255,114,134,.12);color:#ffb9c4;border-color:transparent
   }
-  /* Контраст текста меняется сразу. Движение и свет затухают независимо. */
+  /* Текст и фон меняются вместе. Плавно меняем только масштаб, тень и границу. */
   :is(.shell #main,.shell .sidebar,.tv-login,.native-intro,.native-startup,.app-controls .side-sheet)
     button:is(.btn,.sheet-option,.search-recent,.menu button) {
     --tv-lift:1;
     transform-origin:center;
     transition:transform var(--tv-button-leave) var(--tv-curve),
-      box-shadow var(--tv-button-leave) ease-out,border-color var(--tv-button-leave) ease-out,
-      background-color 105ms ease-out;
+      box-shadow var(--tv-button-leave) ease-out,border-color var(--tv-button-leave) ease-out;
   }
   .shell #main :is(.detail-actions,.catalog-feedback-actions) button.btn {--tv-lift:1.035}
   .shell #main button.btn:is(.metadata-chip,.watch-order-link,.browse-sort-button,.search-submit) {--tv-lift:1.025}
@@ -432,7 +431,7 @@
     background:var(--as-light);color:var(--tv-canvas);
     box-shadow:var(--action-highlight);
     transform:scale(var(--tv-lift));
-    transition-duration:var(--tv-button-enter),var(--tv-button-enter),var(--tv-button-enter),90ms
+    transition-duration:var(--tv-button-enter)
   }
   .shell #main .detail-page .detail-more[aria-expanded=true]:not(:focus) .od-icon {color:var(--tv-accent)}
   .shell #main .detail-page .detail-more .od-icon {transition:transform var(--tv-button-enter) var(--tv-curve)}
@@ -440,7 +439,7 @@
   .shell #main .search-page .search-input-row button.search-icon-button:enabled:focus {
     color:var(--tv-canvas);background:var(--as-light);box-shadow:inset 0 0 0 var(--tv-button-ring) var(--tv-accent)
   }
-  .shell .sidebar .menu button:focus {transition-duration:var(--tv-button-enter),var(--tv-button-enter),var(--tv-button-enter),90ms}
+  .shell .sidebar .menu button:focus {transition-duration:var(--tv-button-enter)}
   .shell .sidebar .menu button>.od-icon {transition:transform var(--tv-button-leave) var(--tv-curve)}
   .shell .sidebar .menu button:focus>.od-icon {transform:scale(1.08);transition-duration:var(--tv-button-enter)}
   @media(hover:hover) {
@@ -450,6 +449,7 @@
     }
   }
   @media(prefers-reduced-motion:reduce) {
+    :root {--tv-button-enter:0ms;--tv-button-leave:0ms}
     :is(.shell #main,.shell .sidebar,.tv-login,.native-intro,.native-startup,.app-controls .side-sheet)
       button:is(.btn,.sheet-option,.menu button,.search-recent):enabled:is(:focus,:active,:hover),
     .shell .sidebar .menu button:enabled:focus>.od-icon {
@@ -497,7 +497,7 @@
     display:grid;place-items:center;flex:none;height:var(--picker-close);width:var(--picker-close);
     min-height:0;min-width:0;border-radius:50%;border:0;outline:none;
     padding:0;--od-icon-size:var(--action-icon);
-    background:var(--as-glint);color:var(--as-light);transition:background-color 160ms,transform 180ms var(--tv-curve)
+    background:var(--as-glint);color:var(--as-light);transition:transform 180ms var(--tv-curve)
   }
   .episode-panel .sheet-dismiss span {display:none}
   .episode-overlay .episode-panel .sheet-head .btn.sheet-dismiss:focus {
