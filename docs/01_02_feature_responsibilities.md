@@ -8,7 +8,7 @@
 | :--- | :--- | :--- |
 | `auth` | Единственный владелец доступа, входа, выхода, гостевого режима и профиля аккаунта. | [AuthController](../lib/packages/features/auth/auth_controller.dart), [вход](specs/01_authentication.md). |
 | `catalog` | Выдача, пагинация, фильтры и сортировка каталога. Предоставляет `AnimeSummary`, `AnimePage`, `CatalogFilter`. | [CatalogBloc](../lib/packages/features/catalog/presentation/bloc/catalog_bloc.dart), [страницы](specs/03_page_loading.md), [фильтры](specs/09_catalog_filters.md). |
-| `anime` | Полная карточка, части, серии и правило выбора серии для основного действия. | [AnimeScreen](../lib/packages/features/anime/presentation/screens/anime_screen.dart), [selectAnimeWatchAction](../lib/packages/features/anime/domain/models/anime_watch_action.dart), [карточка](specs/12_anime_details.md). |
+| `anime` | Полная карточка, части, порядок и выбор выпусков. | [AnimeScreen](../lib/packages/features/anime/presentation/screens/anime_screen.dart), [EpisodeOrder](../lib/packages/features/anime/domain/models/episode_order.dart), [карточка](specs/12_anime_details.md). |
 | `search` | Валидация и отправка запроса, выдача, пагинация и локальная история поиска. | [SearchBloc](../lib/packages/features/search/presentation/search_bloc.dart), [SearchRules](../lib/packages/features/search/domain/search_rules.dart), [LocalSearchHistoryRepository](../lib/packages/features/search/data/local_search_history_repository.dart), [поиск](specs/13_search.md). |
 | `favorites` | Подтверждённые статусы, изменение и список избранного аккаунта. | [FavoritesController](../lib/packages/features/favorites/favorites_controller.dart), [избранное](specs/02_favorites.md). |
 | `player` | Playback session, native playback, выбор серии и качества, retry и lifecycle. | [PlayerScreen](../lib/packages/features/player/presentation/screens/player_screen.dart), [воспроизведение](specs/04_playback.md). |
@@ -31,7 +31,7 @@
 
 | Сценарий | Передача ответственности |
 | :--- | :--- |
-| Запуск просмотра с карточки | TV-список передаёт намерение в app. Для выбора серии app использует актуальные загруженные данные, правило `anime` и отметки `watch_history`. При необходимости app открывает полную карточку, где пользователь выбирает серию. [Карточка](specs/12_anime_details.md). |
+| Запуск просмотра с карточки | Лента открывает полную карточку, где пользователь выбирает доступный выпуск. `app` передаёт его непрозрачный ключ плееру. [Карточка](specs/12_anime_details.md). |
 | Отметка просмотра | `player` сообщает о начале воспроизведения. `watch_history` записывает отметку и обновляет её после подтверждения сайта. Ошибка отметки не запускает HLS refresh. [Просмотренные серии](specs/07_watched_episodes.md). |
 | Избранное | `auth` определяет доступ. Экран вызывает действие `favorites`, который через репозиторий подтверждает и публикует результат. [Избранное](specs/02_favorites.md). |
 | Поиск | `search` возвращает `AnimePage` и `AnimeSummary` из `catalog`. App открывает полную карточку. [Поиск](specs/13_search.md). |

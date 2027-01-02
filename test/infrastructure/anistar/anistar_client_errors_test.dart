@@ -39,7 +39,10 @@ void main() {
         () => client.setFavorite(animeId: 1, slug: '1-anime', favorite: true),
         () => client.episodes(1),
         () => client.watchedEpisodes(1),
-        () => client.markWatched(animeId: 1, episodeNumber: 1),
+        () => client.markWatched(
+          animeId: 1,
+          episodeKey: AnistarEpisodeKey.parse('v1m_${'0'.padLeft(64, '0')}') ?? fail('Invalid fixture episode key'),
+        ),
         () => client.signIn('user', 'private'),
       ];
       for (final operation in operations) {

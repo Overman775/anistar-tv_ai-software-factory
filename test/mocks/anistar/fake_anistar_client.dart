@@ -11,7 +11,7 @@ final class FakeAnistarClient implements AnistarClient {
   List<AnistarCatalogFilterDto> genreResult = const [];
   AnistarAnimeDetailsDto detailResult = AnistarAnimeDetailsDto(id: 1, slug: '1-anime', title: 'Anime');
   List<AnistarEpisodeDto> episodeResult = [];
-  Set<int> watchedResult = {};
+  Set<AnistarEpisodeKey> watchedResult = {};
   bool favorite = false;
   Future<AnistarAnimeDetailsDto> Function(String)? loadDetails;
   Future<List<AnistarEpisodeDto>> Function(int)? loadEpisodes;
@@ -92,10 +92,10 @@ final class FakeAnistarClient implements AnistarClient {
       _reply('setFavorite', () => this.favorite = favorite);
 
   @override
-  Future<Set<int>> watchedEpisodes(int animeId) => _reply('watchedEpisodes', () => watchedResult);
+  Future<Set<AnistarEpisodeKey>> watchedEpisodes(int animeId) => _reply('watchedEpisodes', () => watchedResult);
 
   @override
-  Future<Set<int>> markWatched({required int animeId, required int episodeNumber}) =>
+  Future<Set<AnistarEpisodeKey>> markWatched({required int animeId, required AnistarEpisodeKey episodeKey}) =>
       _reply('markWatched', () => watchedResult);
   Future<T> _reply<T>(String operation, T Function() value) async {
     calls.add(operation);

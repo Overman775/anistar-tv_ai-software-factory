@@ -8,6 +8,7 @@ import '../../domain/models/anime_details.dart';
 import '../../domain/models/anime_episode.dart';
 import '../../domain/models/anime_part.dart';
 import '../../domain/models/anime_screen_data.dart';
+import '../../domain/models/episode_order.dart';
 import '../../domain/repositories/anime_repository.dart';
 
 final class AnistarAnimeRepository extends BaseRepository implements AnimeRepository {
@@ -34,15 +35,25 @@ final class AnistarAnimeRepository extends BaseRepository implements AnimeReposi
       if (detail.id != id || detail.slug.isEmpty || detail.title.trim().isEmpty) {
         throw const RequestFailure(message: 'Адрес карточки не соответствует выбранному аниме.');
       }
-      if (episodes.isEmpty) {
-        throw const RequestFailure(message: 'У этого аниме пока нет доступных серий.');
-      }
-
-      final numbers = <int>{};
-      if (episodes.any((episode) => episode.number <= 0 || !numbers.add(episode.number))) {
-        throw const RequestFailure(message: 'Некорректные номера серий.');
-      }
-      final ordered = episodes.toList()..sort((a, b) => a.number.compareTo(b.number));
+      final mapped = episodes.map(
+        (episode) => AnimeEpisode(
+          number: episode.number,
+          title: episode.title,
+          key: episode.key?.value,
+          numberText: episode.numberText,
+          sourceIndex: episode.sourceIndex,
+          isAvailable: episode.isAvailable,
+          previewUri: episode.previewUri,
+          isWatched: _canUseAccount() && episode.isWatched,
+        ),
+      );
+      final ordered = EpisodeOrder<AnimeEpisode>(
+        mapped,
+        numberOf: (episode) => episode.exactNumber,
+        sourceIndexOf: (episode) => episode.sourceIndex,
+        keyOf: (episode) => episode.key,
+        available: (episode) => episode.canPlay,
+      ).sequence;
       final rating = detail.rating;
 
       return AnimeScreenData(
@@ -68,16 +79,7 @@ final class AnistarAnimeRepository extends BaseRepository implements AnimeReposi
               .map((part) => AnimePart(label: part.label, uri: part.uri, id: part.id, slug: part.slug))
               .toList(growable: false),
         ),
-        episodes: ordered
-            .map(
-              (episode) => AnimeEpisode(
-                number: episode.number,
-                title: episode.title,
-                previewUri: episode.previewUri,
-                isWatched: _canUseAccount() && episode.isWatched,
-              ),
-            )
-            .toList(growable: false),
+        episodes: ordered,
       );
     }),
   );

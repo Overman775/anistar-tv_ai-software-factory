@@ -37,7 +37,7 @@ void main() {
     final signIn = find.widgetWithText(AppButton, 'Войти, чтобы добавить в избранное');
 
     expect(find.byType(TvSideSheet), findsOneWidget);
-    expect(tester.getSize(signIn).height, AppSizes.tvControl);
+    expect(tester.getSize(signIn).height, closeTo((56 * 0.91).clamp(48.0, 96.0), 0.01));
     expect(tester.takeException(), isNull);
   });
 
@@ -60,6 +60,10 @@ void main() {
       final selected = FocusManager.instance.primaryFocus;
       await tester.sendKeyDownEvent(key);
       await tester.sendKeyRepeatEvent(key);
+      await tester.pump(const Duration(milliseconds: 549));
+      expect(find.byType(FavoriteActionsSheet), findsNothing);
+      expect(favorites.writes, isEmpty);
+      await tester.pump(const Duration(milliseconds: 1));
       await tester.pumpAndSettle();
       expect(find.byType(FavoriteActionsSheet), findsOneWidget);
       await tester.sendKeyRepeatEvent(key);
@@ -85,7 +89,144 @@ void main() {
     });
   }
 
+  testWidgets('mobile long press waits 600 ms and movement cancels it', (tester) async {
+    final favorites = FakeFavoritesRepository();
+    await pumpMobileApp(
+      tester,
+      HomeScreen(onAnimeTap: (_) => fail('Long press opened details')),
+      wrapInScaffold: false,
+      overrides: [
+        authAccessProvider.overrideWithValue(const AuthenticatedAccess('test')),
+        favoritesAccountProvider.overrideWithValue('test'),
+        catalogRepositoryProvider.overrideWithValue(
+          FakeCatalogScreenRepository(
+            load: (_) async => Result.success(
+              AnimePage(
+                items: List.generate(
+                  40,
+                  (index) => AnimeSummary(id: index + 1, slug: '${index + 1}-test', title: 'Аниме ${index + 1}'),
+                ),
+                page: 1,
+                hasNext: false,
+              ),
+            ),
+          ),
+        ),
+        favoritesRepositoryProvider.overrideWithValue(favorites),
+      ],
+    );
+    await tester.pumpAndSettle();
+    final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller;
+    if (scroll == null) throw TestFailure('Catalog must own a scroll controller');
+    final start = scroll.offset;
+    final card = find.byType(MediaCard).first;
+    final cancelled = await tester.startGesture(tester.getCenter(card));
+    await cancelled.moveBy(const Offset(0, -40));
+    await tester.pump(const Duration(milliseconds: 20));
+    await cancelled.moveBy(const Offset(0, -100));
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(scroll.offset, greaterThan(start));
+    await tester.pump(const Duration(milliseconds: 560));
+    expect(find.byType(FavoriteActionsSheet), findsNothing);
+    expect(favorites.writes, isEmpty);
+    await cancelled.up();
+    await tester.pumpAndSettle();
+    final held = await tester.startGesture(tester.getCenter(find.byType(MediaCard).first));
+    await tester.pump(const Duration(milliseconds: 599));
+    expect(find.byType(FavoriteActionsSheet), findsNothing);
+    expect(favorites.writes, isEmpty);
+    await tester.pump(const Duration(milliseconds: 1));
+    await tester.pumpAndSettle();
+    expect(find.byType(FavoriteActionsSheet), findsOneWidget);
+    expect(favorites.writes, isEmpty);
+    await held.up();
+    await tester.pumpAndSettle();
+    expect(favorites.writes, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('scrolling search results cancels poster long press', (tester) async {
+    final favorites = FakeFavoritesRepository();
+    final search = FakeSearchRepository(
+      load: (_) async => Result.success(
+        AnimePage(
+          items: List.generate(
+            40,
+            (index) => AnimeSummary(id: index + 1, slug: '${index + 1}-test', title: 'Аниме ${index + 1}'),
+          ),
+          page: 1,
+          hasNext: false,
+        ),
+      ),
+    );
+    await pumpMobileApp(
+      tester,
+      SearchScreen(onAnimeTap: (_) => fail('Scroll opened details')),
+      overrides: [
+        authAccessProvider.overrideWithValue(const AuthenticatedAccess('test')),
+        favoritesAccountProvider.overrideWithValue('test'),
+        favoritesRepositoryProvider.overrideWithValue(favorites),
+        searchRepositoryProvider.overrideWithValue(search),
+        searchHistoryRepositoryProvider.overrideWithValue(FakeSearchHistoryRepository()),
+      ],
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('search-query')), 'Наруто');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    final view = tester.widget<SingleChildScrollView>(find.byKey(const PageStorageKey('search-results')));
+    final scroll = view.controller;
+    if (scroll == null) throw TestFailure('Search results must own a scroll controller');
+    final start = scroll.offset;
+    final gesture = await tester.startGesture(tester.getCenter(find.byKey(const ValueKey('search-card-1'))));
+    await gesture.moveBy(const Offset(0, -40));
+    await tester.pump(const Duration(milliseconds: 20));
+    await gesture.moveBy(const Offset(0, -100));
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(scroll.offset, greaterThan(start));
+    await tester.pump(const Duration(milliseconds: 560));
+    expect(find.byType(FavoriteActionsSheet), findsNothing);
+    expect(favorites.writes, isEmpty);
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   for (final mobile in [false, true]) {
+    testWidgets('unknown search cards do not read favorites pages or per-title status mobile=$mobile', (tester) async {
+      final favorites = FakeFavoritesRepository();
+      final search = FakeSearchRepository(
+        load: (_) async => Result.success(
+          AnimePage(
+            items: const [AnimeSummary(id: 1, slug: '1-test', title: 'Аниме')],
+            page: 1,
+            hasNext: false,
+          ),
+        ),
+      );
+      final screen = SearchScreen(onAnimeTap: (_) => fail('Unexpected detail'));
+      final overrides = [
+        authAccessProvider.overrideWithValue(const AuthenticatedAccess('test')),
+        favoritesAccountProvider.overrideWithValue('test'),
+        favoritesRepositoryProvider.overrideWithValue(favorites),
+        searchRepositoryProvider.overrideWithValue(search),
+        searchHistoryRepositoryProvider.overrideWithValue(FakeSearchHistoryRepository()),
+      ];
+      if (mobile) {
+        await pumpMobileApp(tester, screen, overrides: overrides);
+      } else {
+        await pumpTvApp(tester, screen, overrides: overrides);
+      }
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const ValueKey('search-query')), 'Наруто');
+      await tester.testTextInput.receiveAction(TextInputAction.search);
+      await tester.pumpAndSettle();
+      expect(search.requests, hasLength(1));
+      expect(favorites.pages, isEmpty);
+      expect(favorites.statusReads, isEmpty);
+      expect(find.byType(MediaCardBookmark), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
     for (final guest in [false, true]) {
       testWidgets('search bookmark uses shared confirmed override mobile=$mobile guest=$guest', (tester) async {
         final repository = FakeSearchRepository(
@@ -130,7 +271,7 @@ void main() {
     }
   }
 
-  testWidgets('inspector disables mismatched actions until Up synchronizes selection', (tester) async {
+  testWidgets('catalog inspector offers no direct favorite action during scene transition', (tester) async {
     final repository = FakeFavoritesRepository();
     await pumpTvApp(
       tester,
@@ -150,14 +291,12 @@ void main() {
     final copy = find.byType(CatalogInspectorCopy);
     expect(tester.widget<CatalogInspectorCopy>(copy).anime.id, 1);
     final action = find.byKey(const ValueKey('favorite-button-2'));
-    expect(action.hitTestable(), findsNothing);
-    await tester.tapAt(tester.getCenter(action));
-    await tester.pump();
+    expect(action, findsNothing);
     expect(repository.writes, isEmpty);
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pump();
     expect(tester.widget<CatalogInspectorCopy>(copy).anime.id, 2);
-    expect(focusedControlLabel(tester), 'Смотреть');
+    expect(find.widgetWithText(AppButton, 'Смотреть'), findsNothing);
     expect(repository.writes, isEmpty);
     expect(tester.takeException(), isNull);
   });
@@ -229,9 +368,13 @@ void main() {
     final controller = container.read(favoritesControllerProvider.notifier)..observe(1, false);
     final write = controller.setFavorite(animeId: 1, slug: '1-test', favorite: true);
     container.updateOverrides(overrides(nextRepository));
+    expect(container.read(favoritesRepositoryProvider), same(nextRepository));
+    final current = container.read(favoritesControllerProvider.notifier);
+    expect(container.read(favoritesControllerProvider).known, isEmpty);
+    current.observe(2, true);
     pending.complete(const Result.success(true));
     expect(await write, isA<Failure>());
-    expect(container.read(favoritesControllerProvider).known[1], isNull);
+    expect(container.read(favoritesControllerProvider).known, {2: true});
     expect(nextRepository.writes, isEmpty);
   });
 

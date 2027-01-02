@@ -10,6 +10,8 @@ import 'package:anistar_tv/packages/features/player/domain/models/playback_quali
 import 'package:anistar_tv/packages/features/player/domain/models/playback_session.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../../../../mocks/features/player/fake_playback_repository.dart';
+
 void main() {
   test('DTO collections take immutable snapshots including nested sources', () {
     final headers = {'Token': 'first'};
@@ -58,8 +60,8 @@ void main() {
     final screen = AnimeScreenData(details: details, episodes: episodes);
     final qualities = [PlaybackQuality.low, PlaybackQuality.high];
     final playbackEpisodes = [
-      const PlaybackEpisode(number: 1, title: 'One', isWatched: true),
-      const PlaybackEpisode(number: 3, title: 'Three'),
+      PlaybackEpisode(number: 1, numberText: '1', key: playbackFixtureKey(1), title: 'One', isWatched: true),
+      PlaybackEpisode(number: 3, numberText: '3', key: playbackFixtureKey(3), title: 'Three'),
     ];
     final headers = {'Token': 'first'};
     final session = PlaybackSession(
@@ -80,16 +82,16 @@ void main() {
     expect(page.items.single.posterUri, isNull);
     expect(screen.details.genres, ['Comedy']);
     expect(screen.episodes.single.number, 1);
-    expect(session.episodeNumbers, [1, 3]);
-    expect(session.watchedEpisodes, {1});
+    expect(session.episodes.map((episode) => episode.key), [playbackFixtureKey(1), playbackFixtureKey(3)]);
+    expect(session.watchedKeys, {playbackFixtureKey(1)});
     expect(session.httpHeaders, {'Token': 'first'});
     _listProtected(page.items, page.items.single);
     _listProtected(details.genres, 'Other');
     _listProtected(details.filters, details.filters.single);
     _listProtected(screen.episodes, screen.episodes.single);
     _listProtected(session.availableQualities, PlaybackQuality.low);
-    _listProtected(session.episodeNumbers, 9);
-    expect(() => session.watchedEpisodes.add(3), throwsUnsupportedError);
+    _listProtected(session.episodes, session.episodes.first);
+    expect(() => session.watchedKeys.add(playbackFixtureKey(3)), throwsUnsupportedError);
     expect(() => session.httpHeaders['Token'] = 'changed', throwsUnsupportedError);
     final next = AnimePage(items: [], page: 2, hasNext: false);
     expect(next.items, isEmpty);

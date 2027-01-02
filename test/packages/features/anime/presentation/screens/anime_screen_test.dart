@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:anistar_tv/packages/features/anime/anime_providers.dart';
 import 'package:anistar_tv/packages/features/anime/domain/models/anime_details.dart';
-import 'package:anistar_tv/packages/features/anime/domain/models/anime_episode.dart';
 import 'package:anistar_tv/packages/features/anime/domain/models/anime_part.dart';
 import 'package:anistar_tv/packages/features/anime/domain/models/anime_screen_data.dart';
 import 'package:anistar_tv/packages/features/anime/presentation/screens/anime_screen.dart';
@@ -38,7 +37,7 @@ void main() {
           isOngoing: false,
           filters: const [CatalogFilter(label: 'Комедия', path: '/anime/comedy/')],
         ),
-        episodes: const [AnimeEpisode(number: 1, title: 'Серия 1')],
+        episodes: [animeFixtureEpisode(1)],
       );
       await pumpTvApp(
         tester,
@@ -116,7 +115,7 @@ void main() {
         filters: const [filter],
         parts: [part],
       ),
-      episodes: const [AnimeEpisode(number: 1, title: 'Серия 1')],
+      episodes: [animeFixtureEpisode(1)],
     );
     final opened = <String>[];
     await pumpTvApp(
@@ -180,21 +179,14 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('common remote retry for an unusable playlist stays single-flight', (tester) async {
+  testWidgets('common remote retry after playlist failure stays single-flight', (tester) async {
     var calls = 0;
     final pending = Completer<Result<AnimeScreenData, Failure>>();
     final repository = FakeAnimeScreenRepository(
       load: (_, _) async {
         calls++;
 
-        return calls == 1
-            ? Result.success(
-                AnimeScreenData(
-                  details: AnimeDetails(id: 1, slug: 'test', title: 'Тест', genres: [], isOngoing: false),
-                  episodes: [],
-                ),
-              )
-            : pending.future;
+        return calls == 1 ? const Result.failure(UnknownFailure()) : pending.future;
       },
     );
     await pumpTvApp(
@@ -269,7 +261,7 @@ void main() {
         isOngoing: false,
         isFavorite: favorite,
       ),
-      episodes: const [AnimeEpisode(number: 1, title: 'Серия 1')],
+      episodes: [animeFixtureEpisode(1)],
     );
     final repository = FakeAnimeScreenRepository(
       load: (_, slug) => slug == 'old' ? pending.future : Future.value(Result.success(data(false))),
@@ -313,7 +305,7 @@ void main() {
             voiceover: 'Озвучивание: AniStar',
             description: List.filled(8, 'История о семье, дружбе и неожиданных приключениях.').join(' '),
           ),
-          episodes: const [AnimeEpisode(number: 1, title: 'Серия 1')],
+          episodes: [animeFixtureEpisode(1)],
         );
         await pumpTvApp(
           tester,
@@ -375,7 +367,7 @@ void main() {
           rating: 10,
           filters: const [filter],
         ),
-        episodes: const [AnimeEpisode(number: 1, title: 'Серия 1')],
+        episodes: [animeFixtureEpisode(1)],
       );
       await pumpTvApp(
         tester,
@@ -414,7 +406,7 @@ void main() {
       final starRect = tester.getRect(star);
       final paragraph = tester.renderObject<RenderParagraph>(score);
       expect(paragraph.text.style?.fontFamily, AppTypography.fontFamily);
-      expect(paragraph.text.style?.fontSize, 16);
+      expect(paragraph.text.style?.fontSize, closeTo(16 * 0.91, 0.001));
       expect(paragraph.textScaler.scale(16), closeTo(20.8, 0.01));
       final scoreBounds = paragraph.getBoxesForSelection(const TextSelection(baseOffset: 0, extentOffset: 4)).single;
       final suffixBounds = paragraph.getBoxesForSelection(const TextSelection(baseOffset: 5, extentOffset: 9)).single;
@@ -499,7 +491,7 @@ void main() {
                     posterUri: Uri(),
                     isFavorite: false,
                   ),
-                  episodes: const [AnimeEpisode(number: 1, title: 'Серия 1')],
+                  episodes: [animeFixtureEpisode(1)],
                 ),
               ),
             ),
@@ -563,7 +555,7 @@ void main() {
                   posterUri: Uri.parse('https://image.test/poster.jpg'),
                   isFavorite: false,
                 ),
-                episodes: List.generate(32, (index) => AnimeEpisode(number: index + 1, title: 'Серия ${index + 1}')),
+                episodes: List.generate(32, (index) => animeFixtureEpisode(index + 1, sourceIndex: index)),
               ),
             ),
           ),
@@ -767,5 +759,5 @@ class _AnimeScreenTest extends Notifier<bool> {
 
 AnimeScreenData _routeData(int id, String title) => AnimeScreenData(
   details: AnimeDetails(id: id, slug: '$id-anime', title: title, genres: const [], isOngoing: false),
-  episodes: [AnimeEpisode(number: id, title: 'Серия $id')],
+  episodes: [animeFixtureEpisode(id)],
 );

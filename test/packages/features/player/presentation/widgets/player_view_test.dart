@@ -4,7 +4,9 @@
 import 'package:anistar_tv/packages/features/player/domain/models/playback_quality.dart';
 import 'package:anistar_tv/packages/features/player/domain/models/playback_session.dart';
 import 'package:anistar_tv/packages/features/player/presentation/widgets/player_overlay.dart';
+import 'package:anistar_tv/packages/features/player/presentation/widgets/player_progress.dart';
 import 'package:anistar_tv/packages/features/player/presentation/widgets/player_retry_view.dart';
+import 'package:anistar_tv/packages/features/player/presentation/widgets/player_seek_bar.dart';
 import 'package:anistar_tv/packages/features/player/presentation/widgets/player_view.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -47,7 +49,7 @@ void main() {
     await pumpTvApp(tester, _TestPlayerView(controller, visible: true));
     final overlay = tester.widget<PlayerOverlay>(find.byType(PlayerOverlay));
     expect(overlay.value.position, const Duration(seconds: 12));
-    expect(find.text('00:12 / 24:00'), findsOneWidget);
+    expect(find.text('0:12 / 24:00'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -69,7 +71,7 @@ void main() {
     await pumpTvApp(tester, _TestPlayerView(controller, visible: true));
     controller.value = controller.value.copyWith(position: const Duration(seconds: 8), isPlaying: true);
     await tester.pump();
-    expect(find.text('00:08 / 24:00'), findsOneWidget);
+    expect(find.text('0:08 / 24:00'), findsOneWidget);
     expect(
       find.byWidgetPredicate((widget) => widget is Semantics && widget.properties.label == 'Пауза'),
       findsOneWidget,
@@ -96,7 +98,7 @@ void main() {
     await tester.runAsync(replacement.initialize);
     replacement.value = replacement.value.copyWith(position: const Duration(seconds: 9));
     await pumpTvApp(tester, _TestPlayerView(replacement, visible: true));
-    expect(find.text('00:09 / 24:00'), findsOneWidget);
+    expect(find.text('0:09 / 24:00'), findsOneWidget);
     // ignore: invalid_use_of_protected_member -- Verify listener ownership after replacement.
     expect(controller.hasListeners, isFalse);
     controller.value = controller.value.copyWith(errorDescription: 'Old source failed');
@@ -109,16 +111,59 @@ void main() {
   });
 }
 
-class _TestPlayerView extends StatelessWidget {
+class _TestPlayerView extends StatefulWidget {
   const _TestPlayerView(this.controller, {required this.visible});
 
   final VideoPlayerController controller;
   final bool visible;
 
   @override
+  State<_TestPlayerView> createState() => _TestPlayerViewState();
+}
+
+class _TestPlayerViewState extends State<_TestPlayerView> {
+  late final ValueNotifier<PlayerSeekVisual> visual;
+
+  PlayerSeekVisual _snapshot() {
+    final value = widget.controller.value;
+    return PlayerSeekVisual(
+      duration: value.duration,
+      target: value.position,
+      shown: value.position,
+      buffered: playerBufferedAt(value.buffered, value.position, value.duration),
+    );
+  }
+
+  void _changed() => visual.value = _snapshot();
+
+  @override
+  void initState() {
+    super.initState();
+    visual = ValueNotifier(_snapshot());
+    widget.controller.addListener(_changed);
+  }
+
+  @override
+  void didUpdateWidget(covariant _TestPlayerView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_changed);
+      widget.controller.addListener(_changed);
+      _changed();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_changed);
+    visual.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) => PlayerView(
-    controller: controller,
-    controlsVisible: visible,
+    controller: widget.controller,
+    controlsVisible: widget.visible,
     episodeNumber: 1,
     title: 'Тестовое аниме',
     session: PlaybackSession(
@@ -128,11 +173,16 @@ class _TestPlayerView extends StatelessWidget {
       availableQualities: const [PlaybackQuality.high],
       episodes: const [],
     ),
+    seekVisual: visual,
+    onSeekPoint: (_) => fail('Unexpected point'),
+    onSeekDrag: (_) => fail('Unexpected drag'),
+    onSeekRelease: () => fail('Unexpected release'),
+    onSeekCancel: () => fail('Unexpected cancel'),
+    onSeekRelative: (_) => fail('Unexpected seek'),
     onPlayPause: () => fail('Unexpected play command'),
     onSelectQuality: () => fail('Unexpected quality command'),
     onSelectEpisode: () => fail('Unexpected episode command'),
     onRetry: () => fail('Unexpected retry'),
-    onSeek: (_) => fail('Unexpected seek'),
     onShowControls: () => fail('Unexpected touch'),
   );
 }

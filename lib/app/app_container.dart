@@ -50,6 +50,7 @@ List<Override> createAppOverrides({
     ),
   sharedPreferencesStorageProvider.overrideWithValue(preferences),
   secureStorageProvider.overrideWithValue(secureStorage),
+  favoriteGuestOriginProvider.overrideWith((ref) => ref.watch(anistarActiveMirrorProvider)),
   favoritesAccountProvider.overrideWith((ref) {
     final account = ref.watch(authAccessProvider).account;
     final origin = ref.watch(anistarActiveMirrorProvider).origin;
@@ -59,14 +60,15 @@ List<Override> createAppOverrides({
   watchHistoryAccountProvider.overrideWith((ref) {
     final account = ref.watch(authAccessProvider).account;
     final origin = ref.watch(anistarActiveMirrorProvider).origin;
+    final generation = ref.watch(authControllerProvider).value?.profileContextGeneration;
 
-    return account == null ? null : '$origin|$account';
+    return account == null || generation == null ? null : '$origin|$account|$generation';
   }),
   watchedEpisodesRepositoryProvider.overrideWith(
     (ref) => AnistarWatchedEpisodesRepository(
       ref.watch(anistarClientProvider),
       ref.watch(loggerProvider),
-      () => ref.read(authAccessProvider).account,
+      () => ref.read(watchHistoryAccountProvider),
     ),
   ),
   searchRepositoryProvider.overrideWith(
@@ -105,6 +107,7 @@ List<Override> createAppOverrides({
       () => ref.read(authAccessProvider).canUseAccount,
     ),
   ),
+  playbackOriginProvider.overrideWith((ref) => ref.watch(anistarActiveMirrorProvider).origin),
   playbackRepositoryProvider.overrideWith(
     (ref) => AnistarPlaybackRepository(
       ref.watch(anistarClientProvider),

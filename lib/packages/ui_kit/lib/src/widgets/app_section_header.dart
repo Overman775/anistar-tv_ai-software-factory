@@ -57,15 +57,3 @@ class AppSectionHeader extends StatelessWidget {
     );
   }
 }
-
-/// Consistent TV-scale section heading with an optional counter or action.
-class TvSectionHeader extends StatelessWidget {
-  const TvSectionHeader({required this.title, super.key, this.subtitle, this.trailing});
-
-  final String title;
-  final String? subtitle;
-  final Widget? trailing;
-
-  @override
-  Widget build(BuildContext context) => AppSectionHeader(title: title, subtitle: subtitle, trailing: trailing);
-}

@@ -28,15 +28,15 @@ class CatalogTail extends StatelessWidget {
       focusNode: focusNode,
       onPressed: onRetry,
       semanticLabel: retrying ? message : 'Повторить загрузку. $message',
-      builder: (context, focused) => AnimatedContainer(
+      stateBuilder: (context, state) => AnimatedContainer(
         duration: AppMotion.durationOf(context, AppMotion.fast),
         decoration: BoxDecoration(
           color: AppPalette.surface,
           borderRadius: AppRadii.large,
           border: Border.fromBorderSide(
             BorderSide(
-              color: focused ? Theme.of(context).colorScheme.primary : AppPalette.outline,
-              width: focused ? 4 : 1,
+              color: state.focused ? Theme.of(context).colorScheme.primary : AppPalette.outline,
+              width: state.focused ? 4 : 1,
             ),
           ),
         ),
@@ -77,11 +77,7 @@ class CatalogTail extends StatelessWidget {
                   spacing: compact ? AppSpacing.xs : AppSpacing.sm,
                   children: [
                     if (!dense)
-                      AppIcon.fromMaterial(
-                        Icons.refresh_rounded,
-                        color: AppPalette.warning,
-                        size: compact ? compactIcon : fullIcon,
-                      ),
+                      AppIcon(AppIconType.refresh, color: AppPalette.warning, size: compact ? compactIcon : fullIcon),
                     if (dense) errorText else Flexible(child: errorText),
                     if (compact) Flexible(child: retry) else retry,
                   ],

@@ -3,7 +3,6 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 import 'package:sizer/sizer.dart';
 
-import '../theme/app_content_typography.dart';
 import '../theme/app_palette.dart';
 import '../theme/app_typography.dart';
 import 'app_icon.dart';
@@ -28,8 +27,8 @@ class MediaCard extends StatelessWidget {
     this.titleStyle,
     this.ratingLabel,
     this.isWatched = false,
-    this.showEpisodeTrailing = false,
     this.episodeHeight,
+    this.maxEpisodeHeight,
     this.semanticLabel,
     this.variant = MediaCardVariant.poster,
     this.fit,
@@ -37,7 +36,6 @@ class MediaCard extends StatelessWidget {
     this.fallbackImageUrl,
     this.badges = const [],
     this.leading,
-    this.trailing,
     this.focusNode,
     this.autofocus = false,
     this.enabled = true,
@@ -61,8 +59,8 @@ class MediaCard extends StatelessWidget {
   /// A localized score, without its scale. The caller decides where it is shown.
   final String? ratingLabel;
   final bool isWatched;
-  final bool showEpisodeTrailing;
   final double? episodeHeight;
+  final double? maxEpisodeHeight;
   final String? semanticLabel;
   final MediaCardVariant variant;
   final BoxFit? fit;
@@ -70,7 +68,6 @@ class MediaCard extends StatelessWidget {
   final String? fallbackImageUrl;
   final List<Widget> badges;
   final Widget? leading;
-  final Widget? trailing;
   final FocusNode? focusNode;
   final bool autofocus;
   final bool enabled;
@@ -105,23 +102,19 @@ class MediaCard extends StatelessWidget {
         semanticLabel: label,
         fallbackImageUrl: fallbackImageUrl,
         fit: resolvedFit,
+        borderRadius: BorderRadius.zero,
       );
     }
 
-    return AppNetworkImage(
-      imageUrl: imageUrl,
-      fallbackImageUrl: fallbackImageUrl,
-      fit: resolvedFit,
-      borderRadius: AppRadii.large,
-    );
+    return AppNetworkImage(imageUrl: imageUrl, fallbackImageUrl: fallbackImageUrl, fit: resolvedFit);
   }
 
   TextStyle? _titleStyle(BuildContext context) =>
       (titleStyle ??
               (variant == MediaCardVariant.episode
-                  ? AppContentTypography.episodeTitleOf(context)
-                  : AppContentTypography.cardTitleOf(context)))
-          ?.copyWith(color: AppPalette.textPrimary, fontWeight: FontWeight.w600);
+                  ? AppTypography.episodeTitleOf(context)
+                  : AppTypography.cardTitleOf(context)))
+          ?.copyWith(color: AppPalette.textPrimary);
 
   Widget _copy(BuildContext context, {int titleLines = 2, bool compact = false}) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
@@ -140,8 +133,8 @@ class MediaCard extends StatelessWidget {
               overflow: variant == MediaCardVariant.episode ? TextOverflow.ellipsis : TextOverflow.clip,
               style:
                   (variant == MediaCardVariant.episode
-                          ? AppContentTypography.episodeCaptionOf(context)
-                          : AppContentTypography.cardCaptionOf(context))
+                          ? AppTypography.episodeCaptionOf(context)
+                          : AppTypography.cardCaptionOf(context))
                       ?.copyWith(color: AppPalette.textSecondary),
             ),
           ),
@@ -149,7 +142,7 @@ class MediaCard extends StatelessWidget {
     ],
   );
 
-  Widget _episode() => LayoutBuilder(
+  Widget _episode(bool focused) => LayoutBuilder(
     builder: (context, constraints) {
       final width = constraints.hasBoundedWidth ? constraints.maxWidth : AppSizes.sideSheet;
       final tv = AppLayoutScope.isTvOf(context);
@@ -163,16 +156,40 @@ class MediaCard extends StatelessWidget {
         caption: caption,
         showCaption: showCaption,
         minimumHeight: episodeHeight,
+        maximumHeight: maxEpisodeHeight,
         titleStyle: _titleStyle(context),
-        captionStyle: AppContentTypography.episodeCaptionOf(context)?.copyWith(color: AppPalette.textSecondary),
+        captionStyle: AppTypography.episodeCaptionOf(context)?.copyWith(color: AppPalette.textSecondary),
         textScaler: MediaQuery.textScalerOf(context),
         direction: Directionality.of(context),
+        locale: Localizations.maybeLocaleOf(context),
+        trailingReserve: trailingGlyph + inset,
       );
       final surface = Stack(
         fit: StackFit.expand,
         children: [
-          ExcludeSemantics(child: _image()),
-          Positioned(left: 0, right: 0, bottom: 0, child: MediaCardCaptionUnderlay(child: _copy(context))),
+          const ColoredBox(color: AppPalette.media),
+          Align(
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: math.min(width, metrics.episodeHeight * AppSizes.episodeRatio),
+              child: AspectRatio(
+                aspectRatio: AppSizes.episodeRatio,
+                child: ExcludeSemantics(child: _image()),
+              ),
+            ),
+          ),
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: 0,
+            child: MediaCardCaptionUnderlay(
+              topPadding: metrics.copyTopPadding,
+              child: Padding(
+                padding: EdgeInsets.only(right: trailingGlyph + inset),
+                child: _copy(context),
+              ),
+            ),
+          ),
           if (busy || leading != null)
             Positioned(
               top: inset,
@@ -201,11 +218,13 @@ class MediaCard extends StatelessWidget {
                 ],
               ),
             ),
-          if (showEpisodeTrailing)
+          if (selected || focused)
             Positioned(
               right: inset,
               bottom: inset,
-              child: ExcludeSemantics(child: trailing ?? AppIcon(AppIconType.play, size: trailingGlyph)),
+              child: ExcludeSemantics(
+                child: AppIcon(selected ? AppIconType.audioLines : AppIconType.play, size: trailingGlyph),
+              ),
             ),
         ],
       );
@@ -244,13 +263,14 @@ class MediaCard extends StatelessWidget {
     busy: busy,
     selected: selected,
     scaleOnFocus: scaleOnFocus,
+    focusScale: variant == MediaCardVariant.poster ? 1.045 : 1.028,
     onPressed: onPressed,
     onLongPressed: onLongPressed,
     onFocusChanged: onFocusChanged,
     semanticLabel: _accessibleLabel,
     builder: (context, focused) {
       if (variant == MediaCardVariant.episode) {
-        return _episode();
+        return _episode(focused);
       }
 
       final tv = AppLayoutScope.isTvOf(context);
@@ -285,7 +305,7 @@ class MediaCard extends StatelessWidget {
                         if (ratingLabel case final rating?)
                           Flexible(
                             child: AppMetadataBadge(
-                              icon: Icons.grade_rounded,
+                              icon: AppIconType.star,
                               label: rating,
                               iconSize: ratingIcon,
                               textStyle: ratingText,

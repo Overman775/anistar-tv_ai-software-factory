@@ -19,6 +19,9 @@ import 'package:networking/networking.dart';
 import '../../../../mocks/anistar/fake_anistar_client.dart';
 import '../../../../mocks/app_logging/capturing_log_output.dart';
 
+AnistarEpisodeKey _episodeKey(int number) =>
+    AnistarEpisodeKey.parse('v1m_${number.toRadixString(16).padLeft(64, '0')}') ?? fail('Invalid fixture episode key');
+
 void main() {
   late FakeAnistarClient client;
   setUp(() => client = FakeAnistarClient());
@@ -101,8 +104,8 @@ void main() {
       playback.createSession(animeId: 0, episodeNumber: 1),
       playback.createSession(animeId: 1, episodeNumber: 0),
       history.getWatched(0),
-      history.markStarted(animeId: -1, episodeNumber: 1),
-      history.markStarted(animeId: 1, episodeNumber: 0),
+      history.markStarted(animeId: -1, episodeKey: _episodeKey(1).value),
+      history.markStarted(animeId: 1, episodeKey: 'invalid'),
     ]);
     expect(results.every((result) => result.isFailure), isTrue);
     expect(client.calls, isEmpty);
@@ -116,7 +119,7 @@ void main() {
       'favorite status': () => favorites.getStatus(animeId: 1, slug: '1-anime'),
       'set favorite': () => favorites.setFavorite(animeId: 1, slug: '1-anime', favorite: true),
       'watched episodes': () => history.getWatched(1),
-      'mark started': () => history.markStarted(animeId: 1, episodeNumber: 1),
+      'mark started': () => history.markStarted(animeId: 1, episodeKey: _episodeKey(1).value),
     };
     for (final operation in operations.entries) {
       final result = await operation.value();
@@ -138,8 +141,8 @@ void main() {
     expect(client.calls, ['details', 'episodes']);
     details.complete(client.detailResult);
     episodes.complete([
-      AnistarEpisodeDto(number: 3, title: 'Three', sources: []),
-      AnistarEpisodeDto(number: 1, title: 'One', sources: []),
+      AnistarEpisodeDto(number: 3, numberText: '3', key: _episodeKey(3), title: 'Серия 3', sources: []),
+      AnistarEpisodeDto(number: 1, numberText: '1', key: _episodeKey(1), sourceIndex: 1, title: 'Серия 1', sources: []),
     ]);
     final screen = _success(await pending);
     expect(screen.episodes.map((item) => item.number), [1, 3]);
@@ -205,10 +208,22 @@ void main() {
       expiresAt: expiry,
     );
     client.episodeResult = [
-      AnistarEpisodeDto(number: 4, title: 'Four', sources: [low]),
-      AnistarEpisodeDto(number: 1, title: 'One', sources: [high, low], isWatched: true),
+      AnistarEpisodeDto(number: 4, numberText: '4', key: _episodeKey(4), title: 'Four', sources: [low]),
+      AnistarEpisodeDto(
+        number: 1,
+        numberText: '1',
+        key: _episodeKey(1),
+        sourceIndex: 1,
+        title: 'One',
+        sources: [high, low],
+        isWatched: true,
+      ),
       AnistarEpisodeDto(
         number: 9,
+        numberText: '9',
+        key: _episodeKey(9),
+        sourceIndex: 2,
+        isAvailable: false,
         title: 'Nine',
         sources: [AnistarVideoSourceDto(height: 1080, manifestUri: Uri.parse('https://cdn.test/unsupported'))],
       ),
@@ -219,10 +234,16 @@ void main() {
     expect(session.httpHeaders, {'Token': 'high'});
     expect(session.expiresAt, expiry);
     expect(session.availableQualities, [PlaybackQuality.low, PlaybackQuality.high]);
-    expect(session.episodeNumbers, [1, 4, 9]);
-    expect(session.watchedEpisodes, {1});
-    expect(session.previousEpisode(4), 1);
-    expect(session.nextEpisode(4), 9);
+    expect(session.episodes.map((episode) => episode.key), [
+      _episodeKey(1).value,
+      _episodeKey(4).value,
+      _episodeKey(9).value,
+    ]);
+    expect(session.episodes.where((episode) => episode.isWatched).map((episode) => episode.key), [
+      _episodeKey(1).value,
+    ]);
+    expect(session.previousByKey(_episodeKey(4).value)?.key, _episodeKey(1).value);
+    expect(session.nextByKey(_episodeKey(4).value), isNull);
     final fallback = _success(await repository.createSession(animeId: 1, episodeNumber: 4));
     expect(fallback.requestedQuality, PlaybackQuality.high);
     expect(fallback.selectedQuality, PlaybackQuality.low);
@@ -232,44 +253,43 @@ void main() {
     expect((await repository.createSession(animeId: 1, episodeNumber: 2)).isFailure, isTrue);
   });
 
-  test('nonpositive or duplicate episode numbers cannot become playback or screen data', () async {
-    for (final numbers in [
-      [0],
-      [1, 1],
-    ]) {
-      client.episodeResult = [
-        for (final number in numbers) AnistarEpisodeDto(number: number, title: 'Episode', sources: []),
-      ];
-      expect(
-        (await AnistarPlaybackRepository(
-          client,
-          null,
-          _canUseAccount,
-        ).createSession(animeId: 1, episodeNumber: 1)).isFailure,
-        isTrue,
-      );
-      expect(
-        (await AnistarAnimeRepository(client, null, _canUseAccount).getAnime(id: 1, slug: '1-anime')).isFailure,
-        isTrue,
-      );
-    }
+  test('ambiguous whole-number legacy selection fails while detail retains distinct variants', () async {
+    final source = AnistarVideoSourceDto(height: 720, manifestUri: Uri.parse('https://cdn.test/episode'));
+    client.episodeResult = [
+      for (var index = 0; index < 2; index++)
+        AnistarEpisodeDto(
+          number: 1,
+          numberText: '1',
+          key: _episodeKey(index + 1),
+          sourceIndex: index,
+          title: 'Серия 1',
+          sources: [source],
+        ),
+    ];
+    final playback = AnistarPlaybackRepository(client, null, _canUseAccount);
+    expect((await playback.createSession(animeId: 1, episodeNumber: 1)).isFailure, isTrue);
+    expect((await playback.createSession(animeId: 1, episodeKey: _episodeKey(2).value)).isSuccess, isTrue);
+    expect(
+      _success(await AnistarAnimeRepository(client, null, _canUseAccount).getAnime(id: 1, slug: '1-anime')).episodes,
+      hasLength(2),
+    );
   });
 
   test('favorites and history use confirmed values and protect returned watched sets', () async {
     final favorites = AnistarFavoritesRepository(client, null, _account);
     expect((await favorites.getStatus(animeId: 1, slug: '1-anime')).successOrNull, isFalse);
     expect((await favorites.setFavorite(animeId: 1, slug: '1-anime', favorite: true)).successOrNull, isTrue);
-    client.watchedResult = {1, 3};
+    client.watchedResult = {_episodeKey(1), _episodeKey(3)};
     final history = AnistarWatchedEpisodesRepository(client, null, _account);
     final watched = _success(await history.getWatched(1));
     // Re-read after changing the fake response; caching would hide the behavior under test.
-    final marked = _success(await history.markStarted(animeId: 1, episodeNumber: 3));
+    final marked = _success(await history.markStarted(animeId: 1, episodeKey: _episodeKey(3).value));
     client.watchedResult.clear();
-    expect(watched, {1, 3});
-    expect(marked, {1, 3});
-    expect(() => watched.add(9), throwsUnsupportedError);
+    expect(watched, {_episodeKey(1).value, _episodeKey(3).value});
+    expect(marked, {_episodeKey(1).value, _episodeKey(3).value});
+    expect(() => watched.add(_episodeKey(9).value), throwsUnsupportedError);
     // Re-read after changing the fake response; caching would hide the behavior under test.
-    final unconfirmed = await history.markStarted(animeId: 1, episodeNumber: 3);
+    final unconfirmed = await history.markStarted(animeId: 1, episodeKey: _episodeKey(3).value);
     expect(unconfirmed.isFailure, isTrue);
   });
 
@@ -309,7 +329,11 @@ void main() {
         () => AnistarAuthRepository(client).signIn('account', 'password'),
         () => AnistarAuthRepository(client).signOut(),
         () => AnistarWatchedEpisodesRepository(client, null, _account).getWatched(1),
-        () => AnistarWatchedEpisodesRepository(client, null, _account).markStarted(animeId: 1, episodeNumber: 1),
+        () => AnistarWatchedEpisodesRepository(
+          client,
+          null,
+          _account,
+        ).markStarted(animeId: 1, episodeKey: _episodeKey(1).value),
       ];
       for (final operation in operations) {
         final result = await operation();

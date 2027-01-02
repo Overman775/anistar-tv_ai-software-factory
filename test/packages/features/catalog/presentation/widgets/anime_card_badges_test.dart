@@ -32,7 +32,7 @@ void main() {
       await pumpTvApp(tester, AnimeRatingBadge(rating: rating));
       expect(find.byType(AppMetadataBadge), findsNothing);
       expect(
-        find.byWidgetPredicate((widget) => widget is AppMetadataBadge && widget.icon == Icons.grade_rounded),
+        find.byWidgetPredicate((widget) => widget is AppMetadataBadge && widget.icon == AppIconType.star),
         findsNothing,
       );
       expect(find.text('0,0'), findsNothing);
@@ -135,9 +135,13 @@ void main() {
         expect(tester.takeException(), isNull);
         expect(find.text(anime.title), findsOneWidget);
         final title = tester.widget<Text>(find.text(anime.title));
-        expect(title.style?.fontSize, 15);
+        final expectedSize = mobile ? 16.0 : 16.0 * 0.91;
+        expect(title.style?.fontSize, closeTo(expectedSize, 0.001));
         expect(find.text('2026'), mobile ? findsNothing : findsOneWidget);
-        expect(MediaQuery.textScalerOf(tester.element(find.text(anime.title))).scale(15), closeTo(scale * 15, 0.001));
+        expect(
+          MediaQuery.textScalerOf(tester.element(find.text(anime.title))).scale(expectedSize),
+          closeTo(scale * expectedSize, 0.001),
+        );
         expect(find.bySemanticsLabel(RegExp(anime.title)), findsWidgets);
         expect(find.text('10,0'), mobile ? findsNothing : findsOneWidget);
         if (!mobile) {

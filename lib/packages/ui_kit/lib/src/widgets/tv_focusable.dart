@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -8,8 +11,7 @@ typedef TvFocusStateBuilder = Widget Function(BuildContext context, TvFocusState
 class TvFocusable extends StatefulWidget {
   const TvFocusable({
     required this.onPressed,
-    this.builder,
-    this.stateBuilder,
+    required this.stateBuilder,
     super.key,
     this.autofocus = false,
     this.enabled = true,
@@ -19,14 +21,13 @@ class TvFocusable extends StatefulWidget {
     this.onLongPressed,
     this.semanticLabel,
     this.selected,
-  }) : assert(builder != null || stateBuilder != null, 'Provide builder or stateBuilder.');
+  });
 
   final bool autofocus;
   final bool enabled;
   final bool busy;
   final FocusNode? focusNode;
-  final TvFocusBuilder? builder;
-  final TvFocusStateBuilder? stateBuilder;
+  final TvFocusStateBuilder stateBuilder;
   final ValueChanged<bool>? onFocusChanged;
   final VoidCallback? onLongPressed;
   final VoidCallback onPressed;
@@ -46,6 +47,9 @@ class _TvFocusableState extends State<TvFocusable> {
   bool get _canActivate => widget.enabled && !widget.busy;
   LogicalKeyboardKey? _heldKey;
   LogicalKeyboardKey? _consumedKey;
+  Timer? _holdTimer;
+  bool _pointerConsumed = false;
+  int? _activePointer;
 
   @override
   void initState() {
@@ -94,14 +98,6 @@ class _TvFocusableState extends State<TvFocusable> {
       _setPressed(false);
     }
     if (event is KeyRepeatEvent) {
-      if (key == _heldKey && widget.onLongPressed != null) {
-        _heldKey = null;
-        _setPressed(false);
-        _consumedKey = key;
-        FocusManager.instance.addEarlyKeyEventHandler(_consumeHold);
-        widget.onLongPressed?.call();
-      }
-
       return KeyEventResult.handled;
     }
     if (event is KeyDownEvent) {
@@ -109,7 +105,17 @@ class _TvFocusableState extends State<TvFocusable> {
       if (widget.onLongPressed == null) {
         widget.onPressed();
       } else {
-        _heldKey ??= key;
+        if (_heldKey == null) {
+          _heldKey = key;
+          _holdTimer = Timer(const Duration(milliseconds: 550), () {
+            if (!mounted || _heldKey != key || !_canActivate) return;
+            _heldKey = null;
+            _setPressed(false);
+            _consumedKey = key;
+            FocusManager.instance.addEarlyKeyEventHandler(_consumeHold);
+            widget.onLongPressed?.call();
+          });
+        }
       }
 
       return KeyEventResult.handled;
@@ -139,20 +145,31 @@ class _TvFocusableState extends State<TvFocusable> {
   }
 
   void _cancelHold() {
+    _holdTimer?.cancel();
+    _holdTimer = null;
     _heldKey = null;
   }
 
-  void _onLongPress() {
-    if (!_canActivate) {
-      return;
-    }
+  void _onPointerDown() {
     _cancelHold();
-    _setPressed(false);
-    _focusNode.requestFocus();
-    widget.onLongPressed?.call();
+    _pointerConsumed = false;
+    _setPressed(true);
+    if (widget.onLongPressed != null) {
+      _holdTimer = Timer(const Duration(milliseconds: 600), () {
+        if (!mounted || !_canActivate) return;
+        _pointerConsumed = true;
+        _setPressed(false);
+        _focusNode.requestFocus();
+        widget.onLongPressed?.call();
+      });
+    }
   }
 
   void _onTap() {
+    if (_pointerConsumed) {
+      _pointerConsumed = false;
+      return;
+    }
     if (!_canActivate) {
       return;
     }
@@ -173,6 +190,8 @@ class _TvFocusableState extends State<TvFocusable> {
     super.didUpdateWidget(oldWidget);
     if (!_canActivate) {
       _cancelHold();
+      _activePointer = null;
+      _pointerConsumed = false;
       _pressed = false;
       _hovered = false;
     }
@@ -205,16 +224,43 @@ class _TvFocusableState extends State<TvFocusable> {
         cursor: _canActivate ? SystemMouseCursors.click : SystemMouseCursors.basic,
         onEnter: _canActivate ? (_) => _setHovered(true) : null,
         onExit: (_) => _setHovered(false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          excludeFromSemantics: true,
-          onTapDown: _canActivate ? (_) => _setPressed(true) : null,
-          onTapUp: _canActivate ? (_) => _setPressed(false) : null,
-          onTapCancel: _canActivate ? () => _setPressed(false) : null,
-          onTap: _canActivate ? _onTap : null,
-          onLongPress: _canActivate && widget.onLongPressed != null ? _onLongPress : null,
-          child: switch ((widget.stateBuilder, widget.builder)) {
-            (final stateBuilder?, _) => stateBuilder(
+        child: Listener(
+          onPointerDown: _canActivate
+              ? (event) {
+                  if (_activePointer != null || event.buttons != kPrimaryButton) return;
+                  _activePointer = event.pointer;
+                  _onPointerDown();
+                }
+              : null,
+          onPointerUp: (event) {
+            if (event.pointer != _activePointer) return;
+            _activePointer = null;
+            _cancelHold();
+            _setPressed(false);
+          },
+          onPointerCancel: (event) {
+            if (event.pointer != _activePointer) return;
+            _activePointer = null;
+            _cancelHold();
+            _setPressed(false);
+          },
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            excludeFromSemantics: true,
+            onTapUp: _canActivate
+                ? (_) {
+                    _holdTimer?.cancel();
+                    _setPressed(false);
+                  }
+                : null,
+            onTapCancel: _canActivate
+                ? () {
+                    _cancelHold();
+                    _setPressed(false);
+                  }
+                : null,
+            onTap: _canActivate ? _onTap : null,
+            child: widget.stateBuilder(
               context,
               TvFocusState(
                 focused: _focused,
@@ -224,9 +270,7 @@ class _TvFocusableState extends State<TvFocusable> {
                 busy: widget.busy,
               ),
             ),
-            (_, final builder?) => builder(context, _focused),
-            _ => throw StateError('Provide builder or stateBuilder.'),
-          },
+          ),
         ),
       ),
     ),

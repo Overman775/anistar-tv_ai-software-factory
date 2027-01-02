@@ -9,20 +9,24 @@ import 'package:anistar_tv/packages/features/home/presentation/screens/home_scre
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:ui_kit/ui_kit.dart';
 
 import '../../../mocks/features/catalog/fake_catalog_screen_repository.dart';
 import '../../../mocks/features/favorites/fake_favorites_repository.dart';
 import '../../../support/test_app.dart';
 
 void main() {
-  testWidgets('TV expanded menu reveals logout and logs at 960x540 and 130%', (tester) async {
+  testWidgets('TV expanded menu focuses Logs then Profile at 960x540 and 130%', (tester) async {
+    var logOpens = 0;
+    var signOuts = 0;
+    const accountName = 'Тестовый пользователь';
     await pumpTvApp(
       tester,
       HomeScreen(
         onAnimeTap: (_) => fail('Unexpected navigation'),
-        onSignOut: () => fail('Unexpected logout'),
-        onOpenLogs: () => fail('Unexpected logs'),
-        accountName: 'Тестовый пользователь',
+        onSignOut: () => signOuts++,
+        onOpenLogs: () => logOpens++,
+        accountName: accountName,
       ),
       textScale: 1.3,
       disableAnimations: true,
@@ -40,21 +44,36 @@ void main() {
       of: find.byKey(const ValueKey('catalog-navigation-rail')),
       matching: find.byType(ListView),
     );
+    void expectFocusedAndVisible(String key) {
+      final item = find.byKey(ValueKey(key));
+      expect(item, findsOneWidget);
+      expect(tester.widget<TextButton>(item).focusNode?.hasPrimaryFocus, isTrue);
+      final bounds = tester.getRect(item);
+      expect(tester.getRect(list).intersect(bounds), bounds, reason: 'The focused $key must fit in the menu viewport');
+    }
+
     for (var i = 0; i < 4; i++) {
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
       await tester.pumpAndSettle();
     }
-    final logout = find.byKey(const ValueKey('catalog-account'));
-    expect(tester.widget<TextButton>(logout).focusNode?.hasFocus, isTrue);
-    final logoutBottom = tester.getBottomLeft(logout).dy;
-    final listBottom = tester.getBottomLeft(list).dy;
+    expectFocusedAndVisible('catalog-logs');
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pumpAndSettle();
-    final logs = find.byKey(const ValueKey('catalog-logs'));
-    expect(logs, findsOneWidget, reason: 'Down must reveal the next menu item');
-    expect(tester.widget<TextButton>(logs).focusNode?.hasFocus, isTrue);
-    final logsBottom = tester.getBottomLeft(logs).dy;
-    expect([logoutBottom, logsBottom], everyElement(lessThanOrEqualTo(listBottom)));
+    expectFocusedAndVisible('catalog-account');
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    expectFocusedAndVisible('catalog-account');
+
+    final sheet = find.byType(TvSideSheet);
+    expect(sheet, findsNothing);
+    expect((logOpens, signOuts), (0, 0));
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.pumpAndSettle();
+    expect(sheet, findsOneWidget);
+    expect(find.descendant(of: sheet, matching: find.text('Профиль')), findsOneWidget);
+    expect(find.descendant(of: sheet, matching: find.text(accountName)), findsOneWidget);
+    expect(find.descendant(of: sheet, matching: find.widgetWithText(AppButton, 'Выйти из аккаунта')), findsOneWidget);
+    expect((logOpens, signOuts), (0, 0));
     expect(tester.takeException(), isNull);
   });
 
@@ -84,6 +103,9 @@ void main() {
     await tester.pumpAndSettle();
     await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
     await tester.sendKeyRepeatEvent(LogicalKeyboardKey.select);
+    await tester.pump(const Duration(milliseconds: 549));
+    expect(find.byType(FavoriteActionsSheet), findsNothing);
+    await tester.pump(const Duration(milliseconds: 1));
     await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
     await tester.pumpAndSettle();
     expect(find.byType(FavoriteActionsSheet), findsOneWidget);

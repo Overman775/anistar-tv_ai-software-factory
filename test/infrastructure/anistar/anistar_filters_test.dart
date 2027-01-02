@@ -98,6 +98,43 @@ void main() {
     expect(adapter.requests, hasLength(2));
   });
 
+  for (final request in ['page', 'filter', 'favorites']) {
+    test('late $request response is rejected after access changes', () async {
+      final path = switch (request) {
+        'page' => '/anime/page/2/',
+        'filter' => '/comedy/',
+        _ => '/index.php',
+      };
+      adapter = HtmlFixtureAdapter({path: catalogHtml});
+      dio.httpClientAdapter = adapter;
+      final session = AnistarSession(Uri.parse(dio.options.baseUrl), MemorySecureStorage());
+      addTearDown(session.close);
+      final arrived = Completer<void>();
+      final release = Completer<void>();
+      dio.interceptors.add(
+        InterceptorsWrapper(
+          onResponse: (response, handler) {
+            arrived.complete();
+            unawaited(release.future.then((_) => handler.next(response)));
+          },
+        ),
+      );
+      final client = createTestAnistarClient(dio, session: session);
+      final pending = switch (request) {
+        'page' => client.catalog(2),
+        'filter' => client.catalog(1, filterPath: '/comedy/'),
+        _ => client.favorites(1),
+      };
+      final failure = expectLater(pending, throwsA(isA<AnistarClientException>()));
+      await arrived.future;
+      final generation = session.generation;
+      await session.authenticate('new-account', generation);
+      release.complete();
+      await failure;
+      expect(adapter.requests, hasLength(1));
+    });
+  }
+
   test('detail preserves category and encoded genre links without inventing links from text', () async {
     adapter = HtmlFixtureAdapter({
       '/10938-test.html': detailHtml.replaceFirst('<p class="tags">Категория: Новинки(онгоинги)</p>', '''

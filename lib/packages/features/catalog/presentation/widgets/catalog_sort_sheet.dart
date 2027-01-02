@@ -72,10 +72,9 @@ class _CatalogSortSheetState extends State<CatalogSortSheet> {
     child: Focus(
       canRequestFocus: false,
       onKeyEvent: _handleKey,
-      child: SingleChildScrollView(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final criteria = [
             for (final criterion in CatalogSortCriterion.values)
               CatalogSortRow(
                 focusNode: _nodes[criterion.index],
@@ -84,6 +83,8 @@ class _CatalogSortSheetState extends State<CatalogSortSheet> {
                 selected: _draft.criterion == criterion,
                 onPressed: () => setState(() => _draft = (criterion: criterion, ascending: _draft.ascending)),
               ),
+          ];
+          final directions = [
             const Padding(padding: EdgeInsets.only(top: 16, bottom: 8), child: Text('Порядок')),
             for (final ascending in [false, true])
               CatalogSortRow(
@@ -92,15 +93,43 @@ class _CatalogSortSheetState extends State<CatalogSortSheet> {
                 selected: _draft.ascending == ascending,
                 onPressed: () => setState(() => _draft = (criterion: _draft.criterion, ascending: ascending)),
               ),
-            const SizedBox(height: 16),
-            CatalogSortRow(
-              focusNode: _nodes[7],
-              label: 'Применить',
-              onPressed: () => Navigator.of(context).pop(_draft),
+          ];
+          final sideBySide =
+              !AppLayoutScope.isTvOf(context) &&
+              MediaQuery.orientationOf(context) == Orientation.landscape &&
+              constraints.maxWidth >= 500;
+          return SingleChildScrollView(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (sideBySide)
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Expanded(
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: criteria),
+                      ),
+                      const SizedBox(width: AppSpacing.lg),
+                      Expanded(
+                        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: directions),
+                      ),
+                    ],
+                  )
+                else ...[
+                  ...criteria,
+                  ...directions,
+                ],
+                const SizedBox(height: 16),
+                CatalogSortRow(
+                  focusNode: _nodes[7],
+                  label: 'Применить',
+                  onPressed: () => Navigator.of(context).pop(_draft),
+                ),
+                CatalogSortRow(focusNode: _nodes[8], label: 'Отмена', onPressed: () => Navigator.of(context).pop()),
+              ],
             ),
-            CatalogSortRow(focusNode: _nodes[8], label: 'Отмена', onPressed: () => Navigator.of(context).pop()),
-          ],
-        ),
+          );
+        },
       ),
     ),
   );

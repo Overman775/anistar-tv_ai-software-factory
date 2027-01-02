@@ -71,7 +71,8 @@ void main() {
   });
 
   test('all network repository bindings receive a contract-only client override without HTML startup', () async {
-    final client = FakeAnistarClient()..watchedResult = {1};
+    final key = AnistarEpisodeKey.parse('v1m_${'0'.padLeft(64, '0')}') ?? fail('Invalid fixture episode key');
+    final client = FakeAnistarClient()..watchedResult = {key};
     final container = ProviderContainer(
       overrides: [
         ...createAppOverrides(
@@ -85,7 +86,7 @@ void main() {
       ],
     );
     addTearDown(container.dispose);
-    await container.read(authRepositoryProvider).restore();
+    await container.read(authControllerProvider.future);
     await container.read(catalogRepositoryProvider).getPage(1);
     await container.read(catalogBrowseRepositoryProvider).getGenres();
     await container.read(animeRepositoryProvider).getAnime(id: 1, slug: '1-anime');
@@ -179,6 +180,7 @@ void main() {
     expect(container.read(loggerProvider), same(logger));
     expect(container.read(sharedPreferencesStorageProvider), same(preferences));
     expect(container.read(secureStorageProvider), same(secure));
+    expect(container.read(favoriteGuestOriginProvider), container.read(anistarActiveMirrorProvider));
     final page = await container.read(catalogRepositoryProvider).getPage(1);
     final anime = await container.read(animeRepositoryProvider).getAnime(id: 10938, slug: '10938-test');
     final session = await container.read(playbackRepositoryProvider).createSession(animeId: 10938, episodeNumber: 1);

@@ -47,7 +47,10 @@ void main() {
         await tester.tapAt(point);
         await tester.pumpAndSettle();
         expect(calls, previous + 1);
-        return visual.width;
+        expect(nodes[filter.path]?.hasFocus, isTrue);
+        // Compare the settled focused state in both orientations: touch
+        // activation gives the control focus and applies its focus scale.
+        return tester.getRect(find.byType(AppFocusBorder)).width;
       }
 
       final originalWidth = await verify();
@@ -90,7 +93,7 @@ void main() {
       final visual = tester.getSize(find.byType(AppFocusBorder)).height;
       expect(target.height, greaterThanOrEqualTo(48));
       expect(target.width, greaterThanOrEqualTo(48));
-      expect(visual, mobile ? 36 : inInclusiveRange(36, 48));
+      expect(visual, mobile ? 44 : inInclusiveRange(40, 80));
       await tester.tapAt(target.topCenter + const Offset(0, 1));
       await tester.pump();
       expect(calls, 1);
@@ -161,13 +164,13 @@ void main() {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              TvChoiceTile(
+              AppChoiceTile(
                 label: 'Текущая серия',
                 selected: true,
                 focusNode: choiceFocus,
                 onPressed: () => fail('Unexpected activation'),
               ),
-              TvChoiceTile(
+              AppChoiceTile(
                 label: 'Другая серия',
                 focusNode: otherFocus,
                 onPressed: () => fail('Unexpected activation'),
@@ -185,7 +188,7 @@ void main() {
       choiceFocus.requestFocus();
       await tester.pump();
       final selectedChoice = find.bySemanticsLabel('Текущая серия');
-      final bounds = tester.getRect(find.byType(TvChoiceTile).first);
+      final bounds = tester.getRect(find.byType(AppChoiceTile).first);
       expect(tester.getSemantics(selectedChoice).getSemanticsData().flagsCollection.isFocused, Tristate.isTrue);
       otherFocus.requestFocus();
       await tester.pumpAndSettle();
@@ -193,7 +196,7 @@ void main() {
       final selectedFlags = tester.getSemantics(selectedChoice).getSemanticsData().flagsCollection;
       expect(selectedFlags.isSelected, Tristate.isTrue);
       expect(selectedFlags.isFocused, Tristate.isFalse);
-      expect(tester.getRect(find.byType(TvChoiceTile).first), bounds);
+      expect(tester.getRect(find.byType(AppChoiceTile).first), bounds);
       expect(tester.takeException(), isNull);
       semantics.dispose();
     });
@@ -211,7 +214,7 @@ void main() {
     final target = tester.getRect(find.byType(AppButton));
     expect(target.height, 48);
     expect(target.width, greaterThanOrEqualTo(48));
-    expect(tester.getSize(find.byType(AppFocusBorder)).height, 36);
+    expect(tester.getSize(find.byType(AppFocusBorder)).height, 44);
     await tester.tapAt(target.topCenter + const Offset(0, 2));
     expect(taps, 1);
   });

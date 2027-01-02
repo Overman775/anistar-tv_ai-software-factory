@@ -27,7 +27,7 @@ class AnimeWatchOrder extends StatelessWidget {
     crossAxisAlignment: CrossAxisAlignment.start,
     spacing: AppSpacing.lg,
     children: [
-      AppSectionHeader(title: 'Смотреть также', titleStyle: AppContentTypography.sectionTitleOf(context)),
+      AppSectionHeader(title: 'Смотреть также', titleStyle: AppTypography.sectionTitleOf(context)),
       Wrap(
         spacing: AppSpacing.sm,
         runSpacing: AppSpacing.sm,
@@ -44,7 +44,7 @@ class AnimeWatchOrder extends StatelessWidget {
                   final style = tv
                       ? AppTypography.metadataTextOf(partContext)
                       : Theme.of(partContext).textTheme.bodyLarge?.copyWith(fontSize: 16);
-                  if (id == null || !part.canOpen || open == null) return Text(label, style: style);
+                  if (current || id == null || !part.canOpen || open == null) return Text(label, style: style);
 
                   return TvFocusable(
                     semanticLabel: label,
@@ -54,8 +54,8 @@ class AnimeWatchOrder extends StatelessWidget {
                       if (!current) open(part);
                     },
                     onFocusChanged: (focused) => _reveal(partContext, focused),
-                    builder: (context, focused) => AppFocusBorder(
-                      focused: focused,
+                    stateBuilder: (context, state) => AppFocusBorder(
+                      focused: state.focused,
                       child: DecoratedBox(
                         decoration: const BoxDecoration(
                           color: AppPalette.surfaceElevated,

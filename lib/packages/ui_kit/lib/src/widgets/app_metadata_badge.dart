@@ -18,7 +18,7 @@ class AppMetadataBadge extends StatelessWidget {
 
   static const _standardPadding = EdgeInsets.symmetric(horizontal: AppSpacing.sm, vertical: AppSpacing.xs);
 
-  final IconData icon;
+  final AppIconType icon;
   final String? semanticLabel;
   final String? label;
   final double iconSize;
@@ -67,7 +67,7 @@ class AppMetadataBadge extends StatelessWidget {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                AppIcon.fromMaterial(icon, color: AppPalette.primary, size: iconSize),
+                AppIcon(icon, color: AppPalette.primary, size: iconSize),
                 if (label case final text?) ...[
                   const SizedBox(width: AppSpacing.xs),
                   Flexible(

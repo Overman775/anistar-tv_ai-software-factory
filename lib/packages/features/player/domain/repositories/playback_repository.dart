@@ -7,7 +7,8 @@ import '../models/playback_session.dart';
 abstract interface class PlaybackRepository {
   Future<Result<PlaybackSession, Failure>> createSession({
     required int animeId,
-    required int episodeNumber,
+    int? episodeNumber,
+    String? episodeKey,
     PlaybackQuality quality = PlaybackQuality.high,
   });
 }

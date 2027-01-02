@@ -7,12 +7,22 @@ import 'anime_detail_filter_actions.dart';
 import 'mobile_anime_poster_header.dart';
 
 class AnimeHero extends StatelessWidget {
-  const AnimeHero({required this.data, required this.metadata, this.fallbackPosterUri, this.watchOrder, super.key});
+  const AnimeHero({
+    required this.data,
+    required this.metadata,
+    this.fallbackPosterUri,
+    this.watchOrder,
+    this.storyFocus,
+    this.forceStoryFocus = false,
+    super.key,
+  });
 
   final AnimeScreenData data;
   final AnimeDetailFilterActions metadata;
   final Widget? watchOrder;
   final Uri? fallbackPosterUri;
+  final FocusNode? storyFocus;
+  final bool forceStoryFocus;
 
   @override
   Widget build(BuildContext context) {
@@ -64,8 +74,8 @@ class AnimeHero extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               spacing: AppSpacing.lg,
               children: [
-                AppSectionHeader(title: 'Сюжет', titleStyle: AppContentTypography.sectionTitleOf(context)),
-                AnimeDescription(description: description),
+                AppSectionHeader(title: 'Сюжет', titleStyle: AppTypography.sectionTitleOf(context)),
+                AnimeDescription(description: description, focusNode: storyFocus, forceTvFocus: forceStoryFocus),
               ],
             ),
           if (publication.any((value) => value != null && value.trim().isNotEmpty))

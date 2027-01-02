@@ -3,10 +3,16 @@ import 'package:material_ui/material_ui.dart';
 import '../theme/app_palette.dart';
 
 class MediaCardCaptionUnderlay extends StatelessWidget {
-  const MediaCardCaptionUnderlay({required this.child, this.compact = false, super.key});
+  const MediaCardCaptionUnderlay({
+    required this.child,
+    this.compact = false,
+    this.topPadding = AppSpacing.xxl,
+    super.key,
+  });
 
   final Widget child;
   final bool compact;
+  final double topPadding;
 
   @override
   Widget build(BuildContext context) => DecoratedBox(
@@ -21,7 +27,7 @@ class MediaCardCaptionUnderlay extends StatelessWidget {
     child: Padding(
       padding: compact
           ? const EdgeInsets.symmetric(horizontal: AppSpacing.md)
-          : const EdgeInsets.fromLTRB(AppSpacing.md, AppSpacing.xxl, AppSpacing.md, AppSpacing.md),
+          : EdgeInsets.fromLTRB(AppSpacing.md, topPadding, AppSpacing.md, AppSpacing.md),
       child: child,
     ),
   );

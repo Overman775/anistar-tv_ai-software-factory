@@ -19,8 +19,8 @@ abstract final class AppFocusStyle {
     color: pressed
         ? AppPalette.surfaceElevated
         : switch ((focused, selected)) {
-            (true, _) => AppPalette.focusSurface,
-            (_, true) => AppPalette.accentSubtle,
+            (true, _) => AppPalette.textPrimary,
+            (_, true) => AppPalette.focusSurface,
             _ => restingColor,
           },
     borderRadius: radius,
@@ -40,6 +40,13 @@ abstract final class AppFocusStyle {
         backgroundColor: Colors.transparent,
         shape: RoundedRectangleBorder(borderRadius: radius),
       ).copyWith(
+        foregroundColor: WidgetStateProperty.resolveWith(
+          (states) => switch ((active(states), selected)) {
+            (true, _) => AppPalette.background,
+            (false, true) => AppPalette.primary,
+            _ => AppPalette.textPrimary,
+          },
+        ),
         side: const WidgetStatePropertyAll(BorderSide.none),
         overlayColor: const WidgetStatePropertyAll(AppPalette.accentSubtle),
         backgroundBuilder: (context, states, child) => AppFocusBorder(

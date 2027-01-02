@@ -18,6 +18,64 @@ import '../mocks/features/favorites/fake_favorites_repository.dart';
 import '../support/test_app.dart';
 
 void main() {
+  for (final size in [const Size(640, 360), const Size(960, 540)]) {
+    testWidgets('full TV catalog keeps rail and focused card contour visible at 130% $size', (tester) async {
+      await pumpTvApp(
+        tester,
+        HomeScreen(onAnimeTap: (_) => fail('Unexpected anime activation')),
+        size: size,
+        textScale: 1.3,
+        disableAnimations: true,
+        wrapInScaffold: false,
+        overrides: [
+          authAccessProvider.overrideWithValue(const AuthenticatedAccess('test')),
+          favoritesAccountProvider.overrideWithValue('test'),
+          catalogRepositoryProvider.overrideWithValue(const FakeCatalogScreenRepository()),
+          favoritesRepositoryProvider.overrideWithValue(FakeFavoritesRepository()),
+        ],
+      );
+      await tester.pumpAndSettle();
+      final rail = find.byKey(const ValueKey('catalog-navigation-rail'));
+      final railBefore = tester.getRect(rail);
+      final card = find.byType(AnimeCard).first;
+      expect(card.hitTestable(), findsOneWidget);
+      final ring = find.descendant(
+        of: card,
+        matching: find.byWidgetPredicate((widget) => widget is AppFocusBorder && widget.focused),
+      );
+      expect(ring, findsOneWidget);
+      final contour = tester.getRect(ring);
+      expect(contour.left, greaterThanOrEqualTo(0));
+      expect(contour.right, lessThanOrEqualTo(size.width));
+      expect(contour.top, greaterThanOrEqualTo(0));
+      expect(contour.bottom, lessThanOrEqualTo(size.height));
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(rail), railBefore);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('320px mobile controls remain active at 200% text', (tester) async {
+    var calls = 0;
+    await pumpMobileApp(
+      tester,
+      Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          AppButton(label: 'Попробовать снова', onPressed: () => calls++),
+          AppChoiceTile(label: 'Длинное название доступного действия', onPressed: () => calls++),
+        ],
+      ),
+      size: const Size(320, 800),
+      textScale: 2,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Попробовать снова'));
+    await tester.tap(find.text('Длинное название доступного действия'));
+    expect(calls, 2);
+    expect(tester.takeException(), isNull);
+  });
   for (final scale in [1.3]) {
     testWidgets('filter text stays inside its row and remote focus reveals long labels at $scale', (tester) async {
       tester.platformDispatcher.textScaleFactorTestValue = scale;
@@ -80,7 +138,7 @@ void main() {
           items: [
             (
               key: const ValueKey('home'),
-              icon: Icons.home,
+              icon: AppIconType.home,
               label: 'Главная',
               focusNode: home,
               onPressed: () => fail('Unexpected home activation'),
@@ -89,7 +147,7 @@ void main() {
             ),
             (
               key: const ValueKey('favorites'),
-              icon: Icons.favorite,
+              icon: AppIconType.heart,
               label: 'Избранное',
               focusNode: favorites,
               onPressed: () => activated = true,
@@ -138,11 +196,11 @@ void main() {
           .singleWhere((text) => (text.style?.fontSize ?? 0) > 20);
 
       expect(tester.getSize(rail).width, closeTo(size.width == 960 ? 72 : 88, 0.01));
-      expect(tester.getSize(homeButton).height, closeTo(size.width == 960 ? 48 : 56, 0.01));
+      expect(tester.getSize(homeButton).height, closeTo(size.width == 960 ? 50.96 : 56, 0.01));
       expect(tester.getSize(homeIcon).width, closeTo(size.width == 960 ? 20 : 24, 0.01));
-      expect(tester.getSize(card).width, closeTo(size.width == 960 ? 92 : 122.4, 0.01));
-      expect(tester.getSize(card).height, closeTo((size.width == 960 ? 92 : 122.4) / AppSizes.posterRatio, 0.01));
-      expect(heading.style?.fontSize, size.width == 960 ? closeTo(18, 0.01) : closeTo(20.06, 0.01));
+      expect(tester.getSize(card).width, closeTo(size.width == 960 ? 129.6 : 172.8, 0.01));
+      expect(tester.getSize(card).height, closeTo((size.width == 960 ? 129.6 : 172.8) / AppSizes.posterRatio, 0.01));
+      expect(heading.style?.fontSize, size.width == 960 ? closeTo(32.76, 0.01) : closeTo(36, 0.01));
       expect(title.style?.fontSize, inInclusiveRange(28, 56));
     }
 
@@ -159,14 +217,13 @@ void main() {
     final wideHeadingAtDpr1 =
         tester.widget<Text>(find.text('Каталог аниме')).style?.fontSize ??
         (throw TestFailure('TV rail heading must have a font size'));
-    expect(wideHeadingAtDpr1, inExclusiveRange(18, 28));
+    expect(wideHeadingAtDpr1, 36);
     await pumpHome(2, wideTvSize);
     await tester.pumpAndSettle();
     final wideHeadingAtDpr2 =
         tester.widget<Text>(find.text('Каталог аниме')).style?.fontSize ??
         (throw TestFailure('TV rail heading must have a font size'));
-    expect(wideHeadingAtDpr2, inExclusiveRange(18, 28));
-    expect(wideHeadingAtDpr2, greaterThan(wideHeadingAtDpr1));
+    expect(wideHeadingAtDpr2, wideHeadingAtDpr1);
     expect(tester.getSize(find.byKey(const ValueKey('catalog-tab-false'))).height, closeTo(56, 0.01));
     expect(tester.takeException(), isNull);
   });

@@ -14,6 +14,8 @@ class AppActionSheet extends StatelessWidget {
     this.closeOnLeft = true,
     this.expandChild = false,
     this.adaptiveTv = false,
+    this.width,
+    this.footer,
     super.key,
   });
 
@@ -23,6 +25,8 @@ class AppActionSheet extends StatelessWidget {
   final bool closeOnLeft;
   final bool expandChild;
   final bool adaptiveTv;
+  final double? width;
+  final Widget? footer;
 
   @override
   Widget build(BuildContext context) {
@@ -32,6 +36,8 @@ class AppActionSheet extends StatelessWidget {
         closeOnLeft: closeOnLeft,
         expandChild: expandChild,
         adaptiveTv: adaptiveTv,
+        width: width,
+        footer: footer,
         child: child,
       );
     }
@@ -85,6 +91,7 @@ class AppActionSheet extends StatelessWidget {
                 ),
                 const SizedBox(height: 12),
                 if (expandChild) Expanded(child: child) else child,
+                ?footer,
               ],
             ),
           ),

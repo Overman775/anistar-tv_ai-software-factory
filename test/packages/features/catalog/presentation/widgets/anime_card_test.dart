@@ -62,7 +62,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(TvFocusTile), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    expect(opens, 1);
+    expect(actions, 0);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.select);
+    await tester.pump(const Duration(milliseconds: 549));
+    expect(opens, 1);
+    expect(actions, 0);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(opens, 1);
+    expect(actions, 1);
     await tester.sendKeyRepeatEvent(LogicalKeyboardKey.select);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
     expect(opens, 1);
@@ -152,7 +161,7 @@ void main() {
     expect(find.text('2026'), findsOneWidget);
     expect(find.text('8,4'), findsOneWidget);
     expect(
-      find.byWidgetPredicate((widget) => widget is AppMetadataBadge && widget.icon == Icons.grade_rounded),
+      find.byWidgetPredicate((widget) => widget is AppMetadataBadge && widget.icon == AppIconType.star),
       findsOneWidget,
     );
     expect(find.byIcon(Icons.play_arrow_rounded), findsNothing);

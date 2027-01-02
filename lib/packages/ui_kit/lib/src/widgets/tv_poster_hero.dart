@@ -12,6 +12,7 @@ class TvPosterHero extends StatelessWidget {
     required this.semanticLabel,
     this.fallbackImageUrl,
     this.fit = BoxFit.cover,
+    this.borderRadius = AppRadii.large,
     super.key,
   });
 
@@ -20,6 +21,7 @@ class TvPosterHero extends StatelessWidget {
   final String semanticLabel;
   final String? fallbackImageUrl;
   final BoxFit fit;
+  final BorderRadius borderRadius;
 
   @override
   Widget build(BuildContext context) => Skeleton.ignore(
@@ -31,10 +33,10 @@ class TvPosterHero extends StatelessWidget {
         flightShuttleBuilder: (context, animation, direction, from, to) {
           final hero = to.widget as Hero;
 
-          return ClipRRect(borderRadius: AppRadii.large, child: hero.child);
+          return ClipRRect(borderRadius: borderRadius, child: hero.child);
         },
         child: ClipRRect(
-          borderRadius: AppRadii.large,
+          borderRadius: borderRadius,
           child: AppNetworkImage(
             imageUrl: imageUrl,
             semanticLabel: semanticLabel,

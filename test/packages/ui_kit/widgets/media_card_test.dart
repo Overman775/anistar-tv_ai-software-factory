@@ -7,6 +7,42 @@ import 'package:ui_kit/ui_kit.dart';
 import '../../../support/test_app.dart';
 
 void main() {
+  for (final reduced in [false, true]) {
+    testWidgets('episode copy reserves the indicator and resting keyline reduced=$reduced', (tester) async {
+      await pumpTvApp(
+        tester,
+        const Center(
+          child: SizedBox(
+            width: 240,
+            child: MediaCard(
+              label: 'Серия 1120.5 с длинной подписью',
+              caption: 'Продолжение истории с длинным названием',
+              variant: MediaCardVariant.episode,
+              autofocus: true,
+              selected: true,
+              onPressed: _unexpectedActivation,
+            ),
+          ),
+        ),
+        disableAnimations: reduced,
+      );
+      await tester.pumpAndSettle();
+      final label = tester.getRect(find.text('Серия 1120.5 с длинной подписью'));
+      final indicator = tester.getRect(
+        find.byWidgetPredicate((widget) => widget is AppIcon && widget.icon == AppIconType.audioLines),
+      );
+      expect(label.right, lessThanOrEqualTo(indicator.left));
+      final surface = tester.widget<AnimatedContainer>(
+        find.descendant(of: find.byType(MediaCard), matching: find.byType(AnimatedContainer)).first,
+      );
+      final foreground = surface.foregroundDecoration;
+      if (foreground is! BoxDecoration) fail('Expected a card foreground decoration');
+      final border = foreground.border;
+      if (border is! Border) fail('Expected a card keyline border');
+      expect(border.top.color, AppPalette.outline);
+      expect(tester.takeException(), isNull);
+    });
+  }
   for (final (variant, ratio) in [
     (MediaCardVariant.poster, 2 / 3),
     (MediaCardVariant.landscape, 219 / 92),
@@ -36,11 +72,7 @@ void main() {
       await tester.pumpAndSettle();
       final image = find.byType(AppNetworkImage);
       final mediaSize = tester.getSize(image);
-      if (variant == MediaCardVariant.episode) {
-        expect(mediaSize.height, greaterThanOrEqualTo(mediaSize.width / ratio));
-      } else {
-        expect(mediaSize.width / mediaSize.height, closeTo(ratio, 0.001));
-      }
+      expect(mediaSize.width / mediaSize.height, closeTo(ratio, 0.001));
       expect(find.byType(Image), findsNothing);
       expect(find.bySemanticsLabel('$label, Серия 1'), findsOneWidget);
       expect(find.byType(Hero), variant == MediaCardVariant.poster ? findsOneWidget : findsNothing);
@@ -140,12 +172,11 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.bySemanticsLabel('$label, $caption'), findsOneWidget);
-    expect(tester.widget<MediaCard>(find.byType(MediaCard)).showEpisodeTrailing, isFalse);
     expect(tester.takeException(), isNull);
     semantics.dispose();
   });
 
-  testWidgets('episode card exposes a trailing affordance only when requested', (tester) async {
+  testWidgets('selected episode exposes a decorative audio indicator', (tester) async {
     await pumpMobileApp(
       tester,
       const Center(
@@ -155,8 +186,7 @@ void main() {
             label: 'Серия 8',
             caption: 'Название',
             variant: MediaCardVariant.episode,
-            showEpisodeTrailing: true,
-            trailing: Text('Открыть'),
+            selected: true,
             onPressed: _unexpectedActivation,
           ),
         ),
@@ -165,7 +195,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Открыть'), findsOneWidget);
+    expect(find.byIcon(AppIconType.audioLines.glyph), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -188,7 +218,7 @@ void main() {
     final defaultGeometry = await mount(null);
     final compactBaseline = await mount(92);
 
-    expect(defaultGeometry.height, closeTo(360 / AppSizes.landscapeRatio, 0.001));
+    expect(defaultGeometry.height, closeTo(360 / AppSizes.episodeRatio, 0.001));
     expect(compactBaseline.height, 92);
     expect(tester.takeException(), isNull);
   });
@@ -343,7 +373,7 @@ void main() {
       }
       expect(tester.getTopLeft(bookmark).dy, bounds.top);
       final score = tester.widget<Text>(find.text('9,2'));
-      expect(score.style?.fontSize, 14);
+      expect(score.style?.fontSize, closeTo(profile == AppDeviceProfile.tv ? 14.56 : 14, 0.001));
       expect(find.textContaining('/ 10'), findsNothing);
       expect(find.bySemanticsLabel('Без меток'), findsOneWidget);
       final node = tester.getSemantics(find.bySemanticsLabel('Аниме, Рейтинг 9,2 из 10, В избранном'));
@@ -388,7 +418,7 @@ void main() {
       final titleFinder = find.text(title);
       final caption = tester.getRect(titleFinder);
       expect(tester.widget<Text>(titleFinder).maxLines, 2);
-      expect(MediaQuery.textScalerOf(tester.element(titleFinder)).scale(15), 15 * scale);
+      expect(MediaQuery.textScalerOf(tester.element(titleFinder)).scale(14.56), closeTo(14.56 * scale, 0.001));
       expect(card.size, const Size(104, 156));
       expect((badge.topLeft - card.topLeft).dx, closeTo(6.048, 0.01));
       expect((badge.topLeft - card.topLeft).dy, closeTo(6.048, 0.01));
@@ -396,7 +426,7 @@ void main() {
       expect(scoreParagraph.didExceedMaxLines, isFalse);
       expect(lastDigit, hasLength(1));
       expect(score.left + lastDigit.single.right, lessThanOrEqualTo(badge.right));
-      expect(MediaQuery.textScalerOf(tester.element(scoreFinder)).scale(14), 14 * scale);
+      expect(MediaQuery.textScalerOf(tester.element(scoreFinder)).scale(14.56), closeTo(14.56 * scale, 0.001));
       expect(badge.right - score.right, closeTo(8, 0.01));
       if (star.left - badge.left < 7.99) expect(badge.right - score.right, closeTo(1, 0.01));
       expect(bookmark.size, const Size(30, 40));

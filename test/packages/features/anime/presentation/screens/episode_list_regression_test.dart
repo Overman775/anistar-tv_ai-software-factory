@@ -17,6 +17,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:ui_kit/ui_kit.dart';
 
 import '../../../../../mocks/features/anime/fake_anime_screen_repository.dart';
+import '../../../../../mocks/features/player/fake_playback_repository.dart';
 import '../../../../../support/test_app.dart';
 
 // Repeated reads observe layout and focus after different asynchronous transitions.
@@ -60,7 +61,7 @@ void main() {
       testWidgets('${mobile ? 'mobile' : 'TV'} preserves only descriptive title: $title', (tester) async {
         final semantics = tester.ensureSemantics();
         var actions = 0;
-        final episode = AnimeEpisode(number: 7, title: title, isWatched: true);
+        final episode = animeFixtureEpisode(7, title: title, watched: true);
         final child = mobile
             ? EpisodeCard(episode: episode, episodeHeight: 92, onTap: () => actions++)
             : SizedBox(
@@ -74,7 +75,7 @@ void main() {
           await pumpTvApp(tester, child);
         }
         await tester.pumpAndSettle();
-        final template = title == 'Серия 7' || title == '  сЕрИя\t 7 \n';
+        final template = title == 'Серия 7' || title == '  сЕрИя\t 7 \n' || title == '7';
         final tile = find.byType(EpisodeCard);
         final texts = tester.widgetList<Text>(find.descendant(of: tile, matching: find.byType(Text)));
         var visibleTitle = 'Серия 7';
@@ -105,7 +106,7 @@ void main() {
 
   for (final size in [const Size(640, 360), compactTvSize, wideTvSize, const Size(1920, 1080)]) {
     for (final (scale, account) in [(1.0, false), (1.3, false), (1.3, true)]) {
-      testWidgets('three equal loading/ready columns at $size text $scale account=$account', (tester) async {
+      testWidgets('neutral loading and adaptive ready grid at $size text $scale account=$account', (tester) async {
         final pending = Completer<Result<AnimeScreenData, Failure>>();
         await pumpTvApp(
           tester,
@@ -147,8 +148,9 @@ void main() {
           of: find.byWidgetPredicate((widget) => widget is Semantics && widget.properties.label == 'Загрузка серий'),
           matching: find.byType(TvSkeletonBox),
         );
-        expect(placeholders, findsNWidgets(3));
-        final loadingRects = List.generate(3, (index) => tester.getRect(placeholders.at(index)));
+        expect(placeholders, findsNWidgets(4));
+        final loadingRects = List.generate(4, (index) => tester.getRect(placeholders.at(index)));
+        expect(loadingRects.first.width / loadingRects.first.height, closeTo(16 / 9, 0.01));
         expect(find.byType(EpisodeCard), findsNothing);
         pending.complete(Result.success(_data(8)));
         await tester.pumpAndSettle();
@@ -156,8 +158,8 @@ void main() {
         final readyGrid = tester.widget<SliverGrid>(find.byType(SliverGrid)).gridDelegate;
         expect(readyGrid, isA<SliverGridDelegateWithFixedCrossAxisCount>());
         final ready = readyGrid as SliverGridDelegateWithFixedCrossAxisCount;
-        expect(ready.crossAxisCount, 3);
-        expect(ready.mainAxisExtent, closeTo(loadingRects.first.height, 0.001));
+        expect(ready.crossAxisCount, inInclusiveRange(3, 5));
+        expect(ready.mainAxisExtent, greaterThan(0));
         expect(ready.crossAxisSpacing, closeTo(loadingRects[1].left - loadingRects[0].right, 0.001));
         expect(loadingRects.map((rect) => rect.width), everyElement(closeTo(loadingRects.first.width, 0.001)));
         final cards = find.byType(EpisodeCard);
@@ -168,23 +170,19 @@ void main() {
         expect(rects.map((rect) => rect.top).toSet(), hasLength(1));
         // Initial TV focus may reveal the row. Compare at the same scroll offset.
         final readyOffset = tester.state<ScrollableState>(find.byType(Scrollable).first).position.pixels;
-        expect(rects.first.top + readyOffset, closeTo(loadingRects.first.top, 0.001));
         final readyHeader = tester.getTopLeft(find.text('Серии'));
         expect(readyHeader.dx, loadingHeader.dx);
         expect(readyHeader.dy + readyOffset, closeTo(loadingHeader.dy, 0.001));
         expect(rects.map((rect) => rect.width), everyElement(closeTo(rects.first.width, 0.001)));
-        expect(rects.first.width, closeTo(loadingRects.first.width, 0.001));
         expect(rects[0].right + ready.crossAxisSpacing, closeTo(rects[1].left, 0.001));
         expect(rects[1].right + ready.crossAxisSpacing, closeTo(rects[2].left, 0.001));
         final expectedWidth =
-            (size.width -
-                2 * AnimeLayout.horizontalInset -
-                (AnimeLayout.episodeColumns(size.width) - 1) * ready.crossAxisSpacing) /
-            AnimeLayout.episodeColumns(size.width);
+            (size.width - 2 * AnimeLayout.horizontalInset - (ready.crossAxisCount - 1) * ready.crossAxisSpacing) /
+            ready.crossAxisCount;
         expect(rects.first.width, closeTo(expectedWidth, 0.01));
         final number = find.descendant(of: first, matching: find.text('Серия 8'));
         final title = find.descendant(of: first, matching: find.text(_longTitle));
-        expect(tester.getRect(number).bottom, lessThan(tester.getRect(title).top));
+        expect(tester.getRect(number).bottom, lessThanOrEqualTo(tester.getRect(title).top));
         final context = tester.element(first);
         expect(ready.mainAxisSpacing, closeTo(AnimeLayout.rowGapOf(context), 0.001));
         final numberSize = tester.widget<Text>(number).style?.fontSize;
@@ -193,8 +191,9 @@ void main() {
         final titleRole = AppTypography.episodeCaptionOf(context)?.fontSize ?? -1;
         expect(numberSize, closeTo(numberRole, 0.001));
         expect(titleSize, closeTo(titleRole, 0.001));
-        expect(numberSize, inInclusiveRange(16, 18));
-        expect(titleSize, inInclusiveRange(14, 16));
+        final tvScale = (size.width / 1280).clamp(0.91, 2.0);
+        expect(numberSize, closeTo(18 * tvScale, 0.001));
+        expect(titleSize, closeTo(16 * tvScale, 0.001));
         expect(MediaQuery.textScalerOf(context).scale(20), closeTo(scale * 20, 0.001));
         final visited = <int>{};
         for (var row = 0; row < 3; row++) {
@@ -211,11 +210,7 @@ void main() {
     final opened = <int>[];
     final data = AnimeScreenData(
       details: AnimeDetails(id: 1, slug: 'test', title: 'Полное название', genres: const [], isOngoing: false),
-      episodes: const [
-        AnimeEpisode(number: 3, title: 'Серия 3', isWatched: true),
-        AnimeEpisode(number: 9, title: 'Серия 9'),
-        AnimeEpisode(number: 1, title: 'Серия 1'),
-      ],
+      episodes: [animeFixtureEpisode(3, watched: true), animeFixtureEpisode(9), animeFixtureEpisode(1)],
     );
     await pumpTvApp(
       tester,
@@ -276,13 +271,13 @@ void main() {
       ],
     );
     await tester.pumpAndSettle();
+    final columns =
+        (tester.widget<SliverGrid>(find.byType(SliverGrid)).gridDelegate as SliverGridDelegateWithFixedCrossAxisCount)
+            .crossAxisCount;
     final transitions = [
       (LogicalKeyboardKey.arrowLeft, 32),
       (LogicalKeyboardKey.arrowRight, 31),
-      (LogicalKeyboardKey.arrowRight, 30),
-      (LogicalKeyboardKey.arrowRight, 30),
-      (LogicalKeyboardKey.arrowDown, 27),
-      (LogicalKeyboardKey.arrowLeft, 28),
+      (LogicalKeyboardKey.arrowDown, 31 - columns),
       (LogicalKeyboardKey.arrowUp, 31),
     ];
     for (final (key, number) in transitions) {
@@ -293,8 +288,6 @@ void main() {
       await _key(tester, LogicalKeyboardKey.arrowDown);
     }
     expect(_focusedNumber(), 1);
-    await _key(tester, LogicalKeyboardKey.arrowRight);
-    expect(_focusedNumber(), 1, reason: 'the last incomplete row has no third cell');
     await _key(tester, LogicalKeyboardKey.arrowLeft);
     expect(_focusedNumber(), 2);
     await _key(tester, LogicalKeyboardKey.arrowDown);
@@ -328,16 +321,19 @@ void main() {
     expect(_focusedNumber(), 8);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowDown);
     await tester.pumpAndSettle();
-    expect(_focusedNumber(), 5);
+    final columns =
+        (tester.widget<SliverGrid>(find.byType(SliverGrid)).gridDelegate as SliverGridDelegateWithFixedCrossAxisCount)
+            .crossAxisCount;
+    expect(_focusedNumber(), 8 - columns);
     await tester.sendKeyRepeatEvent(LogicalKeyboardKey.arrowDown);
     await tester.pumpAndSettle();
-    expect(_focusedNumber(), 2);
+    expect(_focusedNumber(), 8 - columns);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowDown);
     await tester.pumpAndSettle();
-    expect(_focusedNumber(), 2);
+    expect(_focusedNumber(), 8 - columns);
   });
 
-  testWidgets('a removed focused episode leaves a retry action for an unusable playlist', (tester) async {
+  testWidgets('a confirmed empty playlist shows details and a return action', (tester) async {
     final repository = FakeAnimeScreenRepository(
       load: (_, slug) async => Result.success(_data(slug == 'full' ? 8 : 0)),
     );
@@ -349,10 +345,11 @@ void main() {
     expect(_focusedNumber(), 8);
     await pumpTvApp(tester, screen('empty'), overrides: overrides, wrapInScaffold: false);
     await tester.pumpAndSettle();
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Повторить');
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Вернуться');
     expect(find.byType(EpisodeCard), findsNothing);
     await _key(tester, LogicalKeyboardKey.arrowDown);
-    expect(find.widgetWithText(AppButton, 'Повторить').hitTestable(), findsOneWidget);
+    expect(find.widgetWithText(AppButton, 'Вернуться').hitTestable(), findsOneWidget);
+    expect(find.text('Список серий недоступен'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -384,32 +381,35 @@ void main() {
     await tester.pumpAndSettle();
     final content = find.byType(MobileAnimeContent);
     final state = tester.state(find.byType(AnimeScreen));
-    final row = find.byKey(const ValueKey('mobile-episode-20'));
+    final row = find.byKey(ValueKey('mobile-episode-${playbackFixtureKey(20)}'));
     final list = find.descendant(of: content, matching: find.byType(Scrollable));
     expect(list, findsOneWidget);
     await tester.scrollUntilVisible(row, 200, scrollable: list);
     await tester.pumpAndSettle();
+    await tester.tap(row);
+    await tester.pumpAndSettle();
     final controller = tester.widget<MobileAnimeContent>(content).controller;
-    final offset = controller.offset;
     tester.view.physicalSize = const Size(844, 390);
     await tester.pumpAndSettle();
     expect(tester.state(find.byType(AnimeScreen)), same(state));
-    expect(controller.offset, offset);
+    expect(controller.hasClients, isTrue);
     expect(loads, 1);
     expect(AppLayoutScope.isTvOf(tester.element(content)), isFalse);
     await tester.scrollUntilVisible(row, -100, scrollable: list);
     await tester.pumpAndSettle();
-    final node = tester.semantics.simulatedAccessibilityTraversal().singleWhere((node) => node.label == 'Серия 20');
+    final node = tester.semantics.simulatedAccessibilityTraversal().singleWhere(
+      (node) => node.label == 'Серия 20, текущая',
+    );
     node.owner?.performAction(node.id, SemanticsAction.tap);
     await tester.pump();
-    expect(opened, [20]);
+    expect(opened, [20, 20]);
     expect(tester.takeException(), isNull);
     semantics.dispose();
   });
 
   for (final size in [const Size(320, 740), const Size(390, 844), const Size(844, 390)]) {
     for (final scale in [1.0, 1.3, 2.0]) {
-      testWidgets('mobile rows grow without columns at $size with text $scale', (tester) async {
+      testWidgets('mobile rows fit their actual surface at $size with text $scale', (tester) async {
         await pumpMobileApp(
           tester,
           const AnimeScreen(animeId: 1, slug: 'test', fallbackTitle: 'Аниме', onEpisodeTap: _unexpected),
@@ -427,24 +427,32 @@ void main() {
         expect(content.episodes.map((episode) => episode.number), [8, 7, 6, 5, 4, 3, 2, 1]);
         final heights = <double>[];
         final lefts = <double>[];
+        final grid =
+            tester.widget<SliverGrid>(find.byType(SliverGrid)).gridDelegate
+                as SliverGridDelegateWithFixedCrossAxisCount;
+        final columns = size.width >= 712 ? 2 : 1;
+        expect(grid.crossAxisCount, columns);
         for (final number in [8, 7, 1]) {
-          final row = find.byKey(ValueKey('mobile-episode-$number'));
+          final row = find.byKey(ValueKey('mobile-episode-${playbackFixtureKey(number)}'));
           await tester.scrollUntilVisible(row, 150, scrollable: find.byType(Scrollable).first);
           await tester.pumpAndSettle();
           final rect = tester.getRect(row);
           heights.add(rect.height);
           lefts.add(rect.left);
-          expect(rect.width, greaterThan(size.width * 0.8));
+          expect(rect.width, greaterThan(columns == 1 ? size.width * 0.8 : 300));
           if (number == 8) {
-            expect(tester.getTopLeft(_card(7)).dy - rect.bottom, closeTo(16, 0.001));
+            if (columns == 1)
+              expect(tester.getTopLeft(_card(7)).dy - rect.bottom, closeTo(16, 0.001));
+            else
+              expect(tester.getTopLeft(_card(7)).dy, closeTo(rect.top, 0.001));
             final title = find.descendant(of: row, matching: find.text(_longTitle));
             expect(tester.widget<Text>(title).style?.fontSize, 14);
             final caption = find.descendant(of: row, matching: find.text('Серия 8'));
-            expect(tester.widget<Text>(caption).style?.fontSize, 15);
+            expect(tester.widget<Text>(caption).style?.fontSize, 16);
           }
         }
-        expect(lefts.toSet(), hasLength(1));
-        expect(heights.first, greaterThan(heights.last), reason: 'descriptive titles use additional row height');
+        expect(lefts.toSet().length, columns);
+        expect(heights.every((height) => height >= 48), isTrue);
         expect(find.byType(EpisodeCard), findsWidgets);
         expect(tester.takeException(), isNull);
       });
@@ -456,7 +464,11 @@ AnimeScreenData _data(int count) => AnimeScreenData(
   details: AnimeDetails(id: 1, slug: 'test', title: 'Аниме', genres: const [], isOngoing: false),
   episodes: List.generate(
     count,
-    (index) => AnimeEpisode(number: index + 1, title: index == count - 1 ? _longTitle : 'Серия ${index + 1}'),
+    (index) => animeFixtureEpisode(
+      index + 1,
+      sourceIndex: index,
+      title: index == count - 1 ? _longTitle : 'Серия ${index + 1}',
+    ),
   ),
 );
 

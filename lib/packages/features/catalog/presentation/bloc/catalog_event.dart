@@ -26,3 +26,20 @@ final class CatalogMoreRequested extends CatalogEvent {
 
   const CatalogMoreRequested({this.retry = false, this.canStart});
 }
+
+@immutable
+final class CatalogFavoriteChanged extends CatalogEvent {
+  final int animeId;
+  final bool favorite;
+  final bool Function() canStart;
+
+  const CatalogFavoriteChanged({required this.animeId, required this.favorite, required this.canStart});
+}
+
+@immutable
+final class CatalogFavoriteRefreshRequested extends CatalogEvent {
+  final bool Function()? canStart;
+  final bool retry;
+
+  const CatalogFavoriteRefreshRequested({this.canStart, this.retry = false});
+}

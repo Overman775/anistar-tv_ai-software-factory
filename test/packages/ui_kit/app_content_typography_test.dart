@@ -5,56 +5,50 @@ import 'package:ui_kit/ui_kit.dart';
 import '../../support/test_app.dart';
 
 void main() {
-  for (final mobile in [false, true]) {
-    testWidgets('local content roles preserve theme identity and the 14 pixel floor mobile=$mobile', (tester) async {
-      final child = Builder(
-        builder: (context) {
-          final text = Theme.of(context).textTheme;
-          final roles = [
-            (AppContentTypography.cardTitleOf(context), text.titleSmall),
-            (AppContentTypography.cardCaptionOf(context), mobile ? text.labelMedium : text.labelLarge),
-            (AppContentTypography.detailTitleOf(context), mobile ? text.headlineSmall : text.headlineMedium),
-            (AppContentTypography.detailTitleOf(context, wide: true), mobile ? text.headlineSmall : text.headlineLarge),
-            (AppContentTypography.descriptionOf(context), mobile ? text.bodyMedium : text.bodyLarge),
-            (AppContentTypography.sectionTitleOf(context), mobile ? text.titleLarge : text.headlineSmall),
-            (AppContentTypography.episodeTitleOf(context), mobile ? text.bodyLarge : text.titleMedium),
-            (AppContentTypography.episodeCaptionOf(context), mobile ? text.bodyMedium : text.labelMedium),
-          ];
-          for (final (index, (role, base)) in roles.indexed) {
-            if (role == null || base == null) {
-              fail('Production theme must provide every content role');
-            }
-            final size = role.fontSize;
-            final baseSize = base.fontSize;
-            if (size == null || baseSize == null) {
-              fail('Content roles must have an explicit logical font size');
-            }
-            expect(size, greaterThanOrEqualTo(14));
-            if (mobile) {
-              expect(baseSize - size, inInclusiveRange(0, 2));
-            } else {
-              final bounds = [(15, 15), (15, 15), (22, 26), (22, 26), (16, 18), (20, 24), (16, 18), (14, 16)];
-              expect(size, inInclusiveRange(bounds[index].$1, bounds[index].$2));
-            }
-            var expectedHeight = base.height;
-            if (!mobile && (index == 2 || index == 3)) expectedHeight = 1.16;
-            if (!mobile && index == 4) expectedHeight = 1.5;
-            expect(role.height, expectedHeight);
-            expect(role.copyWith(fontSize: base.fontSize, height: base.height), base);
-            if (base.fontSize == 14) {
-              expect(size, 14, reason: 'existing minimum-size roles must remain unchanged');
-            }
-          }
-          expect(text.titleMedium?.fontSize, mobile ? 16 : 19, reason: 'global controls keep the theme scale');
-
-          return const SizedBox.shrink();
-        },
+  for (final (size, dpr, expected) in [
+    (const Size(640, 360), 1.0, 16.38),
+    (const Size(960, 540), 1.0, 16.38),
+    (const Size(960, 540), 2.0, 16.38),
+    (const Size(1280, 720), 1.0, 18.0),
+    (const Size(1920, 1080), 1.0, 27.0),
+  ]) {
+    testWidgets('TV body role uses logical viewport $size at DPR $dpr', (tester) async {
+      await pumpTvApp(
+        tester,
+        Builder(
+          builder: (context) {
+            final style = AppTypography.descriptionOf(context) ?? (throw StateError('Missing body style'));
+            final fontSize = style.fontSize ?? (throw StateError('Missing body size'));
+            expect(style.fontSize, closeTo(expected, 0.001));
+            expect(style.height, closeTo(28 / 18, 0.001));
+            expect(MediaQuery.textScalerOf(context).scale(fontSize), closeTo(expected * 1.3, 0.001));
+            return const SizedBox.shrink();
+          },
+        ),
+        size: size,
+        devicePixelRatio: dpr,
+        textScale: 1.3,
       );
-      if (mobile) {
-        await pumpMobileApp(tester, child);
-      } else {
-        await pumpTvApp(tester, child);
-      }
+    });
+  }
+
+  for (final size in [const Size(390, 844), const Size(844, 390)]) {
+    testWidgets('mobile body remains 16 before system scaling at $size', (tester) async {
+      await pumpMobileApp(
+        tester,
+        Builder(
+          builder: (context) {
+            final style = AppTypography.descriptionOf(context) ?? (throw StateError('Missing body style'));
+            final fontSize = style.fontSize ?? (throw StateError('Missing body size'));
+            expect(style.fontSize, 16);
+            expect(style.height, 24 / 16);
+            expect(MediaQuery.textScalerOf(context).scale(fontSize), 32);
+            return const SizedBox.shrink();
+          },
+        ),
+        size: size,
+        textScale: 2,
+      );
     });
   }
 }

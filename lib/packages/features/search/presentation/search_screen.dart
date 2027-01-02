@@ -10,17 +10,18 @@ import 'package:ui_kit/ui_kit.dart';
 import '../../auth/auth_providers.dart';
 import '../../catalog/domain/models/anime_summary.dart';
 import '../../catalog/domain/models/catalog_filter.dart';
+import '../../catalog/presentation/poster_press_intent.dart';
 import '../../catalog/presentation/widgets/anime_card.dart';
 import '../../catalog/presentation/widgets/catalog_inspector.dart';
+import '../../catalog/presentation/widgets/catalog_inspector_copy.dart';
 import '../../catalog/presentation/widgets/catalog_layout.dart';
 import '../../catalog/presentation/widgets/catalog_poster_rail.dart';
 import '../../catalog/presentation/widgets/catalog_rail_motion.dart';
 import '../../catalog/presentation/widgets/catalog_tail.dart';
-import '../../favorites/favorite_catalog_status_provider.dart';
 import '../../favorites/favorites_providers.dart';
 import '../../favorites/presentation/favorite_actions_sheet.dart';
-import '../../favorites/presentation/favorite_button.dart';
 import '../domain/search_repository.dart';
+import '../domain/search_rules.dart';
 import '../search_providers.dart';
 import 'search_bloc.dart';
 import 'search_feedback.dart';
@@ -29,7 +30,6 @@ import 'search_loading.dart';
 class SearchScreen extends ConsumerStatefulWidget {
   const SearchScreen({
     required this.onAnimeTap,
-    this.onWatchAnime,
     this.onOpenNavigation,
     this.onFilterSelected,
     this.active = true,
@@ -37,7 +37,6 @@ class SearchScreen extends ConsumerStatefulWidget {
   });
 
   final ValueChanged<AnimeSummary> onAnimeTap;
-  final ValueChanged<AnimeSummary>? onWatchAnime;
   final VoidCallback? onOpenNavigation;
   final ValueChanged<CatalogFilter>? onFilterSelected;
   final bool active;
@@ -54,8 +53,7 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
   final _clear = FocusNode(debugLabel: 'Очистить запрос');
   final _submit = FocusNode(debugLabel: 'Найти');
   final _retry = FocusNode(debugLabel: 'Повторить загрузку');
-  final _watch = FocusNode(debugLabel: 'Смотреть');
-  final _favorite = FocusNode(debugLabel: 'Избранное тайтла');
+  final _clearHistory = FocusNode(debugLabel: 'Очистить всю историю');
   final _lastGenre = FocusNode();
   bool _inspectImmediately = false;
   bool _routeCurrent = true;
@@ -67,6 +65,7 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
   late final _railMotion = CatalogRailMotion(_scroll, this);
   final Map<int, FocusNode> _cards = {};
   final Map<String, FocusNode> _history = {};
+  final Map<String, FocusNode> _historyRemove = {};
   bool _editing = false;
   PhysicalKeyboardKey? _editingBackKey;
   bool _keyboardRequestPending = false;
@@ -75,6 +74,8 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
   int? _pendingForward;
   Size? _lastViewport;
   bool _reanchorPending = false;
+  bool _focusResultsOnCompletion = false;
+  List<AnimeSummary> _suggestions = const [];
 
   bool get _resultsActive => mounted && widget.active && _routeCurrent;
 
@@ -86,16 +87,24 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
     _query.addListener(_inputChanged);
     _field.addListener(_fieldChanged);
     _scroll.addListener(_loadMore);
-    _watch.addListener(_revealAction);
-    _favorite.addListener(_revealAction);
     if (widget.active) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _enterSearch());
     }
   }
 
-  void _inputChanged() => setState(() => _retryCardId = null);
+  void _inputChanged() {
+    setState(() {
+      _retryCardId = null;
+      _focusResultsOnCompletion = false;
+    });
+    if (_bloc.state.error == SearchError.validation) _bloc.add(SearchValidationEdited(_query.text));
+  }
+
   void _fieldChanged() {
-    if (!_field.hasFocus) _editingBackKey = null;
+    if (!_field.hasFocus) {
+      _editingBackKey = null;
+      _focusResultsOnCompletion = false;
+    }
     setState(() => _editing = _field.hasFocus && _editing);
   }
 
@@ -113,8 +122,10 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
       _selectedId = null;
       _inspectImmediately = false;
       _returnToPoster = false;
+      _focusResultsOnCompletion = false;
       _pendingForward = null;
       _retryScrollOffset = null;
+      _suggestions = const [];
     });
   }
 
@@ -198,28 +209,43 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
     }
     finishEditing();
     _field.requestFocus();
-    _selectedId = null;
-    _inspectImmediately = false;
+    final submitted = _query.text.trim();
+    final current = _bloc.state;
+    final samePage =
+        submitted == current.query && (current.status == SearchStatus.ready || current.status == SearchStatus.loading);
+    _focusResultsOnCompletion = SearchRules.hasValidQueryLength(submitted);
+    if (!samePage) {
+      _selectedId = null;
+      _inspectImmediately = false;
+    }
     _pendingForward = null;
     _railMotion
       ..stop()
       ..cancelFocus();
-    if (_scroll.hasClients) {
+    if (!samePage && _scroll.hasClients) {
       _scroll.jumpTo(0);
     }
-    _bloc.add(SearchSubmitted(_query.text));
+    _bloc.add(SearchSubmitted(submitted));
+    if (samePage && current.status == SearchStatus.ready && current.items.isNotEmpty && _focusResultsOnCompletion) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_focusResultsOnCompletion && _resultsActive && _field.hasPrimaryFocus && _bloc.state.query == submitted) {
+          _focusBody();
+        }
+      });
+    }
   }
 
   void _loadMore() {
     if (_resultsActive &&
         _scroll.hasClients &&
         _scroll.position.axis == Axis.vertical &&
-        _scroll.position.extentAfter < 400) {
+        _scroll.position.extentAfter <= 400) {
       _bloc.add(const SearchMoreRequested());
     }
   }
 
   void _focusBody() {
+    _focusResultsOnCompletion = false;
     final state = _bloc.state;
     final items = state.items;
     if (items.isNotEmpty) {
@@ -288,7 +314,14 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
       final nodes = [_field, if (_query.text.isNotEmpty) _clear, _submit];
       final index = nodes.indexWhere((focus) => focus.hasFocus);
       if (key == LogicalKeyboardKey.arrowDown) {
-        _focusBody();
+        final state = _bloc.state;
+        if (_submit.hasFocus &&
+            state.history.isNotEmpty &&
+            (state.status == SearchStatus.idle || _validationMessage(state) != null)) {
+          _clearHistory.requestFocus();
+        } else {
+          _focusBody();
+        }
       } else if (key == LogicalKeyboardKey.arrowUp) {
         _field.requestFocus();
       } else if (key == LogicalKeyboardKey.arrowLeft && index == 0) {
@@ -347,7 +380,7 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
       if (key == LogicalKeyboardKey.arrowUp) {
         _railMotion.cancelFocus();
         _pendingForward = null;
-        _focusWatch();
+        _focusUpper();
       } else if (key == LogicalKeyboardKey.arrowLeft) {
         if (index == 0) {
           _railMotion.cancelFocus();
@@ -372,49 +405,36 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
     return KeyEventResult.handled;
   }
 
-  void _focusWatch() {
+  void _focusUpper() {
     final selected = _selectedId;
+    final source = FocusManager.instance.primaryFocus;
     setState(() => _inspectImmediately = true);
-    if (_watch.canRequestFocus) {
-      _watch.requestFocus();
-    } else {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_resultsActive && _inspectImmediately && _selectedId == selected) _watch.requestFocus();
-      });
-    }
-  }
-
-  void _revealAction() {
-    final node = _watch.hasFocus ? _watch : _favorite;
-    if (!node.hasFocus) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (node.context case final target? when _resultsActive && node.hasFocus) {
-        unawaited(Scrollable.ensureVisible(target, duration: AppMotion.durationOf(target, AppMotion.fast)));
+      if (!_resultsActive ||
+          !_inspectImmediately ||
+          _selectedId != selected ||
+          FocusManager.instance.primaryFocus != source)
+        return;
+      final origin = source?.rect.center;
+      final genres = FocusScope.of(context).traversalDescendants.where((node) {
+        final target = node.context;
+        return node.canRequestFocus &&
+            target != null &&
+            target.findAncestorWidgetOfExactType<CatalogInspectorCopy>() != null &&
+            target.findAncestorWidgetOfExactType<AppButton>() != null;
+      }).toList();
+      if (genres.isEmpty || origin == null) {
+        _field.requestFocus();
+        return;
       }
+      genres.sort((a, b) {
+        final vertical = b.rect.center.dy.compareTo(a.rect.center.dy);
+        return vertical != 0
+            ? vertical
+            : (a.rect.center.dx - origin.dx).abs().compareTo((b.rect.center.dx - origin.dx).abs());
+      });
+      genres.first.requestFocus();
     });
-  }
-
-  KeyEventResult _actionKey(KeyEvent event) {
-    final key = event.logicalKey;
-    if (key != LogicalKeyboardKey.arrowDown &&
-        key != LogicalKeyboardKey.arrowUp &&
-        key != LogicalKeyboardKey.arrowLeft &&
-        key != LogicalKeyboardKey.arrowRight) {
-      return KeyEventResult.ignored;
-    }
-    if (event is KeyDownEvent || event is KeyRepeatEvent) {
-      if (key == LogicalKeyboardKey.arrowDown) {
-        _focusBody();
-      } else if (key == LogicalKeyboardKey.arrowUp) {
-        (_lastGenre.context != null && _lastGenre.canRequestFocus ? _lastGenre : _field).requestFocus();
-      } else if (key == LogicalKeyboardKey.arrowLeft && _favorite.hasFocus) {
-        _watch.requestFocus();
-      } else if (key == LogicalKeyboardKey.arrowRight && _favorite.context != null && _favorite.canRequestFocus) {
-        _favorite.requestFocus();
-      }
-    }
-
-    return KeyEventResult.handled;
   }
 
   KeyEventResult _retryKey(KeyEvent event) {
@@ -454,7 +474,23 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
   }
 
   void _searchStateChanged(BuildContext context, SearchState state) {
+    if (state.status == SearchStatus.ready && state.items.isNotEmpty) {
+      _suggestions = List.unmodifiable(state.items);
+    }
     if (!_resultsActive) return;
+    if (_focusResultsOnCompletion && state.status == SearchStatus.ready && state.items.isNotEmpty) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_focusResultsOnCompletion &&
+            _resultsActive &&
+            _field.hasPrimaryFocus &&
+            _bloc.state.query == state.query &&
+            _bloc.state.status == SearchStatus.ready) {
+          _focusBody();
+        }
+      });
+    } else if (state.status == SearchStatus.error || state.status == SearchStatus.ready && state.items.isEmpty) {
+      _focusResultsOnCompletion = false;
+    }
     if (_retry.hasFocus && state.status == SearchStatus.ready && !state.loadingMore && state.message == null) {
       _restoreRetryCard();
     }
@@ -480,48 +516,106 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
     });
   }
 
-  void _openAnime(AnimeSummary anime, {bool watch = false}) {
+  void _openAnime(AnimeSummary anime) {
     _pendingForward = null;
     _selectedId = anime.id;
-    final open = watch ? widget.onWatchAnime ?? widget.onAnimeTap : widget.onAnimeTap;
-    open(anime);
-  }
-
-  void _watchSelected() {
-    if (!_resultsActive) return;
-    final items = _bloc.state.items;
-    final selected = items.where((item) => item.id == _selectedId).firstOrNull ?? items.firstOrNull;
-    if (selected == null) return;
     _returnToPoster = true;
-    _openAnime(selected, watch: true);
+    widget.onAnimeTap(anime);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_resultsActive) _returnToPoster = false;
     });
   }
 
-  KeyEventResult _historyKey(KeyEvent event, int index) {
-    if (event.logicalKey == LogicalKeyboardKey.arrowUp && index == 0) {
+  KeyEventResult _historyKey(KeyEvent event, int index, {bool remove = false}) {
+    if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
       if (event is KeyDownEvent || event is KeyRepeatEvent) {
-        _field.requestFocus();
+        _clearHistory.requestFocus();
       }
 
       return KeyEventResult.handled;
     }
-    if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+    if (event.logicalKey == LogicalKeyboardKey.arrowLeft && index == 0 && !remove) {
       if (event is KeyDownEvent || event is KeyRepeatEvent) {
         widget.onOpenNavigation?.call();
       }
 
       return KeyEventResult.handled;
     }
+    if (event.logicalKey == LogicalKeyboardKey.arrowLeft || event.logicalKey == LogicalKeyboardKey.arrowRight) {
+      if (event is KeyDownEvent || event is KeyRepeatEvent) {
+        final items = _bloc.state.history;
+        if (event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+          final target = remove ? _history[items[index]] : _historyRemove[items[index - 1]];
+          target?.requestFocus();
+        } else if (!remove) {
+          _historyRemove[items[index]]?.requestFocus();
+        } else if (index + 1 < items.length) {
+          _history[items[index + 1]]?.requestFocus();
+        }
+      }
+      return KeyEventResult.handled;
+    }
+    if (event.logicalKey == LogicalKeyboardKey.arrowDown && _suggestions.isNotEmpty) {
+      if (event is KeyDownEvent || event is KeyRepeatEvent) _cards[_suggestions.first.id]?.requestFocus();
+      return KeyEventResult.handled;
+    }
 
     return KeyEventResult.ignored;
+  }
+
+  void _removeHistory(SearchState state, int index) {
+    final removed = state.history[index];
+    final remaining = [...state.history]..removeAt(index);
+    _bloc.add(SearchHistoryChanged(remove: removed));
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_resultsActive) return;
+      if (remaining.isEmpty) {
+        _field.requestFocus();
+      } else {
+        _history[remaining[index.clamp(0, remaining.length - 1)]]?.requestFocus();
+      }
+    });
+  }
+
+  Future<void> _confirmClearHistory() async {
+    final confirmed = await showAppActionSheet<bool>(
+      context: context,
+      builder: (sheetContext) => AppActionSheet(
+        title: 'Очистить историю поиска?',
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            AppButton(
+              autofocus: true,
+              variant: AppButtonVariant.neutral,
+              label: 'Отмена',
+              onPressed: () => Navigator.of(sheetContext).pop(false),
+            ),
+            const SizedBox(height: AppSpacing.sm),
+            AppButton(
+              variant: AppButtonVariant.danger,
+              label: 'Очистить всё',
+              onPressed: () => Navigator.of(sheetContext).pop(true),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    _bloc.add(const SearchHistoryChanged());
+    if (AppLayoutScope.isTvOf(context)) {
+      _field.requestFocus();
+    } else {
+      FocusScope.of(context).unfocus();
+      unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
+    }
   }
 
   String? _validationMessage(SearchState state) => state.error == SearchError.validation ? state.message : null;
 
   Widget _feedback(SearchState state) => SearchFeedback(
-    icon: state.status == SearchStatus.error ? Icons.error_outline_rounded : Icons.search,
+    icon: state.status == SearchStatus.error ? AppIconType.circleAlert : AppIconType.search,
     title: switch (state.status) {
       SearchStatus.error => 'Поиск недоступен',
       SearchStatus.idle => 'Что будем смотреть?',
@@ -550,7 +644,6 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
     final selected = state.items.where((item) => item.id == _selectedId).firstOrNull ?? state.items.first;
     final canUseAccount = ref.watch(authAccessProvider).canUseAccount;
     final favorites = ref.watch(favoritesControllerProvider);
-    final favoriteIds = watchFavoriteMembership(ref, state.items, active: _resultsActive && canUseAccount);
     final failure = state.message;
     final bloc = _bloc;
     final retryVisible = failure != null || state.loadingMore && _retry.hasFocus;
@@ -570,16 +663,7 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
               }
             },
       onGenreTop: (_) => _field.requestFocus(),
-      onGenreBottom: _watch.requestFocus,
-      actions: _inspectorActions(
-        selected,
-        canUseAccount,
-        favorites.confirmedStatus(
-          selected.id,
-          reported: selected.isFavorite,
-          listed: favoriteIds.contains(selected.id),
-        ),
-      ),
+      onGenreBottom: _focusBody,
       rail: CatalogPosterRail(
         controller: _scroll,
         heading: _resultCount(context, state),
@@ -613,11 +697,7 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
             anime: anime,
             rail: true,
             selected: anime.id == selected.id,
-            isFavorite: favorites.confirmedStatus(
-              anime.id,
-              reported: anime.isFavorite,
-              listed: favoriteIds.contains(anime.id),
-            ),
+            isFavorite: favorites.confirmedStatus(anime.id, reported: anime.isFavorite),
             showFavorite: canUseAccount,
             focusNode: focus,
             onFocusChanged: (focused) {
@@ -639,33 +719,6 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
     );
   }
 
-  Widget _inspectorActions(AnimeSummary anime, bool account, bool? favorite) => Focus(
-    canRequestFocus: false,
-    onKeyEvent: (_, event) => _actionKey(event),
-    child: Wrap(
-      spacing: AppSpacing.sm,
-      runSpacing: AppSpacing.sm,
-      children: [
-        AppButton(
-          label: 'Смотреть',
-          focusNode: _watch,
-          minHeight: CatalogLayout.inspectorActionMinHeight,
-          adaptiveTv: true,
-          icon: AppIcon(AppIconType.play, size: 2.78.vmin.clamp(18.0, 20.0)),
-          onPressed: _watchSelected,
-        ),
-        if (account)
-          FavoriteButton(
-            animeId: anime.id,
-            slug: anime.slug,
-            initialFavorite: favorite,
-            focusNode: _favorite,
-            minHeight: CatalogLayout.inspectorActionMinHeight,
-          ),
-      ],
-    ),
-  );
-
   Widget _mobileResults(SearchState state) => LayoutBuilder(
     builder: (context, constraints) {
       final inset = AppLayoutScope.horizontalPaddingOf(context);
@@ -675,12 +728,12 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
         available,
         scale,
         landscape: MediaQuery.orientationOf(context) == Orientation.landscape,
+        expandedCatalog: true,
       );
       const gap = CatalogLayout.mobilePosterGap;
       final width = (available - (columns - 1) * gap) / columns;
       final account = ref.watch(authAccessProvider).canUseAccount;
       final favorites = ref.watch(favoritesControllerProvider);
-      final favoriteIds = watchFavoriteMembership(ref, state.items, active: _resultsActive && account);
 
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -705,29 +758,37 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
                         SizedBox(
                           width: width,
                           height: width / AppSizes.posterRatio,
-                          child: Builder(
-                            builder: (cardContext) => MediaCard(
-                              key: ValueKey('search-card-${anime.id}'),
-                              focusNode: _cardFocus(anime),
-                              label: anime.title,
-                              showCaption: false,
-                              showBookmark:
-                                  account &&
-                                  favorites.confirmedStatus(
-                                        anime.id,
-                                        reported: anime.isFavorite,
-                                        listed: favoriteIds.contains(anime.id),
-                                      ) ==
-                                      true,
-                              imageUrl: anime.posterUri?.toString(),
-                              heroTag: 'anime-poster-${anime.id}',
-                              onPressed: () => _openAnime(anime),
-                              onLongPressed: () => unawaited(
-                                showFavoriteActions(
-                                  cardContext,
-                                  animeId: anime.id,
-                                  slug: anime.slug,
-                                  title: anime.title,
+                          child: Focus(
+                            focusNode: _cardFocus(anime),
+                            onKeyEvent: (_, event) {
+                              if (event.logicalKey != LogicalKeyboardKey.enter &&
+                                  event.logicalKey != LogicalKeyboardKey.select &&
+                                  event.logicalKey != LogicalKeyboardKey.numpadEnter)
+                                return KeyEventResult.ignored;
+                              if (event is KeyDownEvent) _openAnime(anime);
+                              return KeyEventResult.handled;
+                            },
+                            child: Builder(
+                              builder: (cardContext) => PosterPressIntent(
+                                onLongPressed: () => unawaited(
+                                  showFavoriteActions(
+                                    cardContext,
+                                    animeId: anime.id,
+                                    slug: anime.slug,
+                                    title: anime.title,
+                                  ),
+                                ),
+                                builder: (context, guardedLongPress) => MediaCard(
+                                  key: ValueKey('search-card-${anime.id}'),
+                                  label: anime.title,
+                                  showCaption: false,
+                                  showBookmark:
+                                      account &&
+                                      favorites.confirmedStatus(anime.id, reported: anime.isFavorite) == true,
+                                  imageUrl: anime.posterUri?.toString(),
+                                  heroTag: 'anime-poster-${anime.id}',
+                                  onPressed: () => _openAnime(anime),
+                                  onLongPressed: guardedLongPress,
                                 ),
                               ),
                             ),
@@ -764,8 +825,9 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
     final title = Text('Последние запросы', style: Theme.of(context).textTheme.titleLarge);
     final clear = TextButton(
       style: TextButton.styleFrom(minimumSize: Size(0, control)),
-      onPressed: () => _bloc.add(const SearchHistoryChanged()),
-      child: const Text('Очистить'),
+      focusNode: _clearHistory,
+      onPressed: () => unawaited(_confirmClearHistory()),
+      child: const Text('Очистить всё'),
     );
     if (!tv && MediaQuery.textScalerOf(context).scale(16) > 16) {
       return OverflowBar(
@@ -785,46 +847,137 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
 
   Widget _recent(SearchState state) {
     final tv = AppLayoutScope.isTvOf(context);
+    final account = ref.watch(authAccessProvider).canUseAccount;
+    final favorites = ref.watch(favoritesControllerProvider);
     final control = tv ? AppSizes.adaptiveTvControl : AppSizes.touchControl;
     final glyph = tv ? 2.78.vmin.clamp(18.0, 20.0) : 24.0;
+    final mobileItemWidth = (MediaQuery.sizeOf(context).width - AppSpacing.lg * 2).clamp(0.0, 260.0);
+    final labelStyle = AppTypography.actionTextOf(context)?.copyWith(fontWeight: FontWeight.w700);
+    Size labelSize(String label) {
+      final painter = TextPainter(
+        text: TextSpan(text: label, style: labelStyle),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+        locale: Localizations.maybeLocaleOf(context),
+        maxLines: 1,
+      )..layout();
+      final size = painter.size;
+      painter.dispose();
+      return size;
+    }
 
+    final rowHeight = state.history.fold<double>(control, (height, query) {
+      final measured = labelSize(query).height + 2 * AppSpacing.md;
+      return measured > height ? measured : height;
+    });
+    Widget historyItem(int index) {
+      final query = state.history[index];
+      return SizedBox(
+        width: tv ? labelSize(query).width + control + AppSpacing.xs + 2 * AppSpacing.lg : mobileItemWidth,
+        child: Row(
+          children: [
+            Expanded(
+              child: Focus(
+                canRequestFocus: false,
+                onKeyEvent: (_, event) => _historyKey(event, index),
+                child: AppButton(
+                  key: ValueKey('search-recent-$index'),
+                  focusNode: _history.putIfAbsent(query, FocusNode.new),
+                  variant: AppButtonVariant.neutral,
+                  adaptiveTv: tv,
+                  label: query,
+                  onPressed: () => _search(query),
+                ),
+              ),
+            ),
+            const SizedBox(width: AppSpacing.xs),
+            Focus(
+              canRequestFocus: false,
+              onKeyEvent: (_, event) => _historyKey(event, index, remove: true),
+              child: IconButton(
+                key: ValueKey('search-remove-$index'),
+                focusNode: _historyRemove.putIfAbsent(query, FocusNode.new),
+                tooltip: 'Удалить запрос $query',
+                constraints: BoxConstraints.tightFor(width: control, height: control),
+                onPressed: () => _removeHistory(state, index),
+                icon: AppIcon(AppIconType.x, size: glyph),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final items = [for (var index = 0; index < state.history.length; index++) historyItem(index)];
     return SingleChildScrollView(
       controller: _scroll,
       padding: const EdgeInsets.all(AppSpacing.lg),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          _recentHeader(context),
-          for (var index = 0; index < state.history.length; index++)
-            Padding(
-              padding: const EdgeInsets.only(top: AppSpacing.sm),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Focus(
-                      canRequestFocus: false,
-                      onKeyEvent: (_, event) => _historyKey(event, index),
-                      child: AppButton(
-                        key: ValueKey('search-recent-$index'),
-                        focusNode: _history.putIfAbsent(state.history[index], FocusNode.new),
-                        variant: AppButtonVariant.neutral,
-                        adaptiveTv: tv,
-                        label: state.history[index],
-                        onPressed: () => _search(state.history[index]),
+          Focus(
+            canRequestFocus: false,
+            onKeyEvent: (_, event) {
+              if (event is KeyDownEvent || event is KeyRepeatEvent) {
+                if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+                  _submit.requestFocus();
+                  return KeyEventResult.handled;
+                }
+                if (event.logicalKey == LogicalKeyboardKey.arrowDown && state.history.isNotEmpty) {
+                  _history[state.history.first]?.requestFocus();
+                  return KeyEventResult.handled;
+                }
+              }
+              return KeyEventResult.ignored;
+            },
+            child: _recentHeader(context),
+          ),
+          const SizedBox(height: AppSpacing.sm),
+          if (tv)
+            SizedBox(
+              height: rowHeight + AppSpacing.sm,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: items.length,
+                itemBuilder: (_, index) => items[index],
+                separatorBuilder: (_, _) => const SizedBox(width: AppSpacing.sm),
+              ),
+            )
+          else
+            Wrap(spacing: AppSpacing.sm, runSpacing: AppSpacing.sm, children: items),
+          if (_suggestions.isNotEmpty) ...[
+            const SizedBox(height: AppSpacing.lg),
+            Text('Можно посмотреть', style: Theme.of(context).textTheme.titleLarge),
+            const SizedBox(height: AppSpacing.sm),
+            SizedBox(
+              height: 180,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: _suggestions.length,
+                separatorBuilder: (_, _) => const SizedBox(width: AppSpacing.sm),
+                itemBuilder: (context, index) {
+                  final anime = _suggestions[index];
+                  return SizedBox(
+                    width: 120,
+                    child: PosterPressIntent(
+                      onLongPressed: () => unawaited(
+                        showFavoriteActions(context, animeId: anime.id, slug: anime.slug, title: anime.title),
+                      ),
+                      builder: (context, guardedLongPress) => MediaCard(
+                        focusNode: _cardFocus(anime),
+                        label: anime.title,
+                        imageUrl: anime.posterUri?.toString(),
+                        showBookmark:
+                            account && favorites.confirmedStatus(anime.id, reported: anime.isFavorite) == true,
+                        onPressed: () => _openAnime(anime),
+                        onLongPressed: guardedLongPress,
                       ),
                     ),
-                  ),
-                  const SizedBox(width: AppSpacing.sm),
-                  IconButton(
-                    key: ValueKey('search-remove-$index'),
-                    tooltip: 'Удалить запрос ${state.history[index]}',
-                    constraints: BoxConstraints.tightFor(width: control, height: control),
-                    onPressed: () => _bloc.add(SearchHistoryChanged(remove: state.history[index])),
-                    icon: AppIcon(AppIconType.x, size: glyph),
-                  ),
-                ],
+                  );
+                },
               ),
             ),
+          ],
         ],
       ),
     );
@@ -837,6 +990,7 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
     _routeCurrent = (ModalRoute.isCurrentOf(context) ?? true) && TickerMode.valuesOf(context).enabled;
     if (!_routeCurrent) {
       _pendingForward = null;
+      _focusResultsOnCompletion = false;
       _railMotion
         ..stop()
         ..cancelFocus();
@@ -885,10 +1039,10 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
       WidgetsBinding.instance.addPostFrameCallback((_) => _enterSearch());
     } else if (!widget.active && oldWidget.active) {
       _pendingForward = null;
+      _focusResultsOnCompletion = false;
       _railMotion
         ..stop()
         ..cancelFocus();
-      _bloc.add(const SearchSuspended());
       if (_editing) {
         _editing = false;
         unawaited(SystemChannels.textInput.invokeMethod<void>('TextInput.hide'));
@@ -906,14 +1060,13 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
     _clear.dispose();
     _submit.dispose();
     _retry.dispose();
-    _watch.dispose();
-    _favorite.dispose();
+    _clearHistory.dispose();
     _lastGenre.dispose();
     _railMotion
       ..cancelFocus()
       ..dispose();
     _scroll.dispose();
-    for (final node in _cards.values.followedBy(_history.values)) {
+    for (final node in _cards.values.followedBy(_history.values).followedBy(_historyRemove.values)) {
       node.dispose();
     }
     super.dispose();
@@ -928,6 +1081,15 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
       final fieldStyle = AppTypography.searchFieldOf(context);
       final gap = tv ? AppSpacing.adaptiveTvControlGap : AppSpacing.sm;
       final glyph = tv ? 2.78.vmin.clamp(18.0, 20.0) : 20.0;
+      final clearStyle = tv
+          ? ButtonStyle(
+              backgroundBuilder: (context, states, child) => AppFocusBorder(
+                focused: states.contains(WidgetState.focused),
+                immediateStroke: true,
+                child: child ?? const SizedBox.shrink(),
+              ),
+            )
+          : null;
 
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -966,6 +1128,7 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
                             suffixIconConstraints: tv ? BoxConstraints.tightFor(width: height, height: height) : null,
                             suffixIcon: IconButton(
                               key: const ValueKey('search-clear'),
+                              style: clearStyle,
                               focusNode: _clear,
                               tooltip: 'Очистить запрос',
                               constraints: tv ? BoxConstraints.tightFor(width: height, height: height) : null,
@@ -973,6 +1136,7 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
                                   ? null
                                   : () {
                                       _query.clear();
+                                      _bloc.add(const SearchSubmitted(''));
                                       _field.requestFocus();
                                     },
                               icon: AppIcon(AppIconType.x, size: glyph),
@@ -987,6 +1151,7 @@ class SearchScreenState extends ConsumerState<SearchScreen> with SingleTickerPro
                     focusNode: _submit,
                     icon: AppIcon(AppIconType.search, size: glyph),
                     label: 'Найти',
+                    focusMotion: AppButtonFocusMotion.search,
                     minHeight: height,
                     adaptiveTv: tv,
                     onPressed: _search,

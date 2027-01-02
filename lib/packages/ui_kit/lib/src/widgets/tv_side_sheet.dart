@@ -16,6 +16,8 @@ class TvSideSheet extends StatelessWidget {
     this.closeOnLeft = true,
     this.expandChild = false,
     this.adaptiveTv = false,
+    this.width,
+    this.footer,
     super.key,
   });
 
@@ -25,6 +27,8 @@ class TvSideSheet extends StatelessWidget {
   final bool expandChild;
 
   final bool adaptiveTv;
+  final double? width;
+  final Widget? footer;
 
   ThemeData _theme(BuildContext context) {
     final style = AppFocusStyle.button();
@@ -57,16 +61,15 @@ class TvSideSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final width = adaptiveTv
-        ? math.min(34.38.w.clamp(320.0, 440.0), MediaQuery.sizeOf(context).width)
-        : AppSizes.sideSheet;
+    final requestedWidth = width ?? (adaptiveTv ? 34.38.w.clamp(320.0, 440.0) : AppSizes.sideSheet);
+    final sheetWidth = math.min(requestedWidth, MediaQuery.sizeOf(context).width);
     final inset = adaptiveTv ? 3.34.h.clamp(18.0, 24.0) : AppSpacing.lg;
     final titleStyle = adaptiveTv ? AppTypography.sectionTitleOf(context) : Theme.of(context).textTheme.headlineSmall;
 
     return Align(
       alignment: Alignment.centerRight,
       child: SizedBox(
-        width: width,
+        width: sheetWidth,
         height: double.infinity,
         child: Theme(
           data: _theme(context),
@@ -84,6 +87,7 @@ class TvSideSheet extends StatelessWidget {
                     Text(title, maxLines: 3, overflow: TextOverflow.ellipsis, style: titleStyle),
                     SizedBox(height: inset),
                     if (expandChild) Expanded(child: child) else child,
+                    ?footer,
                   ],
                 ),
               ),

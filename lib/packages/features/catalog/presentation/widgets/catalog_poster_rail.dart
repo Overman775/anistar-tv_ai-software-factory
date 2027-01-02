@@ -172,10 +172,10 @@ class _CatalogPosterRailState extends State<CatalogPosterRail> {
                         child: Align(
                           alignment: Alignment.centerLeft,
                           child: AnimatedScale(
-                            scale: selected ? 1.08 : 0.94,
+                            scale: selected && !AppMotion.reducedOf(context) ? 1.045 : 1,
                             duration: AppMotion.durationOf(
                               context,
-                              selected ? AppMotion.focusBorderEnter : AppMotion.focusBorderExit,
+                              selected ? AppMotion.standard : const Duration(milliseconds: 170),
                             ),
                             curve: selected ? AppMotion.enterCurve : AppMotion.exitCurve,
                             child: SizedBox(

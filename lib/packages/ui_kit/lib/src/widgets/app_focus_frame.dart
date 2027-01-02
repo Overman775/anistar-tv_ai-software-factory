@@ -10,6 +10,7 @@ class AppFocusFrame extends StatelessWidget {
     required this.radius,
     required this.width,
     required this.child,
+    this.immediateStroke = false,
     super.key,
   });
 
@@ -19,10 +20,11 @@ class AppFocusFrame extends StatelessWidget {
   final double width;
   final Widget child;
   final bool active;
+  final bool immediateStroke;
 
   @override
   Widget build(BuildContext context) {
-    if (AppMotion.reducedOf(context)) return _paintFrame(active ? 1 : 0, child);
+    if (AppMotion.reducedOf(context)) return _paintFrame(active ? 1 : 0, child, glow: false);
 
     return TweenAnimationBuilder<double>(
       tween: Tween<double>(begin: 0, end: active ? 1 : 0),
@@ -33,24 +35,29 @@ class AppFocusFrame extends StatelessWidget {
     );
   }
 
-  Widget _paintFrame(double progress, Widget? child) => DecoratedBox(
-    decoration: BoxDecoration(
-      borderRadius: radius,
-      boxShadow: [
-        if (progress > 0)
-          BoxShadow(
-            color: AppPalette.focusGlow.withValues(alpha: AppPalette.focusGlow.a * progress),
-            blurRadius: AppSizes.focusBlur,
-          ),
-      ],
-    ),
-    child: DecoratedBox(
-      position: DecorationPosition.foreground,
+  Widget _paintFrame(double progress, Widget? child, {bool glow = true}) {
+    final currentStroke = active ? color : restingColor;
+    final stroke = immediateStroke ? currentStroke : Color.lerp(restingColor, color, progress) ?? restingColor;
+
+    return DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: radius,
-        border: Border.all(color: Color.lerp(restingColor, color, progress) ?? restingColor, width: width),
+        boxShadow: [
+          if (glow && progress > 0 && (!immediateStroke || active))
+            BoxShadow(
+              color: AppPalette.focusGlow.withValues(alpha: AppPalette.focusGlow.a * progress),
+              blurRadius: AppSizes.focusBlur,
+            ),
+        ],
       ),
-      child: child,
-    ),
-  );
+      child: DecoratedBox(
+        position: DecorationPosition.foreground,
+        decoration: BoxDecoration(
+          borderRadius: radius,
+          border: Border.all(color: stroke, width: width),
+        ),
+        child: child,
+      ),
+    );
+  }
 }

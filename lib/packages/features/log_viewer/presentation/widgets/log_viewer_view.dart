@@ -21,7 +21,7 @@ class _LogViewerViewState extends State<LogViewerView> {
     LogViewerInitialState() || LogViewerLoadingState() => const TvProgressView(label: 'Загружаем логи…'),
     LogViewerLoadedState() => _buildLoadedBody(context, state),
     LogViewerErrorState() => TvStateView(
-      icon: Icons.folder_off_outlined,
+      icon: AppIconType.circleAlert,
       title: 'Логи недоступны',
       message: state.message,
       actionLabel: 'Обновить',
@@ -135,7 +135,7 @@ class _LogViewerViewState extends State<LogViewerView> {
     }
 
     return TvStateView(
-      icon: Icons.description_outlined,
+      icon: AppIconType.list,
       title: isLogListEmpty ? 'Создайте несколько логов' : 'Выберите файл',
       message: isLogListEmpty ? null : 'Содержимое выбранного лога появится здесь.',
     );

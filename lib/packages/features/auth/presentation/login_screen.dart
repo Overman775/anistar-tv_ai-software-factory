@@ -300,40 +300,61 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
             ),
           ],
           const SizedBox(height: AppSpacing.xl),
-          Focus(
-            canRequestFocus: false,
-            onKeyEvent: (_, event) =>
-                _moveFieldFocus(event, _showsDismissAction ? _guestFocus : _submitFocus, _passwordFocus),
-            child: AppButton(
-              key: const ValueKey('login_submit'),
-              focusNode: _submitFocus,
-              busy: busy,
-              enabled: !cancellationRequired,
-              label: busy ? 'Проверяем вход…' : 'Войти',
-              onPressed: () => unawaited(_submit()),
-            ),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final submit = Focus(
+                canRequestFocus: false,
+                onKeyEvent: (_, event) =>
+                    _moveFieldFocus(event, _showsDismissAction ? _guestFocus : _submitFocus, _passwordFocus),
+                child: AppButton(
+                  key: const ValueKey('login_submit'),
+                  focusNode: _submitFocus,
+                  busy: busy,
+                  enabled: !cancellationRequired,
+                  label: busy ? 'Проверяем вход…' : 'Войти',
+                  onPressed: () => unawaited(_submit()),
+                ),
+              );
+              if (!_showsDismissAction) return submit;
+              final dismiss = Focus(
+                canRequestFocus: false,
+                onKeyEvent: (_, event) => _moveFieldFocus(event, _guestFocus, _submitFocus),
+                child: AppButton(
+                  key: const ValueKey('login_guest'),
+                  focusNode: _guestFocus,
+                  variant: AppButtonVariant.neutral,
+                  enabled: widget.canCancel || !busy,
+                  busy: snapshot?.isCancellingSignIn == true,
+                  label: switch (snapshot?.operation) {
+                    AuthOperation.cancellingSignIn => 'Отменяем вход…',
+                    AuthOperation.cancellationFailed => 'Повторить отмену',
+                    _ when widget.canCancel => 'Отмена',
+                    _ => 'Продолжить без входа',
+                  },
+                  onPressed: _dismissLogin,
+                ),
+              );
+              final size = MediaQuery.sizeOf(context);
+              final shortLandscape = size.width > size.height && size.height <= 540 && constraints.maxWidth >= 300;
+              if (shortLandscape) {
+                return Row(
+                  children: [
+                    Expanded(child: submit),
+                    const SizedBox(width: AppSpacing.md),
+                    Expanded(child: dismiss),
+                  ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  submit,
+                  const SizedBox(height: AppSpacing.md),
+                  dismiss,
+                ],
+              );
+            },
           ),
-          if (_showsDismissAction) ...[
-            const SizedBox(height: AppSpacing.md),
-            Focus(
-              canRequestFocus: false,
-              onKeyEvent: (_, event) => _moveFieldFocus(event, _guestFocus, _submitFocus),
-              child: AppButton(
-                key: const ValueKey('login_guest'),
-                focusNode: _guestFocus,
-                variant: AppButtonVariant.neutral,
-                enabled: widget.canCancel || !busy,
-                busy: snapshot?.isCancellingSignIn == true,
-                label: switch (snapshot?.operation) {
-                  AuthOperation.cancellingSignIn => 'Отменяем вход…',
-                  AuthOperation.cancellationFailed => 'Повторить отмену',
-                  _ when widget.canCancel => 'Отмена',
-                  _ => 'Продолжить без входа',
-                },
-                onPressed: _dismissLogin,
-              ),
-            ),
-          ],
         ],
       ),
     );

@@ -12,6 +12,7 @@ import 'package:anistar_tv/packages/features/catalog/presentation/screens/genres
 import 'package:anistar_tv/packages/features/home/presentation/mobile/mobile_home_shell.dart';
 import 'package:anistar_tv/packages/features/player/presentation/screens/player_screen.dart';
 import 'package:anistar_tv/packages/features/player/presentation/widgets/mobile_player_controls.dart';
+import 'package:anistar_tv/packages/features/player/presentation/widgets/player_seek_bar.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -359,9 +360,19 @@ void main() {
     await MobileControls.playerAction(tester, 'player-play');
     await E2eHarness.waitFor(tester, () => !player.value.isPlaying, 'touch pause');
     await E2eHarness.expectScreenAwake(tester, false);
-    // Exercise the timeline's real drag recognizer, rather than calling Slider callbacks.
-    final timeline = find.byKey(const ValueKey('player-timeline'));
+    // Exercise the real pointer drag through the shared timeline.
+    final timeline = find.byType(PlayerSeekBar);
     final timelineRect = tester.getRect(timeline);
+    final beforeCancelledDrag = player.value.position;
+    final cancelled = await tester.startGesture(timelineRect.center - Offset(timelineRect.width * 0.2, 0));
+    await cancelled.moveTo(timelineRect.center);
+    await tester.pump();
+    await tester.binding.handlePopRoute();
+    await cancelled.cancel();
+    await tester.pump();
+    expect(find.byType(PlayerScreen), findsOneWidget, reason: 'first Back cancels an active drag');
+    expect(E2eHarness.requirePlayer(tester), same(player));
+    expect(player.value.position, beforeCancelledDrag, reason: 'cancelled drag must not seek native player');
     final expectedSeek = Duration(milliseconds: (player.value.duration.inMilliseconds / 2).round());
     final scrub = await tester.startGesture(timelineRect.center - Offset(timelineRect.width * 0.2, 0));
     await scrub.moveTo(timelineRect.center);

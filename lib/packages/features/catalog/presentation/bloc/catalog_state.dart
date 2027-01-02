@@ -45,6 +45,7 @@ final class CatalogReady extends CatalogState {
 final class CatalogFailure extends CatalogState {
   final String message;
   final bool isRefreshFailure;
+  final bool isFavoriteRefreshFailure;
 
   const CatalogFailure({
     required this.message,
@@ -52,5 +53,6 @@ final class CatalogFailure extends CatalogState {
     super.hasMore,
     super.nextPageSize,
     this.isRefreshFailure = false,
+    this.isFavoriteRefreshFailure = false,
   });
 }

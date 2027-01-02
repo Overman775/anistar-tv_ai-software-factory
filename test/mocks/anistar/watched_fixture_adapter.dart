@@ -33,7 +33,7 @@ final class WatchedFixtureAdapter implements HttpClientAdapter {
     }
     final episodes = [2, 1].map(
       (number) =>
-          "{title:'Серия $number',${missingMediaId ? '' : "media_id:'media-$number',"}viewing:${watched.contains(number)},files:[]}",
+          "{title:'Серия $number',${missingMediaId ? '' : "media_id:'media-$number',"}viewing:${watched.contains(number)},files:[{title:'720',file:'https://cdn.test/$number'}]}",
     );
 
     return ResponseBody.fromBytes(

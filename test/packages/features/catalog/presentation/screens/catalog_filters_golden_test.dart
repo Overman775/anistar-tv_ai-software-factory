@@ -89,9 +89,6 @@ void main() {
     await expectScreenGolden('filtered_catalog');
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pumpAndSettle();
-    expect(focusedControlLabel(tester), 'Смотреть');
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pumpAndSettle();
     expect(focusedControlLabel(tester), 'Сортировка');
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await tester.pumpAndSettle();

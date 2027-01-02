@@ -20,7 +20,12 @@ final class SearchBloc extends Bloc<SearchEvent, SearchState> {
     on<SearchSubmitted>(_submit);
     on<SearchMoreRequested>(_more);
     on<SearchHistoryChanged>(_changeHistory);
-    on<SearchSuspended>(_suspend);
+    on<SearchValidationEdited>((event, emit) {
+      if (state.error == SearchError.validation &&
+          (event.query.trim().isEmpty || SearchRules.hasValidQueryLength(event.query.trim()))) {
+        emit(SearchState(history: state.history));
+      }
+    });
     on<_HistoryLoaded>((event, emit) {
       if (!_historyChanged) {
         emit(_copy(history: event.queries, message: state.message));
@@ -35,18 +40,6 @@ final class SearchBloc extends Bloc<SearchEvent, SearchState> {
     _cancellation?.cancel();
 
     return super.close();
-  }
-
-  void _suspend(SearchSuspended event, Emitter<SearchState> emit) {
-    if (!state.loadingMore && state.status != SearchStatus.loading) return;
-    ++_generation;
-    _cancellation?.cancel();
-    _cancellation = null;
-    if (state.status == SearchStatus.loading) {
-      emit(SearchState(history: state.history));
-    } else {
-      emit(_copy(loadingMore: false, message: state.message));
-    }
   }
 
   Future<void> _loadHistory() async {
@@ -70,7 +63,11 @@ final class SearchBloc extends Bloc<SearchEvent, SearchState> {
 
   Future<void> _submit(SearchSubmitted event, Emitter<SearchState> emit) async {
     final query = event.query.trim();
-    if (state.status == SearchStatus.loading && state.query == query && _cancellation?.isCancelled == false) return;
+    if (state.query == query &&
+        (state.status == SearchStatus.ready ||
+            state.status == SearchStatus.loading && _cancellation?.isCancelled == false)) {
+      return;
+    }
     final generation = ++_generation;
     _cancellation?.cancel();
     final cancellation = _cancellation = RequestCancellation();
@@ -78,7 +75,7 @@ final class SearchBloc extends Bloc<SearchEvent, SearchState> {
       emit(
         SearchState(
           query: query,
-          status: query.isEmpty ? SearchStatus.ready : SearchStatus.error,
+          status: query.isEmpty ? SearchStatus.idle : SearchStatus.error,
           history: state.history,
           message: switch (SearchRules.queryLength(query)) {
             0 => null,
@@ -200,15 +197,15 @@ final class SearchHistoryChanged extends SearchEvent {
 }
 
 @immutable
+final class SearchValidationEdited extends SearchEvent {
+  final String query;
+  const SearchValidationEdited(this.query);
+}
+
+@immutable
 final class _HistoryLoaded extends SearchEvent {
   final List<String> queries;
   const _HistoryLoaded(this.queries);
-}
-
-/// Leaving the section invalidates in-flight work but retains a settled snapshot.
-@immutable
-final class SearchSuspended extends SearchEvent {
-  const SearchSuspended();
 }
 
 enum SearchStatus { idle, loading, ready, error }

@@ -23,6 +23,7 @@ class MobilePlayerTransport extends StatelessWidget {
     children: [
       PlayerControlButton(
         buttonKey: 'player-rewind',
+        size: PlayerControlSize.seek,
         label: 'Назад на 10 секунд',
         onPressed: onRewind,
         child: const AppIcon(AppIconType.rotateCcw),
@@ -33,11 +34,12 @@ class MobilePlayerTransport extends StatelessWidget {
         label: playing ? 'Пауза' : 'Воспроизвести',
         onPressed: onPlayPause,
         primary: true,
-        child: AppIcon(playing ? AppIconType.pause : AppIconType.play),
+        child: AppIcon(playing ? AppIconType.pause : AppIconType.play, size: 32),
       ),
       const SizedBox(width: AppSpacing.lg),
       PlayerControlButton(
         buttonKey: 'player-forward',
+        size: PlayerControlSize.seek,
         label: 'Вперёд на 10 секунд',
         onPressed: onForward,
         child: const AppIcon(AppIconType.rotateCw),

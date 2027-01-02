@@ -9,10 +9,8 @@ import 'package:sizer/sizer.dart';
 import 'package:ui_kit/ui_kit.dart';
 
 import '../../../auth/auth_providers.dart';
-import '../../../favorites/favorite_catalog_status_provider.dart';
 import '../../../favorites/favorites_providers.dart';
 import '../../../favorites/presentation/favorite_actions_sheet.dart';
-import '../../../favorites/presentation/favorite_button.dart';
 import '../../catalog_providers.dart';
 import '../../domain/models/anime_summary.dart';
 import '../../domain/models/catalog_filter.dart';
@@ -25,6 +23,7 @@ import '../bloc/catalog_state.dart';
 import '../mobile/mobile_anime_card.dart';
 import '../widgets/anime_card.dart';
 import '../widgets/catalog_inspector.dart';
+import '../widgets/catalog_inspector_copy.dart';
 import '../widgets/catalog_layout.dart';
 import '../widgets/catalog_poster_rail.dart';
 import '../widgets/catalog_rail_motion.dart';
@@ -36,12 +35,15 @@ class CatalogScreen extends ConsumerStatefulWidget {
   const CatalogScreen({
     required this.onAnimeTap,
     this.onOpenNavigation,
-    this.onWatchAnime,
     this.onFilterSelected,
     this.filter,
     this.onTabSelected,
     this.favoritesOnly = false,
     this.active = true,
+    this.initialSort = defaultCatalogSort,
+    this.onSortConfirmed,
+    this.initialSelectedId,
+    this.onPosterSelected,
     super.key,
   });
 
@@ -50,8 +52,11 @@ class CatalogScreen extends ConsumerStatefulWidget {
   final ValueChanged<CatalogFilter>? onFilterSelected;
   final bool favoritesOnly;
   final bool active;
+  final CatalogSort initialSort;
+  final ValueChanged<CatalogSort>? onSortConfirmed;
+  final int? initialSelectedId;
+  final ValueChanged<int>? onPosterSelected;
   final ValueChanged<AnimeSummary> onAnimeTap;
-  final ValueChanged<AnimeSummary>? onWatchAnime;
   final ValueChanged<bool>? onTabSelected;
 
   @override
@@ -62,7 +67,8 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
   late CatalogBloc _bloc;
   final _disposed = Completer<void>();
   ({CatalogBloc bloc, Future<void> completion})? _mobileRefresh;
-  bool _favoritesRefreshPending = false;
+  bool _sourceUpdatePending = false;
+  bool _sourceUpdateScheduled = false;
   FilteredCatalogRepository? _filteredRepository;
   final _sortFocus = FocusNode(debugLabel: 'Сортировка');
   FocusNode? _sortOrigin;
@@ -80,8 +86,6 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
   int? _selectedId;
   bool _inspectImmediately = false;
   final _cardFocus = <int, FocusNode>{};
-  final _watchFocus = FocusNode(debugLabel: 'Смотреть');
-  final _favoriteFocus = FocusNode(debugLabel: 'Избранное тайтла');
   final _lastGenreFocus = FocusNode();
   final _retryFocus = FocusNode(debugLabel: 'Повторить загрузку каталога');
   bool _routeActive = true;
@@ -108,17 +112,19 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
   @override
   void initState() {
     super.initState();
+    _selectedId = widget.initialSelectedId;
+    _returnToPoster = widget.initialSelectedId != null;
     _startCatalog();
     _scrollController.addListener(_onScroll);
-    _watchFocus.addListener(_revealAction);
-    _favoriteFocus.addListener(_revealAction);
   }
 
   void _startCatalog() {
-    _confirmedSort = defaultCatalogSort;
     final filter = widget.filter;
     final browse = filter == null ? null : ref.read(catalogBrowseRepositoryProvider);
-    _filteredRepository = browse == null || filter == null ? null : FilteredCatalogRepository(browse, filter);
+    _filteredRepository = browse == null || filter == null
+        ? null
+        : FilteredCatalogRepository(browse, filter, sort: widget.initialSort);
+    _confirmedSort = _filteredRepository?.sort ?? defaultCatalogSort;
     final CatalogRepository repository =
         _filteredRepository ??
         (widget.favoritesOnly ? ref.read(favoritesRepositoryProvider) : ref.read(catalogRepositoryProvider));
@@ -134,6 +140,8 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
     final routeCurrent = ModalRoute.isCurrentOf(context) ?? true;
     final sectionEnabled = TickerMode.valuesOf(context).enabled;
     _routeActive = routeCurrent && sectionEnabled;
+    _scheduleSourceReplacement();
+    _resumeFavorites();
     final viewport = MediaQuery.sizeOf(context);
     final resized = _lastViewport != null && _lastViewport != viewport;
     _lastViewport = viewport;
@@ -176,7 +184,14 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
     final state = _bloc.state;
     if (_selected(state.items) case final selected?) {
       _pendingFirst = false;
-      _focusFor(selected.id).requestFocus();
+      final target = _focusFor(selected.id);
+      if (target.context == null && _scrollController.hasClients && AppLayoutScope.isTvOf(context)) {
+        final index = state.items.indexWhere((item) => item.id == selected.id);
+        if (index >= 0) _railMotion.reanchor(index, CatalogPosterRail.stepOf(context));
+        _railMotion.focusPoster(target);
+      } else {
+        target.requestFocus();
+      }
 
       return;
     }
@@ -228,7 +243,7 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
     }
     if (state is CatalogFailure && state.items.isEmpty) {
       return TvStateView(
-        icon: Icons.cloud_off_rounded,
+        icon: AppIconType.circleAlert,
         title: widget.favoritesOnly ? 'Избранное недоступно' : 'Каталог недоступен',
         message: state.message,
         actionLabel: 'Попробовать снова',
@@ -238,14 +253,14 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
     }
     if (state.items.isEmpty) {
       return TvStateView(
-        icon: widget.favoritesOnly ? Icons.favorite_border_rounded : Icons.video_library_outlined,
+        icon: widget.favoritesOnly ? AppIconType.heart : AppIconType.listVideo,
         title: widget.favoritesOnly ? 'Избранное пусто' : 'Каталог пуст',
         message: widget.favoritesOnly
             ? 'Добавьте сериал с главной страницы или из его карточки.'
             : 'На сайте AniStar не найдено аниме.',
         actionLabel: widget.favoritesOnly && widget.onTabSelected != null ? 'Перейти на главную' : null,
         onAction: widget.favoritesOnly && widget.onTabSelected != null ? () => widget.onTabSelected?.call(false) : null,
-        actionIcon: Icons.video_library_outlined,
+        actionIcon: AppIconType.listVideo,
         autofocusAction: false,
         adaptiveTv: true,
       );
@@ -260,93 +275,26 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
 
     return Consumer(
       builder: (context, cardRef, _) {
-        final favoriteIds = _favoriteIds(state, cardRef);
         final canUseAccount = cardRef.watch(authAccessProvider).canUseAccount;
         final favorites = cardRef.watch(favoritesControllerProvider);
         bool? isFavorite(AnimeSummary item) =>
-            favorites.confirmedStatus(item.id, reported: item.isFavorite, listed: favoriteIds.contains(item.id));
+            favorites.confirmedStatus(item.id, reported: item.isFavorite, listed: widget.favoritesOnly);
 
         return CatalogInspector(
           anime: anime,
+          catalogPresentation: true,
           immediate: _inspectImmediately,
           trailingInset: _inspectorTrailingInset(context),
-          actions: _inspectorActions(anime, canUseAccount, isFavorite(anime)),
           lastGenreFocus: _lastGenreFocus,
           onGenreTap: widget.onFilterSelected == null ? null : _openGenre,
           onGenreTop: widget.filter == null ? null : _focusSortFrom,
           onGenreRight: widget.filter == null ? null : _focusSortFrom,
-          onGenreBottom: _watchFocus.requestFocus,
+          onGenreBottom: _focusContent,
           rail: _posterRail(context, state, anime, isFavorite, canUseAccount),
         );
       },
     );
   }
-
-  Widget _inspectorActions(AnimeSummary anime, bool canUseAccount, bool? favorite) => Focus(
-    canRequestFocus: false,
-    onKeyEvent: (_, event) {
-      final key = event.logicalKey;
-      final move = event is KeyDownEvent || event is KeyRepeatEvent;
-      final origin = _favoriteFocus.hasFocus ? _favoriteFocus : _watchFocus;
-      if (key == LogicalKeyboardKey.arrowDown) {
-        if (move) _focusContent();
-
-        return KeyEventResult.handled;
-      }
-      if (key == LogicalKeyboardKey.arrowUp) {
-        if (move) {
-          if (_canFocus(_lastGenreFocus)) {
-            _lastGenreFocus.requestFocus();
-          } else {
-            _focusSortFrom(origin);
-          }
-        }
-
-        return KeyEventResult.handled;
-      }
-      if (key == LogicalKeyboardKey.arrowLeft && _favoriteFocus.hasFocus) {
-        if (move) _watchFocus.requestFocus();
-
-        return KeyEventResult.handled;
-      }
-      if (key == LogicalKeyboardKey.arrowRight) {
-        if (move) {
-          if (_watchFocus.hasFocus && canUseAccount && _canFocus(_favoriteFocus)) {
-            _favoriteFocus.requestFocus();
-          } else {
-            _focusSortFrom(origin);
-          }
-        }
-
-        return KeyEventResult.handled;
-      }
-
-      return KeyEventResult.ignored;
-    },
-    child: Wrap(
-      spacing: AppSpacing.sm,
-      runSpacing: AppSpacing.sm,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        AppButton(
-          label: 'Смотреть',
-          focusNode: _watchFocus,
-          minHeight: CatalogLayout.inspectorActionMinHeight,
-          adaptiveTv: true,
-          icon: AppIcon(AppIconType.play, size: 2.78.vmin.clamp(18.0, 20.0)),
-          onPressed: _openSelected,
-        ),
-        if (canUseAccount)
-          FavoriteButton(
-            animeId: anime.id,
-            slug: anime.slug,
-            initialFavorite: favorite ?? (widget.favoritesOnly ? true : null),
-            focusNode: _favoriteFocus,
-            minHeight: CatalogLayout.inspectorActionMinHeight,
-          ),
-      ],
-    ),
-  );
 
   bool _canFocus(FocusNode? node) => node?.context != null && node?.canRequestFocus == true;
 
@@ -354,28 +302,6 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
     if (!_canFocus(_sortFocus)) return;
     _sortOrigin = origin;
     _sortFocus.requestFocus();
-  }
-
-  void _revealAction() {
-    final focused = _watchFocus.hasFocus ? _watchFocus : _favoriteFocus;
-    if (focused.hasFocus) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (focused.context case final target? when mounted && focused.hasFocus) {
-          unawaited(Scrollable.ensureVisible(target));
-        }
-      });
-    }
-  }
-
-  void _openSelected() {
-    _pendingNextFrom = null;
-    if (_selected(_bloc.state.items) case final item?) {
-      _returnToPoster = true;
-      (widget.onWatchAnime ?? widget.onAnimeTap)(item);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_tvActive) _returnToPoster = false;
-      });
-    }
   }
 
   void _openGenre(AnimeSummary anime, CatalogFilter filter) {
@@ -432,8 +358,13 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
           onLongPressed: () => unawaited(_favoriteActions(anime)),
           onTap: () {
             _pendingNextFrom = null;
+            widget.onPosterSelected?.call(anime.id);
             _updateSelection(anime, index, step);
+            _returnToPoster = true;
             widget.onAnimeTap(anime);
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (_tvActive) _returnToPoster = false;
+            });
           },
         );
       },
@@ -448,10 +379,6 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
     final completion = _performMobileRefresh(bloc).whenComplete(() {
       if (!identical(_mobileRefresh?.bloc, bloc)) return;
       _mobileRefresh = null;
-      if (mounted && identical(bloc, _bloc) && _favoritesRefreshPending) {
-        _favoritesRefreshPending = false;
-        refresh();
-      }
     });
     _mobileRefresh = (bloc: bloc, completion: completion);
 
@@ -473,27 +400,20 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
     // The current revision protects writes confirmed while the request was pending.
     if (state is CatalogReady && ref.read(favoritesControllerProvider).revision == revision) {
       final favorites = ref.read(favoritesControllerProvider.notifier)..invalidate();
-      for (final anime in state.items) {
-        favorites.observe(anime.id, anime.isFavorite);
+      if (widget.favoritesOnly) {
+        favorites.observeListed(state.items.map((anime) => anime.id));
+      } else {
+        for (final anime in state.items) {
+          favorites.observe(anime.id, anime.isFavorite);
+        }
       }
     } else if (state is CatalogFailure && state.items.isNotEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Не удалось обновить. ${state.message}')));
     }
   }
 
-  Set<int> _favoriteIds(CatalogState state, WidgetRef cardRef) => watchFavoriteMembership(
-    cardRef,
-    state.items,
-    active:
-        !widget.favoritesOnly &&
-        _tvActive &&
-        TickerMode.valuesOf(cardRef.context).enabled &&
-        cardRef.watch(authAccessProvider).canUseAccount,
-  );
-
   Widget _mobileGrid(CatalogState state) => Consumer(
     builder: (context, cardRef, child) {
-      final favoriteIds = _favoriteIds(state, cardRef);
       final favorites = cardRef.watch(favoritesControllerProvider);
       return LayoutBuilder(
         builder: (context, constraints) {
@@ -504,11 +424,13 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
             available,
             scale,
             landscape: MediaQuery.orientationOf(context) == Orientation.landscape,
+            expandedCatalog: true,
           );
           const gap = CatalogLayout.mobilePosterGap;
           final width = (available - (columns - 1) * gap) / columns;
           final tail =
-              state is CatalogFailure && !state.isRefreshFailure || state is CatalogReady && state.isLoadingMore;
+              state is CatalogFailure && (!state.isRefreshFailure || state.isFavoriteRefreshFailure) ||
+              state is CatalogReady && state.isLoadingMore;
 
           return CustomScrollView(
             key: PageStorageKey(('mobile-catalog', widget.favoritesOnly, widget.filter?.path)),
@@ -535,7 +457,7 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
                       isFavorite: favorites.confirmedStatus(
                         anime.id,
                         reported: anime.isFavorite,
-                        listed: favoriteIds.contains(anime.id),
+                        listed: widget.favoritesOnly,
                       ),
                       showFavorite: !widget.favoritesOnly && cardRef.read(authAccessProvider).canUseAccount,
                       showRating: !widget.favoritesOnly && widget.filter == null,
@@ -547,7 +469,10 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
               ),
               if (tail)
                 SliverToBoxAdapter(
-                  child: CatalogTail(error: state is CatalogFailure ? state.message : null, onRetry: _requestMore),
+                  child: SizedBox(
+                    height: 160,
+                    child: CatalogTail(error: state is CatalogFailure ? state.message : null, onRetry: _requestMore),
+                  ),
                 ),
               SliverPadding(padding: EdgeInsets.only(bottom: MediaQuery.paddingOf(context).bottom)),
             ],
@@ -633,16 +558,36 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
     if (key == LogicalKeyboardKey.arrowUp) {
       _railMotion.cancelFocus();
       final selected = _selected(state.items)?.id;
+      final sourceFocus = FocusManager.instance.primaryFocus;
       setState(() => _inspectImmediately = true);
-      if (_watchFocus.canRequestFocus) {
-        _watchFocus.requestFocus();
-      } else {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (_tvActive && _inspectImmediately && _selected(_bloc.state.items)?.id == selected) {
-            _watchFocus.requestFocus();
-          }
-        });
-      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_tvActive ||
+            !_inspectImmediately ||
+            _selected(_bloc.state.items)?.id != selected ||
+            FocusManager.instance.primaryFocus != sourceFocus)
+          return;
+        final poster = _lastCardFocus;
+        final origin = poster?.rect.center;
+        final genres = _contentFocus.traversalDescendants.where((node) {
+          final target = node.context;
+          return node.canRequestFocus &&
+              target != null &&
+              target.findAncestorWidgetOfExactType<CatalogInspectorCopy>() != null &&
+              target.findAncestorWidgetOfExactType<AppButton>() != null;
+        }).toList();
+        if (genres.isNotEmpty && origin != null) {
+          genres.sort((a, b) {
+            final vertical = b.rect.center.dy.compareTo(a.rect.center.dy);
+            return vertical != 0
+                ? vertical
+                : (a.rect.center.dx - origin.dx).abs().compareTo((b.rect.center.dx - origin.dx).abs());
+          });
+          genres.first.requestFocus();
+        } else if (_canFocus(_sortFocus)) {
+          _sortOrigin = null;
+          _sortFocus.requestFocus();
+        }
+      });
     } else if (key == LogicalKeyboardKey.arrowLeft) {
       if (_selectedIndex == 0) {
         _focusRail();
@@ -694,16 +639,22 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
     _pendingNextFrom = null;
     await showFavoriteActions(context, animeId: anime.id, slug: anime.slug, title: anime.title);
     if (mounted && AppLayoutScope.isTvOf(context) && _lastCardFocus?.context == null) {
-      _focusRail();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_tvActive) focusFirst();
+      });
     }
   }
 
   void _onCatalogStateChanged(BuildContext context, CatalogState state) {
     if (state is CatalogReady && identical(state, _bloc.state)) {
+      if (widget.favoritesOnly) {
+        ref.read(favoritesControllerProvider.notifier).observeListed(state.items.map((item) => item.id));
+      }
       final confirmed = state.confirmedSort;
       if (confirmed != null && confirmed == _filteredRepository?.sort && _confirmedSort != confirmed) {
         setState(() => _confirmedSort = confirmed);
       }
+      if (confirmed != null && confirmed == _filteredRepository?.sort) widget.onSortConfirmed?.call(confirmed);
     }
     final pendingActivation = _pendingFirst && _contentFocus.hasFocus;
     if (_pendingFirst && state is! CatalogLoading && state is! CatalogInitial) {
@@ -760,7 +711,11 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
       _selectedIndex = 0;
       _selectedId = null;
       _lastCardFocus = null;
-      if (widget.favoritesOnly && _tvActive) _focusRail();
+      if (widget.favoritesOnly && _tvActive) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (_tvActive && _bloc.state.items.isEmpty) focusFirst();
+        });
+      }
 
       return;
     }
@@ -792,7 +747,7 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
   void _onScroll() {
     if (!_scrollController.hasClients) return;
     final position = _scrollController.position;
-    if (position.axis == Axis.vertical && position.extentAfter < 500 && _canPreload) {
+    if (widget.active && _routeActive && position.axis == Axis.vertical && position.extentAfter <= 400 && _canPreload) {
       _bloc.add(const CatalogMoreRequested());
     }
   }
@@ -850,6 +805,7 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
     _replacementFocusId = null;
     final anime = _bloc.state.items.elementAtOrNull(index);
     if (anime == null || anime.id != id) return;
+    widget.onPosterSelected?.call(id);
     _keepSortFocus = false;
     _lastCardFocus = _focusFor(anime.id);
     _updateSelection(anime, index, step);
@@ -893,7 +849,8 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
     }
     final current = _filteredRepository;
     final applied = selected;
-    if (applied == null || current == null || applied == current.sort && bloc.state is! CatalogFailure) {
+    final failedFirstPage = bloc.state is CatalogFailure && bloc.state.items.isEmpty;
+    if (applied == null || current == null || applied == current.sort && !failedFirstPage) {
       return;
     }
     final next = FilteredCatalogRepository(current.repository, current.filter, sort: applied);
@@ -932,8 +889,6 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
           origin?.requestFocus();
         } else if (_canFocus(_lastGenreFocus)) {
           _lastGenreFocus.requestFocus();
-        } else if (_canFocus(_watchFocus)) {
-          _watchFocus.requestFocus();
         } else {
           _focusRail();
         }
@@ -972,6 +927,10 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
   );
 
   void _reload() {
+    if (_bloc.state case final CatalogFailure failure when failure.isFavoriteRefreshFailure) {
+      _bloc.add(CatalogFavoriteRefreshRequested(canStart: () => _tvActive, retry: true));
+      return;
+    }
     _keepSortFocus = false;
     ref.read(favoritesControllerProvider.notifier).invalidate();
     setState(() {
@@ -982,12 +941,15 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
   }
 
   void _requestMore() {
+    if (!_tvActive) return;
+    if (_retryFocus.hasFocus) _focusContent();
+    if (_bloc.state case final CatalogFailure failure when failure.isFavoriteRefreshFailure) {
+      _bloc.add(CatalogFavoriteRefreshRequested(canStart: () => _tvActive, retry: true));
+      return;
+    }
     if (AppLayoutScope.isTvOf(context)) {
-      if (!_tvActive) return;
-      if (_retryFocus.hasFocus) _focusContent();
       if (_bloc.state case final CatalogFailure failure when failure.isRefreshFailure) {
         refresh();
-
         return;
       }
       final bloc = _bloc;
@@ -999,6 +961,7 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
   }
 
   void _selectAndOpen(AnimeSummary anime, int index) {
+    widget.onPosterSelected?.call(anime.id);
     setState(() {
       _selectedIndex = index;
       _selectedId = anime.id;
@@ -1014,12 +977,20 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
     if (oldWidget.favoritesOnly != widget.favoritesOnly || oldWidget.filter?.path != widget.filter?.path) {
       _replaceCatalog();
     }
+    _scheduleSourceReplacement();
+    _resumeFavorites();
+  }
+
+  void _resumeFavorites() {
+    if (widget.favoritesOnly && _tvActive && !_sourceUpdatePending) {
+      _bloc.add(CatalogFavoriteRefreshRequested(canStart: () => _tvActive));
+    }
   }
 
   void _replaceCatalog() {
     _clearContinuationIntent();
     _returnToPoster = false;
-    _favoritesRefreshPending = false;
+    _sourceUpdatePending = false;
     unawaited(_bloc.close());
     _selectedIndex = 0;
     _selectedId = null;
@@ -1032,19 +1003,35 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
     _startCatalog();
   }
 
-  void _onSourceChanged() {
+  bool _matchesCurrentSource() {
     final catalog = widget.favoritesOnly ? favoritesRepositoryProvider : catalogRepositoryProvider;
     final repository = widget.filter != null ? ref.read(catalogBrowseRepositoryProvider) : ref.read(catalog);
     final access = ref.read(authAccessProvider);
-    if (_sourceKey != (repository, access.account, access.canUseAccount)) setState(_replaceCatalog);
+
+    return _sourceKey == (repository, access.account, access.canUseAccount);
+  }
+
+  void _onSourceChanged() {
+    if (_matchesCurrentSource()) return;
+    _clearContinuationIntent();
+    if (!_sourceUpdatePending) setState(() => _sourceUpdatePending = true);
+    _scheduleSourceReplacement();
+  }
+
+  void _scheduleSourceReplacement() {
+    if (!_sourceUpdatePending || _sourceUpdateScheduled || !_tvActive) return;
+    _sourceUpdateScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _sourceUpdateScheduled = false;
+      if (!mounted || !_sourceUpdatePending || !_tvActive) return;
+      setState(_replaceCatalog);
+    });
   }
 
   @override
   void dispose() {
     _disposed.complete();
     _railMotion.cancelFocus();
-    _watchFocus.dispose();
-    _favoriteFocus.dispose();
     _lastGenreFocus.dispose();
     _retryFocus.dispose();
     for (final focus in _cardFocus.values) {
@@ -1077,17 +1064,22 @@ class CatalogScreenState extends ConsumerState<CatalogScreen> with SingleTickerP
       ..watch(favoritesControllerProvider)
       ..listen(favoritesControllerProvider, (previous, next) {
         if (widget.favoritesOnly &&
-            previous?.updatingAnimeId != null &&
-            next.updatingAnimeId == null &&
-            next.revision != previous?.revision) {
-          // A read already in flight can predate this confirmed change.
-          if (identical(_mobileRefresh?.bloc, _bloc)) {
-            _favoritesRefreshPending = true;
-          } else {
-            refresh();
+            !_sourceUpdatePending &&
+            _matchesCurrentSource() &&
+            next.revision != previous?.revision &&
+            next.changedAnimeId != null &&
+            next.changedFavorite != null) {
+          final id = next.changedAnimeId;
+          final favorite = next.changedFavorite;
+          if (id != null && favorite != null) {
+            _bloc.add(CatalogFavoriteChanged(animeId: id, favorite: favorite, canStart: () => _tvActive));
           }
         }
       });
+
+    if (_sourceUpdatePending) {
+      return const Center(child: CircularProgressIndicator());
+    }
 
     if (!AppLayoutScope.isTvOf(context)) {
       return _mobileScreen();

@@ -4,12 +4,15 @@ import 'package:anistar_tv/packages/features/player/domain/models/playback_episo
 import 'package:anistar_tv/packages/features/player/domain/models/playback_quality.dart';
 import 'package:anistar_tv/packages/features/player/domain/models/playback_session.dart';
 import 'package:anistar_tv/packages/features/player/presentation/widgets/player_overlay.dart';
+import 'package:anistar_tv/packages/features/player/presentation/widgets/player_progress.dart';
+import 'package:anistar_tv/packages/features/player/presentation/widgets/player_seek_bar.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:video_player/video_player.dart';
 
+import '../../../../../mocks/features/player/fake_playback_repository.dart';
 import '../../../../../support/decoded_fixture_image.dart';
 import '../../../../../support/test_app.dart';
 
@@ -22,7 +25,7 @@ void main() {
       tester,
       Scaffold(
         backgroundColor: Colors.black,
-        body: PlayerOverlay(
+        body: PlayerOverlayTest(
           title: 'Тестовое аниме с достаточно длинным названием',
           episodeNumber: 2,
           session: PlaybackSession(
@@ -59,7 +62,7 @@ void main() {
     var qualityCalls = 0;
     await pumpTvApp(
       tester,
-      PlayerOverlay(
+      PlayerOverlayTest(
         title: 'Аниме',
         episodeNumber: 1,
         session: _session,
@@ -77,24 +80,26 @@ void main() {
     play.requestFocus();
     await tester.pump();
     // Disabled episode action is omitted from both layout and remote navigation.
-    for (var i = 0; i < 3; i++) {
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-      await tester.pump();
-    }
-    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Качество');
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
     expect(qualityCalls, 1);
     expect(seeks, isEmpty);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pump();
     expect(FocusManager.instance.primaryFocus?.debugLabel, 'Позиция видео');
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     expect(seeks.last, const Duration(seconds: 24));
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     expect(seeks.last, const Duration(seconds: 10));
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pump();
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Качество');
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Вперёд на 10 секунд');
     expect(find.byIcon(Icons.fullscreen), findsNothing);
     expect(find.textContaining('OK'), findsNothing);
     expect(tester.takeException(), isNull);
@@ -104,7 +109,7 @@ void main() {
     Duration? target;
     await pumpTvApp(
       tester,
-      PlayerOverlay(
+      PlayerOverlayTest(
         title: 'Аниме',
         episodeNumber: 1,
         session: _session,
@@ -119,7 +124,7 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('player-rewind')));
     expect(target, Duration.zero);
-    await tester.tapAt(tester.getCenter(find.byType(Slider)));
+    await tester.tapAt(tester.getCenter(find.byType(PlayerSeekBar)));
     expect(target?.inSeconds, closeTo(12, 1));
   });
 
@@ -129,7 +134,7 @@ void main() {
     addTearDown(play.dispose);
     await pumpTvApp(
       tester,
-      PlayerOverlay(
+      PlayerOverlayTest(
         title: 'Аниме',
         episodeNumber: 1,
         session: _session,
@@ -141,10 +146,10 @@ void main() {
     );
     play.requestFocus();
     await tester.pumpAndSettle();
-    final slider = find.byType(Slider);
+    final slider = find.byType(PlayerSeekBar);
     for (final focused in [false, true]) {
       if (focused) {
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
         await tester.pumpAndSettle();
         expect(FocusManager.instance.primaryFocus?.debugLabel, 'Позиция видео');
       }
@@ -168,7 +173,7 @@ void main() {
       tester,
       Scaffold(
         backgroundColor: Colors.black,
-        body: PlayerOverlay(
+        body: PlayerOverlayTest(
           title: 'Длинное название аниме для компактного телевизионного экрана',
           episodeNumber: 12,
           session: PlaybackSession(
@@ -178,7 +183,15 @@ void main() {
             availableQualities: const [PlaybackQuality.low, PlaybackQuality.high],
             episodes: List.generate(
               24,
-              (index) => PlaybackEpisode(number: index + 1, title: 'Серия ${index + 1}', isWatched: index < 11),
+              (index) => PlaybackEpisode(
+                number: index + 1,
+                numberText: '${index + 1}',
+                key: playbackFixtureKey(index + 1),
+                sourceIndex: index,
+                isAvailable: true,
+                title: 'Серия ${index + 1}',
+                isWatched: index < 11,
+              ),
             ),
           ),
           value: VideoPlayerValue(
@@ -227,29 +240,21 @@ void main() {
     play.requestFocus();
     await tester.pumpAndSettle();
     expect(FocusManager.instance.primaryFocus?.debugLabel, 'Пауза / воспроизведение');
-    final labels = <String?>[FocusManager.instance.primaryFocus?.debugLabel];
-    for (var index = 0; index < 6; index++) {
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-      await tester.pump();
-      labels.add(FocusManager.instance.primaryFocus?.debugLabel);
-    }
-    expect(labels, [
-      'Пауза / воспроизведение',
-      'Назад на 10 секунд',
-      'Вперёд на 10 секунд',
-      'Предыдущая серия',
-      'Следующая серия',
-      'Серии',
-      'Качество',
-    ]);
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pump();
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Позиция видео');
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Серии');
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump();
     expect(FocusManager.instance.primaryFocus?.debugLabel, 'Качество');
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Пауза / воспроизведение');
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Позиция видео');
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Предыдущая серия');
     expect(tester.takeException(), isNull);
   });
 
@@ -265,7 +270,7 @@ void main() {
           fit: StackFit.expand,
           children: [
             RawImage(image: frame, fit: BoxFit.cover),
-            PlayerOverlay(
+            PlayerOverlayTest(
               title: 'Тестовое аниме с длинным названием',
               episodeNumber: 2,
               session: _session,
@@ -294,29 +299,21 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(
-      tester.getRect(find.byType(Slider)).bottom,
-      lessThanOrEqualTo(tester.getRect(find.byKey(const ValueKey('player-play'))).top),
+      tester.getRect(find.byType(PlayerSeekBar)).top,
+      greaterThanOrEqualTo(tester.getRect(find.byKey(const ValueKey('player-play'))).bottom),
     );
-    SliderThemeData sliderTheme() => tester
-        .widget<SliderTheme>(find.ancestor(of: find.byType(Slider), matching: find.byType(SliderTheme)).first)
-        .data;
-    expect(sliderTheme().trackHeight, closeTo(2.268, 0.01));
-    final thumbShape = sliderTheme().thumbShape;
-    final overlayShape = sliderTheme().overlayShape;
-    if (thumbShape is! RoundSliderThumbShape || overlayShape is! RoundSliderOverlayShape) {
-      throw TestFailure('The player timeline must use the rounded thumb and overlay shapes');
-    }
-    expect(thumbShape.enabledThumbRadius, closeTo(4, 0.01));
-    expect(overlayShape.overlayRadius, closeTo(12.042, 0.01));
+    final track = find.byKey(const ValueKey('player-seek-track'));
+    final thumb = find.byKey(const ValueKey('player-seek-thumb'));
+    final baseTrack = tester.getSize(track).height;
+    final baseThumb = tester.getSize(thumb).width;
+    final baseCenter = tester.getCenter(thumb);
+    expect(baseTrack, closeTo(4 * .91, .01));
     await expectScreenGolden('player');
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pumpAndSettle();
-    expect(sliderTheme().trackHeight, closeTo(4.536, 0.01));
-    final focusedThumb = sliderTheme().thumbShape;
-    if (focusedThumb is! RoundSliderThumbShape) {
-      throw TestFailure('The focused player timeline must use the rounded thumb shape');
-    }
-    expect(focusedThumb.enabledThumbRadius, closeTo(7, 0.01));
+    expect(tester.getSize(track).height, closeTo(baseTrack * 1.55, .01));
+    expect(tester.getSize(thumb).width, closeTo(baseThumb * 1.35, .01));
+    expect(tester.getCenter(thumb), baseCenter);
     await expectScreenGolden('player_timeline');
   }, tags: ['golden']);
 }
@@ -328,3 +325,88 @@ final _session = PlaybackSession(
   availableQualities: const [PlaybackQuality.low, PlaybackQuality.high],
   episodes: const [],
 );
+
+class PlayerOverlayTest extends StatefulWidget {
+  const PlayerOverlayTest({
+    required this.title,
+    required this.episodeNumber,
+    required this.session,
+    required this.value,
+    required this.onPlayPause,
+    required this.onSeek,
+    this.playFocusNode,
+    this.onBack,
+    this.onSelectEpisode,
+    this.onSelectQuality,
+    this.onPreviousEpisode,
+    this.onNextEpisode,
+    super.key,
+  });
+  final String title;
+  final int episodeNumber;
+  final PlaybackSession session;
+  final VideoPlayerValue value;
+  final VoidCallback onPlayPause;
+  final ValueChanged<Duration> onSeek;
+  final FocusNode? playFocusNode;
+  final VoidCallback? onBack;
+  final VoidCallback? onSelectEpisode;
+  final VoidCallback? onSelectQuality;
+  final VoidCallback? onPreviousEpisode;
+  final VoidCallback? onNextEpisode;
+
+  @override
+  State<PlayerOverlayTest> createState() => _PlayerOverlayTestState();
+}
+
+class _PlayerOverlayTestState extends State<PlayerOverlayTest> {
+  int releases = 0;
+  late final ValueNotifier<PlayerSeekVisual> visual = ValueNotifier(
+    PlayerSeekVisual(
+      duration: widget.value.duration,
+      target: widget.value.position,
+      shown: widget.value.position,
+      buffered: playerBufferedAt(widget.value.buffered, widget.value.position, widget.value.duration),
+    ),
+  );
+  void _point(double seconds) =>
+      widget.onSeek(Duration(microseconds: (seconds * Duration.microsecondsPerSecond).round()));
+  void _relative(Duration offset) {
+    final micros = (widget.value.position + offset).inMicroseconds.clamp(0, widget.value.duration.inMicroseconds);
+    widget.onSeek(Duration(microseconds: micros));
+  }
+
+  bool _key(KeyEvent event) {
+    if (event is KeyDownEvent)
+      _relative(Duration(seconds: event.logicalKey == LogicalKeyboardKey.arrowRight ? 10 : -10));
+    return true;
+  }
+
+  @override
+  void dispose() {
+    visual.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => PlayerOverlay(
+    title: widget.title,
+    episodeNumber: widget.episodeNumber,
+    session: widget.session,
+    value: widget.value,
+    onPlayPause: widget.onPlayPause,
+    seekVisual: visual,
+    onSeekPoint: _point,
+    onSeekDrag: _point,
+    onSeekRelease: () => releases++,
+    onSeekCancel: () => fail('Unexpected cancellation'),
+    onSeekRelative: _relative,
+    onSeekKeyEvent: _key,
+    playFocusNode: widget.playFocusNode,
+    onBack: widget.onBack,
+    onSelectEpisode: widget.onSelectEpisode,
+    onSelectQuality: widget.onSelectQuality,
+    onPreviousEpisode: widget.onPreviousEpisode,
+    onNextEpisode: widget.onNextEpisode,
+  );
+}

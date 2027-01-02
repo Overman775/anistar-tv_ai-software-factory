@@ -13,11 +13,14 @@ import '../../../catalog/domain/models/catalog_filter.dart';
 import '../../../common/presentation/rating_presentation.dart';
 import '../../../favorites/favorites_providers.dart';
 import '../../../favorites/presentation/favorite_button.dart';
+import '../../../player/domain/models/playback_session.dart';
+import '../../../player/player_providers.dart';
 import '../../../watch_history/watched_episodes.dart';
 import '../../anime_providers.dart';
 import '../../domain/models/anime_episode.dart';
 import '../../domain/models/anime_part.dart';
 import '../../domain/models/anime_screen_data.dart';
+import '../../domain/models/episode_order.dart';
 import '../../domain/repositories/anime_repository.dart';
 import '../widgets/anime_card_actions.dart';
 import '../widgets/anime_detail_filter_actions.dart';
@@ -27,10 +30,11 @@ import '../widgets/anime_layout.dart';
 import '../widgets/anime_skeleton.dart';
 import '../widgets/anime_watch_order.dart';
 import '../widgets/episode_card.dart';
+import '../widgets/episode_grid.dart';
 import '../widgets/mobile_anime_content.dart';
 import '../widgets/mobile_anime_skeleton.dart';
 
-typedef AnimePlaybackLauncher = Future<void> Function(AnimeEpisode episode, ValueChanged<int> onEpisodeChanged);
+typedef AnimePlaybackLauncher = Future<PlayerReturn?> Function(AnimeEpisode episode, bool reversed, Object routeToken);
 
 class AnimeScreen extends ConsumerStatefulWidget {
   const AnimeScreen({
@@ -69,15 +73,22 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
   final _detailsFocus = FocusNode(debugLabel: 'Подробнее');
   final _favoriteFocus = FocusNode(debugLabel: 'Избранное сериала');
   final _retryFocus = FocusNode(debugLabel: 'Повторить');
+  final _emptyBackFocus = FocusNode(debugLabel: 'Вернуться');
+  final _orderFocus = FocusNode(debugLabel: 'Порядок серий');
+  final _storyFocus = FocusNode(debugLabel: 'Сюжет');
   final _episodeGrid = GlobalKey();
-  final _episodeFocus = <int, FocusNode>{};
+  final _episodeFocus = <String, FocusNode>{};
   final _partFocus = <AnimePart, FocusNode>{};
   final _filterFocus = <String, FocusNode>{};
-  List<int> _episodeNumbers = [];
+  List<String> _episodeKeys = [];
   List<CatalogFilter> _filters = [];
   int _episodeColumns = 3;
   double _episodeHeight = 0;
-  int? _selectedEpisode;
+  double _episodeRowGap = 0;
+  Size? _lastWindowSize;
+  String? _selectedEpisode;
+  bool _reversed = true;
+  int _returnRevision = 0;
   int _episodeNavigationGeneration = 0;
   int _playbackGeneration = 0;
   bool _playbackInFlight = false;
@@ -90,8 +101,21 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
   String? _loadError;
   Future<void>? _loadFlight;
   Completer<void>? _loadCancellation;
+  EpisodeSnapshotWriter? _snapshotWriter;
   int _loadGeneration = 0;
   late (AnimeRepository, String?, bool) _source;
+
+  EpisodeOrder<AnimeEpisode> _order(Iterable<AnimeEpisode> episodes) => EpisodeOrder(
+    episodes,
+    numberOf: (episode) => episode.exactNumber,
+    sourceIndexOf: (episode) => episode.sourceIndex,
+    keyOf: (episode) => episode.key,
+    available: (episode) => episode.canPlay,
+  );
+
+  List<AnimeEpisode> get _displayedEpisodes => _order(_data?.episodes ?? const []).displayed(reversed: _reversed);
+
+  String _tileKey(AnimeEpisode episode) => episode.key ?? 'unavailable:${episode.sourceIndex}';
 
   @override
   void initState() {
@@ -117,6 +141,7 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
     final cancellation = Completer<void>();
     _loadCancellation = cancellation;
     final rememberEpisodes = ref.read(animeKnownEpisodesProvider).beginLoad(widget.animeId, widget.slug);
+    _snapshotWriter = rememberEpisodes;
     final flight = _performLoad(generation, preserveContent, cancellation.future, rememberEpisodes).whenComplete(() {
       if (!cancellation.isCompleted) cancellation.complete();
       if (generation == _loadGeneration) {
@@ -148,20 +173,19 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
       result.when(
         failure: (failure) => _showFailure(failure.message, preserveContent),
         success: (data) {
-          if (data.episodes.isEmpty) {
-            _showFailure('У этого аниме пока нет доступных серий.', preserveContent);
-
-            return;
-          }
           if (ref.read(favoritesControllerProvider).revision == revision) {
             ref.read(favoritesControllerProvider.notifier).observe(data.details.id, data.details.isFavorite);
           }
-          final episodes = data.episodes.toList()..sort((left, right) => right.number.compareTo(left.number));
-          if (data.details.id == widget.animeId && data.details.slug == widget.slug) rememberEpisodes(episodes);
+          final episodes = _order(data.episodes).sequence;
+          if (data.details.id == widget.animeId) rememberEpisodes(episodes);
           setState(() {
             _data = AnimeScreenData(details: data.details, episodes: episodes);
             _loadError = null;
-            if (!episodes.any((episode) => episode.number == _selectedEpisode)) _selectedEpisode = null;
+            if (!episodes.any((episode) => episode.key == _selectedEpisode)) _selectedEpisode = null;
+            if (episodes.isEmpty) {
+              _expanded = true;
+              _disclosure.value = 1;
+            }
           });
           logger.infoFor<AnimeScreen>('Anime loaded: ${episodes.length} episodes');
         },
@@ -216,10 +240,12 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
     ++_playbackGeneration;
     _playbackInFlight = false;
     _loadFlight = null;
+    _snapshotWriter = null;
     _expanded = false;
     _disclosure.value = 0;
     _selectedEpisode = null;
-    _episodeNumbers = [];
+    _episodeKeys = [];
+    _reversed = true;
     _filters = [];
     if (_scrollController.hasClients) _scrollController.jumpTo(0);
     unawaited(_load());
@@ -236,10 +262,20 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
       }
       _initialFocusPending = false;
       if (!_contentFocus.hasPrimaryFocus) return;
-      if (_episodeNumbers.isEmpty) {
-        _retryFocus.requestFocus();
+      final first = _displayedEpisodes.indexWhere((episode) => episode.canPlay);
+      if (first < 0) {
+        if (_loadError != null) {
+          _retryFocus.requestFocus();
+        } else if (_data?.episodes.isEmpty == true) {
+          (_favoriteFocus.context != null
+                  ? _favoriteFocus
+                  : _visibleFilters.firstOrNull ?? _visibleParts.firstOrNull ?? _emptyBackFocus)
+              .requestFocus();
+        } else {
+          _detailsFocus.requestFocus();
+        }
       } else {
-        unawaited(_focusEpisode(-_episodeColumns, 0));
+        unawaited(_focusEpisode(-_episodeColumns, first));
       }
     });
   }
@@ -261,12 +297,32 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (AppMotion.reducedOf(context) && _disclosure.isAnimating) _disclosure.value = _expanded ? 1 : 0;
+    final size = MediaQuery.sizeOf(context);
+    final previous = _lastWindowSize;
+    _lastWindowSize = size;
+    if (previous != null && previous != size) {
+      final focus = FocusManager.instance.primaryFocus;
+      final key = _episodeFocus.entries.where((entry) => identical(entry.value, focus)).firstOrNull?.key;
+      if (key != null) {
+        final navigationGeneration = _episodeNavigationGeneration;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          final current = FocusManager.instance.primaryFocus;
+          if (!mounted ||
+              navigationGeneration != _episodeNavigationGeneration ||
+              (current != focus && current != _contentFocus && current != null) ||
+              ModalRoute.isCurrentOf(context) == false)
+            return;
+          final index = _episodeKeys.indexOf(key);
+          if (index >= 0) unawaited(_focusEpisode(-1, index));
+        });
+      }
+    }
   }
 
   void _openEpisode(AnimeEpisode episode) {
-    if (_playbackInFlight || ModalRoute.isCurrentOf(context) == false) return;
+    if (!episode.canPlay || _playbackInFlight || ModalRoute.isCurrentOf(context) == false) return;
     ++_episodeNavigationGeneration;
-    setState(() => _selectedEpisode = episode.number);
+    setState(() => _selectedEpisode = episode.key);
     final play = widget.onEpisodePlay;
     if (play == null) {
       widget.onEpisodeTap?.call(episode);
@@ -279,14 +335,73 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
     final generation = ++_playbackGeneration;
     final loadGeneration = _loadGeneration;
     final source = _source;
-    var selected = episode.number;
+    final token = Object();
+    final origin = ref.read(playbackOriginProvider);
+    final access = ref.read(watchHistoryAccountProvider);
+    final accessGeneration = ref.read(authControllerProvider).value?.profileContextGeneration;
+    PlayerReturn? result;
     _playbackInFlight = true;
     try {
-      await play(episode, (number) => selected = number);
+      result = await play(episode, _reversed, token);
     } finally {
       if (generation == _playbackGeneration) _playbackInFlight = false;
     }
-    if (!mounted || selected == episode.number) return;
+    final playback = result;
+    if (mounted &&
+        playback == null &&
+        generation == _playbackGeneration &&
+        loadGeneration == _loadGeneration &&
+        source == _readSource() &&
+        ref.read(playbackOriginProvider) == origin &&
+        ref.read(watchHistoryAccountProvider) == access &&
+        ref.read(authControllerProvider).value?.profileContextGeneration == accessGeneration) {
+      setState(() => _returnRevision++);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || generation != _playbackGeneration || ModalRoute.isCurrentOf(context) == false) return;
+        final index = _episodeKeys.indexOf(_tileKey(episode));
+        if (index >= 0 && AppLayoutScope.isTvOf(context)) unawaited(_focusEpisode(index, index));
+      });
+    }
+    if (!mounted ||
+        playback == null ||
+        !identical(playback.routeToken, token) ||
+        playback.animeId != widget.animeId ||
+        playback.origin != origin ||
+        playback.accessScope != access ||
+        playback.accessGeneration != accessGeneration ||
+        ref.read(playbackOriginProvider) != origin ||
+        ref.read(watchHistoryAccountProvider) != access ||
+        ref.read(authControllerProvider).value?.profileContextGeneration != accessGeneration ||
+        generation != _playbackGeneration ||
+        loadGeneration != _loadGeneration ||
+        source != _readSource())
+      return;
+    final confirmed = access == null ? null : ref.read(watchedEpisodesProvider(widget.animeId)).asData?.value;
+    final episodes = playback.episodes
+        .map(
+          (item) => AnimeEpisode(
+            number: item.number,
+            title: item.title,
+            key: item.key,
+            numberText: item.numberText,
+            sourceIndex: item.sourceIndex,
+            isAvailable: item.isAvailable,
+            previewUri: item.previewUri,
+            isWatched: access != null && (confirmed?.contains(item.key) ?? item.isWatched),
+          ),
+        )
+        .toList();
+    final currentData = _data;
+    if (currentData == null || !episodes.any((item) => item.key == playback.episodeKey && item.canPlay)) return;
+    final ordered = _order(episodes).sequence;
+    if (currentData.details.id == widget.animeId) _snapshotWriter?.call(ordered);
+    setState(() {
+      _data = AnimeScreenData(details: currentData.details, episodes: ordered);
+      _reversed = playback.reversed;
+      _selectedEpisode = playback.episodeKey;
+      _returnRevision++;
+    });
+    final selected = playback.episodeKey;
 
     WidgetsBinding.instance
       ..addPostFrameCallback((_) {
@@ -297,11 +412,11 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
             ModalRoute.of(context)?.isCurrent == false) {
           return;
         }
-        final index = _episodeNumbers.indexOf(selected);
+        final index = _episodeKeys.indexOf(selected);
         if (index < 0) return;
         setState(() => _selectedEpisode = selected);
         if (AppLayoutScope.isTvOf(context)) {
-          unawaited(_focusEpisode(_episodeNumbers.indexOf(episode.number), index));
+          unawaited(_focusEpisode(_episodeKeys.indexOf(_tileKey(episode)), index));
         }
       })
       ..ensureVisualUpdate();
@@ -309,7 +424,7 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
 
   Widget _errorBody(BuildContext context, String message) {
     final error = TvStateView(
-      icon: Icons.cloud_off_rounded,
+      icon: AppIconType.circleAlert,
       title: 'Не удалось загрузить аниме',
       message: message,
       actionLabel: 'Повторить',
@@ -351,6 +466,8 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
       expanded: _expanded,
       child: AnimeHero(
         data: data,
+        storyFocus: _storyFocus,
+        forceStoryFocus: data.episodes.isEmpty,
         fallbackPosterUri: widget.fallbackPosterUri,
         metadata: AnimeDetailFilterActions(
           groups: groups,
@@ -383,16 +500,23 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
             initialFavorite: data.details.isFavorite,
           )
         : null;
-    final disclosure = _buildDisclosure(data);
-    _episodeNumbers = data.episodes.map((episode) => episode.number).toList(growable: false);
+    final displayed = AnimeScreenData(details: data.details, episodes: _displayedEpisodes);
+    final variants = episodeVariants<AnimeEpisode>(
+      data.episodes,
+      keyOf: (episode) => episode.key,
+      labelOf: (episode) => episode.title,
+      sourceIndexOf: (episode) => episode.sourceIndex,
+    );
+    final disclosure = _buildDisclosure(displayed);
+    _episodeKeys = displayed.episodes.map(_tileKey).toList(growable: false);
     if (tv) {
-      return _tvBody(context, data, favorite, disclosure, watched ?? const <int>{});
+      return _tvBody(context, displayed, favorite, disclosure, watched ?? const <String>{}, variants);
     }
 
     return MobileAnimeContent(
       key: ValueKey(widget.animeId),
-      data: data,
-      watched: watched ?? const <int>{},
+      data: displayed,
+      watched: watched ?? const <String>{},
       expanded: _expanded,
       selectedEpisode: _selectedEpisode,
       onToggleDetails: _toggleDetails,
@@ -401,10 +525,28 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
       onEpisodeTap: _openEpisode,
       onRefresh: _refreshMobile,
       favoriteAction: favorite,
+      variants: variants,
+      orderAction: displayed.episodes.length > 1 ? _orderButton(tv: false) : null,
+      revealRevision: _returnRevision,
     );
   }
 
-  Widget _tvBody(BuildContext context, AnimeScreenData data, Widget? favorite, Widget disclosure, Set<int> watched) {
+  Widget _orderButton({required bool tv}) => AppButton(
+    label: _reversed ? 'С конца списка' : 'С начала списка',
+    focusNode: tv ? _orderFocus : null,
+    adaptiveTv: tv,
+    variant: AppButtonVariant.neutral,
+    onPressed: () => setState(() => _reversed = !_reversed),
+  );
+
+  Widget _tvBody(
+    BuildContext context,
+    AnimeScreenData data,
+    Widget? favorite,
+    Widget disclosure,
+    Set<String> watched,
+    Map<String, int> variants,
+  ) {
     final horizontal = AnimeLayout.horizontalInset;
     final vertical = AnimeLayout.verticalInset;
 
@@ -418,12 +560,10 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
               crossAxisAlignment: CrossAxisAlignment.start,
               spacing: AppSpacing.lg,
               children: [
-                Semantics(
-                  header: true,
-                  child: Text(data.details.title, style: AppContentTypography.detailTitleOf(context)),
-                ),
+                Semantics(header: true, child: Text(data.details.title, style: AppTypography.detailTitleOf(context))),
                 AnimeCardActions(
                   showFavorite: favorite != null,
+                  showDetails: data.episodes.isNotEmpty,
                   expanded: _expanded,
                   onToggleDetails: _toggleDetails,
                   detailsFocus: _detailsFocus,
@@ -434,69 +574,136 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
           ),
         ),
         SliverToBoxAdapter(child: disclosure),
-        SliverPadding(
-          padding: EdgeInsets.fromLTRB(horizontal, vertical, horizontal, AppSpacing.sm),
-          sliver: SliverToBoxAdapter(
-            child: AppSectionHeader(title: 'Серии', titleStyle: AppContentTypography.sectionTitleOf(context)),
+        if (data.episodes.isEmpty)
+          SliverPadding(
+            padding: EdgeInsets.symmetric(horizontal: horizontal, vertical: vertical),
+            sliver: SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('Список серий недоступен'),
+                  AppButton(
+                    label: 'Вернуться',
+                    focusNode: _emptyBackFocus,
+                    onPressed: () => Navigator.of(context).maybePop(),
+                  ),
+                ],
+              ),
+            ),
           ),
-        ),
-        SliverPadding(
-          padding: EdgeInsets.fromLTRB(horizontal, AppSpacing.sm, horizontal, 72),
-          sliver: SliverLayoutBuilder(
-            builder: (context, constraints) {
-              _episodeColumns = AnimeLayout.episodeColumns(constraints.crossAxisExtent);
-              _episodeHeight = AnimeLayout.episodeHeight(context, constraints.crossAxisExtent);
-
-              return SliverGrid.builder(
-                key: _episodeGrid,
-                gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: _episodeColumns,
-                  mainAxisSpacing: AnimeLayout.rowGapOf(context),
-                  crossAxisSpacing: AnimeLayout.columnGapOf(context),
-                  mainAxisExtent: _episodeHeight,
-                ),
-                itemCount: data.episodes.length,
-                findChildIndexCallback: _episodeIndexForKey,
-                itemBuilder: (context, index) {
-                  final episode = data.episodes[index];
-
-                  return Builder(
-                    key: ValueKey(episode.number),
-                    builder: (episodeContext) => EpisodeCard(
-                      focusNode: _episodeFocus.putIfAbsent(episode.number, () => FocusNode(debugLabel: episode.title)),
-                      episode: episode,
-                      episodeHeight: _episodeHeight,
-                      selected: _selectedEpisode == episode.number,
-                      isWatched: watched.contains(episode.number),
-                      onFocusChanged: (focused) => _revealIfFocused(episodeContext, focused, alignment: 0.58),
-                      onTap: () => _openEpisode(episode),
-                    ),
-                  );
-                },
-              );
-            },
+        if (data.episodes.isNotEmpty)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(horizontal, vertical, horizontal, AppSpacing.sm),
+            sliver: SliverToBoxAdapter(
+              child: AppSectionHeader(
+                title: 'Серии',
+                titleStyle: AppTypography.sectionTitleOf(context),
+                trailing: data.episodes.length > 1 ? _orderButton(tv: true) : null,
+              ),
+            ),
           ),
-        ),
+        if (data.episodes.isNotEmpty)
+          SliverPadding(
+            padding: EdgeInsets.fromLTRB(horizontal, AppSpacing.sm, horizontal, 72),
+            sliver: SliverLayoutBuilder(
+              builder: (context, constraints) {
+                final geometry = EpisodeGrid.measure(
+                  context,
+                  constraints.crossAxisExtent,
+                  data.episodes,
+                  tv: true,
+                  variants: variants,
+                );
+                _episodeColumns = geometry.columns;
+                _episodeHeight = geometry.tileHeight;
+                _episodeRowGap = geometry.rowGap;
+
+                return SliverGrid.builder(
+                  key: _episodeGrid,
+                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                    crossAxisCount: _episodeColumns,
+                    mainAxisSpacing: geometry.rowGap,
+                    crossAxisSpacing: geometry.columnGap,
+                    mainAxisExtent: _episodeHeight,
+                  ),
+                  itemCount: data.episodes.length,
+                  findChildIndexCallback: _episodeIndexForKey,
+                  itemBuilder: (context, index) {
+                    final episode = data.episodes[index];
+
+                    return _EpisodeFocusTile(
+                      key: ValueKey(_tileKey(episode)),
+                      label: episode.title,
+                      onNode: (node, present) {
+                        final key = _tileKey(episode);
+                        if (present) {
+                          _episodeFocus[key] = node;
+                        } else if (identical(_episodeFocus[key], node)) {
+                          _episodeFocus.remove(key);
+                        }
+                      },
+                      builder: (episodeContext, node) => EpisodeCard(
+                        focusNode: node,
+                        episode: episode,
+                        episodeHeight: _episodeHeight,
+                        longNumbers: geometry.longNumbers,
+                        selected: _selectedEpisode != null && _selectedEpisode == episode.key,
+                        isWatched: watched.contains(episode.key),
+                        variant: variants[episode.key],
+                        onFocusChanged: (focused) => _revealIfFocused(episodeContext, focused, alignment: 0.58),
+                        onTap: () => _openEpisode(episode),
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+          ),
       ],
     );
   }
 
   int? _episodeIndexForKey(Key key) {
-    final index = key is ValueKey<int> ? _episodeNumbers.indexOf(key.value) : -1;
+    final index = key is ValueKey<String> ? _episodeKeys.indexOf(key.value) : -1;
 
     return index < 0 ? null : index;
   }
 
-  int _episodeBelow(int index) {
-    if (index ~/ _episodeColumns == (_episodeNumbers.length - 1) ~/ _episodeColumns) return index;
-
-    return (index + _episodeColumns).clamp(0, _episodeNumbers.length - 1);
+  int? _nearestPlayable(int index, LogicalKeyboardKey direction) {
+    final episodes = _displayedEpisodes;
+    final row = index ~/ _episodeColumns;
+    final column = index % _episodeColumns;
+    if (direction == LogicalKeyboardKey.arrowLeft || direction == LogicalKeyboardKey.arrowRight) {
+      final step = direction == LogicalKeyboardKey.arrowRight ? 1 : -1;
+      for (var i = index + step; i >= 0 && i < episodes.length && i ~/ _episodeColumns == row; i += step) {
+        if (episodes[i].canPlay) return i;
+      }
+      return null;
+    }
+    final step = direction == LogicalKeyboardKey.arrowDown ? 1 : -1;
+    for (
+      var targetRow = row + step;
+      targetRow >= 0 && targetRow * _episodeColumns < episodes.length;
+      targetRow += step
+    ) {
+      final start = targetRow * _episodeColumns;
+      final end = (start + _episodeColumns).clamp(0, episodes.length);
+      final choices = [
+        for (var i = start; i < end; i++)
+          if (episodes[i].canPlay) i,
+      ];
+      if (choices.isNotEmpty) {
+        choices.sort((a, b) => ((a - start) - column).abs().compareTo(((b - start) - column).abs()));
+        return choices.first;
+      }
+    }
+    return null;
   }
 
   KeyEventResult _handleNavigation(FocusNode node, KeyEvent event) {
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.escape || key == LogicalKeyboardKey.goBack) {
-      if (_expanded && event is KeyDownEvent) {
+      if (_expanded && _data?.episodes.isNotEmpty == true && event is KeyDownEvent) {
         _closingBackHeld = true;
         _toggleDetails();
 
@@ -510,9 +717,41 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
     }
     final move = event is KeyDownEvent || event is KeyRepeatEvent;
     final current = FocusManager.instance.primaryFocus;
-    final index = _episodeNumbers.indexWhere((number) => identical(_episodeFocus[number], current));
+    final index = _episodeKeys.indexWhere((key) => identical(_episodeFocus[key], current));
     final parts = _visibleParts;
     final filters = _visibleFilters;
+    final story = _visibleStory;
+    if (story != null && current == story && _isArrowKey(key)) {
+      if (move && key == LogicalKeyboardKey.arrowLeft && widget.onOpenNavigation != null) {
+        _initialFocusPending = false;
+        widget.onOpenNavigation?.call();
+      }
+      if (move && (key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.arrowDown)) {
+        final down = key == LogicalKeyboardKey.arrowDown;
+        if (!_moveStory(down: down)) {
+          final target = down ? parts.firstOrNull : filters.lastOrNull ?? _availableDetails ?? _availableFavorite;
+          if (target != null) {
+            _focusTarget(target);
+          } else if (down) {
+            final first = _displayedEpisodes.indexWhere((episode) => episode.canPlay);
+            if (first >= 0) unawaited(_focusEpisode(-_episodeColumns, first));
+          }
+        }
+      }
+      return KeyEventResult.handled;
+    }
+    if (current == _orderFocus && _isArrowKey(key)) {
+      if (move && key == LogicalKeyboardKey.arrowDown) {
+        final first = _displayedEpisodes.indexWhere((episode) => episode.canPlay);
+        if (first >= 0) unawaited(_focusEpisode(-_episodeColumns, first));
+      } else if (move && (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowUp)) {
+        final target = parts.lastOrNull ?? story ?? filters.lastOrNull ?? _availableFavorite ?? _detailsFocus;
+        if (target.context != null && target.canRequestFocus) {
+          _focusTarget(target, storyFromBelow: true);
+        }
+      }
+      return KeyEventResult.handled;
+    }
     if (key == LogicalKeyboardKey.arrowLeft &&
         widget.onOpenNavigation != null &&
         (current == _contentFocus ||
@@ -532,19 +771,20 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
     final target = _actionTarget(current, key, parts, filters);
     if (target == null || !target.canRequestFocus || target.context == null) {
       if (key == LogicalKeyboardKey.arrowDown &&
-          _episodeNumbers.isNotEmpty &&
+          _episodeKeys.isNotEmpty &&
           (current == _detailsFocus ||
               current == _favoriteFocus ||
               parts.contains(current) ||
               filters.contains(current))) {
-        if (move) unawaited(_focusEpisode(-_episodeColumns, 0));
+        final first = _displayedEpisodes.indexWhere((episode) => episode.canPlay);
+        if (move && first >= 0) unawaited(_focusEpisode(-_episodeColumns, first));
 
         return KeyEventResult.handled;
       }
 
       return KeyEventResult.ignored;
     }
-    if (move) _focusTarget(target);
+    if (move) _focusTarget(target, storyFromBelow: key == LogicalKeyboardKey.arrowUp);
 
     return KeyEventResult.handled;
   }
@@ -556,23 +796,27 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
       key == LogicalKeyboardKey.arrowDown;
 
   KeyEventResult _handleEpisodeNavigation(int index, LogicalKeyboardKey key, bool move) {
-    final column = index % _episodeColumns;
-    if (key == LogicalKeyboardKey.arrowUp && index < _episodeColumns) {
-      final target = _visibleParts.lastOrNull ?? _visibleFilters.lastOrNull ?? _detailsFocus;
-      if (move) _focusTarget(target);
+    if (key == LogicalKeyboardKey.arrowUp && _nearestPlayable(index, key) == null) {
+      final target =
+          _visibleParts.lastOrNull ??
+          _visibleStory ??
+          _visibleFilters.lastOrNull ??
+          _availableDetails ??
+          _availableFavorite ??
+          _detailsFocus;
+      if (move) {
+        _focusTarget(target, storyFromBelow: true);
+      }
 
       return KeyEventResult.handled;
     }
-    final next = switch (key) {
-      LogicalKeyboardKey.arrowLeft => column == 0 ? index : index - 1,
-      LogicalKeyboardKey.arrowRight =>
-        column == _episodeColumns - 1 || index == _episodeNumbers.length - 1 ? index : index + 1,
-      LogicalKeyboardKey.arrowUp => index - _episodeColumns,
-      LogicalKeyboardKey.arrowDown => _episodeBelow(index),
-      _ => null,
-    };
-    if (next == null) return KeyEventResult.ignored;
-    if (next != index && move) unawaited(_focusEpisode(index, next));
+    if (!_isArrowKey(key)) return KeyEventResult.ignored;
+    final next = _nearestPlayable(index, key);
+    if (key == LogicalKeyboardKey.arrowRight && next == null && _orderFocus.context != null) {
+      if (move) _focusTarget(_orderFocus);
+      return KeyEventResult.handled;
+    }
+    if (next != null && move) unawaited(_focusEpisode(index, next));
 
     return KeyEventResult.handled;
   }
@@ -590,6 +834,44 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
           for (final filter in _filters)
             if (_filterFocus[filter.path] case final node? when node.context != null && node.canRequestFocus) node,
         ];
+
+  FocusNode? get _visibleStory =>
+      _expanded && _storyFocus.context != null && _storyFocus.canRequestFocus ? _storyFocus : null;
+
+  FocusNode? get _availableFavorite =>
+      _favoriteFocus.context != null && _favoriteFocus.canRequestFocus ? _favoriteFocus : null;
+
+  FocusNode? get _availableDetails =>
+      _detailsFocus.context != null && _detailsFocus.canRequestFocus ? _detailsFocus : null;
+
+  void _alignStory({required bool fromBelow}) {
+    if (!_scrollController.hasClients || _visibleStory == null) return;
+    final position = _scrollController.position;
+    final viewport = position.viewportDimension;
+    final viewportBox = position.context.storageContext.findRenderObject();
+    if (viewportBox is! RenderBox) return;
+    final top = viewportBox.localToGlobal(Offset.zero).dy;
+    final rect = _storyFocus.rect;
+    final delta = fromBelow ? rect.bottom - top - viewport * 0.91 : rect.top - top - viewport * 0.09;
+    position.jumpTo((position.pixels + delta).clamp(position.minScrollExtent, position.maxScrollExtent));
+  }
+
+  bool _moveStory({required bool down}) {
+    if (!_scrollController.hasClients || _visibleStory == null) return false;
+    final position = _scrollController.position;
+    final viewport = position.viewportDimension;
+    final viewportBox = position.context.storageContext.findRenderObject();
+    if (viewportBox is! RenderBox) return false;
+    final top = viewportBox.localToGlobal(Offset.zero).dy;
+    final rect = _storyFocus.rect;
+    final remaining = down ? rect.bottom - top - viewport * 0.91 : top + viewport * 0.09 - rect.top;
+    if (remaining < 2) return false;
+    final delta = remaining.clamp(0.0, viewport * 0.75) * (down ? 1 : -1);
+    final target = (position.pixels + delta).clamp(position.minScrollExtent, position.maxScrollExtent);
+    if ((target - position.pixels).abs() < 2) return false;
+    position.jumpTo(target);
+    return true;
+  }
 
   FocusNode? _neighborInRow(FocusNode? current, List<FocusNode> targets, {required bool down}) {
     if (current == null || current.context == null) return null;
@@ -620,9 +902,11 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
     if (index >= 0) {
       return switch (key) {
         LogicalKeyboardKey.arrowUp =>
-          _neighborInRow(current, targets, down: false) ?? (inParts ? filters.lastOrNull : null) ?? _detailsFocus,
+          _neighborInRow(current, targets, down: false) ??
+              (inParts ? _visibleStory ?? filters.lastOrNull : null) ??
+              _detailsFocus,
         LogicalKeyboardKey.arrowDown =>
-          _neighborInRow(current, targets, down: true) ?? (inParts ? null : parts.firstOrNull),
+          _neighborInRow(current, targets, down: true) ?? (inParts ? null : _visibleStory ?? parts.firstOrNull),
         LogicalKeyboardKey.arrowLeft => targets.elementAtOrNull(index - 1) ?? current,
         LogicalKeyboardKey.arrowRight => targets.elementAtOrNull(index + 1) ?? current,
         _ => null,
@@ -630,7 +914,7 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
     }
     if (current == _detailsFocus || current == _favoriteFocus) {
       return switch (key) {
-        LogicalKeyboardKey.arrowDown => filters.firstOrNull ?? parts.firstOrNull,
+        LogicalKeyboardKey.arrowDown => filters.firstOrNull ?? _visibleStory ?? parts.firstOrNull,
         LogicalKeyboardKey.arrowUp => current,
         LogicalKeyboardKey.arrowRight when current == _detailsFocus =>
           _favoriteFocus.context == null ? current : _favoriteFocus,
@@ -642,18 +926,20 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
     return null;
   }
 
-  void _focusTarget(FocusNode target) {
+  void _focusTarget(FocusNode target, {bool storyFromBelow = false}) {
     ++_episodeNavigationGeneration;
     target.requestFocus();
+    if (target == _visibleStory) _alignStory(fromBelow: storyFromBelow);
     if (target == _detailsFocus || target == _favoriteFocus) {
       if (target.context case final targetContext?) _revealIfFocused(targetContext, true);
     }
   }
 
   Future<void> _focusEpisode(int from, int to) async {
+    if (to < 0 || to >= _episodeKeys.length || !_displayedEpisodes[to].canPlay) return;
     final generation = ++_episodeNavigationGeneration;
-    final number = _episodeNumbers[to];
-    final target = _episodeFocus[number];
+    final episodeKey = _episodeKeys[to];
+    final target = _episodeFocus[episodeKey];
     if (target?.context != null) {
       target?.requestFocus();
 
@@ -662,11 +948,15 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
     if (!_scrollController.hasClients) return;
     final gridContext = _episodeGrid.currentContext;
     if (from < 0 && gridContext != null) {
-      await Scrollable.ensureVisible(gridContext);
+      await Scrollable.ensureVisible(gridContext, alignment: 0);
+      if (!mounted || generation != _episodeNavigationGeneration || !_scrollController.hasClients) return;
+      final position = _scrollController.position;
+      final rowOffset = (to ~/ _episodeColumns) * (_episodeHeight + _episodeRowGap);
+      _scrollController.jumpTo((position.pixels + rowOffset).clamp(position.minScrollExtent, position.maxScrollExtent));
     } else {
       final rowDelta = to ~/ _episodeColumns - from ~/ _episodeColumns;
       final position = _scrollController.position;
-      final offset = (position.pixels + rowDelta * (_episodeHeight + AnimeLayout.rowGapOf(context))).clamp(
+      final offset = (position.pixels + rowDelta * (_episodeHeight + _episodeRowGap)).clamp(
         position.minScrollExtent,
         position.maxScrollExtent,
       );
@@ -680,8 +970,8 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
     if (!mounted || generation != _episodeNavigationGeneration || ModalRoute.isCurrentOf(context) == false) return;
     WidgetsBinding.instance
       ..addPostFrameCallback((_) {
-        if (mounted && generation == _episodeNavigationGeneration && _episodeNumbers.contains(number)) {
-          final next = _episodeFocus[number];
+        if (mounted && generation == _episodeNavigationGeneration && _episodeKeys.contains(episodeKey)) {
+          final next = _episodeFocus[episodeKey];
           if (next?.context != null) next?.requestFocus();
         }
       })
@@ -715,7 +1005,10 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
     _detailsFocus.dispose();
     _favoriteFocus.dispose();
     _retryFocus.dispose();
-    for (final node in [..._partFocus.values, ..._filterFocus.values, ..._episodeFocus.values]) {
+    _emptyBackFocus.dispose();
+    _orderFocus.dispose();
+    _storyFocus.dispose();
+    for (final node in [..._partFocus.values, ..._filterFocus.values]) {
       node.dispose();
     }
     super.dispose();
@@ -742,9 +1035,10 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
     _scheduleInitialFocus();
 
     return PopScope(
-      canPop: !tv || !_expanded,
+      canPop: !tv || !_expanded || _data?.episodes.isEmpty == true,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && tv && _expanded && _contentFocus.hasFocus) _toggleDetails();
+        if (!didPop && tv && _expanded && _data?.episodes.isNotEmpty == true && _contentFocus.hasFocus)
+          _toggleDetails();
       },
       child: FocusScope(
         node: _contentFocus,
@@ -782,4 +1076,34 @@ class _AnimeScreenState extends ConsumerState<AnimeScreen> with SingleTickerProv
       ),
     );
   }
+}
+
+class _EpisodeFocusTile extends StatefulWidget {
+  const _EpisodeFocusTile({required this.label, required this.onNode, required this.builder, super.key});
+  final String label;
+  final void Function(FocusNode, bool) onNode;
+  final Widget Function(BuildContext, FocusNode) builder;
+
+  @override
+  State<_EpisodeFocusTile> createState() => _EpisodeFocusTileState();
+}
+
+class _EpisodeFocusTileState extends State<_EpisodeFocusTile> {
+  late final FocusNode _node = FocusNode(debugLabel: widget.label);
+
+  @override
+  void initState() {
+    super.initState();
+    widget.onNode(_node, true);
+  }
+
+  @override
+  void dispose() {
+    widget.onNode(_node, false);
+    _node.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.builder(context, _node);
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -12,6 +13,7 @@ import 'catalog_inspector_rating.dart';
 class CatalogInspectorCopy extends StatelessWidget {
   const CatalogInspectorCopy({
     required this.anime,
+    this.catalogPresentation = false,
     this.actions,
     this.lastGenreFocus,
     this.onGenreTap,
@@ -23,6 +25,7 @@ class CatalogInspectorCopy extends StatelessWidget {
   });
 
   final AnimeSummary anime;
+  final bool catalogPresentation;
   final Widget? actions;
   final FocusNode? lastGenreFocus;
   final void Function(AnimeSummary, CatalogFilter)? onGenreTap;
@@ -44,60 +47,120 @@ class CatalogInspectorCopy extends StatelessWidget {
     final titleStyle = AppTypography.selectedTitleOf(context) ?? theme.headlineMedium;
 
     return LayoutBuilder(
-      builder: (context, constraints) => SingleChildScrollView(
-        primary: false,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(minHeight: constraints.maxHeight),
-          child: IntrinsicHeight(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  spacing: AppSpacing.sm,
-                  children: [
-                    Text(anime.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: titleStyle),
-                    Wrap(
-                      spacing: AppSpacing.md,
-                      runSpacing: AppSpacing.xs,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        if (anime.rating != null) CatalogInspectorRating(rating: anime.rating),
-                        if (anime.seriesInfo case final value?) Text(value, style: secondary),
-                        if (anime.voiceover case final value?) Text(value, style: secondary),
-                        if (anime.publicationDate case final value?) Text(value, style: secondary),
-                      ],
-                    ),
-                    if (genres.isNotEmpty)
-                      Focus(
-                        canRequestFocus: false,
-                        onKeyEvent: (_, event) => _genreKey(event, nodes),
-                        child: Wrap(
-                          spacing: AppSpacing.sm,
-                          runSpacing: AppSpacing.xs,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: genres,
-                        ),
+      builder: (context, constraints) {
+        final focusInset = math.max(4 * AppSizes.scaleOf(context), constraints.maxWidth * 0.035 / 2);
+        final contentHeight = math.max<double>(0, constraints.maxHeight - focusInset);
+        final titlePainter = TextPainter(
+          text: TextSpan(text: anime.title, style: titleStyle),
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+          locale: Localizations.maybeLocaleOf(context),
+          maxLines: 2,
+        )..layout(maxWidth: math.max(0, constraints.maxWidth - focusInset * 2));
+        final metadataPainter = TextPainter(
+          text: TextSpan(text: 'Ag', style: secondary),
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+          locale: Localizations.maybeLocaleOf(context),
+          maxLines: 1,
+        )..layout();
+        final lineHeight = metadataPainter.height;
+        final mandatoryHeight =
+            (anime.rating == null ? 0 : lineHeight) +
+            (genres.isEmpty ? 0 : math.max(lineHeight, 40 * AppSizes.scaleOf(context))) +
+            (update == null && anime.publicationDate == null ? 0 : lineHeight) +
+            AppSpacing.sm * 3;
+        final compactMetadata =
+            catalogPresentation && titlePainter.height + mandatoryHeight + lineHeight > contentHeight;
+        final compactTitle = catalogPresentation
+            ? titlePainter.height + mandatoryHeight > contentHeight
+            : titlePainter.height > contentHeight;
+        metadataPainter.dispose();
+        titlePainter.dispose();
+        return SingleChildScrollView(
+          primary: false,
+          padding: EdgeInsets.fromLTRB(focusInset, 0, focusInset, focusInset),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: contentHeight),
+            child: IntrinsicHeight(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: AppSpacing.sm,
+                    children: [
+                      Text(
+                        anime.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: compactTitle ? AppTypography.railHeadingOf(context) : titleStyle,
                       ),
-                  ],
-                ),
-                Expanded(
-                  // Intrinsic height excludes the description so only mandatory rows can require scrolling.
-                  child: SizedOverflowBox(
-                    size: Size.zero,
-                    child: _CatalogDescription(description: anime.description, style: secondary),
+                      Wrap(
+                        spacing: AppSpacing.md,
+                        runSpacing: AppSpacing.xs,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          if (anime.rating != null) CatalogInspectorRating(rating: anime.rating),
+                          if (anime.year case final value? when catalogPresentation && !compactMetadata)
+                            Text(value, style: secondary),
+                          if (anime.seriesInfo case final value? when !compactMetadata) Text(value, style: secondary),
+                          if (anime.voiceover case final value?
+                              when !compactMetadata &&
+                                  (!catalogPresentation || value.trim().toLowerCase() != 'русская озвучка'))
+                            Text(value, style: secondary),
+                          if (anime.publicationDate case final value? when !catalogPresentation)
+                            Text(value, style: secondary),
+                        ],
+                      ),
+                      if (genres.isNotEmpty)
+                        Focus(
+                          canRequestFocus: false,
+                          onKeyEvent: (_, event) => _genreKey(event, nodes),
+                          child: Wrap(
+                            spacing: AppSpacing.sm,
+                            runSpacing: AppSpacing.xs,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: genres,
+                          ),
+                        ),
+                    ],
                   ),
-                ),
-                if (update == null)
-                  ExcludeSemantics(child: Text(' ', style: theme.bodyMedium))
-                else
-                  Text(update, style: theme.bodyMedium),
-                if (actions case final actions?) ...[const SizedBox(height: AppSpacing.sm), actions],
-              ],
+                  Expanded(
+                    // Intrinsic height excludes the description so only mandatory rows can require scrolling.
+                    child: SizedOverflowBox(
+                      size: Size.zero,
+                      child: _CatalogDescription(
+                        description: compactMetadata ? null : anime.description,
+                        style: secondary,
+                      ),
+                    ),
+                  ),
+                  if (catalogPresentation && (update != null || anime.publicationDate != null))
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.baseline,
+                      textBaseline: TextBaseline.alphabetic,
+                      children: [
+                        if (update != null) Flexible(child: Text(update, style: theme.bodyMedium)),
+                        if (update != null && anime.publicationDate != null)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: AppSpacing.sm),
+                            child: Text('•', style: secondary),
+                          ),
+                        if (anime.publicationDate case final date?) Text(date, style: secondary, softWrap: false),
+                      ],
+                    )
+                  else if (update == null)
+                    ExcludeSemantics(child: Text(' ', style: theme.bodyMedium))
+                  else
+                    Text(update, style: theme.bodyMedium),
+                  if (actions case final actions?) ...[const SizedBox(height: AppSpacing.sm), actions],
+                ],
+              ),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -203,7 +266,13 @@ class CatalogInspectorCopy extends StatelessWidget {
         icon: AppIcon(AppIconType.listFilter, size: iconSize),
         onFocusChanged: (focused) {
           if (focused) {
-            unawaited(Scrollable.ensureVisible(context, duration: AppMotion.durationOf(context, AppMotion.fast)));
+            unawaited(
+              Scrollable.ensureVisible(
+                context,
+                alignment: 0.5,
+                duration: AppMotion.durationOf(context, AppMotion.fast),
+              ),
+            );
           }
         },
         onPressed: () => onTap(anime, filter),

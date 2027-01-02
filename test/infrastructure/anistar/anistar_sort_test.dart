@@ -126,7 +126,12 @@ void main() {
       final origin = Uri.parse('https://v30.astar.bz/');
       final session = AnistarSession(origin, MemorySecureStorage());
       addTearDown(session.close);
-      await session.saveCookies(origin, ['dle_user_id=42; Path=/', 'dle_sort_xfsearch=rating; Path=/'], 0);
+      await session.initialize();
+      final initialGeneration = session.generation;
+      await session.saveCookies(origin, [
+        'dle_user_id=42; Path=/',
+        'dle_sort_xfsearch=rating; Path=/',
+      ], initialGeneration);
       final firstGeneration = session.generation;
       await session.authenticate('first', firstGeneration);
       final gate = Completer<void>();
@@ -156,11 +161,29 @@ void main() {
       dio.httpClientAdapter = adapter;
       final client = createTestAnistarClient(dio, session: session);
       final pending = client.catalog(1, filterPath: path, sort: sort);
-      await arrived.future;
+      final earlyFailure = Completer<void>();
+      var completedBeforeSwitch = false;
+      unawaited(
+        pending.then<void>(
+          (_) {
+            completedBeforeSwitch = true;
+            if (!arrived.isCompleted) earlyFailure.completeError(TestFailure('Request finished before the barrier'));
+          },
+          onError: (Object error, StackTrace stack) {
+            completedBeforeSwitch = true;
+            if (!arrived.isCompleted)
+              earlyFailure.completeError(TestFailure('Request failed before the barrier: $error'), stack);
+          },
+        ),
+      );
+      await Future.any([arrived.future, earlyFailure.future]).timeout(const Duration(seconds: 3));
+      expect(completedBeforeSwitch, isFalse);
+      final oldAccess = session.accessGeneration;
       await session.clear();
       final nextGeneration = session.generation;
       await session.saveCookies(origin, ['dle_user_id=99; Path=/'], nextGeneration);
       await session.authenticate('second', nextGeneration);
+      expect(session.accessGeneration, isNot(oldAccess));
       gate.complete();
       await expectLater(pending, throwsA(isA<AnistarClientException>()));
       final header = await session.cookieHeader(origin);
@@ -173,6 +196,82 @@ void main() {
       expect(sent, isNot(contains('dle_sort_cat=')));
     });
   }
+
+  test('overlapping category and encoded filters isolate sort cookies and preserve the session jar', () async {
+    final origin = Uri.parse('https://v30.astar.bz/');
+    final session = AnistarSession(origin, MemorySecureStorage());
+    addTearDown(session.close);
+    await session.initialize();
+    final generation = session.generation;
+    await session.saveCookies(origin, ['dle_user_id=42; Path=/'], generation);
+    await session.authenticate('first', generation);
+    final before = await session.cookieHeader(origin);
+    const category = '/comedy/';
+    const filter = '/filter/janrs/%EA%EE%EC%E5%E4%E8%FF/';
+    const catSort = AnistarCatalogSort(AnistarSortCriterion.title, ascending: true);
+    const filterSort = AnistarCatalogSort(AnistarSortCriterion.rating);
+    final bothArrived = Completer<void>();
+    final release = Completer<void>();
+    var arrivals = 0;
+    final dio = Dio(BaseOptions(baseUrl: origin.toString()));
+    addTearDown(() => dio.close(force: true));
+    dio.interceptors.add(AnistarSessionInterceptor(session));
+    dio.interceptors.add(
+      InterceptorsWrapper(
+        onRequest: (options, handler) {
+          arrivals++;
+          if (arrivals == 2) bothArrived.complete();
+          unawaited(release.future.then((_) => handler.next(options)));
+        },
+      ),
+    );
+    final adapter = HtmlFixtureAdapter({category: _html(catSort), Uri.parse(filter).path: _html(filterSort)});
+    dio.httpClientAdapter = adapter;
+    final client = createTestAnistarClient(dio, session: session);
+    final categoryRequest = client.catalog(1, filterPath: category, sort: catSort);
+    final filterRequest = client.catalog(1, filterPath: filter, sort: filterSort);
+    final premature = Completer<void>();
+    void watchEarly(Future<AnistarCatalogPageDto> request) {
+      unawaited(
+        request.then<void>(
+          (_) {
+            if (!bothArrived.isCompleted && !premature.isCompleted) {
+              premature.completeError(TestFailure('Request completed before both requests reached the barrier'));
+            }
+          },
+          onError: (Object error, StackTrace stack) {
+            if (!bothArrived.isCompleted && !premature.isCompleted) {
+              premature.completeError(
+                TestFailure('Request failed before both requests reached the barrier: $error'),
+                stack,
+              );
+            }
+          },
+        ),
+      );
+    }
+
+    watchEarly(categoryRequest);
+    watchEarly(filterRequest);
+    await Future.any([bothArrived.future, premature.future]).timeout(const Duration(seconds: 3));
+    expect(adapter.requests, isEmpty);
+    release.complete();
+    await Future.wait([categoryRequest, filterRequest]);
+    expect(adapter.requests, hasLength(2));
+    final cat = adapter.requests.singleWhere((request) => request.uri.path == category).headers['Cookie'] as String;
+    final filtered = adapter.requests.singleWhere((request) => request.uri.path == Uri.parse(filter).path);
+    expect(filtered.path, filter.substring(1));
+    final xf = filtered.headers['Cookie'] as String;
+    expect(cat, contains('dle_sort_cat=title'));
+    expect(cat, contains('dle_direction_cat=asc'));
+    expect(cat, isNot(contains('dle_sort_xfsearch')));
+    expect(xf, contains('dle_sort_xfsearch=rating'));
+    expect(xf, contains('dle_direction_xfsearch=desc'));
+    expect(xf, isNot(contains('dle_sort_cat')));
+    expect(cat, contains('dle_user_id=42'));
+    expect(xf, contains('dle_user_id=42'));
+    expect(await session.cookieHeader(origin), before);
+  });
 
   test('unchanged indicator, changed direction and absent sort form are errors, never fallback results', () async {
     final dio = Dio(BaseOptions(baseUrl: 'https://v30.astar.bz/'));

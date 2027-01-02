@@ -6,6 +6,7 @@ import '../../../support/test_app.dart';
 
 void main() {
   test('all public symbols map to distinct glyphs in the bundled Lucide font', () {
+    expect(AppIconType.values, hasLength(40));
     final glyphs = AppIconType.values.map((symbol) => symbol.glyph).toSet();
     expect(glyphs, hasLength(AppIconType.values.length));
     expect(glyphs.map((glyph) => glyph.fontFamily).toSet(), {'Lucide'});

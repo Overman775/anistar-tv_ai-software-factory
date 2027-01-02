@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:sizer/sizer.dart';
@@ -8,6 +11,7 @@ import '../../domain/models/playback_session.dart';
 import '../playback_quality_label.dart';
 import 'player_control_button.dart';
 import 'player_progress.dart';
+import 'player_seek_bar.dart';
 
 class PlayerOverlay extends StatefulWidget {
   const PlayerOverlay({
@@ -16,35 +20,51 @@ class PlayerOverlay extends StatefulWidget {
     required this.session,
     required this.value,
     required this.onPlayPause,
-    required this.onSeek,
+    required this.seekVisual,
+    required this.onSeekPoint,
+    required this.onSeekDrag,
+    required this.onSeekRelease,
+    required this.onSeekCancel,
+    required this.onSeekRelative,
+    this.episodeLabel,
     this.onSeekKeyEvent,
-    this.onSeekRelative,
-    this.previewPosition,
     this.onSelectQuality,
     this.onSelectEpisode,
     this.onPreviousEpisode,
     this.onNextEpisode,
     this.onBack,
     this.onReturnToVideo,
+    this.episodesFocusNode,
+    this.timelineFocusNode,
+    this.qualityFocusNode,
+    this.onArmSeek,
     this.backFocusNode,
     this.playFocusNode,
     super.key,
   });
 
+  final ValueListenable<PlayerSeekVisual> seekVisual;
+  final ValueChanged<double> onSeekPoint;
+  final ValueChanged<double> onSeekDrag;
+  final VoidCallback onSeekRelease;
+  final VoidCallback onSeekCancel;
   final bool Function(KeyEvent)? onSeekKeyEvent;
-  final ValueChanged<Duration>? onSeekRelative;
-  final Duration? previewPosition;
+  final ValueChanged<Duration> onSeekRelative;
   final int episodeNumber;
+  final String? episodeLabel;
   final VoidCallback? onPreviousEpisode;
   final VoidCallback? onNextEpisode;
   final VoidCallback? onBack;
   final VoidCallback? onReturnToVideo;
+  final FocusNode? episodesFocusNode;
+  final FocusNode? timelineFocusNode;
+  final FocusNode? qualityFocusNode;
+  final void Function(LogicalKeyboardKey, FocusNode)? onArmSeek;
   final FocusNode? backFocusNode;
   final FocusNode? playFocusNode;
   final VoidCallback onPlayPause;
   final VoidCallback? onSelectQuality;
   final VoidCallback? onSelectEpisode;
-  final ValueChanged<Duration> onSeek;
   final PlaybackSession session;
   final String title;
   final VideoPlayerValue value;
@@ -55,7 +75,7 @@ class PlayerOverlay extends StatefulWidget {
 
 class _PlayerOverlayState extends State<PlayerOverlay> {
   final _timeline = FocusNode(debugLabel: 'Позиция видео');
-  int _transportIndex = 0;
+  int _centerIndex = 1;
   final _back = FocusNode(debugLabel: 'К сериям');
   final _quality = FocusNode(debugLabel: 'Качество');
   final _episodes = FocusNode(debugLabel: 'Серии');
@@ -67,90 +87,146 @@ class _PlayerOverlayState extends State<PlayerOverlay> {
 
   bool _timelineFocused = false;
 
-  int get _bufferedPosition => playerBufferedPosition(widget.value.buffered, widget.value.duration);
+  @override
+  void initState() {
+    super.initState();
+    widget.seekVisual.addListener(_onSeekAvailabilityChanged);
+  }
 
-  String _formatSliderPosition(double value) => formatPlayerTime(Duration(milliseconds: value.round()));
+  @override
+  void didUpdateWidget(covariant PlayerOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.seekVisual != widget.seekVisual) {
+      oldWidget.seekVisual.removeListener(_onSeekAvailabilityChanged);
+      widget.seekVisual.addListener(_onSeekAvailabilityChanged);
+      _onSeekAvailabilityChanged();
+    }
+  }
+
+  void _onSeekAvailabilityChanged() {
+    final timeline = widget.timelineFocusNode ?? _timeline;
+    if (!widget.seekVisual.value.enabled && timeline.hasPrimaryFocus) {
+      (widget.playFocusNode ?? _play).requestFocus();
+    }
+  }
 
   void _onTimelineFocusChanged(bool focused) => setState(() => _timelineFocused = focused);
 
   KeyEventResult _handleNavigation(FocusNode node, KeyEvent event) {
-    final transport = [
-      widget.playFocusNode ?? _play,
-      _rewind,
-      _forward,
+    final timeline = widget.timelineFocusNode ?? _timeline;
+    final back = widget.backFocusNode ?? _back;
+    final episodes = widget.episodesFocusNode ?? _episodes;
+    final center = [_rewind, widget.playFocusNode ?? _play, _forward];
+    final top = <FocusNode>[
+      if (widget.onBack != null) back,
+      if (widget.onSelectEpisode != null) episodes,
+      if (widget.onSelectQuality != null) widget.qualityFocusNode ?? _quality,
+    ];
+    final neighbors = <FocusNode>[
       if (widget.onPreviousEpisode != null) _previousEpisode,
       if (widget.onNextEpisode != null) _nextEpisode,
-      if (widget.onSelectEpisode != null) _episodes,
-      if (widget.onSelectQuality != null) _quality,
-    ];
-    final rows = [
-      if (widget.onBack != null) [widget.backFocusNode ?? _back],
-      [_timeline],
-      transport,
     ];
     final current = FocusManager.instance.primaryFocus;
-    final row = rows.indexWhere((nodes) => nodes.contains(current));
-    if (row < 0) {
-      return KeyEventResult.ignored;
-    }
-    final column = rows[row].indexOf(current ?? node);
+    final timelineEnabled = widget.seekVisual.value.enabled;
+    if (current == null) return KeyEventResult.ignored;
     final key = event.logicalKey;
-    FocusNode? target;
-    var returnToVideo = false;
-    if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight) {
-      if (current == _timeline) {
-        if (widget.onSeekKeyEvent != null) {
-          widget.onSeekKeyEvent?.call(event);
-        } else if (event is KeyDownEvent || event is KeyRepeatEvent) {
-          _seekRelative(Duration(seconds: key == LogicalKeyboardKey.arrowRight ? 10 : -10));
-        }
-
-        return KeyEventResult.handled;
+    if (timelineEnabled &&
+        current == timeline &&
+        (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight)) {
+      if (widget.onSeekKeyEvent != null) {
+        widget.onSeekKeyEvent?.call(event);
+      } else if (event is KeyDownEvent) {
+        _seekRelative(Duration(seconds: key == LogicalKeyboardKey.arrowRight ? 10 : -10));
       }
-      final next = column + (key == LogicalKeyboardKey.arrowRight ? 1 : -1);
-      target = rows[row][next.clamp(0, rows[row].length - 1)];
-    } else if (key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.arrowDown) {
-      final next = row + (key == LogicalKeyboardKey.arrowDown ? 1 : -1);
-      returnToVideo = next < 0 || next >= rows.length;
-      if (!returnToVideo) {
-        if (row == rows.length - 1) {
-          _transportIndex = column;
+      return KeyEventResult.handled;
+    }
+    if (timelineEnabled &&
+        current == timeline &&
+        (key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.select ||
+            key == LogicalKeyboardKey.space ||
+            key == LogicalKeyboardKey.gameButtonA)) {
+      if (event is KeyDownEvent) widget.onPlayPause();
+      return KeyEventResult.handled;
+    }
+    if (key != LogicalKeyboardKey.arrowLeft &&
+        key != LogicalKeyboardKey.arrowRight &&
+        key != LogicalKeyboardKey.arrowUp &&
+        key != LogicalKeyboardKey.arrowDown)
+      return KeyEventResult.ignored;
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) return KeyEventResult.handled;
+    FocusNode? target;
+    if (top.contains(current)) {
+      if (key == LogicalKeyboardKey.arrowDown) {
+        target = center[_centerIndex];
+      } else if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight) {
+        final index = top.indexOf(current);
+        target = top[(index + (key == LogicalKeyboardKey.arrowRight ? 1 : -1)).clamp(0, top.length - 1)];
+      }
+    } else if (center.contains(current)) {
+      final index = center.indexOf(current);
+      _centerIndex = index;
+      if (key == LogicalKeyboardKey.arrowDown) {
+        if (timelineEnabled) {
+          target = timeline;
+        } else if (neighbors.isNotEmpty) {
+          target = neighbors.first;
+        } else {
+          target = current;
         }
-        target = next == rows.length - 1 ? transport[_transportIndex.clamp(0, transport.length - 1)] : rows[next].first;
+      } else if (key == LogicalKeyboardKey.arrowUp && top.isNotEmpty) {
+        final preferred = [back, episodes, widget.qualityFocusNode ?? _quality][index];
+        target = top.contains(preferred) ? preferred : top[index.clamp(0, top.length - 1)];
+      } else if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight) {
+        _centerIndex = (index + (key == LogicalKeyboardKey.arrowRight ? 1 : -1)).clamp(0, center.length - 1);
+        target = center[_centerIndex];
+        if (event is KeyDownEvent && (_centerIndex == 0 || _centerIndex == 2)) {
+          widget.onArmSeek?.call(key, target);
+        }
+      }
+    } else if (current == timeline) {
+      if (key == LogicalKeyboardKey.arrowUp) target = center[_centerIndex];
+      if (key == LogicalKeyboardKey.arrowDown && neighbors.isNotEmpty) target = neighbors.first;
+    } else if (neighbors.contains(current)) {
+      if (key == LogicalKeyboardKey.arrowUp) {
+        target = timelineEnabled ? timeline : center[_centerIndex];
+      } else if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight) {
+        final index = neighbors.indexOf(current);
+        target = neighbors[(index + (key == LogicalKeyboardKey.arrowRight ? 1 : -1)).clamp(0, neighbors.length - 1)];
       }
     } else {
       return KeyEventResult.ignored;
     }
-    if (event is KeyDownEvent || event is KeyRepeatEvent) {
-      if (returnToVideo) {
-        widget.onReturnToVideo?.call();
+    if (target != null) {
+      if (target.canRequestFocus) {
+        target.requestFocus();
       } else {
-        target?.requestFocus();
+        final pendingTarget = target;
+        WidgetsBinding.instance
+          ..addPostFrameCallback((_) {
+            if (mounted &&
+                (ModalRoute.of(context)?.isCurrent ?? true) &&
+                FocusManager.instance.primaryFocus == current &&
+                pendingTarget.context != null &&
+                pendingTarget.canRequestFocus) {
+              pendingTarget.requestFocus();
+            }
+          })
+          ..scheduleFrame();
       }
     }
-
     return KeyEventResult.handled;
   }
 
-  void _onSliderChanged(double milliseconds) => widget.onSeek(Duration(milliseconds: milliseconds.round()));
+  void _seekBackward() => widget.onSeekRelative(const Duration(seconds: -10));
 
-  void _seekBackward() => _seekRelative(const Duration(seconds: -10));
+  void _seekForward() => widget.onSeekRelative(const Duration(seconds: 10));
 
-  void _seekForward() => _seekRelative(const Duration(seconds: 10));
-
-  void _seekRelative(Duration offset) {
-    final relativeSeek = widget.onSeekRelative;
-    if (relativeSeek != null) {
-      relativeSeek(offset);
-
-      return;
-    }
-    final target = widget.value.position + offset;
-    widget.onSeek(Duration(milliseconds: playerSeekPosition(target, widget.value.duration)));
-  }
+  void _seekRelative(Duration offset) => widget.onSeekRelative(offset);
 
   @override
   void dispose() {
+    widget.seekVisual.removeListener(_onSeekAvailabilityChanged);
     for (final node in [
       _back,
       _quality,
@@ -171,10 +247,6 @@ class _PlayerOverlayState extends State<PlayerOverlay> {
   Widget build(BuildContext context) {
     final selectedQuality = widget.session.selectedQuality;
     final value = widget.value;
-    final durationMs = playerSliderMaximum(value.duration);
-    final position = widget.previewPosition ?? value.position;
-    final positionMs = playerSliderPosition(position, value.duration);
-    final time = '${formatPlayerTime(position)} / ${formatPlayerTime(value.duration)}';
     final pad = 4.45.h.clamp(24.0, 32.0);
     final gap = AppSpacing.adaptiveTvControlGap;
     final groupGap = 2.23.h.clamp(12.0, 16.0);
@@ -183,6 +255,20 @@ class _PlayerOverlayState extends State<PlayerOverlay> {
     final episodeStyle = AppTypography.playerEpisodeOf(context)?.copyWith(color: AppPalette.playerMuted);
     final timeStyle = AppTypography.playerTimeOf(context)
         ?.copyWith(color: AppPalette.playerText, fontFeatures: const [FontFeature.tabularFigures()]);
+    final seekBar = PlayerSeekBar(
+      key: const ValueKey('player-timeline'),
+      value: widget.seekVisual,
+      onPoint: widget.onSeekPoint,
+      onDrag: widget.onSeekDrag,
+      onRelease: widget.onSeekRelease,
+      onCancel: widget.onSeekCancel,
+      onIncrease: _seekForward,
+      onDecrease: _seekBackward,
+      focused: _timelineFocused,
+      tvScale: math
+          .min(MediaQuery.sizeOf(context).width / 1280, MediaQuery.sizeOf(context).height / 720)
+          .clamp(.91, 2.0),
+    );
 
     return Focus(
       canRequestFocus: false,
@@ -199,27 +285,27 @@ class _PlayerOverlayState extends State<PlayerOverlay> {
         child: SafeArea(
           minimum: EdgeInsets.all(pad),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Row(
                 children: [
-                  if (widget.onBack != null) ...[
+                  if (widget.onBack != null)
                     PlayerControlButton(
                       buttonKey: 'player-back',
+                      size: PlayerControlSize.back,
                       label: 'К сериям',
                       focusNode: widget.backFocusNode ?? _back,
                       onPressed: widget.onBack,
                       child: AppIcon(AppIconType.arrowLeft, size: glyph),
                     ),
-                    SizedBox(width: groupGap),
-                  ],
+                  SizedBox(width: groupGap),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(widget.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: titleStyle),
                         Text(
-                          'Серия ${widget.episodeNumber}',
+                          widget.episodeLabel ?? 'Серия ${widget.episodeNumber}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: episodeStyle,
@@ -227,49 +313,46 @@ class _PlayerOverlayState extends State<PlayerOverlay> {
                       ],
                     ),
                   ),
+                  if (widget.onSelectEpisode != null)
+                    PlayerControlButton(
+                      buttonKey: 'player-episodes',
+                      label: 'Серии',
+                      focusNode: widget.episodesFocusNode ?? _episodes,
+                      onPressed: widget.onSelectEpisode,
+                      child: AppIcon(AppIconType.listVideo, size: glyph),
+                    ),
+                  if (widget.onSelectQuality != null)
+                    PlayerControlButton(
+                      buttonKey: 'player-quality',
+                      label: 'Качество: ${selectedQuality.label}',
+                      focusNode: widget.qualityFocusNode ?? _quality,
+                      onPressed: widget.onSelectQuality,
+                      child: Text(selectedQuality.shortLabel),
+                    ),
                 ],
               ),
               const Spacer(),
-              Focus(
-                focusNode: _timeline,
-                onFocusChange: _onTimelineFocusChanged,
-                child: Semantics(
-                  label: 'Позиция видео',
-                  child: ExcludeFocus(
-                    child: SliderTheme(
-                      data: SliderTheme.of(context).copyWith(
-                        trackHeight: _timelineFocused ? 0.84.h.clamp(4.0, 6.0) : 0.42.h.clamp(2.0, 3.0),
-                        activeTrackColor: AppPalette.primary,
-                        inactiveTrackColor: AppPalette.playerMuted.withValues(alpha: 0.3),
-                        secondaryActiveTrackColor: AppPalette.playerMuted.withValues(alpha: 0.6),
-                        thumbColor: AppPalette.primary,
-                        thumbShape: RoundSliderThumbShape(
-                          enabledThumbRadius: _timelineFocused ? 1.25.vmin.clamp(7.0, 9.0) : 0.7.vmin.clamp(4.0, 5.0),
-                        ),
-                        overlayShape: RoundSliderOverlayShape(overlayRadius: 2.23.vmin.clamp(12.0, 16.0)),
-                        padding: EdgeInsets.zero,
-                      ),
-                      child: SizedBox(
-                        height: 48,
-                        child: Slider(
-                          key: const ValueKey('player-timeline'),
-                          value: positionMs.toDouble(),
-                          max: durationMs.toDouble(),
-                          secondaryTrackValue: _bufferedPosition.toDouble(),
-                          onChanged: value.duration.inMilliseconds > 0 ? _onSliderChanged : null,
-                          semanticFormatterCallback: _formatSliderPosition,
-                        ),
-                      ),
-                    ),
+              ValueListenableBuilder<PlayerSeekVisual>(
+                valueListenable: widget.seekVisual,
+                builder: (context, current, child) => ExcludeFocus(
+                  excluding: current.scrubbing,
+                  child: IgnorePointer(
+                    ignoring: current.scrubbing,
+                    child: Opacity(opacity: current.scrubbing ? 0 : 1, child: child),
                   ),
                 ),
-              ),
-              SizedBox(height: groupGap),
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final largeText = MediaQuery.textScalerOf(context).scale(16) > 24;
-                  final split = constraints.maxWidth < 900 || largeText;
-                  final transport = <Widget>[
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    PlayerControlButton(
+                      buttonKey: 'player-rewind',
+                      size: PlayerControlSize.seek,
+                      label: 'Назад на 10 секунд',
+                      focusNode: _rewind,
+                      onPressed: _seekBackward,
+                      child: AppIcon(AppIconType.rotateCcw, size: glyph),
+                    ),
+                    SizedBox(width: gap),
                     PlayerControlButton(
                       buttonKey: 'player-play',
                       label: value.isPlaying ? 'Пауза' : 'Воспроизвести',
@@ -280,22 +363,45 @@ class _PlayerOverlayState extends State<PlayerOverlay> {
                     ),
                     SizedBox(width: gap),
                     PlayerControlButton(
-                      buttonKey: 'player-rewind',
-                      label: 'Назад на 10 секунд',
-                      focusNode: _rewind,
-                      onPressed: _seekBackward,
-                      child: AppIcon(AppIconType.rotateCcw, size: glyph),
-                    ),
-                    SizedBox(width: gap),
-                    PlayerControlButton(
                       buttonKey: 'player-forward',
+                      size: PlayerControlSize.seek,
                       label: 'Вперёд на 10 секунд',
                       focusNode: _forward,
                       onPressed: _seekForward,
                       child: AppIcon(AppIconType.rotateCw, size: glyph),
                     ),
-                    if (widget.onPreviousEpisode != null) ...[
-                      SizedBox(width: gap),
+                  ],
+                ),
+              ),
+              SizedBox(height: gap),
+              ValueListenableBuilder<PlayerSeekVisual>(
+                valueListenable: widget.seekVisual,
+                builder: (context, visual, _) => Focus(
+                  canRequestFocus: visual.enabled,
+                  focusNode: widget.timelineFocusNode ?? _timeline,
+                  onFocusChange: _onTimelineFocusChanged,
+                  child: seekBar,
+                ),
+              ),
+              Row(
+                children: [
+                  if (value.isBuffering) ...[const PlayerBufferIndicator(), SizedBox(width: gap)],
+                  ValueListenableBuilder<PlayerSeekVisual>(
+                    valueListenable: widget.seekVisual,
+                    builder: (context, current, _) => Text(
+                      '${formatPlayerTime(current.target, duration: current.duration)} / ${formatPlayerTime(current.duration, duration: current.duration)}',
+                      maxLines: 1,
+                      softWrap: false,
+                      style: timeStyle,
+                    ),
+                  ),
+                ],
+              ),
+              if (widget.onPreviousEpisode != null || widget.onNextEpisode != null)
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    if (widget.onPreviousEpisode != null)
                       PlayerControlButton(
                         buttonKey: 'player-previous-episode',
                         label: 'Предыдущая серия',
@@ -303,9 +409,8 @@ class _PlayerOverlayState extends State<PlayerOverlay> {
                         onPressed: widget.onPreviousEpisode,
                         child: AppIcon(AppIconType.skipBack, size: glyph),
                       ),
-                    ],
-                    if (widget.onNextEpisode != null) ...[
-                      SizedBox(width: gap),
+                    if (widget.onPreviousEpisode != null && widget.onNextEpisode != null) SizedBox(width: gap),
+                    if (widget.onNextEpisode != null)
                       PlayerControlButton(
                         buttonKey: 'player-next-episode',
                         label: 'Следующая серия',
@@ -313,57 +418,8 @@ class _PlayerOverlayState extends State<PlayerOverlay> {
                         onPressed: widget.onNextEpisode,
                         child: AppIcon(AppIconType.skipForward, size: glyph),
                       ),
-                    ],
-                  ];
-                  final timer = Text(time, maxLines: 1, softWrap: false, style: timeStyle);
-                  final tools = <Widget>[
-                    if (widget.onSelectEpisode != null)
-                      PlayerControlButton(
-                        buttonKey: 'player-episodes',
-                        label: 'Серии',
-                        focusNode: _episodes,
-                        onPressed: widget.onSelectEpisode,
-                        child: AppIcon(AppIconType.listVideo, size: glyph),
-                      ),
-                    if (widget.onSelectEpisode != null && widget.onSelectQuality != null) SizedBox(width: gap),
-                    if (widget.onSelectQuality != null)
-                      PlayerControlButton(
-                        buttonKey: 'player-quality',
-                        label: 'Качество: ${selectedQuality.label}',
-                        focusNode: _quality,
-                        onPressed: widget.onSelectQuality,
-                        child: Text(selectedQuality.shortLabel),
-                      ),
-                  ];
-
-                  if (split) {
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Row(children: transport),
-                        SizedBox(height: gap),
-                        Row(
-                          children: [
-                            Expanded(child: timer),
-                            SizedBox(width: groupGap),
-                            ...tools,
-                          ],
-                        ),
-                      ],
-                    );
-                  }
-
-                  return Row(
-                    children: [
-                      ...transport,
-                      SizedBox(width: groupGap),
-                      Expanded(child: timer),
-                      SizedBox(width: groupGap),
-                      ...tools,
-                    ],
-                  );
-                },
-              ),
+                  ],
+                ),
             ],
           ),
         ),

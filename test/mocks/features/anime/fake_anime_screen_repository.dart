@@ -4,6 +4,18 @@ import 'package:anistar_tv/packages/features/anime/domain/models/anime_screen_da
 import 'package:anistar_tv/packages/features/anime/domain/repositories/anime_repository.dart';
 import 'package:core/data.dart';
 
+import '../player/fake_playback_repository.dart';
+
+AnimeEpisode animeFixtureEpisode(int number, {String? title, bool watched = false, int? sourceIndex}) => AnimeEpisode(
+  number: number,
+  numberText: '$number',
+  key: playbackFixtureKey(number),
+  sourceIndex: sourceIndex ?? number,
+  title: title ?? 'Серия $number',
+  isAvailable: true,
+  isWatched: watched,
+);
+
 final class FakeAnimeScreenRepository implements AnimeRepository {
   final Future<Result<AnimeScreenData, Failure>> Function(int, String)? load;
 
@@ -28,11 +40,7 @@ final class FakeAnimeScreenRepository implements AnimeRepository {
           seriesInfo: '3 серии',
           year: '2026',
         ),
-        episodes: List.generate(
-          3,
-          (index) => AnimeEpisode(number: index + 1, title: 'Серия ${index + 1}'),
-          growable: false,
-        ),
+        episodes: List.generate(3, (index) => animeFixtureEpisode(index + 1, sourceIndex: index), growable: false),
       ),
     );
   }

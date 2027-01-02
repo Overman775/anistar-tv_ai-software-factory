@@ -8,6 +8,7 @@ class MobilePlayerHeader extends StatelessWidget {
     required this.title,
     required this.episodeNumber,
     required this.tools,
+    this.episodeLabel,
     this.onBack,
     this.onRotate,
     super.key,
@@ -15,6 +16,7 @@ class MobilePlayerHeader extends StatelessWidget {
 
   final String title;
   final int episodeNumber;
+  final String? episodeLabel;
   final Widget tools;
   final VoidCallback? onBack;
   final VoidCallback? onRotate;
@@ -33,6 +35,7 @@ class MobilePlayerHeader extends StatelessWidget {
             if (onBack != null) ...[
               PlayerControlButton(
                 buttonKey: 'player-back',
+                size: PlayerControlSize.back,
                 label: 'К сериям',
                 onPressed: onBack,
                 child: const AppIcon(AppIconType.arrowLeft),
@@ -51,7 +54,7 @@ class MobilePlayerHeader extends StatelessWidget {
                     style: textTheme.titleMedium?.copyWith(color: AppPalette.playerText, fontWeight: FontWeight.w600),
                   ),
                   Text(
-                    'Серия $episodeNumber',
+                    episodeLabel ?? 'Серия $episodeNumber',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: textTheme.bodyLarge?.copyWith(color: AppPalette.playerMuted),

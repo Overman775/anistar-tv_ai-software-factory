@@ -12,6 +12,7 @@ class AnimeCardActions extends StatelessWidget {
     this.expanded = false,
     this.detailsFocus,
     this.favoriteAction,
+    this.showDetails = true,
     super.key,
   });
 
@@ -20,6 +21,7 @@ class AnimeCardActions extends StatelessWidget {
   final bool expanded;
   final FocusNode? detailsFocus;
   final Widget? favoriteAction;
+  final bool showDetails;
 
   @override
   Widget build(BuildContext context) {
@@ -46,7 +48,7 @@ class AnimeCardActions extends StatelessWidget {
         spacing: AppSpacing.sm,
         runSpacing: AppSpacing.sm,
         children: [
-          if (loading)
+          if (showDetails && loading)
             Stack(
               key: const ValueKey('anime-details-loading'),
               children: [
@@ -59,7 +61,7 @@ class AnimeCardActions extends StatelessWidget {
                 const Positioned.fill(child: TvSkeletonBox()),
               ],
             )
-          else
+          else if (showDetails)
             details,
           if (showFavorite)
             ConstrainedBox(
@@ -102,10 +104,11 @@ class AnimeCardActions extends StatelessWidget {
     final painter = TextPainter(
       text: TextSpan(
         text: label,
-        style: Theme.of(context).textTheme.labelLarge?.copyWith(fontSize: 16, fontWeight: FontWeight.w600),
+        style: AppTypography.actionTextOf(context)?.copyWith(fontWeight: FontWeight.w700),
       ),
       textDirection: Directionality.of(context),
       textScaler: MediaQuery.textScalerOf(context),
+      locale: Localizations.maybeLocaleOf(context),
       maxLines: 1,
     )..layout();
     final width = painter.width.ceilToDouble() + 2 * AppSpacing.md + AppSpacing.sm + 20;
@@ -126,5 +129,27 @@ class _FavoriteActionSize extends StatelessWidget {
     enabled: false,
     icon: const AppIcon(AppIconType.heartPlus),
     onPressed: () => throw StateError('The favorite sizing control cannot be activated.'),
+  );
+}
+
+/// Reserves the order control's measured header space without an active action.
+class AnimeOrderPlaceholder extends StatelessWidget {
+  const AnimeOrderPlaceholder({super.key});
+
+  @override
+  Widget build(BuildContext context) => ExcludeSemantics(
+    child: ExcludeFocus(
+      child: IgnorePointer(
+        child: Opacity(
+          opacity: 0,
+          child: AppButton(
+            label: 'С конца списка',
+            adaptiveTv: AppLayoutScope.isTvOf(context),
+            variant: AppButtonVariant.neutral,
+            onPressed: () => throw StateError('Loading placeholder cannot be activated.'),
+          ),
+        ),
+      ),
+    ),
   );
 }

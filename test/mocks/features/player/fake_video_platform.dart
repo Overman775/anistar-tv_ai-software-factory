@@ -15,6 +15,7 @@ final class FakeVideoPlatform extends VideoPlayerPlatform {
   bool failInitialization = false;
   bool failNextSeek = false;
   bool delayInitialization = false;
+  Duration duration = const Duration(minutes: 24);
   Completer<void>? pendingSeek;
   int activeSeeks = 0;
   int maxActiveSeeks = 0;
@@ -33,11 +34,7 @@ final class FakeVideoPlatform extends VideoPlayerPlatform {
           events[id]?.addError(PlatformException(code: 'VideoError', message: 'Simulated source error'));
         } else if (!delayInitialization) {
           events[id]?.add(
-            VideoEvent(
-              eventType: VideoEventType.initialized,
-              duration: const Duration(minutes: 24),
-              size: const Size(1280, 720),
-            ),
+            VideoEvent(eventType: VideoEventType.initialized, duration: duration, size: const Size(1280, 720)),
           );
         }
       },

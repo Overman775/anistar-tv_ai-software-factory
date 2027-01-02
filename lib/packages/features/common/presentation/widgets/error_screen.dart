@@ -11,11 +11,11 @@ class ErrorScreen extends StatelessWidget {
   Widget build(BuildContext context) => Scaffold(
     body: TvBackdrop(
       child: TvStateView(
-        icon: Icons.error_outline_rounded,
+        icon: AppIconType.circleAlert,
         title: 'Страница недоступна',
         message: text,
         actionLabel: 'На главную',
-        actionIcon: Icons.home_rounded,
+        actionIcon: AppIconType.home,
         onAction: onReturnHome,
       ),
     ),

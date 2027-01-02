@@ -13,6 +13,168 @@ import '../../../../../mocks/features/catalog/fake_catalog_repository.dart';
 import '../../../../../mocks/features/catalog/fake_catalog_screen_repository.dart';
 
 void main() {
+  test('hidden favorite removal preserves earlier pages and reloads only the affected page on return', () async {
+    final requests = <int>[];
+    var visible = false;
+    var changed = false;
+    final bloc = CatalogBloc(
+      logger: Logger(level: Level.off),
+      repository: FakeCatalogScreenRepository(
+        load: (page) async {
+          requests.add(page);
+          final id = changed && page == 2 ? 9 : page;
+          return Result.success(_page(id: id, page: page, hasNext: page < 3));
+        },
+      ),
+    );
+    addTearDown(bloc.close);
+    bloc.add(const CatalogStarted());
+    await _flushEvents();
+    bloc.add(const CatalogMoreRequested());
+    await _flushEvents();
+    bloc.add(const CatalogMoreRequested());
+    await _flushEvents();
+    expect(requests, [1, 2, 3]);
+    changed = true;
+    bloc.add(CatalogFavoriteChanged(animeId: 2, favorite: false, canStart: () => visible));
+    await _flushEvents();
+    expect(bloc.state.items.map((item) => item.id), [1, 3]);
+    expect(requests, [1, 2, 3]);
+    visible = true;
+    bloc.add(CatalogFavoriteRefreshRequested(canStart: () => visible));
+    await _flushEvents();
+    expect(requests, [1, 2, 3, 2]);
+    expect(bloc.state.items.map((item) => item.id), [1, 9]);
+    bloc.add(const CatalogMoreRequested());
+    await _flushEvents();
+    expect(requests, [1, 2, 3, 2, 3]);
+    expect(bloc.state.items.map((item) => item.id), [1, 9, 3]);
+  });
+
+  test('confirmed addition to empty favorites waits for the first page rather than guessing its position', () async {
+    final pending = Completer<Result<AnimePage, Failure>>();
+    final requests = <int>[];
+    final bloc = CatalogBloc(
+      logger: Logger(level: Level.off),
+      repository: FakeCatalogScreenRepository(
+        load: (page) async {
+          requests.add(page);
+          if (requests.length > 1) return pending.future;
+          return Result.success(AnimePage(items: const [], page: 1, hasNext: false));
+        },
+      ),
+    );
+    addTearDown(bloc.close);
+    bloc.add(const CatalogStarted());
+    await _flushEvents();
+    bloc.add(CatalogFavoriteChanged(animeId: 7, favorite: true, canStart: () => true));
+    await _flushEvents();
+    expect(bloc.state.items, isEmpty);
+    expect(requests, [1, 1]);
+    pending.complete(Result.success(_page(id: 7, page: 1, hasNext: false)));
+    await _flushEvents();
+    expect(bloc.state.items.map((item) => item.id), [7]);
+  });
+
+  test('failed favorite refresh keeps confirmed removal and requires explicit same-page retry', () async {
+    var calls = 0;
+    final bloc = CatalogBloc(
+      logger: Logger(level: Level.off),
+      repository: FakeCatalogScreenRepository(
+        load: (page) async {
+          calls++;
+          if (calls == 2) return const Result.failure(UnknownFailure());
+          return Result.success(_page(id: 1, page: page, hasNext: false));
+        },
+      ),
+    );
+    addTearDown(bloc.close);
+    bloc.add(const CatalogStarted());
+    await _flushEvents();
+    bloc.add(CatalogFavoriteChanged(animeId: 1, favorite: false, canStart: () => true));
+    await _flushEvents();
+    expect(bloc.state, isA<CatalogFailure>());
+    expect((bloc.state as CatalogFailure).isFavoriteRefreshFailure, isTrue);
+    expect(bloc.state.items, isEmpty);
+    expect(calls, 2);
+    bloc.add(CatalogFavoriteRefreshRequested(canStart: () => true, retry: true));
+    await _flushEvents();
+    expect(calls, 3);
+    expect(bloc.state.items, isEmpty);
+  });
+  test('duplicate visibility events do not retry a failed in-flight favorite refresh', () async {
+    final pending = Completer<Result<AnimePage, Failure>>();
+    final requests = <int>[];
+    final bloc = CatalogBloc(
+      logger: Logger(level: Level.off),
+      repository: FakeCatalogScreenRepository(
+        load: (page) async {
+          requests.add(page);
+          if (requests.length == 2) return pending.future;
+          return Result.success(_page(id: 2, page: page, hasNext: false));
+        },
+      ),
+    );
+    addTearDown(bloc.close);
+    bloc.add(const CatalogStarted());
+    await _flushEvents();
+    bloc.add(CatalogFavoriteChanged(animeId: 1, favorite: false, canStart: () => true));
+    await _flushEvents();
+    bloc
+      ..add(CatalogFavoriteRefreshRequested(canStart: () => true))
+      ..add(CatalogFavoriteRefreshRequested(canStart: () => true));
+    await _flushEvents();
+    expect(requests, [1, 1]);
+    pending.complete(const Result.failure(UnknownFailure()));
+    await _flushEvents();
+    expect(requests, [1, 1]);
+    expect((bloc.state as CatalogFailure).isFavoriteRefreshFailure, isTrue);
+    bloc.add(CatalogFavoriteRefreshRequested(canStart: () => true));
+    await _flushEvents();
+    expect(requests, [1, 1]);
+    bloc.add(CatalogFavoriteRefreshRequested(canStart: () => true, retry: true));
+    await _flushEvents();
+    expect(requests, [1, 1, 1]);
+  });
+
+  test('manual pull waits for a newer favorite revision after an older first-page read', () async {
+    final oldRead = Completer<Result<AnimePage, Failure>>();
+    final currentRead = Completer<Result<AnimePage, Failure>>();
+    final manualDone = Completer<void>();
+    final requests = <int>[];
+    final bloc = CatalogBloc(
+      logger: Logger(level: Level.off),
+      repository: FakeCatalogScreenRepository(
+        load: (page) async {
+          requests.add(page);
+          if (requests.length == 2) return oldRead.future;
+          if (requests.length == 3) return currentRead.future;
+          return Result.success(_page(id: 1, page: page, hasNext: false));
+        },
+      ),
+    );
+    addTearDown(bloc.close);
+    bloc.add(const CatalogStarted());
+    await _flushEvents();
+    bloc.add(CatalogFavoriteChanged(animeId: 1, favorite: false, canStart: () => true));
+    await _flushEvents();
+    bloc.add(CatalogStarted(preserveContent: true, completion: manualDone));
+    await _flushEvents();
+    bloc.add(CatalogFavoriteChanged(animeId: 2, favorite: true, canStart: () => true));
+    await _flushEvents();
+    expect(requests, [1, 1]);
+    expect(manualDone.isCompleted, isFalse);
+    oldRead.complete(Result.success(_page(id: 1, page: 1, hasNext: false)));
+    await _flushEvents();
+    expect(requests, [1, 1, 1]);
+    expect(manualDone.isCompleted, isFalse);
+    currentRead.complete(Result.success(_page(id: 2, page: 1, hasNext: false)));
+    await _flushEvents();
+    expect(manualDone.isCompleted, isTrue);
+    expect(bloc.state.items.map((item) => item.id), [2]);
+    expect(requests, [1, 1, 1]);
+  });
+
   test('section refresh reloads the loaded page window atomically; manual pull still resets to page one', () async {
     var sectionRefresh = false;
     final requests = <int>[];

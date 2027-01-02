@@ -3,6 +3,7 @@ import 'package:ui_kit/ui_kit.dart';
 
 import '../../../common/presentation/rating_presentation.dart';
 import '../../domain/models/anime_summary.dart';
+import '../poster_press_intent.dart';
 import 'anime_rating_badge.dart';
 
 class AnimeCard extends StatelessWidget {
@@ -32,7 +33,13 @@ class AnimeCard extends StatelessWidget {
   final VoidCallback? onLongPressed;
 
   @override
-  Widget build(BuildContext context) => MediaCard(
+  Widget build(BuildContext context) {
+    final longPressed = onLongPressed;
+    if (longPressed == null) return _card(context, null);
+    return PosterPressIntent(onLongPressed: longPressed, builder: _card);
+  }
+
+  Widget _card(BuildContext context, VoidCallback? guardedLongPress) => MediaCard(
     label: anime.title,
     caption: rail ? null : anime.year,
     titleStyle: rail ? AppTypography.railCardTitleOf(context) : null,
@@ -42,7 +49,7 @@ class AnimeCard extends StatelessWidget {
     autofocus: autofocus,
     onFocusChanged: onFocusChanged,
     onPressed: onTap,
-    onLongPressed: onLongPressed,
+    onLongPressed: guardedLongPress,
     showBookmark: showFavorite && (isFavorite ?? anime.isFavorite) == true,
     badges: rail ? const [] : [AnimeRatingBadge(rating: anime.rating)],
     ratingLabel: rail ? RatingPresentation.from(anime.rating)?.label : null,

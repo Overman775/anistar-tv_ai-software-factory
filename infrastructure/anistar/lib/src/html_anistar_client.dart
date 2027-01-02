@@ -12,6 +12,7 @@ import 'contract/anistar_catalog_page_dto.dart';
 import 'contract/anistar_catalog_sort.dart';
 import 'contract/anistar_client_exception.dart';
 import 'contract/anistar_episode_dto.dart';
+import 'contract/anistar_episode_key.dart';
 import 'contract/anistar_profile_client.dart';
 import 'contract/anistar_profile_dto.dart';
 
@@ -79,11 +80,11 @@ final class HtmlAnistarClient implements AnistarProfileClient {
   Future<List<AnistarEpisodeDto>> episodes(int animeId) => _safe(() => _source.episodes(animeId));
 
   @override
-  Future<Set<int>> watchedEpisodes(int animeId) => _safe(() => _source.watchedEpisodes(animeId));
+  Future<Set<AnistarEpisodeKey>> watchedEpisodes(int animeId) => _safe(() => _source.watchedEpisodes(animeId));
 
   @override
-  Future<Set<int>> markWatched({required int animeId, required int episodeNumber}) =>
-      _safe(() => _source.markWatched(animeId: animeId, episodeNumber: episodeNumber));
+  Future<Set<AnistarEpisodeKey>> markWatched({required int animeId, required AnistarEpisodeKey episodeKey}) =>
+      _safe(() => _source.markWatched(animeId: animeId, episodeKey: episodeKey));
 
   Future<T> _safe<T>(Future<T> Function() request) async {
     try {

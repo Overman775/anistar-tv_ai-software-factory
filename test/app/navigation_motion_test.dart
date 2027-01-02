@@ -276,16 +276,26 @@ void decodedPosterTests() {
           }) ??
           (throw StateError('Poster decode did not complete'));
       final settle = tester.pumpAndSettle;
-      final resizedKey = await const ResizeImage(
-        CachedNetworkImageProvider(url),
-        width: 92,
-      ).obtainKey(ImageConfiguration.empty);
       final cache = PaintingBinding.instance.imageCache
         ..putIfAbsent(
           const CachedNetworkImageProvider(url),
           () => OneFrameImageStreamCompleter(Future.value(ImageInfo(image: image.clone()))),
-        )
-        ..putIfAbsent(resizedKey, () => OneFrameImageStreamCompleter(Future.value(ImageInfo(image: image.clone()))));
+        );
+      // Compact TV uses a 24vh rail and a full-height inspector backdrop.
+      for (final width in [
+        (compactTvSize.height * .24).ceil(),
+        compactTvSize.width.toInt() - 72,
+        (compactTvSize.width * .22).clamp(140, 240).ceil(),
+      ]) {
+        final provider = ResizeImage.resizeIfNeeded(width, null, const CachedNetworkImageProvider(url));
+        final key = await provider.obtainKey(ImageConfiguration.empty);
+        cache.putIfAbsent(key, () => OneFrameImageStreamCompleter(Future.value(ImageInfo(image: image.clone()))));
+      }
+      final backdrop =
+          AppNetworkImage.providerFor(url, cacheHeight: compactTvSize.height.ceil()) ??
+          (throw StateError('Invalid fixture URL'));
+      final backdropKey = await backdrop.obtainKey(ImageConfiguration.empty);
+      cache.putIfAbsent(backdropKey, () => OneFrameImageStreamCompleter(Future.value(ImageInfo(image: image.clone()))));
       addTearDown(() {
         cache
           ..clear()

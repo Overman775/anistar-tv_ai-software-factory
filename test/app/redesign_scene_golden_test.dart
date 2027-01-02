@@ -4,7 +4,6 @@ import 'package:anistar_tv/app/app_router.dart';
 import 'package:anistar_tv/app/app_routes.dart';
 import 'package:anistar_tv/packages/features/anime/anime_providers.dart';
 import 'package:anistar_tv/packages/features/anime/domain/models/anime_details.dart';
-import 'package:anistar_tv/packages/features/anime/domain/models/anime_episode.dart';
 import 'package:anistar_tv/packages/features/anime/domain/models/anime_part.dart';
 import 'package:anistar_tv/packages/features/anime/domain/models/anime_screen_data.dart';
 import 'package:anistar_tv/packages/features/anime/presentation/screens/anime_screen.dart';
@@ -14,6 +13,7 @@ import 'package:anistar_tv/packages/features/catalog/catalog_providers.dart';
 import 'package:anistar_tv/packages/features/catalog/domain/models/anime_page.dart';
 import 'package:anistar_tv/packages/features/catalog/domain/models/anime_summary.dart';
 import 'package:anistar_tv/packages/features/catalog/domain/models/catalog_filter.dart';
+import 'package:anistar_tv/packages/features/catalog/presentation/widgets/catalog_inspector_copy.dart';
 import 'package:anistar_tv/packages/features/catalog/presentation/widgets/catalog_layout.dart';
 import 'package:anistar_tv/packages/features/catalog/presentation/widgets/catalog_poster_rail.dart';
 import 'package:anistar_tv/packages/features/favorites/favorites_providers.dart';
@@ -101,10 +101,10 @@ final _details = AnimeScreenData(
       AnimePart(label: 'Дополнительная часть без доступной ссылки', uri: Uri.parse('https://foreign.test/part')),
     ],
   ),
-  episodes: const [
-    AnimeEpisode(number: 1, title: 'Серия 1', isWatched: true),
-    AnimeEpisode(number: 3, title: 'Очень длинное собственное название серии о возвращении домой', isWatched: true),
-    AnimeEpisode(number: 5, title: 'Серия 5'),
+  episodes: [
+    animeFixtureEpisode(1, watched: true),
+    animeFixtureEpisode(3, title: 'Очень длинное собственное название серии о возвращении домой', watched: true),
+    animeFixtureEpisode(5),
   ],
 );
 
@@ -196,7 +196,12 @@ Future<void> _runRedesignScene(
   if (mobile) {
     final padding = (size.width * 0.04).clamp(16.0, 24.0);
     final available = size.width - 2 * padding;
-    final columns = CatalogLayout.mobileColumnCount(available, textScale.factor, landscape: size.width > size.height);
+    final columns = CatalogLayout.mobileColumnCount(
+      available,
+      textScale.factor,
+      landscape: size.width > size.height,
+      expandedCatalog: scene != 'search',
+    );
     final width = ((available - (columns - 1) * CatalogLayout.mobilePosterGap) / columns).ceil();
     for (final cacheWidth in {width, 240}) {
       final resized = ResizeImage.resizeIfNeeded(cacheWidth, null, const CachedNetworkImageProvider(decodedFixtureUrl));
@@ -215,7 +220,7 @@ Future<void> _runRedesignScene(
       () => OneFrameImageStreamCompleter(Future.value(ImageInfo(image: decoded.clone()))),
     );
     for (final width in [
-      (size.height * 0.17).clamp(92, 232).ceil(),
+      (size.height * 0.24).ceil(),
       size.width.toInt() - 72,
       (size.width * 0.22).clamp(140, 240).ceil(),
     ]) {
@@ -305,6 +310,10 @@ Future<void> _runRedesignScene(
     await tester.enterText(find.byKey(const ValueKey('search-query')), 'Наруто');
     await tester.testTextInput.receiveAction(TextInputAction.search);
     await settle();
+    final inspector = find.byType(CatalogInspectorCopy);
+    final title = find.descendant(of: inspector, matching: find.text(_page.items.first.title));
+    final viewport = find.descendant(of: inspector, matching: find.byType(SingleChildScrollView));
+    expect(tester.getRect(title).bottom, lessThanOrEqualTo(tester.getRect(viewport).bottom + 0.01));
   }
   if (!mobile && scene == 'menu') {
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);

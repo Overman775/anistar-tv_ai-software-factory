@@ -12,9 +12,12 @@ import 'contract/anistar_catalog_filter_dto.dart';
 import 'contract/anistar_catalog_page_dto.dart';
 import 'contract/anistar_episode_dto.dart';
 import 'contract/anistar_video_source_dto.dart';
+import 'episode_key.dart';
 import 'html_catalog_parameters.dart';
 import 'parsed_episode.dart';
 import 'playlist_literal.dart';
+
+typedef _PlaylistRecord = ({Map<String, Object?> value, int index, String identity, bool media});
 
 final class AnistarHtmlParser {
   static final _linkedPathPattern = RegExp(r'^(?:(?:https?:)?//([^/?#]+))?([^?#]+)$', caseSensitive: false);
@@ -141,10 +144,10 @@ final class AnistarHtmlParser {
 
   Document parseDocument(String source) => _document(source);
 
-  List<AnistarEpisodeDto> episodes(String source, {Map<String, String> httpHeaders = const {}}) =>
-      List.unmodifiable(parsedEpisodes(source, httpHeaders: httpHeaders).map((item) => item.episode));
+  List<AnistarEpisodeDto> episodes(String source, {Map<String, String> httpHeaders = const {}, int? animeId}) =>
+      List.unmodifiable(parsedEpisodes(source, httpHeaders: httpHeaders, animeId: animeId).map((item) => item.episode));
 
-  List<ParsedEpisode> parsedEpisodes(String source, {Map<String, String> httpHeaders = const {}}) {
+  List<ParsedEpisode> parsedEpisodes(String source, {Map<String, String> httpHeaders = const {}, int? animeId}) {
     _checkChallenge(source);
     final literal = PlaylistLiteral().extract(source);
     Object? decoded;
@@ -159,21 +162,43 @@ final class AnistarHtmlParser {
     if (decoded is! List<Object?>) {
       throw const AnistarFailure(message: 'Не удалось прочитать серии AniStar.');
     }
-    final items = <ParsedEpisode>[];
-    final numbers = <int>{};
-    for (final value in decoded) {
+    final valid = <_PlaylistRecord>[];
+    final groups = <(bool, String), List<_PlaylistRecord>>{};
+    for (var index = 0; index < decoded.length; index++) {
+      final value = decoded[index];
       if (value is! Map<String, Object?>) {
         continue;
       }
-      final episode = _episode(value, httpHeaders);
-      if (episode != null && numbers.add(episode.episode.number)) {
-        items.add(episode);
-      }
+      final title = value['title'];
+      if (title is! String || title.trim().isEmpty || value['files'] is! List<Object?>) continue;
+      final rawId = value['media_id'];
+      final mediaId = rawId is String ? rawId.trim() : '';
+      final record = (
+        value: value,
+        index: index,
+        identity: mediaId.isEmpty ? normalizedEpisodeLabel(title) : mediaId,
+        media: mediaId.isNotEmpty,
+      );
+      valid.add(record);
+      groups.putIfAbsent((record.media, record.identity), () => []).add(record);
     }
-    if (items.isEmpty) {
-      throw const AnistarFailure(message: 'У этого аниме пока нет доступных серий.');
+    if (decoded.isNotEmpty && valid.isEmpty) {
+      throw const AnistarFailure(message: 'Список серий AniStar имеет неизвестный формат.');
     }
-    items.sort((left, right) => left.episode.number.compareTo(right.episode.number));
+    final conflicts = <(bool, String), bool>{};
+    for (final group in groups.entries) {
+      final records = group.value;
+      conflicts[group.key] =
+          records.length > 1 &&
+          (!group.key.$1 || !records.skip(1).every((record) => _sameValue(records.first.value, record.value)));
+    }
+    final items = <ParsedEpisode>[];
+    for (final entry in valid) {
+      final identity = (entry.media, entry.identity);
+      final conflict = conflicts[identity]!;
+      if (!conflict && entry.media && groups[identity]!.first.index != entry.index) continue;
+      items.add(_episode(entry.value, httpHeaders, entry.index, animeId, entry.identity, entry.media, conflict));
+    }
 
     return List.unmodifiable(items);
   }
@@ -369,15 +394,24 @@ final class AnistarHtmlParser {
     return html.parse(source);
   }
 
-  ParsedEpisode? _episode(Map<String, Object?> item, Map<String, String> httpHeaders) {
-    final title = item['title'];
-    if (title is! String) {
-      return null;
-    }
-    final number = int.tryParse(RegExp(r'\d+').firstMatch(title)?.group(0) ?? '');
-    if (number == null || number <= 0) {
-      return null;
-    }
+  ParsedEpisode _episode(
+    Map<String, Object?> item,
+    Map<String, String> httpHeaders,
+    int index,
+    int? animeId,
+    String identity,
+    bool media,
+    bool conflict,
+  ) {
+    final title = (item['title']! as String).trim();
+    final match = RegExp(
+      r'^(?:(?:серия|эпизод|спешл)\s+([0-9]+(?:[.,][0-9]+)?)|([0-9]+(?:[.,][0-9]+)?)(?:\s+(?:серия|эпизод|спешл))?)(?:\s+END)?$',
+      caseSensitive: false,
+    ).firstMatch(title);
+    final numeric = match?.group(1) ?? match?.group(2);
+    final numberText = numeric == null || RegExp(r'^0+(?:[.,]0+)?$').hasMatch(numeric) ? null : numeric;
+    // The old integer API cannot identify fractional or named entries safely.
+    final number = numberText != null && !numberText.contains(RegExp('[.,]')) ? int.tryParse(numberText) ?? 0 : 0;
     final sources = <int, AnistarVideoSourceDto>{};
     final files = item['files'];
     if (files is List<Object?>) {
@@ -402,13 +436,34 @@ final class AnistarHtmlParser {
     return ParsedEpisode(
       AnistarEpisodeDto(
         number: number,
-        title: title.trim(),
-        isWatched: item['viewing'] == true,
-        sources: sources.values.toList(),
+        title: title,
+        numberText: numberText,
+        sourceIndex: index,
+        key: !conflict && animeId != null && animeId > 0
+            ? episodeKey(origin: baseUri, animeId: animeId, identity: identity, media: media)
+            : null,
+        isWatched: !conflict && item['viewing'] == true,
+        isAvailable: !conflict && sources.isNotEmpty,
+        sources: conflict ? [] : sources.values.toList(),
         previewUri: image is String ? _uri(image) : null,
       ),
-      mediaId is String && mediaId.isNotEmpty ? mediaId : null,
+      !conflict && mediaId is String && mediaId.trim().isNotEmpty ? mediaId.trim() : null,
     );
+  }
+
+  bool _sameValue(Object? left, Object? right) {
+    if (left is List<Object?> && right is List<Object?>) {
+      if (left.length != right.length) return false;
+      for (var index = 0; index < left.length; index++) {
+        if (!_sameValue(left[index], right[index])) return false;
+      }
+      return true;
+    }
+    if (left is Map<String, Object?> && right is Map<String, Object?>) {
+      return left.length == right.length &&
+          left.keys.every((key) => right.containsKey(key) && _sameValue(left[key], right[key]));
+    }
+    return left == right;
   }
 
   DateTime? _expiry(Uri uri) {

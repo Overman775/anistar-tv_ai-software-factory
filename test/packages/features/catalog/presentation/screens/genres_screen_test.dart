@@ -17,6 +17,30 @@ import '../../../../../mocks/features/catalog/fake_catalog_browse_repository.dar
 import '../../../../../support/test_app.dart';
 
 void main() {
+  for (final size in [const Size(1280, 720), const Size(1920, 1080)]) {
+    testWidgets('TV genres keep three columns at $size', (tester) async {
+      final items = List.generate(6, (index) => CatalogFilter(label: 'Жанр $index', path: '/genre-$index/'));
+      await pumpTvApp(
+        tester,
+        GenresScreen(onSelected: (_) => fail('Unexpected selection')),
+        size: size,
+        wrapInScaffold: false,
+        overrides: [
+          catalogBrowseRepositoryProvider.overrideWithValue(
+            FakeCatalogBrowseRepository(genres: () async => Result.success(items)),
+          ),
+        ],
+      );
+      await tester.pumpAndSettle();
+      final cards = find.byType(MediaCard);
+      final rects = tester.widgetList<MediaCard>(cards).map((card) => tester.getRect(find.byWidget(card))).toList();
+      expect(rects, hasLength(6));
+      expect(rects[0].top, closeTo(rects[2].top, 0.01));
+      expect(rects[3].top, greaterThan(rects[2].top));
+      expect(rects[0].width / rects[0].height, closeTo(219 / 92, 0.05));
+      expect(tester.takeException(), isNull);
+    });
+  }
   testWidgets('fifty long multilingual genres at 130% fit two lines and stay reachable', (tester) async {
     tester.platformDispatcher.textScaleFactorTestValue = 1.3;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);

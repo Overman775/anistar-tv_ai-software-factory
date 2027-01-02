@@ -1,14 +1,18 @@
 import 'dart:async';
 
+import 'package:anistar/providers.dart';
+import 'package:anistar_tv/packages/features/player/domain/models/playback_episode.dart';
 import 'package:anistar_tv/packages/features/player/domain/models/playback_quality.dart';
 import 'package:anistar_tv/packages/features/player/domain/models/playback_session.dart';
 import 'package:anistar_tv/packages/features/player/player_providers.dart';
 import 'package:anistar_tv/packages/features/player/presentation/screens/player_screen.dart';
+import 'package:anistar_tv/packages/features/player/presentation/widgets/player_seek_bar.dart';
 import 'package:anistar_tv/packages/features/player/presentation/widgets/player_view.dart';
 import 'package:anistar_tv/packages/features/watch_history/watch_history_providers.dart';
 import 'package:anistar_tv/packages/features/watch_history/watched_episodes.dart';
 import 'package:core/data.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:video_player/video_player.dart';
@@ -61,34 +65,157 @@ void main() {
   }
 
   Future<void> mount(WidgetTester tester) async {
+    final epoch = tester.binding.clock.now();
     await pumpTvApp(
       tester,
-      const PlayerScreen(animeId: 10938, episodeNumber: 1, title: 'Аниме'),
-      overrides: [playbackRepositoryProvider.overrideWithValue(repository)],
+      PlayerScreen(animeId: 10938, episodeKey: playbackFixtureKey(1), title: 'Аниме'),
+      overrides: [
+        playbackRepositoryProvider.overrideWithValue(repository),
+        playbackSeekClockProvider.overrideWithValue(() => tester.binding.clock.now().difference(epoch)),
+      ],
       wrapInScaffold: false,
     );
     await settle(tester);
   }
 
-  Future<void> openMenu(WidgetTester tester, {bool episodes = false}) async {
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+  for (final number in [1, 9]) {
+    testWidgets('legacy number $number requires explicit choice before starting', (tester) async {
+      repository.episodes = [
+        PlaybackEpisode(
+          number: 1,
+          numberText: '1',
+          title: 'Первый вариант',
+          key: playbackFixtureKey(11),
+          isAvailable: true,
+        ),
+        PlaybackEpisode(
+          number: 1,
+          numberText: '1',
+          title: 'Второй вариант',
+          key: playbackFixtureKey(12),
+          sourceIndex: 1,
+          isAvailable: true,
+        ),
+        PlaybackEpisode(
+          number: 2,
+          numberText: '2',
+          title: 'Episode 2',
+          key: playbackFixtureKey(2),
+          sourceIndex: 2,
+          isAvailable: true,
+        ),
+      ];
+      final history = FakeWatchedEpisodesRepository();
+      await pumpTvApp(
+        tester,
+        PlayerScreen(animeId: 10938, episodeNumber: number, title: 'Аниме'),
+        overrides: [
+          playbackRepositoryProvider.overrideWithValue(repository),
+          watchedEpisodesRepositoryProvider.overrideWithValue(history),
+          watchHistoryAccountProvider.overrideWithValue('tester'),
+        ],
+        wrapInScaffold: false,
+      );
+      await settle(tester);
+      expect(find.text('Выбрать серию'), findsOneWidget);
+      expect(find.byKey(const ValueKey('player-back')), findsOneWidget);
+      expect(repository.calls, 1);
+      expect(video.sources, isEmpty);
+      expect(history.writes, 0);
+      await tester.tap(find.text('Выбрать серию'));
+      await settle(tester);
+      await tester.binding.handlePopRoute();
+      await settle(tester);
+      expect(repository.calls, 1);
+      expect(video.sources, isEmpty);
+      expect(history.writes, 0);
+      await tester.tap(find.text('Выбрать серию'));
+      await settle(tester);
+      await tester.tap(find.text('Серия 2'));
+      await settle(tester);
+      expect(repository.calls, 2);
+      expect(repository.selectedKey, playbackFixtureKey(2));
+      expect(video.sources, hasLength(1));
+      expect(history.writes, 1);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('empty legacy choices offer Back without a retry or player', (tester) async {
+    repository.episodes = [];
+    await pumpTvApp(
+      tester,
+      const PlayerScreen(animeId: 10938, episodeNumber: 9, title: 'Аниме'),
+      overrides: [playbackRepositoryProvider.overrideWithValue(repository)],
+      wrapInScaffold: false,
+    );
     await settle(tester);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.pump();
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.pump();
-    for (var i = 0; i < 8 && FocusManager.instance.primaryFocus?.debugLabel != (episodes ? 'Серии' : 'Качество'); i++) {
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    expect(find.text('Список серий недоступен'), findsOneWidget);
+    expect(find.text('Вернуться'), findsOneWidget);
+    expect(find.text('Повторить'), findsNothing);
+    expect(repository.calls, 1);
+    expect(video.sources, isEmpty);
+  });
+
+  testWidgets('legacy choice is discarded when origin changes with panel open', (tester) async {
+    var origin = 'https://first.fixture.test';
+    await pumpTvApp(
+      tester,
+      const PlayerScreen(animeId: 10938, episodeNumber: 9, title: 'Аниме'),
+      overrides: [
+        playbackRepositoryProvider.overrideWithValue(repository),
+        anistarActiveMirrorProvider.overrideWithBuild((ref, _) => Uri.parse(origin)),
+      ],
+      wrapInScaffold: false,
+    );
+    await settle(tester);
+    await tester.tap(find.text('Выбрать серию'));
+    await settle(tester);
+    origin = 'https://second.fixture.test';
+    ProviderScope.containerOf(tester.element(find.byType(PlayerScreen))).invalidate(anistarActiveMirrorProvider);
+    await tester.tap(find.text('Серия 2'));
+    await settle(tester);
+    expect(repository.calls, 1);
+    expect(video.sources, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  Future<void> openMenu(WidgetTester tester, {bool episodes = false}) async {
+    final desired = episodes ? 'Серии' : 'Качество';
+    const top = {'К сериям', 'Серии', 'Качество'};
+    for (var i = 0; i < 4 && !top.contains(FocusManager.instance.primaryFocus?.debugLabel); i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
       await tester.pump();
     }
+    for (var i = 0; i < 3 && FocusManager.instance.primaryFocus?.debugLabel != desired; i++) {
+      final current = FocusManager.instance.primaryFocus?.debugLabel;
+      await tester.sendKeyEvent(current == 'Качество' ? LogicalKeyboardKey.arrowLeft : LogicalKeyboardKey.arrowRight);
+      await tester.pump();
+    }
+    expect(FocusManager.instance.primaryFocus?.debugLabel, desired);
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await settle(tester);
     expect(find.text(episodes ? 'Выбор серии' : 'Качество видео'), findsOneWidget);
   }
 
+  Future<void> enterTimeline(WidgetTester tester) async {
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Позиция видео');
+  }
+
+  Future<void> shortSeek(WidgetTester tester, LogicalKeyboardKey direction) async {
+    await tester.sendKeyEvent(direction);
+    await tester.pump(const Duration(milliseconds: 160));
+  }
+
   bool controlsVisible(WidgetTester tester) => tester.widget<PlayerView>(find.byType(PlayerView)).controlsVisible;
 
-  double previewSeconds(WidgetTester tester) => tester.widget<Slider>(find.byType(Slider)).value / 1000;
+  PlayerSeekVisual seekVisual(WidgetTester tester) =>
+      tester.widget<PlayerSeekBar>(find.byKey(const ValueKey('player-timeline'))).value.value;
+
+  double previewSeconds(WidgetTester tester) =>
+      seekVisual(tester).target.inMicroseconds / Duration.microsecondsPerSecond;
 
   void expectSingleNativeSource(int calls) {
     expect(repository.calls, calls);
@@ -111,291 +238,296 @@ void main() {
     expect(awakeCalls.last, isFalse);
   });
 
+  testWidgets('zero duration skips timeline and restores it when duration arrives', (tester) async {
+    video.duration = Duration.zero;
+    await mount(tester);
+    expect(seekVisual(tester).enabled, isFalse);
+    expect(seekVisual(tester).duration, Duration.zero);
+    final startupSeeks = List<Duration>.of(video.seekRequests);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Следующая серия');
+    expect(video.seekRequests, startupSeeks);
+
+    final player = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
+    player.value = player.value.copyWith(duration: const Duration(seconds: 90));
+    await tester.pump();
+    expect(seekVisual(tester).enabled, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Позиция видео');
+    await unmount(tester);
+  });
+
+  testWidgets('duration rebind preserves one native seek queue', (tester) async {
+    video
+      ..duration = const Duration(seconds: 90)
+      ..pendingSeek = Completer<void>();
+    await mount(tester);
+    await enterTimeline(tester);
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
+    expect(video.seekRequests, [const Duration(seconds: 10)]);
+    final player = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
+    player.value = player.value.copyWith(duration: Duration.zero);
+    await tester.pump();
+    expect(seekVisual(tester).enabled, isFalse);
+    expect(seekVisual(tester).duration, Duration.zero);
+    expect(FocusManager.instance.primaryFocus?.debugLabel, isNot('Позиция видео'));
+    player.value = player.value.copyWith(duration: const Duration(seconds: 120));
+    await tester.pump();
+    expect(seekVisual(tester).enabled, isTrue);
+    await enterTimeline(tester);
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
+    expect(video.seekRequests, [const Duration(seconds: 10)]);
+    expect(video.maxActiveSeeks, 1);
+    video.pendingSeek?.complete();
+    await settle(tester);
+    expect(video.seekRequests, [const Duration(seconds: 10), const Duration(seconds: 20)]);
+    expect(video.maxActiveSeeks, 1);
+    await unmount(tester);
+  });
+
   testWidgets('unexpected source error stays safe and remote retry can initialize video', (tester) async {
     final pending = Completer<Result<PlaybackSession, Failure>>();
     repository.pending = pending;
     await pumpTvApp(
       tester,
-      const PlayerScreen(animeId: 10938, episodeNumber: 1, title: 'Аниме'),
+      PlayerScreen(animeId: 10938, episodeKey: playbackFixtureKey(1), title: 'Аниме'),
       overrides: [playbackRepositoryProvider.overrideWithValue(repository)],
       wrapInScaffold: false,
     );
     await tester.pump();
     pending.completeError(StateError('https://cdn.test/hls?signature=private-value'));
     await settle(tester);
-    expect(find.text('Не удалось загрузить видео. Повторите попытку или вернитесь к сериалу.'), findsOneWidget);
+    expect(find.text('Не удалось загрузить видео. Повторите попытку.'), findsOneWidget);
     expect(find.textContaining('private-value'), findsNothing);
-    expect(repository.calls, 2);
+    expect(repository.calls, 1);
+    expect(video.sources, isEmpty);
     repository.pending = null;
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await settle(tester);
     expect(find.byType(PlayerView), findsOneWidget);
-    // The third request is the explicit recovery after the bounded refresh.
-    expect(repository.calls, 3);
+    // Only the explicit recovery performs another source read.
+    expect(repository.calls, 2);
     await unmount(tester);
   });
 
   for (final direction in [LogicalKeyboardKey.arrowRight, LogicalKeyboardKey.arrowLeft]) {
-    testWidgets('short $direction previews before one release seek without pause or play', (tester) async {
+    testWidgets('short $direction coalesces at 160ms and clears echo at 570ms', (tester) async {
       await mount(tester);
       final controller = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
       video.positions[1] = const Duration(seconds: 100);
       controller.value = controller.value.copyWith(position: const Duration(seconds: 100));
+      await tester.pump();
       final plays = video.playCalls.length;
       final pauses = video.pauseCalls.length;
       final target = direction == LogicalKeyboardKey.arrowRight ? 110 : 90;
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
       await tester.sendKeyDownEvent(direction);
-      await tester.pump(const Duration(milliseconds: 499));
-      expect(video.seekRequests, isEmpty);
+      await tester.pump(const Duration(milliseconds: 100));
       expect(previewSeconds(tester), target);
-      expect(controller.value.position, const Duration(seconds: 100));
-      expect(find.text('01:${target == 110 ? '50' : '30'} / 24:00'), findsOneWidget);
+      expect(video.seekRequests, isEmpty);
       await tester.sendKeyUpEvent(direction);
-      await tester.pump(const Duration(seconds: 2));
+      await tester.pump(const Duration(milliseconds: 159));
+      expect(video.seekRequests, isEmpty);
+      await tester.pump(const Duration(milliseconds: 1));
       expect(video.seekRequests, [Duration(seconds: target)]);
+      expect(seekVisual(tester).showTip, isTrue);
+      await tester.pump(const Duration(milliseconds: 409));
+      expect(seekVisual(tester).showTip, isTrue);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(seekVisual(tester).showTip, isFalse);
       expect(video.playCalls, hasLength(plays));
       expect(video.pauseCalls, hasLength(pauses));
       await unmount(tester);
     });
 
-    testWidgets('held $direction has exact 500ms acceleration boundaries and ignores OS repeats', (tester) async {
+    testWidgets('held $direction follows measured curve and ignores OS repeats', (tester) async {
       await mount(tester);
       final controller = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
       video.positions[1] = const Duration(seconds: 720);
       controller.value = controller.value.copyWith(position: const Duration(seconds: 720));
-      final sign = direction == LogicalKeyboardKey.arrowRight ? 1 : -1;
-      await tester.sendKeyDownEvent(direction);
       await tester.pump();
-      var target = sign * 10 + 720;
-      // Explicit oracle: ticks at 2/4/6/8 seconds start each new acceleration interval.
-      const steps = [10, 10, 10, 20, 20, 20, 20, 30, 30, 30, 30, 60, 60, 60, 60, 120, 120];
-      for (final step in steps) {
-        for (var repeat = 0; repeat < 3; repeat++) {
-          await tester.sendKeyRepeatEvent(direction);
-        }
-        await tester.pump(const Duration(milliseconds: 499));
-        expect(previewSeconds(tester), target);
-        expect(video.seekRequests, isEmpty);
-        await tester.pump(const Duration(milliseconds: 1));
-        target = (target + sign * step).clamp(0, 1440);
-        expect(previewSeconds(tester), target);
-        expect(video.seekRequests, isEmpty);
-        expect(controlsVisible(tester), isTrue);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump();
+      await tester.sendKeyDownEvent(direction);
+      await tester.pump(const Duration(milliseconds: 309));
+      expect(previewSeconds(tester), direction == LogicalKeyboardKey.arrowRight ? 730 : 710);
+      for (var repeat = 0; repeat < 3; repeat++) {
+        await tester.sendKeyRepeatEvent(direction);
       }
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(video.seekRequests, isEmpty);
+      await tester.pump(const Duration(milliseconds: 2690));
+      final expected = 720 + (direction == LogicalKeyboardKey.arrowRight ? 73.34512 : -73.34512);
+      expect(previewSeconds(tester), closeTo(expected, .001));
+      expect(video.seekRequests, isEmpty);
       await tester.sendKeyUpEvent(direction);
       await tester.pump();
-      expect(video.seekRequests, [Duration(seconds: target)]);
-      await tester.pump(const Duration(milliseconds: 3999));
-      expect(controlsVisible(tester), isTrue);
-      await tester.pump(const Duration(milliseconds: 1));
-      expect(controlsVisible(tester), target == 1440);
+      expect(video.seekRequests.single.inMicroseconds / Duration.microsecondsPerSecond, closeTo(expected, .001));
       await unmount(tester);
     });
   }
 
-  testWidgets('direction changes continue the draft and reset acceleration while old key up is ignored', (
-    tester,
-  ) async {
+  testWidgets('Back at 309ms cancels center arm and ignores late key up', (tester) async {
     await mount(tester);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
-    for (var tick = 0; tick < 12; tick++) {
-      await tester.pump(const Duration(milliseconds: 500));
-    }
-    expect(previewSeconds(tester), 300);
+    await tester.pump(const Duration(milliseconds: 309));
     expect(video.seekRequests, isEmpty);
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.binding.handlePopRoute();
     await tester.pump();
-    expect(previewSeconds(tester), 290);
+    expect(find.byType(PlayerScreen), findsOneWidget);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump(const Duration(milliseconds: 500));
-    expect(previewSeconds(tester), 280);
     expect(video.seekRequests, isEmpty);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowLeft);
-    await tester.pump();
-    expect(video.seekRequests, [const Duration(seconds: 280)]);
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump(const Duration(milliseconds: 500));
-    expect(previewSeconds(tester), 300);
-    expect(video.seekRequests, hasLength(1));
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
-    expect(video.seekRequests, [const Duration(seconds: 280), const Duration(seconds: 300)]);
     await unmount(tester);
   });
 
-  testWidgets('seek draft clamps and identical release targets do not add native calls', (tester) async {
+  testWidgets('center hold reaches timeline at 310ms and commits once on release', (tester) async {
+    await mount(tester);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump(const Duration(milliseconds: 309));
+    expect(video.seekRequests, isEmpty);
+    await tester.pump(const Duration(milliseconds: 1));
+    await tester.pump();
+    expect(previewSeconds(tester), 10);
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Позиция видео');
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    expect(video.seekRequests, [const Duration(seconds: 10)]);
+    await unmount(tester);
+  });
+
+  testWidgets('reversal continues the measured target and ignores the old key up', (tester) async {
     await mount(tester);
     final controller = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowLeft);
-    for (var tick = 0; tick < 18; tick++) {
-      await tester.pump(const Duration(milliseconds: 500));
-    }
-    expect(previewSeconds(tester), 0);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowLeft);
-    expect(video.seekRequests, isEmpty);
-    controller.value = controller.value.copyWith(position: controller.value.duration - const Duration(seconds: 5));
+    video.positions[1] = const Duration(seconds: 720);
+    controller.value = controller.value.copyWith(position: const Duration(seconds: 720));
+    await tester.pump();
+    await enterTimeline(tester);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump(const Duration(seconds: 5));
-    expect(previewSeconds(tester), 1440);
-    expect(video.seekRequests, isEmpty);
+    await tester.pump(const Duration(seconds: 3));
+    expect(previewSeconds(tester), closeTo(793.34512, .001));
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    expect(previewSeconds(tester), closeTo(783.34512, .001));
     await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(previewSeconds(tester), lessThan(783.34512));
+    expect(video.seekRequests, isEmpty);
+    final target = previewSeconds(tester);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowLeft);
     await tester.pump();
+    expect(video.seekRequests.single.inMicroseconds / Duration.microsecondsPerSecond, closeTo(target, .001));
+    expectSingleNativeSource(1);
+    await unmount(tester);
+  });
+
+  testWidgets('seek clamps at both ends and does not duplicate an unchanged boundary', (tester) async {
+    await mount(tester);
+    final controller = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
+    await enterTimeline(tester);
+    await shortSeek(tester, LogicalKeyboardKey.arrowLeft);
+    expect(previewSeconds(tester), 0);
+    expect(video.seekRequests, isEmpty);
+    await tester.pump(const Duration(milliseconds: 410));
+    video.positions[1] = controller.value.duration - const Duration(seconds: 5);
+    controller.value = controller.value.copyWith(position: video.positions[1]);
+    await tester.pump();
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
     expect(video.seekRequests, [controller.value.duration]);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
     expect(video.seekRequests, [controller.value.duration]);
     await unmount(tester);
   });
 
-  testWidgets('a draft returning to the confirmed or pending target adds no native command', (tester) async {
+  testWidgets('opposite short gestures cancel against their group base', (tester) async {
     await mount(tester);
     final controller = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
     video.positions[1] = const Duration(seconds: 100);
     controller.value = controller.value.copyWith(position: const Duration(seconds: 100));
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowLeft);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowLeft);
     await tester.pump();
-    expect(video.seekRequests, isEmpty);
-    final gate = Completer<void>();
-    video.pendingSeek = gate;
+    await enterTimeline(tester);
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
-    expect(video.seekRequests, [const Duration(seconds: 110)]);
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowLeft);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowLeft);
-    await tester.pump();
-    video.pendingSeek = null;
-    gate.complete();
-    await tester.pump();
-    expect(video.seekRequests, [const Duration(seconds: 110)]);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump(const Duration(milliseconds: 160));
+    expect(video.seekRequests, isEmpty);
+    expect(previewSeconds(tester), 100);
     await unmount(tester);
   });
 
-  testWidgets('native position ticks cannot overwrite draft time or slider', (tester) async {
+  testWidgets('native position ticks cannot overwrite the draft target', (tester) async {
     await mount(tester);
     final controller = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
     controller.value = controller.value.copyWith(position: const Duration(seconds: 100));
+    await tester.pump();
+    await enterTimeline(tester);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump();
     controller.value = controller.value.copyWith(position: const Duration(seconds: 103));
     await tester.pump();
-    expect(controller.value.position, const Duration(seconds: 103));
     expect(previewSeconds(tester), 110);
-    expect(find.text('01:50 / 24:00'), findsOneWidget);
     expect(video.seekRequests, isEmpty);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 160));
     expect(video.seekRequests, [const Duration(seconds: 110)]);
     await unmount(tester);
   });
 
-  testWidgets('rapid complete gestures base on pending target and serialize coalesced native seeks', (tester) async {
+  testWidgets('A B C native seeks serialize and retain only latest queued target', (tester) async {
     await mount(tester);
+    await enterTimeline(tester);
     final gate = Completer<void>();
     video.pendingSeek = gate;
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
     expect(video.seekRequests, [const Duration(seconds: 10)]);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
     expect(previewSeconds(tester), 30);
     expect(video.seekRequests, [const Duration(seconds: 10)]);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
     video.pendingSeek = null;
     gate.complete();
     await tester.pump();
-    expect(video.seeks, [const Duration(seconds: 10), const Duration(seconds: 30)]);
+    expect(video.seekRequests, [const Duration(seconds: 10), const Duration(seconds: 30)]);
     expect(video.maxActiveSeeks, 1);
+    expectSingleNativeSource(1);
     await unmount(tester);
   });
 
-  testWidgets('timeline short gestures commit only on release and row buttons still seek directly', (tester) async {
+  testWidgets('timeline and center step buttons share grouped relative seek', (tester) async {
     await mount(tester);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-    await tester.pump();
-    await tester.pump();
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.pump();
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Позиция видео');
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
-    expect(previewSeconds(tester), 10);
-    expect(video.seekRequests, isEmpty);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
+    await enterTimeline(tester);
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
     expect(video.seekRequests, [const Duration(seconds: 10)]);
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowLeft);
-    await tester.pump();
-    expect(previewSeconds(tester), 0);
-    expect(video.seekRequests, hasLength(1));
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowLeft);
-    await tester.pump();
-    expect(video.seekRequests, [const Duration(seconds: 10), Duration.zero]);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pump();
     expect(FocusManager.instance.primaryFocus?.debugLabel, 'Пауза / воспроизведение');
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump();
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Назад на 10 секунд');
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
     expect(FocusManager.instance.primaryFocus?.debugLabel, 'Вперёд на 10 секунд');
-    expect(video.seekRequests, hasLength(2));
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
-    await tester.pump();
-    expect(video.seekRequests.last, const Duration(seconds: 10));
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
-    await tester.pump();
-    await tester.sendKeyEvent(LogicalKeyboardKey.select);
-    await tester.pump();
-    expect(video.seekRequests, [
-      const Duration(seconds: 10),
-      Duration.zero,
-      const Duration(seconds: 10),
-      Duration.zero,
-    ]);
+    await tester.pump(const Duration(milliseconds: 160));
+    expect(video.seekRequests, [const Duration(seconds: 10), const Duration(seconds: 20)]);
     await unmount(tester);
   });
 
-  testWidgets('timeline uses the same hold and leaving it cancels repeat without changing button navigation', (
-    tester,
-  ) async {
+  testWidgets('leaving timeline cancels held seek without a late command', (tester) async {
     await mount(tester);
+    await enterTimeline(tester);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(previewSeconds(tester), greaterThan(10));
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pump();
-    await tester.pump();
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.pump();
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Позиция видео');
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
-    for (var tick = 0; tick < 4; tick++) {
-      await tester.pump(const Duration(milliseconds: 500));
-    }
-    expect(previewSeconds(tester), 60);
-    expect(video.seekRequests, isEmpty);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.pump();
-    final requests = video.seeks.length;
-    await tester.pump(const Duration(seconds: 1));
-    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Назад на 10 секунд');
     await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Вперёд на 10 секунд');
-    expect(video.seeks, hasLength(requests));
-    expect(tester.widget<PlayerView>(find.byType(PlayerView)).previewPosition, isNull);
+    await tester.pump(const Duration(seconds: 1));
+    expect(video.seekRequests, isEmpty);
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Пауза / воспроизведение');
     await unmount(tester);
   });
 
-  testWidgets('Back during hold cancels repeats before the player route finishes closing', (tester) async {
+  testWidgets('Back cancels the hold first and a second Back closes the route', (tester) async {
     await pumpTvApp(
       tester,
       const Text('Список серий'),
@@ -403,22 +535,28 @@ void main() {
     );
     unawaited(
       Navigator.of(tester.element(find.text('Список серий'))).push(
-        MaterialPageRoute<void>(builder: (_) => const PlayerScreen(animeId: 10938, episodeNumber: 1, title: 'Аниме')),
+        MaterialPageRoute<PlayerReturn>(
+          builder: (_) => PlayerScreen(animeId: 10938, episodeKey: playbackFixtureKey(1), title: 'Аниме'),
+        ),
       ),
     );
     await settle(tester);
+    await enterTimeline(tester);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump(const Duration(milliseconds: 500));
     final requests = video.seekRequests.length;
     expect(video.seekRequests, isEmpty);
     await tester.binding.handlePopRoute();
     await tester.pump();
-    expect(awakeCalls.last, isFalse);
+    expect(find.byType(PlayerScreen), findsOneWidget);
     await tester.pump(const Duration(seconds: 1));
     await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
     await settle(tester);
     expect(video.seekRequests, hasLength(requests));
+    await tester.binding.handlePopRoute();
+    await settle(tester);
     expect(find.byType(PlayerScreen), findsNothing);
+    await settle(tester);
     expect(video.disposed, [1]);
     expect(awakeCalls.last, isFalse);
     await unmount(tester);
@@ -426,6 +564,7 @@ void main() {
 
   testWidgets('background and disposal while holding cancel repeat', (tester) async {
     await mount(tester);
+    await enterTimeline(tester);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump(const Duration(milliseconds: 500));
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
@@ -451,17 +590,19 @@ void main() {
       final controller = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
       video.positions[1] = const Duration(seconds: 100);
       controller.value = controller.value.copyWith(position: const Duration(seconds: 100));
+      await tester.pump();
+      await enterTimeline(tester);
       await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
       await tester.pump(const Duration(milliseconds: 500));
-      expect(previewSeconds(tester), 120);
+      expect(previewSeconds(tester), greaterThan(110));
       expect(video.seekRequests, isEmpty);
       switch (cause) {
         case 'focus':
           // External focus loss exercises the focus listener without a key command.
-          tester.widget<PlayerView>(find.byType(PlayerView)).playFocusNode?.requestFocus();
+          tester.widget<PlayerView>(find.byType(PlayerView)).episodesFocusNode?.requestFocus();
           await tester.pump();
           await tester.pump();
-          expect(FocusManager.instance.primaryFocus?.debugLabel, 'Пауза / воспроизведение');
+          expect(FocusManager.instance.primaryFocus?.debugLabel, 'Серии');
         case 'command':
           await tester.sendKeyEvent(LogicalKeyboardKey.mediaPause);
           await tester.pump();
@@ -482,16 +623,16 @@ void main() {
           expect(video.sources, hasLength(2));
       }
       final recoverySeeks = List<Duration>.of(video.seekRequests);
-      // Recovery may restore confirmed 100s. The cancelled 120s must never be submitted.
+      // Recovery may restore confirmed 100s. The cancelled draft must never be submitted.
       expect(recoverySeeks, cause == 'error' ? [const Duration(seconds: 100)] : isEmpty);
-      expect(tester.widget<PlayerView>(find.byType(PlayerView)).previewPosition, isNull);
+      expect(seekVisual(tester).showTip, isFalse);
       expect(previewSeconds(tester), cause == 'replacement' ? 0 : 100);
       await tester.pump(const Duration(seconds: 2));
       await tester.sendKeyRepeatEvent(LogicalKeyboardKey.arrowRight);
       await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
       await tester.pump();
       expect(video.seekRequests, recoverySeeks);
-      expect(tester.widget<PlayerView>(find.byType(PlayerView)).previewPosition, isNull);
+      expect(seekVisual(tester).showTip, isFalse);
       if (cause == 'background') {
         tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
         await tester.pump();
@@ -507,6 +648,7 @@ void main() {
     final controller = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
     final plays = video.playCalls.length;
     final pauses = video.pauseCalls.length;
+    await enterTimeline(tester);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
     for (var tick = 0; tick < 10; tick++) {
       await tester.pump(const Duration(milliseconds: 500));
@@ -515,7 +657,7 @@ void main() {
     expect(controlsVisible(tester), isTrue);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump(const Duration(seconds: 6));
-    expect(video.seekRequests, [const Duration(seconds: 210)]);
+    expect(video.seekRequests.single.inMicroseconds / Duration.microsecondsPerSecond, closeTo(283.20232, .001));
     expect(controller.value.isPlaying, isFalse);
     expect(video.playCalls, hasLength(plays));
     expect(video.pauseCalls, hasLength(pauses));
@@ -525,43 +667,32 @@ void main() {
 
   testWidgets('old native result cannot drain queued gestures into replacement controller', (tester) async {
     await mount(tester);
+    await enterTimeline(tester);
     final gate = Completer<void>();
     video.pendingSeek = gate;
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
-    expect(previewSeconds(tester), 30);
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
+    expect(previewSeconds(tester), 20);
     await tester.tap(find.byKey(const ValueKey('player-next-episode')));
     await settle(tester);
     expect(video.sources, hasLength(2));
     video.pendingSeek = null;
     gate.complete();
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump(const Duration(seconds: 1));
+    await tester.pump();
     expect(video.seekRequests, [const Duration(seconds: 10)]);
     expect(video.positions[2] ?? Duration.zero, Duration.zero);
-    expect(tester.widget<PlayerView>(find.byType(PlayerView)).previewPosition, isNull);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
+    await enterTimeline(tester);
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
     expect(video.seekRequests, [const Duration(seconds: 10), const Duration(seconds: 10)]);
     expect(video.maxActiveSeeks, 1);
     await unmount(tester);
   });
 
   for (final key in [LogicalKeyboardKey.arrowDown, LogicalKeyboardKey.arrowUp]) {
-    testWidgets('controls hide after idle with focus on ${key == LogicalKeyboardKey.arrowUp ? 'Back' : 'Play'}', (
+    testWidgets('controls hide after idle with focus on ${key == LogicalKeyboardKey.arrowUp ? 'Серии' : 'timeline'}', (
       tester,
     ) async {
       await mount(tester);
-      await tester.sendKeyEvent(key);
-      await tester.pump();
-      await tester.pump();
-      expect(
-        FocusManager.instance.primaryFocus?.debugLabel,
-        key == LogicalKeyboardKey.arrowUp ? 'К сериям' : 'Пауза / воспроизведение',
-      );
       await tester.pump(const Duration(seconds: 3));
       expect(controlsVisible(tester), isTrue);
       await tester.pump(const Duration(seconds: 1));
@@ -574,16 +705,41 @@ void main() {
       expect(controlsVisible(tester), isTrue);
       expect(
         FocusManager.instance.primaryFocus?.debugLabel,
-        key == LogicalKeyboardKey.arrowUp ? 'К сериям' : 'Пауза / воспроизведение',
+        key == LogicalKeyboardKey.arrowUp ? 'Серии' : 'Позиция видео',
       );
       await unmount(tester);
     });
   }
 
+  testWidgets('hardware Back restarts idle after a drag and ignores late pointer up', (tester) async {
+    await mount(tester);
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Пауза / воспроизведение');
+    final timeline = find.byType(PlayerSeekBar);
+    final rect = tester.getRect(timeline);
+    final gesture = await tester.startGesture(rect.center);
+    await gesture.moveBy(Offset(rect.width / 4, 0));
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Позиция видео');
+    expect(tester.widget<PlayerSeekBar>(timeline).value.value.scrubbing, isTrue);
+    await tester.pump(const Duration(seconds: 5));
+    expect(controlsVisible(tester), isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.goBack, physicalKey: PhysicalKeyboardKey.escape);
+    await tester.pump();
+    expect(tester.widget<PlayerSeekBar>(timeline).value.value.scrubbing, isFalse);
+    await tester.pump(const Duration(seconds: 1));
+    await gesture.up();
+    await tester.pump(const Duration(milliseconds: 2999));
+    expect(controlsVisible(tester), isTrue);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(controlsVisible(tester), isFalse);
+    expect(video.seekRequests, isEmpty);
+    await unmount(tester);
+  });
+
   testWidgets('button navigation repeat and boundary presses renew idle timer', (tester) async {
     await mount(tester);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pump();
     await tester.pump(const Duration(seconds: 3));
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowLeft);
@@ -601,18 +757,13 @@ void main() {
 
   testWidgets('pause focus change and resume hide only after renewed playing inactivity', (tester) async {
     await mount(tester);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.pump();
-    await tester.pump();
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await tester.pump();
     await tester.pump(const Duration(seconds: 6));
     expect(controlsVisible(tester), isTrue);
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pump();
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-    await tester.pump();
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'К сериям');
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Серии');
     await tester.pump(const Duration(seconds: 6));
     expect(controlsVisible(tester), isTrue);
     await tester.sendKeyEvent(LogicalKeyboardKey.mediaPlay);
@@ -628,6 +779,7 @@ void main() {
     tester,
   ) async {
     await mount(tester);
+    await enterTimeline(tester);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump(const Duration(milliseconds: 500));
     await tester.tap(find.byKey(const ValueKey('player-next-episode')));
@@ -655,7 +807,7 @@ void main() {
     expect(controlsVisible(tester), isTrue);
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     await settle(tester);
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Видео');
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Качество');
     await tester.pump(const Duration(seconds: 4));
     expect(controlsVisible(tester), isFalse);
     await unmount(tester);
@@ -663,11 +815,11 @@ void main() {
 
   testWidgets('a late native seek after disposal cannot drain pending hold targets', (tester) async {
     await mount(tester);
+    await enterTimeline(tester);
     final gate = Completer<void>();
     video.pendingSeek = gate;
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pump();
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowRight);
     await tester.pump(const Duration(milliseconds: 500));
     await tester.pumpWidget(const SizedBox());
@@ -678,6 +830,49 @@ void main() {
     expect(video.seekRequests, [const Duration(seconds: 10)]);
     expect(video.disposed, [1]);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('three short steps from 45s coalesce into one 75s native seek', (tester) async {
+    video.duration = const Duration(seconds: 90);
+    await mount(tester);
+    final controller = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
+    video.positions[1] = const Duration(seconds: 45);
+    controller.value = controller.value.copyWith(position: const Duration(seconds: 45));
+    await tester.pump();
+    await enterTimeline(tester);
+    for (var i = 0; i < 3; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    }
+    expect(previewSeconds(tester), 75);
+    await tester.pump(const Duration(milliseconds: 159));
+    expect(video.seekRequests, isEmpty);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(video.seekRequests, [const Duration(seconds: 75)]);
+    expectSingleNativeSource(1);
+    await unmount(tester);
+  });
+
+  testWidgets('Play after completion replays the same native source', (tester) async {
+    await mount(tester);
+    final controller = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
+    video.positions[1] = controller.value.duration;
+    controller.value = controller.value.copyWith(
+      position: controller.value.duration,
+      isCompleted: true,
+      isPlaying: false,
+    );
+    await tester.pump();
+    final playCount = video.playCalls.length;
+    await tester.sendKeyEvent(LogicalKeyboardKey.mediaPause);
+    await tester.pump();
+    final pauseCount = video.pauseCalls.length;
+    await tester.sendKeyEvent(LogicalKeyboardKey.mediaPlay);
+    await tester.pump();
+    expect(video.playCalls, hasLength(playCount + 1));
+    expect(video.pauseCalls, hasLength(pauseCount));
+    expect(video.seekRequests, [Duration.zero]);
+    expectSingleNativeSource(1);
+    await unmount(tester);
   });
 
   testWidgets('screen flag follows play pause resume and native stop without position polling', (tester) async {
@@ -744,13 +939,14 @@ void main() {
     video.delayInitialization = true;
     await pumpTvApp(
       tester,
-      const PlayerScreen(animeId: 10938, episodeNumber: 1, title: 'Аниме'),
+      PlayerScreen(animeId: 10938, episodeKey: playbackFixtureKey(1), title: 'Аниме'),
       overrides: [playbackRepositoryProvider.overrideWithValue(repository)],
       wrapInScaffold: false,
     );
     await tester.pump();
     await tester.runAsync(() => Future<void>.delayed(Duration.zero));
-    expect(awakeCalls, [false]);
+    expect(awakeCalls, isNotEmpty);
+    expect(awakeCalls, everyElement(isFalse));
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     video.events[1]!.add(
       platform.VideoEvent(
@@ -762,7 +958,7 @@ void main() {
     await settle(tester);
     expect(video.playCalls, isEmpty, reason: 'Late initialization must not start playback in the background');
     // Background initialization must still leave the initial flag disabled.
-    expect(awakeCalls, [false]);
+    expect(awakeCalls, everyElement(isFalse));
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await tester.pump();
     expect(awakeCalls.last, isTrue);
@@ -778,11 +974,13 @@ void main() {
       overrides: [playbackRepositoryProvider.overrideWithValue(repository)],
     );
     final navigator = Navigator.of(tester.element(find.text('Каталог')));
-    expect(awakeCalls, isEmpty);
+    expect(awakeCalls, everyElement(isFalse), reason: 'ordinary screens never enable screen hold');
     for (var i = 0; i < 2; i++) {
       unawaited(
         navigator.push(
-          MaterialPageRoute<void>(builder: (_) => const PlayerScreen(animeId: 10938, episodeNumber: 1, title: 'Аниме')),
+          MaterialPageRoute<PlayerReturn>(
+            builder: (_) => PlayerScreen(animeId: 10938, episodeKey: playbackFixtureKey(1), title: 'Аниме'),
+          ),
         ),
       );
       await settle(tester);
@@ -819,7 +1017,7 @@ void main() {
   });
 
   testWidgets('next and previous replace native playback at zero keeping quality and respecting edges', (tester) async {
-    repository.episodeNumbers = [3, 1];
+    repository.episodes = playbackFixtureEpisodes([3, 1]);
     await mount(tester);
     final first = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
     await first.seekTo(const Duration(seconds: 40));
@@ -829,7 +1027,7 @@ void main() {
     expect(awakeCalls.last, isFalse);
     await settle(tester);
     final second = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
-    expect(repository.episode, 3);
+    expect(repository.selectedKey, playbackFixtureKey(3));
     expect(awakeCalls.last, isTrue);
     expect(second, isNot(same(first)));
     expect(second.value.position, Duration.zero);
@@ -837,7 +1035,7 @@ void main() {
     expect(find.byKey(const ValueKey('player-next-episode')), findsNothing);
     await tester.tap(find.byKey(const ValueKey('player-previous-episode')));
     await settle(tester);
-    expect(repository.episode, 1);
+    expect(repository.selectedKey, playbackFixtureKey(1));
     expect(repository.calls, 3);
     await tester.pumpWidget(const SizedBox());
     await settle(tester);
@@ -872,13 +1070,13 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pump();
     await tester.pump();
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'К сериям');
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await tester.pump();
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Позиция видео');
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Серии');
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pump();
     expect(FocusManager.instance.primaryFocus?.debugLabel, 'Пауза / воспроизведение');
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Позиция видео');
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await settle(tester);
     expect(controller.value.isPlaying, isFalse);
@@ -892,7 +1090,7 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pump();
     await tester.pump();
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Пауза / воспроизведение');
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Позиция видео');
     await tester.pump(const Duration(seconds: 5));
     expect(tester.widget<PlayerView>(find.byType(PlayerView)).controlsVisible, isFalse);
     await tester.pumpWidget(const SizedBox());
@@ -907,13 +1105,19 @@ void main() {
     );
     unawaited(
       Navigator.of(tester.element(find.text('Список серий'))).push(
-        MaterialPageRoute<void>(builder: (_) => const PlayerScreen(animeId: 10938, episodeNumber: 1, title: 'Аниме')),
+        MaterialPageRoute<PlayerReturn>(
+          builder: (_) => PlayerScreen(animeId: 10938, episodeKey: playbackFixtureKey(1), title: 'Аниме'),
+        ),
       ),
     );
     await settle(tester);
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pump();
     await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Серии');
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'К сериям');
     expect(find.byKey(const ValueKey('player-back')), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await settle(tester);
@@ -1012,7 +1216,7 @@ void main() {
     ];
     await pumpTvApp(
       tester,
-      const PlayerScreen(animeId: 10938, episodeNumber: 1, title: 'Аниме'),
+      PlayerScreen(animeId: 10938, episodeKey: playbackFixtureKey(1), title: 'Аниме'),
       overrides: overrides,
       wrapInScaffold: false,
     );
@@ -1028,7 +1232,7 @@ void main() {
       ),
     );
     await settle(tester);
-    expect(storage.watched[10938], {1});
+    expect(storage.watched[10938], {playbackFixtureKey(1)});
     await openMenu(tester);
     await tester.tap(find.text('SD 360p'));
     await settle(tester);
@@ -1037,7 +1241,7 @@ void main() {
     expect(find.bySemanticsLabel('Серия 1, Episode 1, текущая, просмотрена'), findsOneWidget);
     await tester.tap(find.text('Серия 2'));
     await settle(tester);
-    expect(storage.watched[10938], {1, 2});
+    expect(storage.watched[10938], {playbackFixtureKey(1), playbackFixtureKey(2)});
     await tester.pumpWidget(const SizedBox());
     await settle(tester);
   });
@@ -1047,7 +1251,7 @@ void main() {
     final storage = FakeWatchedEpisodesRepository()..writeGate = gate;
     await pumpTvApp(
       tester,
-      const PlayerScreen(animeId: 10938, episodeNumber: 1, title: 'Аниме'),
+      PlayerScreen(animeId: 10938, episodeKey: playbackFixtureKey(1), title: 'Аниме'),
       overrides: [
         playbackRepositoryProvider.overrideWithValue(repository),
         watchedEpisodesRepositoryProvider.overrideWithValue(storage),
@@ -1058,15 +1262,15 @@ void main() {
     await settle(tester);
     expect(storage.writes, 1);
     await openMenu(tester, episodes: true);
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Серия 1, Episode 1, текущая');
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Episode 1');
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     await tester.pump();
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Серия 2, Episode 2');
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Episode 2');
     expect(find.bySemanticsLabel('Серия 1, Episode 1, текущая, просмотрена'), findsNothing);
     gate.complete();
     await settle(tester);
     expect(find.bySemanticsLabel('Серия 1, Episode 1, текущая, просмотрена'), findsOneWidget);
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Серия 2, Episode 2');
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Episode 2');
     expect(storage.writes, 1);
     await unmount(tester);
   });
@@ -1076,7 +1280,7 @@ void main() {
     video.failInitialization = true;
     await pumpTvApp(
       tester,
-      const PlayerScreen(animeId: 10938, episodeNumber: 1, title: 'Аниме'),
+      PlayerScreen(animeId: 10938, episodeKey: playbackFixtureKey(1), title: 'Аниме'),
       overrides: [
         playbackRepositoryProvider.overrideWithValue(repository),
         watchedEpisodesRepositoryProvider.overrideWithValue(storage),
@@ -1096,7 +1300,7 @@ void main() {
     final storage = FakeWatchedEpisodesRepository()..failWrite = true;
     await pumpTvApp(
       tester,
-      const PlayerScreen(animeId: 10938, episodeNumber: 1, title: 'Аниме'),
+      PlayerScreen(animeId: 10938, episodeKey: playbackFixtureKey(1), title: 'Аниме'),
       overrides: [
         playbackRepositoryProvider.overrideWithValue(repository),
         watchedEpisodesRepositoryProvider.overrideWithValue(storage),
@@ -1121,15 +1325,19 @@ void main() {
     await mount(tester);
     final controller = tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller;
     await controller.seekTo(const Duration(seconds: 120));
+    final epoch = tester.binding.clock.now();
     await pumpTvApp(
       tester,
-      const PlayerScreen(animeId: 10939, episodeNumber: 2, title: 'Другое аниме'),
-      overrides: [playbackRepositoryProvider.overrideWithValue(repo)],
+      PlayerScreen(animeId: 10939, episodeKey: playbackFixtureKey(2), title: 'Другое аниме'),
+      overrides: [
+        playbackRepositoryProvider.overrideWithValue(repo),
+        playbackSeekClockProvider.overrideWithValue(() => tester.binding.clock.now().difference(epoch)),
+      ],
       wrapInScaffold: false,
     );
     await settle(tester);
     expect(repo.anime, 10939);
-    expect(repo.episode, 2);
+    expect(repo.selectedKey, playbackFixtureKey(2));
     expect(native.disposed, [1]);
     expect(tester.widget<VideoPlayer>(find.byType(VideoPlayer)).controller.value.position, Duration.zero);
     await tester.pumpWidget(const SizedBox());
@@ -1141,7 +1349,8 @@ void main() {
     final repo = repository;
     await mount(tester);
     native.failNextSeek = true;
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await enterTimeline(tester);
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
     await settle(tester);
     expect(repo.calls, 2);
     expect(native.disposed, [1]);
@@ -1159,10 +1368,14 @@ void main() {
     await openMenu(tester);
     await tester.binding.handlePopRoute();
     await settle(tester);
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Качество');
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await settle(tester);
     expect(controller.value.isPlaying, isTrue);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await enterTimeline(tester);
+    await shortSeek(tester, LogicalKeyboardKey.arrowRight);
     await settle(tester);
     expect(controller.value.position, const Duration(seconds: 10));
     expect(native.sources, hasLength(1));
@@ -1171,24 +1384,26 @@ void main() {
     await settle(tester);
   });
 
-  testWidgets('current episode choice and cancel return video focus without reopening the source', (tester) async {
+  testWidgets('current episode choice and cancel return focus to episodes without reopening the source', (
+    tester,
+  ) async {
     await mount(tester);
     final calls = repository.calls;
-    void expectVideoFocusWithSingleSource() {
-      expect(FocusManager.instance.primaryFocus?.debugLabel, 'Видео');
+    void expectEpisodeFocusWithSingleSource() {
+      expect(FocusManager.instance.primaryFocus?.debugLabel, 'Серии');
       expectSingleNativeSource(calls);
     }
 
     await openMenu(tester, episodes: true);
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Серия 1, Episode 1, текущая');
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Episode 1');
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await settle(tester);
-    expectVideoFocusWithSingleSource();
+    expectEpisodeFocusWithSingleSource();
 
     await openMenu(tester, episodes: true);
     await tester.binding.handlePopRoute();
     await settle(tester);
-    expectVideoFocusWithSingleSource();
+    expectEpisodeFocusWithSingleSource();
     await unmount(tester);
   });
 
@@ -1210,7 +1425,7 @@ void main() {
     final native = video..delayInitialization = true;
     await pumpTvApp(
       tester,
-      const PlayerScreen(animeId: 10938, episodeNumber: 1, title: 'Аниме'),
+      PlayerScreen(animeId: 10938, episodeKey: playbackFixtureKey(1), title: 'Аниме'),
       overrides: [playbackRepositoryProvider.overrideWithValue(repository)],
       wrapInScaffold: false,
     );
@@ -1243,7 +1458,9 @@ void main() {
     final navigator = Navigator.of(tester.element(find.text('Каталог')));
     unawaited(
       navigator.push(
-        MaterialPageRoute<void>(builder: (_) => const PlayerScreen(animeId: 10938, episodeNumber: 1, title: 'Аниме')),
+        MaterialPageRoute<PlayerReturn>(
+          builder: (_) => PlayerScreen(animeId: 10938, episodeKey: playbackFixtureKey(1), title: 'Аниме'),
+        ),
       ),
     );
     await tester.pump();
@@ -1361,10 +1578,10 @@ void main() {
     expect(repo.quality, PlaybackQuality.low);
     expect(native.seeks.last, const Duration(seconds: 120));
     await openMenu(tester, episodes: true);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await settle(tester);
-    expect(repo.episode, 2);
+    expect(repo.selectedKey, playbackFixtureKey(2));
     expect(native.positions[3] ?? Duration.zero, Duration.zero);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox());
@@ -1376,7 +1593,7 @@ void main() {
     final repo = repository..pending = Completer<Result<PlaybackSession, Failure>>();
     await pumpTvApp(
       tester,
-      const PlayerScreen(animeId: 10938, episodeNumber: 1, title: 'Аниме'),
+      PlayerScreen(animeId: 10938, episodeKey: playbackFixtureKey(1), title: 'Аниме'),
       overrides: [playbackRepositoryProvider.overrideWithValue(repo)],
       wrapInScaffold: false,
     );

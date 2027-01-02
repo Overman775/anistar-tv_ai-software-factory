@@ -6,11 +6,14 @@ import 'package:anistar_tv/packages/features/catalog/domain/models/anime_page.da
 import 'package:anistar_tv/packages/features/catalog/domain/models/anime_summary.dart';
 import 'package:anistar_tv/packages/features/catalog/presentation/mobile/mobile_anime_card.dart';
 import 'package:anistar_tv/packages/features/catalog/presentation/screens/catalog_screen.dart';
+import 'package:anistar_tv/packages/features/catalog/presentation/widgets/catalog_tail.dart';
 import 'package:anistar_tv/packages/features/favorites/favorites_providers.dart';
 import 'package:anistar_tv/packages/features/home/presentation/screens/home_screen.dart';
 import 'package:core/data.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:ui_kit/ui_kit.dart';
 
 import '../../../../../mocks/features/catalog/fake_catalog_screen_repository.dart';
 import '../../../../../mocks/features/favorites/fake_favorites_repository.dart';
@@ -224,6 +227,95 @@ void main() {
     expect(find.text('Аниме 2'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  for (final tv in [false, true]) {
+    testWidgets('failed favorite refresh retains items and offers same-page retry tv=$tv', (tester) async {
+      final favorites = FakeFavoritesRepository()..ids.addAll([1, 2]);
+      favorites.load = (number) async {
+        if (favorites.pages.length == 2) return const Result.failure(UnknownFailure());
+        return Result.success(page(favorites.ids.toList()));
+      };
+      const screen = CatalogScreen(favoritesOnly: true, onAnimeTap: ignoreAnime);
+      final overrides = [
+        authAccessProvider.overrideWithValue(const AuthenticatedAccess('test')),
+        favoritesAccountProvider.overrideWithValue('test'),
+        favoritesRepositoryProvider.overrideWithValue(favorites),
+      ];
+      if (tv) {
+        await pumpTvApp(tester, screen, wrapInScaffold: false, overrides: overrides);
+      } else {
+        await pumpMobileApp(tester, screen, wrapInScaffold: false, overrides: overrides);
+      }
+      await tester.pumpAndSettle();
+      final container = ProviderScope.containerOf(tester.element(find.byType(CatalogScreen)));
+      await container
+          .read(favoritesControllerProvider.notifier)
+          .setFavorite(animeId: 1, slug: '1-test', favorite: false);
+      await tester.pumpAndSettle();
+      expect(favorites.pages, [1, 1]);
+      expect(find.text('Аниме 1'), findsNothing);
+      expect(find.byWidgetPredicate((widget) => widget is MediaCard && widget.label == 'Аниме 2'), findsOneWidget);
+      final retry = find.byType(CatalogTail);
+      await tester.ensureVisible(retry);
+      await tester.pumpAndSettle();
+      expect(retry.hitTestable(), findsOneWidget);
+      await tester.tap(retry);
+      await tester.pumpAndSettle();
+      expect(favorites.pages, [1, 1, 1]);
+      expect(find.text('Аниме 1'), findsNothing);
+      expect(find.byWidgetPredicate((widget) => widget is MediaCard && widget.label == 'Аниме 2'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  for (final fails in [false, true]) {
+    testWidgets('pull joins in-flight first dirty favorites read fails=$fails', (tester) async {
+      final pending = Completer<Result<AnimePage, Failure>>();
+      final favorites = FakeFavoritesRepository()..ids.addAll([1, 2]);
+      favorites.load = (number) async {
+        if (favorites.pages.length == 2) return pending.future;
+        return Result.success(page(favorites.ids.toList()));
+      };
+      await pumpMobileApp(
+        tester,
+        const CatalogScreen(favoritesOnly: true, onAnimeTap: ignoreAnime),
+        wrapInScaffold: false,
+        overrides: [
+          authAccessProvider.overrideWithValue(const AuthenticatedAccess('test')),
+          favoritesAccountProvider.overrideWithValue('test'),
+          favoritesRepositoryProvider.overrideWithValue(favorites),
+        ],
+      );
+      await tester.pumpAndSettle();
+      final container = ProviderScope.containerOf(tester.element(find.byType(CatalogScreen)));
+      await container
+          .read(favoritesControllerProvider.notifier)
+          .setFavorite(animeId: 1, slug: '1-test', favorite: false);
+      await tester.pump();
+      expect(favorites.pages, [1, 1]);
+      await pull(tester, find.byType(CustomScrollView));
+      expect(favorites.pages, [1, 1]);
+      expect(find.byType(RefreshProgressIndicator), findsOneWidget);
+      expect(find.text('Аниме 1'), findsNothing);
+      pending.complete(fails ? const Result.failure(UnknownFailure()) : Result.success(page([2])));
+      await tester.pumpAndSettle();
+      expect(favorites.pages, [1, 1]);
+      expect(find.byType(RefreshProgressIndicator), findsNothing);
+      expect(find.text('Аниме 1'), findsNothing);
+      expect(find.text('Аниме 2'), findsOneWidget);
+      if (fails) {
+        final retry = find.byType(CatalogTail);
+        await tester.ensureVisible(retry);
+        await tester.pumpAndSettle();
+        expect(retry.hitTestable(), findsOneWidget);
+        await tester.tap(retry);
+        await tester.pumpAndSettle();
+        expect(favorites.pages, [1, 1, 1]);
+        expect(find.text('Аниме 1'), findsNothing);
+      }
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('manual pull supersedes an ongoing automatic refresh', (tester) async {
     final automatic = Completer<Result<AnimePage, Failure>>();

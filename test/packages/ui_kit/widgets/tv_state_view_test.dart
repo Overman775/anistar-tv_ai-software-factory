@@ -17,7 +17,7 @@ void main() {
       await pumpTvApp(
         tester,
         TvStateView(
-          icon: Icons.cloud_off_rounded,
+          icon: AppIconType.circleAlert,
           title: 'Не удалось загрузить данные',
           message: message,
           actionLabel: 'Повторить',
@@ -49,7 +49,7 @@ void main() {
     await pumpTvApp(
       tester,
       TvStateView(
-        icon: Icons.playlist_remove,
+        icon: AppIconType.heartOff,
         title: 'Нет данных',
         message: List.filled(15, 'Описание пустого результата 🎬').join(' '),
       ),
@@ -70,7 +70,7 @@ void main() {
       tester,
       TvBackdrop(
         child: TvStateView(
-          icon: Icons.cloud_off_rounded,
+          icon: AppIconType.circleAlert,
           title: 'Каталог недоступен',
           message: 'Проверьте подключение',
           actionLabel: 'Попробовать снова',

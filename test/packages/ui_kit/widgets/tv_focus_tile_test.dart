@@ -33,7 +33,9 @@ void main() {
       final tile = find.byType(TvFocusTile);
       expect(
         _focusDecoration(tester, tile).border,
-        const Border.fromBorderSide(BorderSide(color: AppPalette.outline, width: 2)),
+        variant == TvFocusTileVariant.card
+            ? const Border.fromBorderSide(BorderSide(color: Colors.transparent, width: 3))
+            : const Border.fromBorderSide(BorderSide(color: AppPalette.outline, width: 2)),
       );
       focus.requestFocus();
       await settle();
@@ -43,12 +45,17 @@ void main() {
       );
       final clip = tester.widget<ClipRRect>(find.descendant(of: tile, matching: find.byType(ClipRRect)));
       final outline = _focusDecoration(tester, tile);
-      expect(scale.scale, variant == TvFocusTileVariant.card ? 1.025 : 1);
-      expect(scale.duration, AppMotion.focusBorderEnter);
-      expect(surface.duration, AppMotion.focusBorderEnter);
+      expect(scale.scale, variant == TvFocusTileVariant.card ? 1.028 : 1);
+      expect(scale.duration, AppMotion.standard);
+      expect(surface.duration, Duration.zero);
       expect(tester.getSize(content), before);
-      expect(clip.borderRadius, outline.borderRadius);
-      expect(outline.border, const Border.fromBorderSide(BorderSide(color: AppPalette.focusOutline, width: 2)));
+      if (variant == TvFocusTileVariant.card) {
+        expect(outline.borderRadius, isNot(clip.borderRadius));
+        expect(outline.border, const Border.fromBorderSide(BorderSide(color: AppPalette.focusOutline, width: 3)));
+      } else {
+        expect(clip.borderRadius, outline.borderRadius);
+        expect(outline.border, const Border.fromBorderSide(BorderSide(color: AppPalette.focusOutline, width: 2)));
+      }
       final painted = tester.widgetList<DecoratedBox>(find.descendant(of: tile, matching: find.byType(DecoratedBox)));
       final shadows = painted.expand((box) => _requireBoxDecoration(box.decoration).boxShadow ?? const []);
       expect(shadows, [const BoxShadow(color: AppPalette.focusGlow, blurRadius: 12)]);
@@ -75,7 +82,7 @@ void main() {
     expect(surface.duration, Duration.zero);
     expect(
       _focusDecoration(tester, find.byType(TvFocusTile)).border,
-      const Border.fromBorderSide(BorderSide(color: AppPalette.focusOutline, width: 2)),
+      const Border.fromBorderSide(BorderSide(color: AppPalette.focusOutline, width: 3)),
     );
   });
 
@@ -89,25 +96,25 @@ void main() {
       tester,
       Column(
         children: [
-          TvChoiceTile(
+          AppChoiceTile(
             label: 'Текущая серия',
             selected: true,
             focusNode: first,
             autofocus: true,
             onPressed: () => fail('Unexpected activation'),
           ),
-          TvChoiceTile(label: 'Другая серия', focusNode: second, onPressed: () => fail('Unexpected activation')),
+          AppChoiceTile(label: 'Другая серия', focusNode: second, onPressed: () => fail('Unexpected activation')),
         ],
       ),
     );
     await settle();
     second.requestFocus();
     await settle();
-    final selected = find.ancestor(of: find.text('Текущая серия'), matching: find.byType(TvChoiceTile));
+    final selected = find.ancestor(of: find.text('Текущая серия'), matching: find.byType(AppChoiceTile));
     final surface = tester.widget<AnimatedContainer>(
       find.descendant(of: selected, matching: find.byType(AnimatedContainer)),
     );
-    expect(_requireBoxDecoration(surface.decoration).color, AppPalette.accentSubtle);
+    expect(_requireBoxDecoration(surface.decoration).color, AppPalette.focusSurface);
     expect(
       _focusDecoration(tester, selected).border,
       const Border.fromBorderSide(BorderSide(color: AppPalette.textSecondary, width: 2)),
@@ -145,9 +152,14 @@ void main() {
     await keyDown(LogicalKeyboardKey.select);
     await keyRepeat(LogicalKeyboardKey.select);
     await keyRepeat(LogicalKeyboardKey.select);
+    await tester.pump(const Duration(milliseconds: 550));
     await keyUp(LogicalKeyboardKey.select);
     await tester.tap(choice);
-    await tester.longPress(choice);
+    final touch = await tester.startGesture(tester.getCenter(choice));
+    await tester.pump(const Duration(milliseconds: 599));
+    expect(long, 1);
+    await tester.pump(const Duration(milliseconds: 1));
+    await touch.up();
     expect(short, 2);
     expect(long, 2);
     expect(changes, contains(true));
@@ -198,10 +210,12 @@ BoxDecoration _requireBoxDecoration(Decoration? decoration) => switch (decoratio
 };
 
 BoxDecoration _focusDecoration(WidgetTester tester, Finder tile) {
-  final painted = tester.widgetList<DecoratedBox>(find.descendant(of: tile, matching: find.byType(DecoratedBox)));
+  // Card rings are outside the clipped content; rows use their own frame.
+  final frame = find.descendant(of: tile, matching: find.byType(AppFocusBorder)).first;
+  final painted = tester.widgetList<DecoratedBox>(find.descendant(of: frame, matching: find.byType(DecoratedBox)));
 
   return painted
       .where((box) => box.position == DecorationPosition.foreground)
       .map((box) => _requireBoxDecoration(box.decoration))
-      .singleWhere((decoration) => decoration.border != null);
+      .firstWhere((decoration) => decoration.border != null);
 }

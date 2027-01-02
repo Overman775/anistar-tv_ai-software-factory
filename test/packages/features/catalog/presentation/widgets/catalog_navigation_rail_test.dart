@@ -24,7 +24,7 @@ void main() {
             items: [
               (
                 key: const ValueKey('catalog-account'),
-                icon: Icons.logout,
+                icon: AppIconType.logOut,
                 label: label,
                 focusNode: focus,
                 onPressed: () => fail('Unexpected sign out'),

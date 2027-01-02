@@ -13,6 +13,7 @@ import 'contract/anistar_catalog_filter_dto.dart';
 import 'contract/anistar_catalog_page_dto.dart';
 import 'contract/anistar_catalog_sort.dart';
 import 'contract/anistar_episode_dto.dart';
+import 'contract/anistar_episode_key.dart';
 import 'html_catalog_parameters.dart';
 import 'html_decoder.dart';
 import 'parsed_episode.dart';
@@ -52,7 +53,7 @@ final class AnistarSource {
     final parameters = requestedSort == null ? null : HtmlCatalogParameters(requestedSort);
     final path = (filterPath ?? '/anime/').substring(1);
     final homePage = page == 1 && path == 'anime/' && parameters == null;
-    final access = homePage ? _accessGeneration?.call() : null;
+    final access = _accessGeneration?.call();
     final parser = AnistarHtmlParser(baseUri);
     if (homePage) {
       final document = await _catalogHome(access);
@@ -62,6 +63,7 @@ final class AnistarSource {
     final source = await _html(
       page == 1 ? path : '${path}page/$page/',
       sortCookies: parameters?.cookies(filterPath ?? '/anime/'),
+      expectedAccess: access,
     );
     _verifyAccess(access);
     parameters?.verify(source);
@@ -143,7 +145,9 @@ final class AnistarSource {
     if (page < 1) {
       throw const AnistarFailure(message: 'Некорректный номер страницы.');
     }
-    final source = await _html('index.php?do=favorites&cstart=$page');
+    final access = _accessGeneration?.call();
+    final source = await _html('index.php?do=favorites&cstart=$page', expectedAccess: access);
+    _verifyAccess(access);
 
     return AnistarHtmlParser(baseUri).catalog(source, page, favorites: true);
   }
@@ -212,35 +216,47 @@ final class AnistarSource {
     return confirmed;
   }
 
-  Future<List<AnistarEpisodeDto>> episodes(int animeId) async =>
-      List.unmodifiable((await _playlist(animeId)).map((item) => item.episode));
+  Future<List<AnistarEpisodeDto>> episodes(int animeId) async {
+    final access = _accessGeneration?.call();
+    return List.unmodifiable((await _playlist(animeId, access)).map((item) => item.episode));
+  }
 
   Uri playerUri(int animeId) => baseUri.resolve('test/player2/videoas_p2p_new.php?id=$animeId');
 
-  Future<Set<int>> watchedEpisodes(int animeId) async => Set.unmodifiable(
-    (await episodes(animeId)).where((episode) => episode.isWatched).map((episode) => episode.number),
-  );
+  Future<Set<AnistarEpisodeKey>> watchedEpisodes(int animeId) async {
+    final access = _accessGeneration?.call();
+    return _watched(await _playlist(animeId, access));
+  }
 
-  Future<Set<int>> markWatched({required int animeId, required int episodeNumber}) async {
-    final playlist = await _playlist(animeId);
-    final matches = playlist.where((item) => item.episode.number == episodeNumber);
-    if (matches.isEmpty) {
+  Set<AnistarEpisodeKey> _watched(List<ParsedEpisode> playlist) => Set.unmodifiable(<AnistarEpisodeKey>[
+    for (final item in playlist)
+      if (item.episode.isWatched) ?item.episode.key,
+  ]);
+
+  Future<Set<AnistarEpisodeKey>> markWatched({required int animeId, required AnistarEpisodeKey episodeKey}) async {
+    final access = _accessGeneration?.call();
+    final playlist = await _playlist(animeId, access);
+    _verifyAccess(access);
+    final matches = playlist.where((item) => item.episode.key == episodeKey);
+    if (matches.length != 1 || !matches.first.episode.isAvailable || matches.first.episode.key == null) {
       throw const AnistarFailure(message: 'Не удалось найти серию для отметки просмотра.');
     }
     final episode = matches.first;
     if (episode.episode.isWatched) {
-      return Set.unmodifiable(playlist.where((item) => item.episode.isWatched).map((item) => item.episode.number));
+      return _watched(playlist);
     }
     final mediaId = episode.mediaId;
     if (mediaId == null) {
       throw const AnistarFailure(message: 'AniStar не выдал идентификатор просмотра серии.');
     }
+    _verifyAccess(access);
     await _dio.get<List<int>>(
       'engine/ajax/ns.php',
       queryParameters: {'vid': mediaId},
       options: DioClient.withoutRetry(
         Options(
           responseType: ResponseType.bytes,
+          extra: {AnistarSessionInterceptor.expectedAccessKey: ?access},
           headers: {
             'Referer': playerUri(animeId).toString(),
             'Cache-Control': 'no-cache',
@@ -249,21 +265,25 @@ final class AnistarSource {
         ),
       ),
     );
-    final confirmed = await watchedEpisodes(animeId);
-    if (!confirmed.contains(episodeNumber)) {
+    _verifyAccess(access);
+    final confirmed = _watched(await _playlist(animeId, access));
+    _verifyAccess(access);
+    if (!confirmed.contains(episodeKey)) {
       throw const AnistarFailure(message: 'AniStar не подтвердил отметку просмотра.');
     }
 
     return confirmed;
   }
 
-  Future<List<ParsedEpisode>> _playlist(int animeId) async {
+  Future<List<ParsedEpisode>> _playlist(int animeId, int? access) async {
     if (animeId <= 0) {
       throw const AnistarFailure(message: 'Некорректный номер аниме.');
     }
-    final source = await _html('test/player2/videoas_p2p_new.php?id=$animeId');
+    final source = await _html('test/player2/videoas_p2p_new.php?id=$animeId', expectedAccess: access);
+    _verifyAccess(access);
 
-    return AnistarHtmlParser(baseUri).parsedEpisodes(source, httpHeaders: {'Referer': playerUri(animeId).toString()});
+    return AnistarHtmlParser(baseUri)
+        .parsedEpisodes(source, animeId: animeId, httpHeaders: {'Referer': playerUri(animeId).toString()});
   }
 
   void _verifyAccess(int? expectedAccess) {

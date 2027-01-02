@@ -6,7 +6,6 @@ import '../../../catalog/domain/models/anime_summary.dart';
 import '../../../catalog/domain/models/catalog_filter.dart';
 import '../../../catalog/presentation/screens/catalog_screen.dart';
 import '../../../catalog/presentation/screens/genres_screen.dart';
-import '../../../favorites/favorites_providers.dart';
 import '../../../search/presentation/search_screen.dart';
 import '../home_destination.dart';
 import '../mobile/mobile_home_shell.dart';
@@ -15,7 +14,6 @@ import 'tv_route_shell.dart';
 class HomeScreen extends ConsumerStatefulWidget {
   const HomeScreen({
     required this.onAnimeTap,
-    this.onWatchAnime,
     this.onOpenLogs,
     this.onOpenGenres,
     this.onGenreSelected,
@@ -27,6 +25,8 @@ class HomeScreen extends ConsumerStatefulWidget {
     this.destination = HomeDestination.home,
     this.onDestinationSelected,
     this.shellController,
+    this.initialHomeSelectedId,
+    this.onHomePosterSelected,
     super.key,
   });
 
@@ -34,7 +34,6 @@ class HomeScreen extends ConsumerStatefulWidget {
   final String? accountName;
   final String? accountImageUrl;
   final ValueChanged<AnimeSummary> onAnimeTap;
-  final ValueChanged<AnimeSummary>? onWatchAnime;
   final VoidCallback? onOpenLogs;
   final VoidCallback? onOpenGenres;
   final VoidCallback? onSignOut;
@@ -43,6 +42,8 @@ class HomeScreen extends ConsumerStatefulWidget {
   final HomeDestination destination;
   final ValueChanged<HomeDestination>? onDestinationSelected;
   final TvRouteShellController? shellController;
+  final int? initialHomeSelectedId;
+  final ValueChanged<int>? onHomePosterSelected;
 
   @override
   ConsumerState<HomeScreen> createState() => _HomeScreenState();
@@ -98,12 +99,13 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                       HomeDestination.home || HomeDestination.favorites => CatalogScreen(
                         key: destination == HomeDestination.home ? _home : _favorites,
                         favoritesOnly: destination == HomeDestination.favorites,
+                        initialSelectedId: destination == HomeDestination.home ? widget.initialHomeSelectedId : null,
+                        onPosterSelected: destination == HomeDestination.home ? widget.onHomePosterSelected : null,
                         active: destination == _destination,
                         onTabSelected: (favorite) =>
                             _select(favorite ? HomeDestination.favorites : HomeDestination.home),
                         onOpenNavigation: onNavigation,
                         onAnimeTap: widget.onAnimeTap,
-                        onWatchAnime: widget.onWatchAnime,
                         onFilterSelected: widget.onGenreSelected,
                       ),
                       HomeDestination.genres => GenresScreen(
@@ -117,7 +119,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                         active: destination == _destination,
                         onOpenNavigation: onNavigation,
                         onAnimeTap: widget.onAnimeTap,
-                        onWatchAnime: widget.onWatchAnime,
                         onFilterSelected: widget.onGenreSelected,
                       ),
                     },
@@ -140,21 +141,6 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
     }
   }
 
-  void _refreshSection(HomeDestination destination, {bool refreshCatalog = true}) {
-    ref.read(favoritesControllerProvider.notifier).invalidate();
-    if (!refreshCatalog) {
-      return;
-    }
-    switch (destination) {
-      case HomeDestination.home:
-        _home.currentState?.refresh();
-      case HomeDestination.favorites:
-        _favorites.currentState?.refresh();
-      case HomeDestination.genres || HomeDestination.search:
-        break;
-    }
-  }
-
   void _select(HomeDestination destination) {
     if (destination == HomeDestination.favorites && widget.onSignIn != null) {
       widget.onSignIn?.call();
@@ -167,14 +153,10 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
       return;
     }
-    final changed = _destination != destination;
     setState(() {
       _destination = destination;
       _visited.add(destination);
     });
-    if (changed) {
-      _refreshSection(destination);
-    }
   }
 
   @override
@@ -191,18 +173,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
         }
       });
     } else {
-      final changed = _destination != widget.destination;
-      final wasVisited = _visited.contains(widget.destination);
       _destination = widget.destination;
       _visited.add(_destination);
-      if (changed) {
-        final destination = _destination;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && _destination == destination) {
-            _refreshSection(destination, refreshCatalog: wasVisited);
-          }
-        });
-      }
     }
   }
 

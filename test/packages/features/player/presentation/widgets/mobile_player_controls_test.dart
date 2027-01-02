@@ -2,8 +2,11 @@
 import 'package:anistar_tv/packages/features/player/domain/models/playback_quality.dart';
 import 'package:anistar_tv/packages/features/player/domain/models/playback_session.dart';
 import 'package:anistar_tv/packages/features/player/presentation/widgets/mobile_player_controls.dart';
+import 'package:anistar_tv/packages/features/player/presentation/widgets/player_progress.dart';
+import 'package:anistar_tv/packages/features/player/presentation/widgets/player_seek_bar.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:ui_kit/ui_kit.dart';
 import 'package:video_player/video_player.dart';
 
 import '../../../../../support/test_app.dart';
@@ -22,7 +25,7 @@ void main() {
     final seeks = <Duration>[];
     await pumpMobileApp(
       tester,
-      MobilePlayerControls(
+      MobilePlayerControlsTest(
         title: 'Аниме',
         episodeNumber: 2,
         session: _session,
@@ -37,6 +40,12 @@ void main() {
         onBack: () => calls.add('back'),
       ),
     );
+    final play = find.byKey(const ValueKey('player-play'));
+    final playButton = tester.widget<AppButton>(play);
+    expect(playButton.variant, AppButtonVariant.primary);
+    expect(playButton.minHeight, 64);
+    expect(tester.getSize(play), const Size(64, 64));
+    expect(tester.getSize(find.byKey(const ValueKey('player-back'))).shortestSide, greaterThanOrEqualTo(48));
     await tester.tap(find.byKey(const ValueKey('player-rewind')));
     expect(seeks.last, Duration.zero);
     await tester.tap(find.byKey(const ValueKey('player-forward')));
@@ -49,9 +58,51 @@ void main() {
       await tester.tap(finder);
     }
     expect(calls, ['pause', 'episodes', 'quality', 'previous', 'next', 'rotate', 'back']);
-    await tester.tapAt(tester.getCenter(find.byType(Slider)));
+    await tester.tapAt(tester.getCenter(find.byType(PlayerSeekBar)));
     expect(seeks.last.inSeconds, closeTo(12, 1));
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('track drag fades center controls and blocks taps without moving layout', (tester) async {
+    var presses = 0;
+    await pumpMobileApp(
+      tester,
+      MobilePlayerControlsTest(
+        title: 'Аниме',
+        episodeNumber: 1,
+        session: _session,
+        value: const VideoPlayerValue(duration: Duration(seconds: 90), isPlaying: true),
+        onPlayPause: () => presses++,
+        onSeek: (_) => fail('Unexpected seek'),
+      ),
+    );
+    final fixture = tester.state<_MobilePlayerControlsTestState>(find.byType(MobilePlayerControlsTest));
+    final play = find.byKey(const ValueKey('player-play'));
+    final before = tester.getRect(play);
+    fixture.visual.value = const PlayerSeekVisual(
+      duration: Duration(seconds: 90),
+      target: Duration(seconds: 30),
+      shown: Duration(seconds: 30),
+      buffered: Duration.zero,
+      scrubbing: true,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    final opacity = find.ancestor(of: play, matching: find.byType(AnimatedOpacity));
+    expect(tester.widgetList<AnimatedOpacity>(opacity).any((widget) => widget.opacity == 0), isTrue);
+    expect(tester.getRect(play), before);
+    await tester.tap(play, warnIfMissed: false);
+    expect(presses, 0);
+    fixture.visual.value = const PlayerSeekVisual(
+      duration: Duration(seconds: 90),
+      target: Duration(seconds: 30),
+      shown: Duration(seconds: 30),
+      buffered: Duration.zero,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.tap(play);
+    expect(presses, 1);
   });
 
   for (final profile in [GoldenProfile.phonePortrait, GoldenProfile.phoneLandscape]) {
@@ -66,7 +117,7 @@ void main() {
             'mobile_player',
             profile: profile,
             textScale: textScale,
-            screen: MobilePlayerControls(
+            screen: MobilePlayerControlsTest(
               title: 'Очень длинное название сериала для проверки доступности управления',
               episodeNumber: 24,
               session: _session,
@@ -106,4 +157,82 @@ void main() {
       );
     }
   }
+}
+
+class MobilePlayerControlsTest extends StatefulWidget {
+  const MobilePlayerControlsTest({
+    required this.title,
+    required this.episodeNumber,
+    required this.session,
+    required this.value,
+    required this.onPlayPause,
+    required this.onSeek,
+    this.onSelectEpisode,
+    this.onSelectQuality,
+    this.onPreviousEpisode,
+    this.onNextEpisode,
+    this.onRotate,
+    this.onBack,
+    super.key,
+  });
+  final String title;
+  final int episodeNumber;
+  final PlaybackSession session;
+  final VideoPlayerValue value;
+  final VoidCallback onPlayPause;
+  final ValueChanged<Duration> onSeek;
+  final VoidCallback? onSelectEpisode;
+  final VoidCallback? onSelectQuality;
+  final VoidCallback? onPreviousEpisode;
+  final VoidCallback? onNextEpisode;
+  final VoidCallback? onRotate;
+  final VoidCallback? onBack;
+
+  @override
+  State<MobilePlayerControlsTest> createState() => _MobilePlayerControlsTestState();
+}
+
+class _MobilePlayerControlsTestState extends State<MobilePlayerControlsTest> {
+  late final ValueNotifier<PlayerSeekVisual> visual = ValueNotifier(
+    PlayerSeekVisual(
+      duration: widget.value.duration,
+      target: widget.value.position,
+      shown: widget.value.position,
+      buffered: playerBufferedAt(widget.value.buffered, widget.value.position, widget.value.duration),
+    ),
+  );
+  int releases = 0;
+  void _point(double seconds) =>
+      widget.onSeek(Duration(microseconds: (seconds * Duration.microsecondsPerSecond).round()));
+  void _relative(Duration offset) {
+    final micros = (widget.value.position + offset).inMicroseconds.clamp(0, widget.value.duration.inMicroseconds);
+    widget.onSeek(Duration(microseconds: micros));
+  }
+
+  @override
+  void dispose() {
+    visual.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => MobilePlayerControls(
+    title: widget.title,
+    episodeNumber: widget.episodeNumber,
+    session: widget.session,
+    value: widget.value,
+    onPlayPause: widget.onPlayPause,
+    seekVisual: visual,
+    onSeekPoint: _point,
+    onSeekDrag: _point,
+    onSeekRelease: () => releases++,
+    onSeekCancel: () => fail('Unexpected cancellation'),
+    onSeekRelative: _relative,
+    onBack: widget.onBack,
+    onSelectEpisode: widget.onSelectEpisode,
+    onSelectQuality: widget.onSelectQuality,
+    onPreviousEpisode: widget.onPreviousEpisode,
+    onNextEpisode: widget.onNextEpisode,
+    onRotate: widget.onRotate,
+  );
 }

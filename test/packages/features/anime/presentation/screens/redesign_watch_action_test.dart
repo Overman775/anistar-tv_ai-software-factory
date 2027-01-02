@@ -1,6 +1,5 @@
 import 'package:anistar_tv/packages/features/anime/anime_providers.dart';
 import 'package:anistar_tv/packages/features/anime/domain/models/anime_details.dart';
-import 'package:anistar_tv/packages/features/anime/domain/models/anime_episode.dart';
 import 'package:anistar_tv/packages/features/anime/domain/models/anime_part.dart';
 import 'package:anistar_tv/packages/features/anime/domain/models/anime_screen_data.dart';
 import 'package:anistar_tv/packages/features/anime/presentation/screens/anime_screen.dart';
@@ -37,11 +36,7 @@ void main() {
             isOngoing: false,
             isFavorite: false,
           ),
-          episodes: numbers
-              .map(
-                (number) => AnimeEpisode(number: number, title: 'Серия $number', isWatched: watched.contains(number)),
-              )
-              .toList(),
+          episodes: numbers.map((number) => animeFixtureEpisode(number, watched: watched.contains(number))).toList(),
         );
         final screen = AnimeScreen(
           animeId: 1,

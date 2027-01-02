@@ -11,6 +11,32 @@ import 'package:ui_kit/ui_kit.dart';
 import '../../../../support/test_app.dart';
 
 void main() {
+  testWidgets('choice layout measures long Cyrillic labels with nonlinear scaling', (tester) async {
+    const label = 'Очень длинное название качества и параметров воспроизведения';
+    await pumpTvApp(
+      tester,
+      Builder(
+        builder: (context) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(textScaler: const _PlayerChoicesDialogTest()),
+          child: PlayerChoicesDialog<String>(
+            title: 'Качество',
+            choices: const ['Коротко', label],
+            selected: label,
+            label: (value) => value,
+          ),
+        ),
+      ),
+      size: const Size(640, 360),
+    );
+    await tester.pumpAndSettle();
+    final tile = find.ancestor(of: find.text(label), matching: find.byType(AppChoiceTile));
+    expect(tile.hitTestable(), findsOneWidget);
+    final text = tester.getRect(find.text(label));
+    final bounds = tester.getRect(tile);
+    expect(bounds.contains(text.topLeft), isTrue);
+    expect(bounds.contains(text.bottomRight), isTrue);
+    expect(tester.takeException(), isNull);
+  });
   testWidgets('quality choices at tv', (tester) async {
     await testScreenGolden(
       tester,
@@ -77,4 +103,14 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+}
+
+class _PlayerChoicesDialogTest extends TextScaler {
+  const _PlayerChoicesDialogTest();
+
+  @override
+  double scale(double fontSize) => fontSize < 18 ? fontSize * 1.8 : fontSize * 1.3;
+
+  @override
+  double get textScaleFactor => 1.3;
 }

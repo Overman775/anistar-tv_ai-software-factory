@@ -8,8 +8,8 @@ abstract final class AppMotion {
   static const pageReverse = Duration(milliseconds: 200);
   static const panelEnter = standard;
   static const panelExit = Duration(milliseconds: 156);
-  static const focusBorderEnter = page;
-  static const focusBorderExit = Duration(milliseconds: 180);
+  static const focusBorderEnter = Duration(milliseconds: 120);
+  static const focusBorderExit = Duration(milliseconds: 120);
   static const focusExit = focusBorderExit;
   static const inspectorDwell = Duration(milliseconds: 150);
   static const inspectorContent = Duration(milliseconds: 220);

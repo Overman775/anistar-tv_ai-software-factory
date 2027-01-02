@@ -54,9 +54,9 @@ void main() {
 
   test('JSON5 preserves signed HLS .mp4, episode association and preview', () {
     final episodes = parser.episodes(playerHtml);
-    expect(episodes.map((episode) => episode.number), [1, 2]);
-    expect(episodes.first.sources.firstWhere((source) => source.height == 720).manifestUri.toString(), signed720);
-    expect(episodes.last.sources.map((source) => source.height), [360]);
+    expect(episodes.map((episode) => episode.number), [2, 1]);
+    expect(episodes.last.sources.firstWhere((source) => source.height == 720).manifestUri.toString(), signed720);
+    expect(episodes.first.sources.map((source) => source.height), [360]);
     expect(episodes.first.previewUri, Uri.parse('https://v30.astar.bz/preview.jpg'));
   });
 
@@ -77,7 +77,7 @@ void main() {
 
   test('viewing is read from its episode object and only boolean true is watched', () {
     final episodes = parser.episodes(
-      "var playlst=[{title:'Серия 3',viewing:'true'}, {title:'Серия 2',viewing:true}, {title:'Серия 1',viewing:false}];",
+      "var playlst=[{title:'Серия 3',viewing:'true',files:[]}, {title:'Серия 2',viewing:true,files:[]}, {title:'Серия 1',viewing:false,files:[]}];",
     );
     expect(episodes.map((episode) => episode.isWatched), [false, true, false]);
   });

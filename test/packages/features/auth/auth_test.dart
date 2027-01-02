@@ -26,6 +26,34 @@ void main() {
   setUp(() => repository = FakeAuthRepository());
   tearDown(() => repository.close());
 
+  for (final mobile in [false, true]) {
+    testWidgets('short landscape keeps login and cancel side by side mobile=$mobile', (tester) async {
+      final overrides = [authRepositoryProvider.overrideWithValue(repository)];
+      if (mobile) {
+        await pumpMobileApp(
+          tester,
+          const LoginScreen(canCancel: true),
+          size: const Size(844, 390),
+          overrides: overrides,
+        );
+      } else {
+        await pumpTvApp(tester, const LoginScreen(canCancel: true), size: const Size(844, 390), overrides: overrides);
+      }
+      await tester.pumpAndSettle();
+      final submit = find.byKey(const ValueKey('login_submit'));
+      final cancel = find.byKey(const ValueKey('login_guest'));
+      await tester.ensureVisible(submit);
+      await tester.pumpAndSettle();
+      final a = tester.getRect(submit);
+      final b = tester.getRect(cancel);
+      expect(a.top, closeTo(b.top, 0.01));
+      expect(b.left, greaterThanOrEqualTo(a.right));
+      expect(a.height, greaterThanOrEqualTo(48));
+      expect(b.height, greaterThanOrEqualTo(48));
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('guest cancellation keeps the form open until cleanup retry succeeds', (tester) async {
     final login = Completer<Result<String, Failure>>();
     final cleanup = Completer<Result<void, Failure>>();

@@ -16,6 +16,6 @@ class AnimeRatingBadge extends StatelessWidget {
       return const SizedBox.shrink();
     }
 
-    return AppMetadataBadge(icon: Icons.grade_rounded, label: value.label, semanticLabel: value.semanticLabel);
+    return AppMetadataBadge(icon: AppIconType.star, label: value.label, semanticLabel: value.semanticLabel);
   }
 }

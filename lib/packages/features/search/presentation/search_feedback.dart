@@ -5,7 +5,7 @@ import 'package:ui_kit/ui_kit.dart';
 class SearchFeedback extends StatelessWidget {
   const SearchFeedback({required this.icon, required this.title, this.message, super.key});
 
-  final IconData icon;
+  final AppIconType icon;
   final String title;
   final String? message;
 
@@ -30,11 +30,7 @@ class SearchFeedback extends StatelessWidget {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      AppIcon.fromMaterial(
-                        icon,
-                        size: tv ? 6.67.vmin.clamp(36.0, 48.0) : 48.0,
-                        color: AppPalette.textSecondary,
-                      ),
+                      AppIcon(icon, size: tv ? 6.67.vmin.clamp(36.0, 48.0) : 48.0, color: AppPalette.textSecondary),
                       SizedBox(height: tv ? 3.34.h.clamp(18.0, 24.0) : AppSpacing.lg),
                       Text(
                         title,

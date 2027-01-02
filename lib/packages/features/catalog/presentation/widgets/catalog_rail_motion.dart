@@ -68,6 +68,11 @@ class CatalogRailMotion {
     final position = _scroll.position;
     final target = _clampTarget(position);
     final difference = target - position.pixels;
+    if (difference.abs() < 1) {
+      position.jumpTo(target);
+      stop();
+      return;
+    }
     // Travel one poster in the usual 64 ms. When repeats outrun that pace,
     // cover the extra distance faster so the focused poster stays in reach.
     final frame = (elapsed - _previous).inMicroseconds.clamp(0, CatalogLayout.railMotion.inMicroseconds);

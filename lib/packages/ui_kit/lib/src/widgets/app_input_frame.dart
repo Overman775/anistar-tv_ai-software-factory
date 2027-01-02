@@ -1,7 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../theme/app_palette.dart';
-import 'app_focus_border.dart';
 
 /// Visual frame for feature-owned text fields.
 ///
@@ -14,10 +13,24 @@ class AppInputFrame extends StatelessWidget {
   final bool hasError;
 
   @override
-  Widget build(BuildContext context) => AppFocusBorder(
-    focusNode: focusNode,
-    color: hasError ? AppPalette.danger : AppPalette.focusOutline,
-    restingColor: hasError ? AppPalette.danger : AppPalette.outline,
-    child: child,
-  );
+  Widget build(BuildContext context) {
+    final radius = AppRadii.mediumOf(context);
+    Widget frame(bool focused) => DecoratedBox(
+      position: DecorationPosition.foreground,
+      decoration: BoxDecoration(
+        borderRadius: radius,
+        border: Border.all(
+          color: switch ((hasError, focused)) {
+            (true, _) => AppPalette.danger,
+            (false, true) => AppPalette.focusOutline,
+            _ => AppPalette.outline,
+          },
+          width: (2 * AppSizes.scaleOf(context)).clamp(2.0, 4.0),
+        ),
+      ),
+      child: ClipRRect(borderRadius: radius, child: child),
+    );
+    final node = focusNode;
+    return node == null ? frame(false) : ListenableBuilder(listenable: node, builder: (_, _) => frame(node.hasFocus));
+  }
 }

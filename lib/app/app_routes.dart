@@ -6,10 +6,8 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:ui_kit/ui_kit.dart';
 
-import '../packages/features/anime/anime_providers.dart';
 import '../packages/features/anime/domain/models/anime_episode.dart';
 import '../packages/features/anime/domain/models/anime_part.dart';
-import '../packages/features/anime/domain/models/anime_watch_action.dart';
 import '../packages/features/anime/presentation/screens/anime_screen.dart';
 import '../packages/features/auth/auth_providers.dart';
 import '../packages/features/catalog/domain/models/anime_summary.dart';
@@ -22,11 +20,12 @@ import '../packages/features/home/presentation/mobile/mobile_home_shell.dart';
 import '../packages/features/home/presentation/screens/home_screen.dart';
 import '../packages/features/home/presentation/screens/tv_route_shell.dart';
 import '../packages/features/log_viewer/presentation/screens/log_viewer_screen.dart';
+import '../packages/features/player/domain/models/playback_session.dart';
 import '../packages/features/player/presentation/screens/player_screen.dart';
-import '../packages/features/watch_history/watched_episodes.dart';
 import 'app_config.dart';
 import 'app_confirmation.dart';
 import 'app_navigation_page.dart';
+import 'app_router.dart';
 part 'app_mobile_route_shell.dart';
 part 'app_routes.g.dart';
 
@@ -74,23 +73,29 @@ class HomeRoute extends GoRouteData with $HomeRoute {
 
   @override
   Widget build(BuildContext context, GoRouterState state) => Consumer(
-    builder: (context, ref, _) => HomeScreen(
-      shellController: TvRouteShellScope.maybeOf(context),
-      destination: destination,
-      onDestinationSelected: (value) => HomeRoute(destination: value).go(context),
-      accountName: ref.watch(authAccessProvider).account,
-      accountImageUrl: _accountImageUrl(ref),
-      onOpenGenres: () => const GenresRoute().push<void>(context),
-      onGenreSelected: (filter) => FilterRoute(path: filter.path, title: filter.label).push<void>(context),
-      onSignOut: ref.watch(authAccessProvider).canUseAccount ? () => unawaited(_signOut(context, ref)) : null,
-      onSignIn: ref.watch(authAccessProvider).canUseAccount
-          ? null
-          : ref.read(authControllerProvider.notifier).requestSignIn,
-      onRootBack: supportsAppExit ? () => unawaited(confirmAppExit(context)) : null,
-      onOpenLogs: AppConfig.isDebugToolsEnabled ? () => const LogViewerRoute().push<void>(context) : null,
-      onAnimeTap: (anime) => _openHomeAnime(context, anime, destination),
-      onWatchAnime: (anime) => _watchAnime(context, ref, anime, destination),
-    ),
+    builder: (context, ref, _) {
+      final browse = PublicBrowseScope.maybeOf(context);
+      return HomeScreen(
+        shellController: TvRouteShellScope.maybeOf(context),
+        destination: destination,
+        onDestinationSelected: (value) => HomeRoute(destination: value).go(context),
+        accountName: ref.watch(authAccessProvider).account,
+        accountImageUrl: _accountImageUrl(ref),
+        onOpenGenres: () => const GenresRoute().push<void>(context),
+        onGenreSelected: (filter) => FilterRoute(path: filter.path, title: filter.label).push<void>(context),
+        onSignOut: ref.watch(authAccessProvider).canUseAccount ? () => unawaited(_signOut(context, ref)) : null,
+        onSignIn: ref.watch(authAccessProvider).canUseAccount
+            ? null
+            : ref.read(authControllerProvider.notifier).requestSignIn,
+        onRootBack: supportsAppExit ? () => unawaited(confirmAppExit(context)) : null,
+        onOpenLogs: AppConfig.isDebugToolsEnabled ? () => const LogViewerRoute().push<void>(context) : null,
+        onAnimeTap: (anime) => _openHomeAnime(context, anime, destination),
+        initialHomeSelectedId: browse?.homeSelectedId,
+        onHomePosterSelected: (id) {
+          if (browse != null) browse.homeSelectedId = id;
+        },
+      );
+    },
   );
 }
 
@@ -133,7 +138,7 @@ class AnimeRoute extends GoRouteData with $AnimeRoute {
       fallbackPosterUri: _summary?.id == animeId ? _summary?.posterUri : null,
       onFilterTap: (filter) => FilterRoute(path: filter.path, title: filter.label).push<void>(context),
       onPartTap: (part) => _openAnimePart(context, part, animeId, destination),
-      onEpisodePlay: (episode, onEpisodeChanged) => _openEpisode(
+      onEpisodePlay: (episode, reversed, token) => _openEpisode(
         context,
         episode,
         animeId,
@@ -141,7 +146,8 @@ class AnimeRoute extends GoRouteData with $AnimeRoute {
         slug,
         title,
         summary: _summary,
-        onEpisodeChanged: onEpisodeChanged,
+        reversed: reversed,
+        routeToken: token,
       ),
     ),
   );
@@ -151,39 +157,45 @@ class PlayerRoute extends GoRouteData with $PlayerRoute {
   static final $parentNavigatorKey = GlobalKey<NavigatorState>();
   final HomeDestination destination;
   final int animeId;
-  final int episodeNumber;
+  final int? episodeNumber;
+  final String? episodeKey;
   final String slug;
   final String title;
   final Object? $extra;
 
   const PlayerRoute({
     required this.animeId,
-    required this.episodeNumber,
     required this.slug,
     required this.title,
+    this.episodeNumber,
+    this.episodeKey,
     this.destination = HomeDestination.home,
     this.$extra,
   });
 
   @override
-  Page<void> buildPage(BuildContext context, GoRouterState state) =>
+  Page<PlayerReturn> buildPage(BuildContext context, GoRouterState state) =>
       AppNavigationPage(context: context, key: state.pageKey, child: build(context, state));
 
   @override
   Widget build(BuildContext context, GoRouterState state) => PlayerScreen(
     animeId: animeId,
     episodeNumber: episodeNumber,
-    title: title,
-    onEpisodeChanged: switch ($extra) {
-      final _PlayerRouteExtra player => player.onEpisodeChanged,
-      final ValueChanged<int> receiver => receiver,
-      _ => null,
+    episodeKey: episodeKey,
+    reversed: switch ($extra) {
+      final _PlayerRouteExtra player => player.reversed,
+      _ => true,
     },
+    routeToken: switch ($extra) {
+      final _PlayerRouteExtra player => player.routeToken,
+      _ => Object(),
+    },
+    title: title,
   );
 }
 
 // GoRouter may provide the same extra to the player and its parent match.
-typedef _PlayerRouteExtra = ({AnimeSummary? summary, ValueChanged<int>? onEpisodeChanged});
+typedef _PlayerRouteExtra = ({AnimeSummary? summary, bool reversed, Object routeToken});
 
 Future<void> _signOut(BuildContext context, WidgetRef ref) async {
   if (ModalRoute.of(context)?.isCurrent != true) {
@@ -235,39 +247,82 @@ class FilterRoute extends GoRouteData with $FilterRoute {
       : super.buildPage(context, state);
 
   @override
-  Widget build(BuildContext context, GoRouterState state) => Consumer(
-    builder: (context, ref, _) {
-      final mobile = !AppLayoutScope.isTvOf(context);
-      final catalog = CatalogScreen(
-        key: ValueKey(path),
-        filter: CatalogFilter(label: title, path: path),
-        onTabSelected: (favorite) =>
-            HomeRoute(destination: favorite ? HomeDestination.favorites : HomeDestination.home).go(context),
-        onAnimeTap: (anime) => _openAnime(context, anime, destination),
-      );
+  Widget build(BuildContext context, GoRouterState state) =>
+      _FilterRouteBody(routeKey: state.pageKey, path: path, title: title, destination: destination);
+}
 
-      return mobile
-          ? _AppMobileRouteShell(destination: destination, title: title, content: catalog, showContextTitle: false)
-          : _RouteShell(
-              destination: destination,
-              title: title,
-              builder: (onNavigation) => CatalogScreen(
-                key: ValueKey(path),
-                filter: CatalogFilter(label: title, path: path),
-                onOpenNavigation: onNavigation,
-                onFilterSelected: (filter) {
-                  if (filter.path != path) {
-                    unawaited(
-                      FilterRoute(path: filter.path, title: filter.label, destination: destination).push<void>(context),
-                    );
-                  }
-                },
-                onAnimeTap: (anime) => _openAnime(context, anime, destination),
-                onWatchAnime: (anime) => _watchAnime(context, ref, anime, destination),
-              ),
-            );
-    },
-  );
+class _FilterRouteBody extends StatefulWidget {
+  const _FilterRouteBody({required this.routeKey, required this.path, required this.title, required this.destination});
+
+  final LocalKey routeKey;
+  final String path;
+  final String title;
+  final HomeDestination destination;
+
+  @override
+  State<_FilterRouteBody> createState() => _FilterRouteBodyState();
+}
+
+class _FilterRouteBodyState extends State<_FilterRouteBody> {
+  PublicBrowseContext? _browse;
+  late PublicBrowseEntry _entry;
+  bool _entryInitialized = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final browse = PublicBrowseScope.maybeOf(context);
+    if (!identical(_browse, browse) || !_entryInitialized) {
+      _browse?.removeRoute(widget.routeKey);
+      _browse = browse;
+      _entry = browse?.forRoute(widget.routeKey, widget.path) ?? PublicBrowseEntry();
+      _entryInitialized = true;
+    }
+  }
+
+  @override
+  void dispose() {
+    _browse?.removeRoute(widget.routeKey);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final entry = _entry;
+    CatalogScreen catalog(VoidCallback? onNavigation) => CatalogScreen(
+      key: ValueKey(widget.path),
+      filter: CatalogFilter(label: widget.title, path: widget.path),
+      initialSort: entry.sort,
+      initialSelectedId: entry.selectedId,
+      onSortConfirmed: (sort) => entry.sort = sort,
+      onPosterSelected: (id) => entry.selectedId = id,
+      onTabSelected: (favorite) =>
+          HomeRoute(destination: favorite ? HomeDestination.favorites : HomeDestination.home).go(context),
+      onOpenNavigation: onNavigation,
+      onFilterSelected: AppLayoutScope.isTvOf(context)
+          ? (filter) {
+              if (filter.path != widget.path) {
+                unawaited(
+                  FilterRoute(
+                    path: filter.path,
+                    title: filter.label,
+                    destination: widget.destination,
+                  ).push<void>(context),
+                );
+              }
+            }
+          : null,
+      onAnimeTap: (anime) => _openAnime(context, anime, widget.destination),
+    );
+    return !AppLayoutScope.isTvOf(context)
+        ? _AppMobileRouteShell(
+            destination: widget.destination,
+            title: widget.title,
+            content: catalog(null),
+            showContextTitle: false,
+          )
+        : _RouteShell(destination: widget.destination, title: widget.title, builder: catalog);
+  }
 }
 
 VoidCallback? _logsAction(BuildContext context) =>
@@ -296,51 +351,45 @@ void _openAnimePart(BuildContext context, AnimePart part, int animeId, HomeDesti
   }
 }
 
-Future<void> _openEpisode(
+Future<PlayerReturn?> _openEpisode(
   BuildContext context,
   AnimeEpisode episode,
   int animeId,
   HomeDestination destination,
   String slug,
   String title, {
+  required bool reversed,
+  required Object routeToken,
   AnimeSummary? summary,
-  ValueChanged<int>? onEpisodeChanged,
 }) async {
   final shell = TvRouteShellScope.maybeOf(context);
   if (shell != null) shell.playerVisible.value = true;
   try {
-    await PlayerRoute(
+    if (!episode.canPlay) return null;
+    final container = ProviderScope.containerOf(context);
+    final origin = container.read(anistarActiveMirrorProvider).origin;
+    final generation = container.read(authControllerProvider).value?.profileContextGeneration;
+    final result = await PlayerRoute(
       animeId: animeId,
-      episodeNumber: episode.number,
+      episodeKey: episode.key,
       destination: destination,
       slug: slug,
       title: title,
-      $extra: (summary: summary, onEpisodeChanged: onEpisodeChanged),
-    ).push<void>(context);
+      $extra: (summary: summary, reversed: reversed, routeToken: routeToken),
+    ).push<PlayerReturn>(context);
+    if (!context.mounted ||
+        result == null ||
+        !identical(result.routeToken, routeToken) ||
+        result.animeId != animeId ||
+        result.origin != origin ||
+        container.read(anistarActiveMirrorProvider).origin != origin ||
+        result.accessGeneration != generation ||
+        container.read(authControllerProvider).value?.profileContextGeneration != generation) {
+      return null;
+    }
+    return result;
   } finally {
     if (context.mounted && shell != null) shell.playerVisible.value = false;
-  }
-}
-
-void _watchAnime(BuildContext context, WidgetRef ref, AnimeSummary anime, HomeDestination destination) {
-  if (ModalRoute.isCurrentOf(context) == false) return;
-  final access = ref.read(authAccessProvider);
-  final available = access.canBrowse
-      ? ref.read(animeKnownEpisodesProvider).available(anime.id, anime.slug)
-      : const <AnimeEpisode>[];
-  if (available.isEmpty) {
-    _openAnime(context, anime, destination);
-
-    return;
-  }
-  final history = watchedEpisodesProvider(anime.id);
-  final loaded = access.canUseAccount && ref.read(history.exists) ? ref.read(history) : null;
-  final watched = loaded != null && !loaded.isLoading ? loaded.asData?.value : null;
-  final choice = selectAnimeWatchAction(available, watched ?? const {}, includeEpisodeMarks: access.canUseAccount);
-  if (choice.episode case final episode?) {
-    unawaited(_openEpisode(context, episode, anime.id, destination, anime.slug, anime.title, summary: anime));
-  } else {
-    _openAnime(context, anime, destination);
   }
 }
 

@@ -17,6 +17,7 @@ class CatalogInspector extends StatefulWidget {
   const CatalogInspector({
     required this.anime,
     this.immediate = false,
+    this.catalogPresentation = false,
     this.rail,
     this.trailingInset = 0,
     this.actions,
@@ -30,6 +31,7 @@ class CatalogInspector extends StatefulWidget {
 
   final AnimeSummary anime;
   final bool immediate;
+  final bool catalogPresentation;
   final Widget? rail;
   final double trailingInset;
   final Widget? actions;
@@ -174,6 +176,7 @@ class _CatalogInspectorState extends State<CatalogInspector> with SingleTickerPr
     }
     return CatalogInspectorCopy(
       anime: anime,
+      catalogPresentation: widget.catalogPresentation,
       actions: copyActions,
       lastGenreFocus: active ? widget.lastGenreFocus : null,
       onGenreTap: onGenreTap == null

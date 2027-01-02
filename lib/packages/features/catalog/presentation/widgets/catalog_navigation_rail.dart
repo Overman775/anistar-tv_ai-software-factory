@@ -10,7 +10,7 @@ import '../../../common/presentation/widgets/account_identity.dart';
 
 typedef CatalogNavigationItem = ({
   Key key,
-  IconData icon,
+  AppIconType icon,
   String label,
   FocusNode focusNode,
   VoidCallback onPressed,
@@ -36,12 +36,6 @@ class CatalogNavigationRail extends StatelessWidget {
   final String? accountImageUrl;
   final bool expanded;
   final List<CatalogNavigationItem> items;
-
-  AppIconType _icon(CatalogNavigationItem item) => switch (item.key) {
-    ValueKey(value: 'catalog-tab-true') => AppIconType.heart,
-    ValueKey(value: 'catalog-account') => AppIconType.logOut,
-    _ => AppIconType.fromMaterial(item.icon),
-  };
 
   @override
   Widget build(BuildContext context) {
@@ -133,7 +127,7 @@ class CatalogNavigationRail extends StatelessWidget {
                                 child: ExcludeSemantics(
                                   child: Row(
                                     children: [
-                                      AppIcon(_icon(item), size: iconExtent),
+                                      AppIcon(item.icon, size: iconExtent),
                                       Expanded(
                                         child: ClipRect(
                                           child: OverflowBox(

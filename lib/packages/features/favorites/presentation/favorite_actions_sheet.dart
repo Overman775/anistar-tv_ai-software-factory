@@ -125,7 +125,15 @@ class _FavoriteActionsSheetState extends ConsumerState<FavoriteActionsSheet> {
           autofocus: true,
           label: 'Войти, чтобы добавить в избранное',
           icon: const AppIcon(AppIconType.logIn),
-          onPressed: ref.read(authControllerProvider.notifier).requestSignIn,
+          onPressed: () {
+            final origin = ref.read(favoriteGuestOriginProvider);
+            ref.read(favoriteGuestIntentProvider).pending = origin == null
+                ? null
+                : (animeId: widget.animeId, slug: widget.slug, title: widget.title, origin: origin);
+            final auth = ref.read(authControllerProvider.notifier);
+            Navigator.of(context).pop(false);
+            auth.requestSignIn();
+          },
         ),
       );
     }
@@ -141,7 +149,7 @@ class _FavoriteActionsSheetState extends ConsumerState<FavoriteActionsSheet> {
           const SizedBox(height: AppSpacing.md),
           TextButton.icon(
             onPressed: () => Navigator.of(context).pop(false),
-            icon: const AppIcon.fromMaterial(Icons.close_rounded),
+            icon: const AppIcon(AppIconType.x),
             label: const Text('Закрыть'),
           ),
         ],

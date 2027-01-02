@@ -59,23 +59,24 @@ void main() {
         await pumpTvApp(tester, screen, overrides: overrides, wrapInScaffold: false);
       }
       await tester.pumpAndSettle();
-      expect(favorites.pages, [1]);
-      expect(find.byType(MediaCardBookmark), findsOneWidget);
+      expect(favorites.pages, isEmpty);
+      expect(find.byType(MediaCardBookmark), findsNothing);
       destination.value = HomeDestination.favorites;
       await tester.pumpAndSettle();
-      expect(favorites.pages, [1, 1]);
+      expect(favorites.pages, [1]);
       expect(find.byType(MediaCardBookmark), findsNothing);
       destination.value = HomeDestination.home;
       await tester.pumpAndSettle();
       expect(find.byType(MediaCardBookmark), findsOneWidget);
+      expect(favorites.pages, [1]);
+      expect(favorites.statusReads, isEmpty);
     });
 
-    testWidgets('account transition uses positive paginated evidence mobile=$mobile', (tester) async {
-      final secondPage = Completer<Result<AnimePage, Failure>>();
-      final favorites = FakeFavoritesRepository()
-        ..load = (page) async => page == 1 ? Result.success(_page(1, hasNext: true)) : secondPage.future;
+    testWidgets('unknown catalog status never scans and confirmed state stays account scoped mobile=$mobile', (
+      tester,
+    ) async {
+      final favorites = FakeFavoritesRepository();
       final catalog = FakeCatalogScreenRepository(load: (_) async => Result.success(_page(1, containsAnime: true)));
-      final screen = CatalogScreen(onAnimeTap: (_) => fail('Unexpected activation'));
       final overrides = [
         authAccessProvider.overrideWith((ref) {
           final account = ref.watch(_account);
@@ -85,65 +86,108 @@ void main() {
         catalogRepositoryProvider.overrideWithValue(catalog),
         favoritesRepositoryProvider.overrideWithValue(favorites),
       ];
+      final screen = CatalogScreen(onAnimeTap: (_) => fail('Unexpected activation'));
       if (mobile) {
         await pumpMobileApp(tester, screen, overrides: overrides, wrapInScaffold: false);
       } else {
         await pumpTvApp(tester, screen, overrides: overrides, wrapInScaffold: false);
       }
       await tester.pumpAndSettle();
-      expect(find.byType(MediaCardBookmark), findsNothing);
-      expect(favorites.pages, isEmpty);
       final container = ProviderScope.containerOf(tester.element(find.byType(CatalogScreen)));
       container.read(_account.notifier).account = 'first';
       await tester.pumpAndSettle();
-      expect(favorites.pages, [1, 2]);
+      expect(favorites.pages, isEmpty);
       expect(find.byType(MediaCardBookmark), findsNothing);
-      secondPage.complete(Result.success(_page(2, containsAnime: true)));
+      container.read(favoritesControllerProvider.notifier).observe(1, true);
       await tester.pumpAndSettle();
       expect(find.byType(MediaCardBookmark), findsOneWidget);
-      await container
-          .read(favoritesControllerProvider.notifier)
-          .setFavorite(animeId: 1, slug: 'anime', favorite: false);
+      container.read(favoritesControllerProvider.notifier).observe(1, false);
       await tester.pumpAndSettle();
       expect(find.byType(MediaCardBookmark), findsNothing);
-      container.read(_account.notifier).account = null;
+      container.read(favoritesControllerProvider.notifier).observe(1, true);
+      container.read(_account.notifier).account = 'second';
       await tester.pumpAndSettle();
       expect(find.byType(MediaCardBookmark), findsNothing);
+      expect(favorites.pages, isEmpty);
     });
 
-    testWidgets('failed later page retains earlier positive evidence mobile=$mobile', (tester) async {
-      final favorites = FakeFavoritesRepository()
-        ..load = (page) async => page == 1
-            ? Result.success(_page(1, containsAnime: true, hasNext: true))
-            : const Result.failure(UnknownFailure());
-      final catalog = FakeCatalogScreenRepository(load: (_) async => Result.success(_page(1, containsAnime: true)));
-      final screen = CatalogScreen(onAnimeTap: (_) => fail('Unexpected activation'));
+    testWidgets('reported membership is overridden by a newer confirmed removal mobile=$mobile', (tester) async {
+      const reported = AnimeSummary(id: 1, slug: 'anime', title: 'Anime', isFavorite: true);
+      final favorites = FakeFavoritesRepository();
+      final catalog = FakeCatalogScreenRepository(
+        load: (_) async => Result.success(AnimePage(items: const [reported], page: 1, hasNext: false)),
+      );
       final overrides = [
         authAccessProvider.overrideWithValue(const AuthenticatedAccess('first')),
         favoritesAccountProvider.overrideWithValue('first'),
         catalogRepositoryProvider.overrideWithValue(catalog),
         favoritesRepositoryProvider.overrideWithValue(favorites),
       ];
+      final screen = CatalogScreen(onAnimeTap: (_) => fail('Unexpected activation'));
       if (mobile) {
         await pumpMobileApp(tester, screen, overrides: overrides, wrapInScaffold: false);
       } else {
         await pumpTvApp(tester, screen, overrides: overrides, wrapInScaffold: false);
       }
       await tester.pumpAndSettle();
-      expect(favorites.pages, [1, 2]);
       expect(find.byType(MediaCardBookmark), findsOneWidget);
+      final container = ProviderScope.containerOf(tester.element(find.byType(CatalogScreen)));
+      container.read(favoritesControllerProvider.notifier).observe(1, false);
+      await tester.pumpAndSettle();
+      expect(find.byType(MediaCardBookmark), findsNothing);
+      expect(favorites.pages, isEmpty);
     });
 
-    testWidgets('late previous account response cannot decorate current account mobile=$mobile', (tester) async {
-      final oldResponse = Completer<Result<AnimePage, Failure>>();
-      var requests = 0;
-      final favorites = FakeFavoritesRepository()
-        ..load = (_) {
-          requests++;
-          return requests == 1 ? oldResponse.future : Future.value(Result.success(_page(1)));
-        };
+    testWidgets('late confirmed mutation cannot decorate another account mobile=$mobile', (tester) async {
+      final response = Completer<Result<bool, Failure>>();
+      final favorites = FakeFavoritesRepository()..change = (_) => response.future;
       final catalog = FakeCatalogScreenRepository(load: (_) async => Result.success(_page(1, containsAnime: true)));
+      final overrides = [
+        authAccessProvider.overrideWith((ref) {
+          final account = ref.watch(_account);
+          return account == null ? const AnonymousAccess() : AuthenticatedAccess(account);
+        }),
+        favoritesAccountProvider.overrideWith((ref) => ref.watch(_account)),
+        catalogRepositoryProvider.overrideWithValue(catalog),
+        favoritesRepositoryProvider.overrideWithValue(favorites),
+      ];
       final screen = CatalogScreen(onAnimeTap: (_) => fail('Unexpected activation'));
+      if (mobile) {
+        await pumpMobileApp(tester, screen, overrides: overrides, wrapInScaffold: false);
+      } else {
+        await pumpTvApp(tester, screen, overrides: overrides, wrapInScaffold: false);
+      }
+      await tester.pumpAndSettle();
+      final container = ProviderScope.containerOf(tester.element(find.byType(CatalogScreen)));
+      container.read(_account.notifier).account = 'first';
+      await tester.pumpAndSettle();
+      final pending = container
+          .read(favoritesControllerProvider.notifier)
+          .setFavorite(animeId: 1, slug: 'anime', favorite: true);
+      container.read(_account.notifier).account = 'second';
+      await tester.pumpAndSettle();
+      response.complete(const Result.success(true));
+      await pending;
+      await tester.pumpAndSettle();
+      expect(find.byType(MediaCardBookmark), findsNothing);
+      expect(favorites.pages, isEmpty);
+    });
+
+    testWidgets('hidden catalog defers changed-account reload until it is active mobile=$mobile', (tester) async {
+      final active = ValueNotifier(true);
+      addTearDown(active.dispose);
+      final favorites = FakeFavoritesRepository();
+      var catalogReads = 0;
+      final catalog = FakeCatalogScreenRepository(
+        load: (_) async {
+          catalogReads++;
+          return Result.success(_page(1, containsAnime: true));
+        },
+      );
+      final screen = ValueListenableBuilder<bool>(
+        valueListenable: active,
+        builder: (_, visible, _) => CatalogScreen(active: visible, onAnimeTap: (_) => fail('Unexpected activation')),
+      );
       final overrides = [
         authAccessProvider.overrideWith((ref) {
           final account = ref.watch(_account);
@@ -159,15 +203,19 @@ void main() {
         await pumpTvApp(tester, screen, overrides: overrides, wrapInScaffold: false);
       }
       await tester.pumpAndSettle();
+      expect(catalogReads, 1);
       final container = ProviderScope.containerOf(tester.element(find.byType(CatalogScreen)));
+      active.value = false;
+      await tester.pumpAndSettle();
       container.read(_account.notifier).account = 'first';
+      await tester.pump();
+      expect(find.text('Anime'), findsNothing);
+      expect(catalogReads, 1);
+      active.value = true;
       await tester.pumpAndSettle();
-      container.read(_account.notifier).account = 'second';
-      await tester.pumpAndSettle();
-      oldResponse.complete(Result.success(_page(1, containsAnime: true)));
-      await tester.pumpAndSettle();
-      expect(requests, 2);
-      expect(find.byType(MediaCardBookmark), findsNothing);
+      expect(find.text('Anime'), findsWidgets);
+      expect(catalogReads, 2);
+      expect(favorites.pages, isEmpty);
     });
 
     testWidgets('favorites page suppresses bookmark mobile=$mobile', (tester) async {

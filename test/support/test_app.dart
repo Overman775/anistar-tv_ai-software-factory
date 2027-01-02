@@ -1,3 +1,5 @@
+import 'package:anistar/providers.dart';
+import 'package:anistar_tv/packages/features/player/player_providers.dart';
 import 'package:anistar_tv/packages/features/player/presentation/player_route_observer.dart';
 import 'package:app_logging/app_logging.dart';
 import 'package:app_logging/providers.dart';
@@ -36,7 +38,11 @@ Future<void> pumpTvApp(
   setTestViewport(tester, viewport);
   await tester.pumpWidget(
     ProviderScope(
-      overrides: [loggerProvider.overrideWithValue(AppLogger.logger), ...overrides],
+      overrides: [
+        loggerProvider.overrideWithValue(AppLogger.logger),
+        playbackOriginProvider.overrideWith((ref) => ref.watch(anistarActiveMirrorProvider).origin),
+        ...overrides,
+      ],
       child: AppResponsiveRoot(
         profile: AppDeviceProfile.tv,
         child: MaterialApp(
@@ -54,7 +60,12 @@ Future<void> pumpTvApp(
 
             return MediaQuery(
               data: media,
-              child: content ?? (throw StateError('MaterialApp did not provide a navigator')),
+              child: Builder(
+                builder: (context) => Theme(
+                  data: AppTypography.themeForWindow(context, Theme.of(context)),
+                  child: content ?? (throw StateError('MaterialApp did not provide a navigator')),
+                ),
+              ),
             );
           },
           home: wrapInScaffold ? Scaffold(body: child) : child,
@@ -92,7 +103,11 @@ Future<void> pumpMobileApp(
   setTestViewport(tester, viewport);
   await tester.pumpWidget(
     ProviderScope(
-      overrides: [loggerProvider.overrideWithValue(AppLogger.logger), ...overrides],
+      overrides: [
+        loggerProvider.overrideWithValue(AppLogger.logger),
+        playbackOriginProvider.overrideWith((ref) => ref.watch(anistarActiveMirrorProvider).origin),
+        ...overrides,
+      ],
       child: AppResponsiveRoot(
         profile: AppDeviceProfile.mobile,
         child: MaterialApp(
@@ -209,7 +224,7 @@ String? focusedControlLabel(WidgetTester tester) {
     'catalog-search': 'Поиск',
     'catalog-tab-true': 'Избранное',
     'catalog-genres': 'Жанры',
-    'catalog-account': 'Выйти из аккаунта',
+    'catalog-account': 'Профиль',
     'catalog-logs': 'Открыть логи',
     'catalog-sign-in': 'Войти',
   };

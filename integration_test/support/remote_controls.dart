@@ -118,24 +118,74 @@ abstract final class RemoteControls {
         (widget is! AppButton || widget.enabled && !widget.busy);
   }
 
-  static Future<void> _open(WidgetTester tester, String target) async {
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-    await tester.pump(const Duration(milliseconds: 200));
+  static Future<void> focusTimeline(WidgetTester tester) async {
+    for (var step = 0; step < 6 && FocusManager.instance.primaryFocus?.debugLabel != 'Позиция видео'; step++) {
+      final current = FocusManager.instance.primaryFocus?.debugLabel;
+      final direction = current == 'Предыдущая серия' || current == 'Следующая серия'
+          ? LogicalKeyboardKey.arrowUp
+          : LogicalKeyboardKey.arrowDown;
+      await tester.sendKeyEvent(direction);
+      await tester.pump(const Duration(milliseconds: 100));
+    }
     await E2eHarness.waitFor(
       tester,
-      () => FocusManager.instance.primaryFocus?.debugLabel == 'К сериям',
-      'player menu focus',
-      timeout: const Duration(seconds: 5),
+      () => FocusManager.instance.primaryFocus?.debugLabel == 'Позиция видео',
+      'timeline focus',
     );
-    if (target != 'К сериям') {
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-      await tester.pump();
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-      await tester.pump();
+  }
+
+  static Future<void> focusPlay(WidgetTester tester) async {
+    const center = {'Назад на 10 секунд', 'Пауза / воспроизведение', 'Вперёд на 10 секунд'};
+    for (var step = 0; step < 6 && !center.contains(FocusManager.instance.primaryFocus?.debugLabel); step++) {
+      final current = FocusManager.instance.primaryFocus?.debugLabel;
+      final direction = current == 'Позиция видео' || current == 'Предыдущая серия' || current == 'Следующая серия'
+          ? LogicalKeyboardKey.arrowUp
+          : LogicalKeyboardKey.arrowDown;
+      await tester.sendKeyEvent(direction);
+      await tester.pump(const Duration(milliseconds: 100));
     }
-    for (var step = 0; step < 8 && FocusManager.instance.primaryFocus?.debugLabel != target; step++) {
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-      await tester.pump();
+    for (
+      var step = 0;
+      step < 2 && FocusManager.instance.primaryFocus?.debugLabel != 'Пауза / воспроизведение';
+      step++
+    ) {
+      final key = FocusManager.instance.primaryFocus?.debugLabel == 'Назад на 10 секунд'
+          ? LogicalKeyboardKey.arrowRight
+          : LogicalKeyboardKey.arrowLeft;
+      await tester.sendKeyEvent(key);
+      await tester.pump(const Duration(milliseconds: 100));
+    }
+    await E2eHarness.waitFor(
+      tester,
+      () => FocusManager.instance.primaryFocus?.debugLabel == 'Пауза / воспроизведение',
+      'play focus',
+    );
+  }
+
+  static Future<void> _open(WidgetTester tester, String target) async {
+    const top = {'К сериям', 'Серии', 'Качество'};
+    const neighbors = {'Предыдущая серия', 'Следующая серия'};
+    if (neighbors.contains(target)) {
+      await focusTimeline(tester);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump(const Duration(milliseconds: 100));
+      if (FocusManager.instance.primaryFocus?.debugLabel != target) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    } else {
+      for (var step = 0; step < 6 && !top.contains(FocusManager.instance.primaryFocus?.debugLabel); step++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      for (var step = 0; step < 3 && FocusManager.instance.primaryFocus?.debugLabel != target; step++) {
+        final current = FocusManager.instance.primaryFocus?.debugLabel;
+        final key = target == 'К сериям' || (target == 'Серии' && current == 'Качество')
+            ? LogicalKeyboardKey.arrowLeft
+            : LogicalKeyboardKey.arrowRight;
+        await tester.sendKeyEvent(key);
+        await tester.pump(const Duration(milliseconds: 100));
+      }
     }
     expect(
       FocusManager.instance.primaryFocus?.debugLabel,

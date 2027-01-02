@@ -15,7 +15,7 @@ void main() {
     final history = FakeSearchHistoryRepository();
     final bloc = SearchBloc(repository, history);
     addTearDown(bloc.close);
-    await _submit(bloc, '   ', SearchStatus.ready);
+    await _submit(bloc, '   ', SearchStatus.idle);
     expect(bloc.state.items, isEmpty);
     await _submit(bloc, 'abc', SearchStatus.error);
     expect(bloc.state.message, 'Введите не менее 4 символов.');
@@ -60,6 +60,23 @@ void main() {
     expect(oldCancellation?.isCancelled, isTrue);
     expect(bloc.state.query, 'newer');
     expect(bloc.state.items.map((item) => item.id), [2]);
+  });
+
+  test('repeating the current successful query reuses its pages without a request', () async {
+    final repository = FakeSearchRepository(
+      load: (request) async => _page(request.page, page: request.page, hasNext: request.page == 1),
+    );
+    final bloc = SearchBloc(repository, FakeSearchHistoryRepository());
+    addTearDown(bloc.close);
+    await _submit(bloc, 'anime', SearchStatus.ready);
+    final complete = bloc.stream.firstWhere((state) => state.page == 2);
+    bloc.add(const SearchMoreRequested());
+    await complete;
+    bloc.add(const SearchSubmitted(' anime '));
+    await _drain();
+    expect(repository.requests.map((request) => request.page), [1, 2]);
+    expect(bloc.state.items.map((item) => item.id), [1, 2]);
+    expect(bloc.state.page, 2);
   });
 
   test('pagination deduplicates, retains content on failure and requires explicit retry', () async {

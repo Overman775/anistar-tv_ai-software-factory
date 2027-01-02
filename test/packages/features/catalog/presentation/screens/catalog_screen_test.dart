@@ -113,11 +113,21 @@ void main() {
 
   testWidgets('pending Right is canceled when focus leaves the poster', (tester) async {
     final pageTwo = Completer<Result<AnimePage, Failure>>();
-    const first = AnimeSummary(id: 1, slug: '1-first', title: 'First');
+    const genre = CatalogFilter(label: 'Приключения', path: '/adventure/');
+    final first = AnimeSummary.withGenreFilters(
+      id: 1,
+      slug: '1-first',
+      title: 'First',
+      genreText: genre.label,
+      genreFilters: [genre],
+    );
     const next = AnimeSummary(id: 2, slug: '2-next', title: 'Next');
     await pumpTvApp(
       tester,
-      CatalogScreen(onAnimeTap: (_) => fail('Unexpected activation')),
+      CatalogScreen(
+        onAnimeTap: (_) => fail('Unexpected activation'),
+        onFilterSelected: (_) => fail('Unexpected filter'),
+      ),
       wrapInScaffold: false,
       overrides: [
         catalogRepositoryProvider.overrideWithValue(
@@ -138,7 +148,7 @@ void main() {
     pageTwo.complete(Result.success(AnimePage(items: [next], page: 2, hasNext: false)));
     await tester.pumpAndSettle();
     expect(_focusedAnimeId(), isNull);
-    expect(focusedControlLabel(tester), 'Смотреть');
+    expect(focusedControlLabel(tester), genre.label);
     expect(tester.takeException(), isNull);
   });
 
@@ -172,7 +182,7 @@ void main() {
   testWidgets('unloaded slot in cache waits for real viewport intersection and makes one request', (tester) async {
     final pageTwo = Completer<Result<AnimePage, Failure>>();
     final requests = <int>[];
-    final items = List.generate(10, (i) => AnimeSummary(id: i + 1, slug: '${i + 1}-test', title: 'Title ${i + 1}'));
+    final items = List.generate(7, (i) => AnimeSummary(id: i + 1, slug: '${i + 1}-test', title: 'Title ${i + 1}'));
     await pumpTvApp(
       tester,
       CatalogScreen(onAnimeTap: (_) => fail('Unexpected activation')),
@@ -211,7 +221,7 @@ void main() {
 
   testWidgets('horizontal overlap alone does not load a vertically displaced slot', (tester) async {
     final requests = <int>[];
-    final items = List.generate(10, (i) => AnimeSummary(id: i + 1, slug: '${i + 1}-test', title: 'Title ${i + 1}'));
+    final items = List.generate(7, (i) => AnimeSummary(id: i + 1, slug: '${i + 1}-test', title: 'Title ${i + 1}'));
     await pumpTvApp(
       tester,
       CatalogScreen(onAnimeTap: (_) => fail('Unexpected activation')),
@@ -425,41 +435,42 @@ void main() {
       const exit = Cubic(0.55, 0.055, 0.675, 0.19);
       const scrollTime = Duration(milliseconds: 64);
       final anchor = tester.getTopLeft(poster(1)).dx;
-      expect(paintedScale(1), 1.08);
-      expect(paintedScale(2), 0.94);
+      expect(paintedScale(1), reducedMotion ? 1 : 1.045);
+      expect(paintedScale(2), 1);
 
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
       await tester.pump();
       expect(_focusedAnimeId(), 2);
       final deselected = tester.widget<AnimatedScale>(scale(1));
       final selected = tester.widget<AnimatedScale>(scale(2));
-      expect(deselected.scale, 0.94);
-      expect(selected.scale, 1.08);
+      expect(deselected.scale, 1);
+      expect(selected.scale, reducedMotion ? 1 : 1.045);
       expect(deselected.curve, exit);
       expect(selected.curve, enter);
-      expect(deselected.duration, reducedMotion ? Duration.zero : const Duration(milliseconds: 180));
-      expect(selected.duration, reducedMotion ? Duration.zero : const Duration(milliseconds: 280));
+      expect(deselected.duration, reducedMotion ? Duration.zero : const Duration(milliseconds: 170));
+      expect(selected.duration, reducedMotion ? Duration.zero : const Duration(milliseconds: 240));
       if (reducedMotion) {
-        expect(paintedScale(1), 0.94);
-        expect(paintedScale(2), 1.08);
+        expect(paintedScale(1), 1);
+        expect(paintedScale(2), 1);
       } else {
         expect(tester.getTopLeft(poster(2)).dx, greaterThan(anchor));
         await tester.pump(scrollTime);
-        expect(paintedScale(1), closeTo(1.08 - 0.14 * exit.transform(64 / 180), 0.001));
-        expect(paintedScale(2), closeTo(0.94 + 0.14 * enter.transform(64 / 280), 0.001));
+        expect(paintedScale(1), closeTo(1.045 - 0.045 * exit.transform(64 / 170), 0.001));
+        expect(paintedScale(2), closeTo(1 + 0.045 * enter.transform(64 / 240), 0.001));
       }
       expect(tester.getTopLeft(poster(2)).dx, closeTo(anchor, 1));
       await tester.pumpAndSettle();
-      expect(paintedScale(1), 0.94);
-      expect(paintedScale(2), 1.08);
+      expect(paintedScale(1), 1);
+      expect(paintedScale(2), reducedMotion ? 1 : 1.045);
       expect(tester.takeException(), isNull);
     });
   }
 
-  testWidgets('Watch and Favorite share a 48dp row at normal text scale', (tester) async {
+  testWidgets('poster remains the primary action without inspector Watch or Favorite buttons', (tester) async {
+    final opened = <int>[];
     await pumpTvApp(
       tester,
-      CatalogScreen(onAnimeTap: (_) => fail('Unexpected title activation')),
+      CatalogScreen(onAnimeTap: (anime) => opened.add(anime.id)),
       textScale: 1,
       wrapInScaffold: false,
       overrides: [
@@ -470,16 +481,14 @@ void main() {
       ],
     );
     await tester.pumpAndSettle();
-    final watch = tester.getRect(find.widgetWithText(AppButton, 'Смотреть'));
-    final favorite = tester.getRect(find.byKey(const ValueKey('favorite-button-1')));
-    expect(watch.height, 48);
-    expect(favorite.height, 48);
-    expect(favorite.top, watch.top);
-    expect(favorite.left, greaterThan(watch.right));
+    expect(find.widgetWithText(AppButton, 'Смотреть'), findsNothing);
+    expect(find.byKey(const ValueKey('favorite-button-1')), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.select);
+    expect(opened, [1]);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('rapid rail changes retarget and Watch opens the current item during dwell', (tester) async {
+  testWidgets('rapid rail changes retarget and OK opens the current poster during dwell', (tester) async {
     final items = List.generate(6, (i) => AnimeSummary(id: i + 1, slug: '${i + 1}-test', title: 'Title ${i + 1}'));
     int? opened;
     await pumpTvApp(
@@ -529,15 +538,13 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     await tester.pump(const Duration(milliseconds: 10));
     expect(_focusedAnimeId(), 5);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-    await tester.pump();
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     expect(opened, 5);
     expect(tester.takeException(), isNull);
   });
 
   for (final fadeIn in [false, true]) {
-    testWidgets('Watch opens the focused title during fade ${fadeIn ? 'in' : 'out'}', (tester) async {
+    testWidgets('poster opens the focused title during fade ${fadeIn ? 'in' : 'out'}', (tester) async {
       final opened = <int>[];
       await pumpTvApp(
         tester,
@@ -568,11 +575,8 @@ void main() {
         await tester.pump();
         expect(_focusedAnimeId(), 3);
       }
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-      await tester.pump();
-      expect(focusedControlLabel(tester), 'Смотреть');
       final expectedId = fadeIn ? 3 : 2;
-      expect(tester.widget<CatalogInspectorCopy>(copy).anime.id, expectedId);
+      expect(_focusedAnimeId(), expectedId);
       await tester.sendKeyEvent(LogicalKeyboardKey.select);
       await tester.pumpAndSettle();
       expect(opened, [expectedId]);
@@ -581,77 +585,101 @@ void main() {
     });
   }
 
-  testWidgets('960×540 at 130% reveals Watch, Favorite and genre while the poster rail stays fixed', (tester) async {
-    const genre = CatalogFilter(label: 'Фантастические приключения', path: '/anime/adventure/');
-    final item = AnimeSummary.withGenreFilters(
-      id: 1,
-      slug: '1-rich',
-      title: 'Очень длинное название истории о друзьях и необыкновенных приключениях',
-      rating: 8.7,
-      isFavorite: false,
-      seriesInfo: 'Телевизионный сериал, двадцать четыре серии по двадцать четыре минуты',
-      voiceover: 'Многоголосая русская озвучка нескольких студий и субтитры',
-      publicationDate: 'Вчера, 23:59',
-      genreText: genre.label,
-      genreFilters: [genre],
-      description: 'Друзья отправились в путешествие. ' * 20,
-      updateMessage: 'Добавлена новая заключительная серия с русской озвучкой',
-    );
-    final opened = <int>[];
-    final favorites = FakeFavoritesRepository();
-    final filters = <CatalogFilter>[];
-    await pumpTvApp(
+  for (final (size, reducedMotion) in [
+    (const Size(640, 360), false),
+    (const Size(640, 360), true),
+    (const Size(960, 540), false),
+    (const Size(960, 540), true),
+  ]) {
+    testWidgets('$size at 130% reveals genre and activates the poster with fixed rail, reduced=$reducedMotion', (
       tester,
-      CatalogScreen(onAnimeTap: (anime) => opened.add(anime.id), onFilterSelected: filters.add),
-      textScale: 1.3,
-      wrapInScaffold: false,
-      overrides: [
-        authAccessProvider.overrideWithValue(const AuthenticatedAccess('test')),
-        favoritesAccountProvider.overrideWithValue('test'),
-        favoritesRepositoryProvider.overrideWithValue(favorites),
-        catalogRepositoryProvider.overrideWithValue(
-          FakeCatalogScreenRepository(
-            load: (_) async => Result.success(AnimePage(items: [item], page: 1, hasNext: false)),
+    ) async {
+      const genre = CatalogFilter(label: 'Фантастические приключения', path: '/anime/adventure/');
+      final item = AnimeSummary.withGenreFilters(
+        id: 1,
+        slug: '1-rich',
+        title: 'Очень длинное название истории о друзьях и необыкновенных приключениях',
+        rating: 8.7,
+        isFavorite: false,
+        seriesInfo: 'Телевизионный сериал, двадцать четыре серии по двадцать четыре минуты',
+        voiceover: 'Многоголосая русская озвучка нескольких студий и субтитры',
+        publicationDate: 'Вчера, 23:59',
+        genreText: genre.label,
+        genreFilters: [genre],
+        description: 'Друзья отправились в путешествие. ' * 20,
+        updateMessage: 'Добавлена новая заключительная серия с русской озвучкой',
+      );
+      final opened = <int>[];
+      final favorites = FakeFavoritesRepository();
+      final filters = <CatalogFilter>[];
+      await pumpTvApp(
+        tester,
+        CatalogScreen(onAnimeTap: (anime) => opened.add(anime.id), onFilterSelected: filters.add),
+        size: size,
+        textScale: 1.3,
+        disableAnimations: reducedMotion,
+        wrapInScaffold: false,
+        overrides: [
+          authAccessProvider.overrideWithValue(const AuthenticatedAccess('test')),
+          favoritesAccountProvider.overrideWithValue('test'),
+          favoritesRepositoryProvider.overrideWithValue(favorites),
+          catalogRepositoryProvider.overrideWithValue(
+            FakeCatalogScreenRepository(
+              load: (_) async => Result.success(AnimePage(items: [item], page: 1, hasNext: false)),
+            ),
           ),
-        ),
-      ],
-    );
-    await tester.pumpAndSettle();
-    final rail = tester.getRect(_posters);
-    final upper = find.descendant(of: find.byType(CatalogInspectorCopy), matching: find.byType(SingleChildScrollView));
-    final scrollable = find.descendant(of: upper, matching: find.byType(Scrollable));
-    final scroll = tester.state<ScrollableState>(scrollable).position;
-    final watch = find.widgetWithText(AppButton, 'Смотреть');
-    final favorite = find.byKey(const ValueKey('favorite-button-1'));
-    final genreButton = find.byKey(ValueKey(genre.path));
-    expect(scroll.maxScrollExtent, greaterThan(0));
-    expect(MediaQuery.textScalerOf(tester.element(watch)).scale(16), closeTo(20.8, 0.01));
-    expect(_focusedAnimeId(), 1);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-    await tester.pumpAndSettle();
-    expect(focusedControlLabel(tester), 'Смотреть');
-    expect(scroll.pixels, greaterThan(0));
-    expect(tester.getRect(watch).bottom, lessThanOrEqualTo(tester.getRect(upper).bottom));
-    await tester.sendKeyEvent(LogicalKeyboardKey.select);
-    expect(opened, [1]);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
-    await tester.pumpAndSettle();
-    expect(FocusManager.instance.primaryFocus, same(tester.widget<AppButton>(favorite).focusNode));
-    expect(tester.getRect(favorite).bottom, lessThanOrEqualTo(tester.getRect(upper).bottom));
-    await tester.sendKeyEvent(LogicalKeyboardKey.select);
-    await tester.pumpAndSettle();
-    expect(favorites.writes, [true]);
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-    await tester.pumpAndSettle();
-    expect(focusedControlLabel(tester), genre.label);
-    expect(tester.getRect(genreButton).top, greaterThanOrEqualTo(tester.getRect(upper).top));
-    expect(tester.getRect(genreButton).bottom, lessThanOrEqualTo(tester.getRect(upper).bottom));
-    await tester.sendKeyEvent(LogicalKeyboardKey.select);
-    expect(filters, [genre]);
-    expect(tester.getRect(_posters), rail);
-    expect(rail.bottom, compactTvSize.height);
-    expect(tester.takeException(), isNull);
-  });
+        ],
+      );
+      await tester.pumpAndSettle();
+      final rail = tester.getRect(_posters);
+      final upper = find.descendant(
+        of: find.byType(CatalogInspectorCopy),
+        matching: find.byType(SingleChildScrollView),
+      );
+      final scrollable = find.descendant(of: upper, matching: find.byType(Scrollable));
+      final scroll = tester.state<ScrollableState>(scrollable).position;
+      final genreButton = find.byKey(ValueKey(genre.path));
+      void expectContourInside(Finder target) {
+        final border = find
+            .descendant(
+              of: target,
+              matching: find.byWidgetPredicate((widget) => widget is AppFocusBorder && widget.focused),
+            )
+            .first;
+        final box = tester.renderObject<RenderBox>(border);
+        final contour = MatrixUtils.transformRect(box.getTransformTo(null), Offset.zero & box.size);
+        final viewport = tester.getRect(upper);
+        expect(contour.left, greaterThanOrEqualTo(viewport.left - 0.01));
+        expect(contour.right, lessThanOrEqualTo(viewport.right + 0.01));
+        expect(contour.top, greaterThanOrEqualTo(viewport.top - 0.01));
+        expect(contour.bottom, lessThanOrEqualTo(viewport.bottom + 0.01));
+        expect(tester.getRect(_posters), rail);
+      }
+
+      expect(scroll.maxScrollExtent, greaterThan(0));
+      expect(MediaQuery.textScalerOf(tester.element(genreButton)).scale(16), closeTo(20.8, 0.01));
+      expect(_focusedAnimeId(), 1);
+      expect(find.widgetWithText(AppButton, 'Смотреть'), findsNothing);
+      expect(find.byKey(const ValueKey('favorite-button-1')), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pumpAndSettle();
+      expect(focusedControlLabel(tester), genre.label);
+      expect(tester.getRect(genreButton).top, greaterThanOrEqualTo(tester.getRect(upper).top));
+      expect(tester.getRect(genreButton).bottom, lessThanOrEqualTo(tester.getRect(upper).bottom));
+      expectContourInside(genreButton);
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      expect(filters, [genre]);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+      expect(_focusedAnimeId(), 1);
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      expect(opened, [1]);
+      expect(favorites.writes, isEmpty);
+      expect(tester.getRect(_posters), rail);
+      expect(rail.bottom, size.height);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets('a thousand catalog entries stay virtualized and the last poster remains operable', (tester) async {
     final items = List.generate(
@@ -726,9 +754,9 @@ void main() {
       await tester.pumpAndSettle();
       labels.add(focusedControlLabel(tester));
     }
-    expect(labels, ['Главная', 'Поиск', 'Избранное', 'Жанры', 'Выйти из аккаунта', 'Открыть логи']);
+    expect(labels, ['Главная', 'Поиск', 'Избранное', 'Жанры', 'Открыть логи', 'Профиль']);
     expect(find.byKey(const ValueKey('catalog-refresh')), findsNothing);
-    expect(focusedControlLabel(tester), 'Открыть логи');
+    expect(focusedControlLabel(tester), 'Профиль');
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pumpAndSettle();
     expect(FocusManager.instance.primaryFocus, same(card));
@@ -759,7 +787,7 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
       await tester.pumpAndSettle();
     }
-    expect(focusedControlLabel(tester), 'Выйти из аккаунта');
+    expect(focusedControlLabel(tester), 'Профиль');
     expect(find.byKey(const ValueKey('catalog-logs')), findsNothing);
     await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
@@ -810,6 +838,10 @@ void main() {
     await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
     await tester.sendKeyRepeatEvent(LogicalKeyboardKey.select);
 
+    await tester.pump(const Duration(milliseconds: 549));
+    expect(find.byType(TvSideSheet), findsNothing);
+    await tester.pump(const Duration(milliseconds: 1));
+
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 80));
     final sheet = find.byType(TvSideSheet);
@@ -855,6 +887,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
     await tester.sendKeyRepeatEvent(LogicalKeyboardKey.select);
+    await tester.pump(const Duration(milliseconds: 550));
     await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
     await tester.pumpAndSettle();
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
@@ -935,8 +968,8 @@ void main() {
     final loadingPoster = find.descendant(of: loadingRail, matching: find.byType(TvSkeletonBox)).first;
     final loadingRect = tester.getRect(loadingPoster);
     final loadingRailRect = tester.getRect(loadingRail);
-    expect(loadingRect.width, closeTo(92, 0.1));
-    expect(loadingRect.height, closeTo(92 / AppSizes.posterRatio, 0.1));
+    expect(loadingRect.width, closeTo(129.6, 0.1));
+    expect(loadingRect.height, closeTo(129.6 / AppSizes.posterRatio, 0.1));
     expect(tester.widget<ListView>(loadingRail).scrollDirection, Axis.horizontal);
     await tester.pumpWidget(const SizedBox());
     await pumpTvApp(
@@ -958,7 +991,7 @@ void main() {
 
   testWidgets('unloaded continuation slot uses the ready poster geometry', (tester) async {
     final items = List.generate(
-      10,
+      7,
       (index) => AnimeSummary(id: index + 1, slug: '${index + 1}-anime', title: 'Аниме ${index + 1}'),
     );
     await pumpTvApp(
@@ -982,7 +1015,8 @@ void main() {
     expect(slot.height, closeTo(posterSize.height, 0.01));
     expect(slot.top, closeTo(firstItem.top, 0.01));
     final step = CatalogPosterRail.stepOf(tester.element(find.byType(AnimeCard).first));
-    expect(slot.left - firstItem.left, closeTo(10 * step, 0.1));
+    expect(slot.left - firstItem.left, closeTo(7 * step, 0.1));
+    expect(slot.left, greaterThanOrEqualTo(tester.getRect(_posters).right));
     expect(tester.takeException(), isNull);
   });
 

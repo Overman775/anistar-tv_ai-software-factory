@@ -109,7 +109,7 @@ class GenresScreenState extends ConsumerState<GenresScreen> {
     return Padding(
       padding: EdgeInsets.only(bottom: !AppLayoutScope.isTvOf(context) ? MediaQuery.paddingOf(context).bottom : 0),
       child: TvStateView(
-        icon: Icons.category_outlined,
+        icon: AppIconType.layoutGrid,
         title: title,
         message: message,
         actionLabel: 'Повторить',
@@ -197,6 +197,7 @@ class GenresScreenState extends ConsumerState<GenresScreen> {
                         < 1100 => 3,
                         _ => 4,
                       };
+                      if (tv) _columns = _columns.clamp(1, 3);
                       final horizontal = tv ? 3.34.h.clamp(18.0, 24.0) : 24.0;
                       final spacing = tv ? 2.23.h.clamp(12.0, 16.0) : 16.0;
                       final width = (constraints.maxWidth - horizontal * 2 - (_columns - 1) * spacing) / _columns;
@@ -218,7 +219,7 @@ class GenresScreenState extends ConsumerState<GenresScreen> {
                             if (!tv) ...[
                               Semantics(
                                 header: true,
-                                child: Text('Жанры', style: AppContentTypography.detailTitleOf(context)),
+                                child: Text('Жанры', style: AppTypography.detailTitleOf(context)),
                               ),
                               const SizedBox(height: AppSpacing.lg),
                             ],

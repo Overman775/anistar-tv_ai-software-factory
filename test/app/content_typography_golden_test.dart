@@ -10,7 +10,13 @@ import '../support/test_app.dart';
 
 const _title = 'Очень длинное название о путешествии друзей через незнакомые города и возвращении домой';
 const _anime = AnimeSummary(id: 1, slug: 'long', title: _title, year: '2026', rating: 8.7, isFavorite: true);
-const _episode = AnimeEpisode(number: 7, title: _title, isWatched: true);
+const _episode = AnimeEpisode(
+  number: 7,
+  numberText: '7',
+  key: 'v1m_0000000000000000000000000000000000000000000000000000000000000007',
+  title: _title,
+  isWatched: true,
+);
 
 void main() {
   for (final mobile in [false, true]) {

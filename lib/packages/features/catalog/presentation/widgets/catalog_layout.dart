@@ -11,9 +11,9 @@ abstract final class CatalogLayout {
 
   static double posterGap(double viewportWidth) => viewportWidth >= 1440 ? 32 : 1.88.w.clamp(18.0, 24.0);
 
-  static double posterWidth(double _) => 17.h.clamp(92.0, 232.0);
+  static double posterWidth(double _) => 24.h;
 
-  static double get focusGutter => 0.63.w.clamp(6.0, 8.0);
+  static double get focusGutter => (24.h * 0.0225 + 0.98.h).clamp(10.0, 24.0);
 
   static double get railTopPadding => 3.34.h.clamp(18.0, 24.0);
 
@@ -35,11 +35,19 @@ abstract final class CatalogLayout {
 
   static const mobilePosterGap = 12.0;
 
-  static int mobileColumnCount(double availableWidth, double textScale, {required bool landscape}) {
-    final minimumWidth = textScale > 1.5 ? 200 : 132;
+  /// Browse surfaces opt into wider adaptive grids; the default preserves search geometry.
+  static int mobileColumnCount(
+    double availableWidth,
+    double textScale, {
+    required bool landscape,
+    bool expandedCatalog = false,
+  }) {
+    final normalMinimum = expandedCatalog && !landscape ? 156 : 132;
+    final minimumWidth = textScale > 1.5 ? 200 : normalMinimum;
     final columns = ((availableWidth + mobilePosterGap) / (minimumWidth + mobilePosterGap)).floor();
+    final defaultMaximum = landscape ? 4 : 2;
 
-    return columns.clamp(1, landscape ? 4 : 2);
+    return columns.clamp(1, expandedCatalog ? 6 : defaultMaximum);
   }
 
   static int columnCount(double width) {

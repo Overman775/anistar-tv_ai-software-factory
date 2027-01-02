@@ -49,7 +49,7 @@ void main() {
   for (final (name, initialResponses) in [
     ('details fails', {playerPath: playerHtml}),
     ('episodes fails', {detailPath: detailHtml}),
-    ('playlist is unusable', {detailPath: detailHtml, playerPath: "var playlst = [{title: 'Серия 0', files: []}];"}),
+    ('playlist is malformed', {detailPath: detailHtml, playerPath: "var playlst = [{title: 'Серия 1', files: null}];"}),
   ]) {
     test('$name gives a common failure and the next load requests both parts again', () async {
       final adapter = HtmlFixtureAdapter(initialResponses);
@@ -68,6 +68,17 @@ void main() {
       expect(adapter.requests.skip(2).map((request) => request.uri.path), unorderedEquals([detailPath, playerPath]));
     });
   }
+
+  test('literal empty playlist is a successful detail with no releases', () async {
+    final adapter = HtmlFixtureAdapter({detailPath: detailHtml, playerPath: 'var playlst = [];'});
+    final dio = Dio(BaseOptions(baseUrl: 'https://fixture.test/'))..httpClientAdapter = adapter;
+    addTearDown(() => dio.close(force: true));
+    final result = await AnistarAnimeRepository(createTestAnistarClient(dio)).getAnime(id: 10938, slug: '10938-test');
+    final data = result.when(failure: (failure) => fail(failure.message), success: (value) => value);
+    expect(data.details.id, 10938);
+    expect(data.episodes, isEmpty);
+    expect(adapter.requests.map((request) => request.uri.path), unorderedEquals([detailPath, playerPath]));
+  });
 
   test('same-named director and author retain both paths in source order', () async {
     const director = '/filter/director/%f1%e8%ed%ee%f5%e0%f0%e0+%f2%e8%fd/';

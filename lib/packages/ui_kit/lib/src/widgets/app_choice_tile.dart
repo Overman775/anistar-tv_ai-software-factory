@@ -10,8 +10,8 @@ import 'app_icon.dart';
 import 'app_layout_scope.dart';
 import 'tv_focus_tile.dart';
 
-class TvChoiceTile extends StatelessWidget {
-  const TvChoiceTile({
+class AppChoiceTile extends StatelessWidget {
+  const AppChoiceTile({
     required this.label,
     required this.onPressed,
     this.focusNode,
@@ -24,14 +24,30 @@ class TvChoiceTile extends StatelessWidget {
   });
 
   /// Includes the tile's vertical padding, keeping virtualized rows unclipped.
-  static double rowExtentOf(BuildContext context, {bool adaptiveTv = false}) {
+  static double rowExtentOf(
+    BuildContext context, {
+    required String label,
+    required double width,
+    bool adaptiveTv = false,
+  }) {
     final adaptive = adaptiveTv && AppLayoutScope.isTvOf(context);
     final style = _textStyle(context, adaptive);
-    final textHeight = MediaQuery.textScalerOf(context).scale(style?.fontSize ?? 16) * (style?.height ?? 1.4);
+    final horizontal = adaptive ? 3.34.h.clamp(18.0, 24.0) : 18.0;
+    final glyph = adaptive ? 2.78.vmin.clamp(16.0, 20.0) : 24.0;
+    final painter = TextPainter(
+      text: TextSpan(text: label, style: style),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+      locale: Localizations.maybeLocaleOf(context),
+      maxLines: 2,
+      ellipsis: '…',
+    )..layout(maxWidth: math.max(0, width - horizontal * 2 - glyph));
+    final textHeight = painter.height;
+    painter.dispose();
     final minimum = _minimum(adaptive);
     final vertical = _vertical(adaptive);
 
-    return math.max(minimum, textHeight * 2 + vertical * 2) + 8;
+    return math.max(minimum, math.max(textHeight, glyph) + vertical * 2) + 8;
   }
 
   final FocusNode? focusNode;
@@ -64,7 +80,7 @@ class TvChoiceTile extends StatelessWidget {
     final horizontal = adaptive ? 3.34.h.clamp(18.0, 24.0) : 18.0;
     final vertical = _vertical(adaptive);
     final glyph = adaptive ? 2.78.vmin.clamp(16.0, 20.0) : 24.0;
-    final style = _textStyle(context, adaptive)?.copyWith(color: AppPalette.textPrimary);
+    final style = _textStyle(context, adaptive);
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
@@ -78,20 +94,40 @@ class TvChoiceTile extends StatelessWidget {
         semanticLabel: label,
         onPressed: onPressed,
         onFocusChanged: (focused) => _reveal(context, focused),
-        builder: (context, focused) => Container(
+        builder: (context, focused) => const SizedBox.shrink(),
+        interactionBuilder: (context, state) => Container(
           constraints: BoxConstraints(minHeight: extent),
           padding: EdgeInsets.symmetric(horizontal: horizontal, vertical: vertical),
           child: Row(
             children: [
               Expanded(
                 child: ExcludeSemantics(
-                  child: Text(label, maxLines: 2, overflow: TextOverflow.ellipsis, style: style),
+                  child: Text(
+                    label,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: style?.copyWith(
+                      color: (state.focused || state.hovered) && !state.pressed
+                          ? AppPalette.background
+                          : AppPalette.textPrimary,
+                    ),
+                  ),
                 ),
               ),
-              if (busy)
-                const SizedBox.square(dimension: 20, child: CircularProgressIndicator(strokeWidth: 2))
-              else if (selected)
-                AppIcon(AppIconType.check, color: AppPalette.primary, size: glyph),
+              SizedBox.square(
+                dimension: glyph,
+                child: switch ((busy, selected)) {
+                  (true, _) => const CircularProgressIndicator(strokeWidth: 2),
+                  (false, true) => AppIcon(
+                    AppIconType.check,
+                    color: (state.focused || state.hovered) && !state.pressed
+                        ? AppPalette.background
+                        : AppPalette.primary,
+                    size: glyph,
+                  ),
+                  _ => null,
+                },
+              ),
             ],
           ),
         ),

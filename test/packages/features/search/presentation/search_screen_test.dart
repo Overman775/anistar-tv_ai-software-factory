@@ -34,6 +34,45 @@ void main() {
   final clear = find.byKey(const ValueKey('search-clear'));
   final feedbackActions = find.descendant(of: find.byType(TvStateView), matching: find.byType(AppButton));
 
+  testWidgets('TV search uses scaled shared radii and search focus motion at 1920', (tester) async {
+    await pumpTvApp(
+      tester,
+      SearchScreen(onAnimeTap: (_) => fail('Unexpected detail')),
+      size: const Size(1920, 1080),
+      overrides: [
+        authAccessProvider.overrideWithValue(const AnonymousAccess()),
+        searchRepositoryProvider.overrideWithValue(FakeSearchRepository()),
+        searchHistoryRepositoryProvider.overrideWithValue(FakeSearchHistoryRepository()),
+      ],
+    );
+    await tester.pumpAndSettle();
+    final frame = find.byType(AppInputFrame);
+    final clip = tester.widget<ClipRRect>(find.descendant(of: frame, matching: find.byType(ClipRRect)).first);
+    expect(clip.borderRadius, BorderRadius.circular(21));
+    final frameBox = tester.widget<DecoratedBox>(find.descendant(of: frame, matching: find.byType(DecoratedBox)).first);
+    expect((frameBox.decoration as BoxDecoration).borderRadius, BorderRadius.circular(21));
+    final button = tester.widget<AppButton>(submit);
+    expect(button.variant, AppButtonVariant.primary);
+    expect(button.focusMotion, AppButtonFocusMotion.search);
+    Color? buttonFill() {
+      final container = tester.widget<Container>(find.descendant(of: submit, matching: find.byType(Container)).first);
+      final decoration = container.decoration;
+      return decoration is BoxDecoration ? decoration.color : null;
+    }
+
+    expect(buttonFill(), AppPalette.primary);
+    button.focusNode?.requestFocus();
+    await tester.pumpAndSettle();
+    expect(buttonFill(), AppPalette.textPrimary);
+    final scale = tester.widget<AnimatedScale>(find.descendant(of: submit, matching: find.byType(AnimatedScale)).first);
+    expect(scale.scale, 1.025);
+    final border = tester.widget<AppFocusBorder>(
+      find.descendant(of: submit, matching: find.byType(AppFocusBorder)).first,
+    );
+    expect(border.radius, BorderRadius.circular(21));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('routed TV search has a Material content ancestor and preserves editing Back', (tester) async {
     final auth = FakeAuthRepository();
     addTearDown(auth.close);
@@ -246,6 +285,8 @@ void main() {
     await tester.tap(submit);
     await tester.pump();
     expect(repository.requests, hasLength(1));
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
     final focus = FocusManager.instance.primaryFocus;
     pending.complete(
       Result.success(
@@ -262,7 +303,173 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('leaving search cancels a pending query and ignores its late result', (tester) async {
+  testWidgets('submitted result receives focus only while the original intent remains active', (tester) async {
+    final pending = Completer<Result<AnimePage, Failure>>();
+    final repository = FakeSearchRepository(load: (_) => pending.future);
+    await pumpTvApp(
+      tester,
+      SearchScreen(onAnimeTap: (_) => fail('Unexpected detail')),
+      overrides: [
+        authAccessProvider.overrideWithValue(const AnonymousAccess()),
+        searchRepositoryProvider.overrideWithValue(repository),
+        searchHistoryRepositoryProvider.overrideWithValue(FakeSearchHistoryRepository()),
+      ],
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(query, 'Наруто');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pump();
+    pending.complete(
+      Result.success(
+        AnimePage(
+          items: const [AnimeSummary(id: 1, slug: '1-test', title: 'Тест')],
+          page: 1,
+          hasNext: false,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Поиск: Тест');
+    expect(repository.requests, hasLength(1));
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final viaIme in [false, true]) {
+    for (final change in ['none', 'edit', 'focus']) {
+      testWidgets('mobile submitted focus is scoped to live intent ime=$viaIme change=$change', (tester) async {
+        final pending = Completer<Result<AnimePage, Failure>>();
+        final repository = FakeSearchRepository(load: (_) => pending.future);
+        await pumpMobileApp(
+          tester,
+          SearchScreen(onAnimeTap: (_) => fail('Unexpected detail')),
+          overrides: [
+            authAccessProvider.overrideWithValue(const AnonymousAccess()),
+            searchRepositoryProvider.overrideWithValue(repository),
+            searchHistoryRepositoryProvider.overrideWithValue(FakeSearchHistoryRepository()),
+          ],
+        );
+        await tester.pumpAndSettle();
+        await tester.enterText(query, 'Наруто');
+        if (viaIme) {
+          await tester.testTextInput.receiveAction(TextInputAction.search);
+        } else {
+          await tester.tap(submit);
+        }
+        await tester.pump();
+        expect(repository.requests, hasLength(1));
+        if (change == 'edit') {
+          await tester.enterText(query, 'Наруто новое');
+          await tester.pump();
+        } else if (change == 'focus') {
+          tester.widget<AppButton>(submit).focusNode?.requestFocus();
+          await tester.pump();
+        }
+        pending.complete(
+          Result.success(
+            AnimePage(
+              items: const [AnimeSummary(id: 1, slug: '1-test', title: 'Тест')],
+              page: 1,
+              hasNext: false,
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pumpAndSettle();
+        if (change == 'edit') {
+          expect(tester.widget<TextField>(query).focusNode?.hasPrimaryFocus, isTrue);
+        } else if (change == 'focus') {
+          expect(tester.widget<AppButton>(submit).focusNode?.hasPrimaryFocus, isTrue);
+        } else {
+          expect(FocusManager.instance.primaryFocus?.debugLabel, 'Поиск: Тест');
+          final card = find.byKey(const ValueKey('search-card-1'));
+          expect(find.descendant(of: card, matching: find.byType(AppFocusBorder)), findsWidgets);
+          expect(
+            tester
+                .widgetList<AppFocusBorder>(find.descendant(of: card, matching: find.byType(AppFocusBorder)))
+                .every((border) => !border.focused),
+            isTrue,
+          );
+          expect(tester.testTextInput.isVisible, isFalse);
+        }
+        expect(tester.takeException(), isNull);
+      });
+    }
+  }
+
+  for (final reduced in [false, true]) {
+    testWidgets('TV search paints only the active form outline at every handoff reduced=$reduced', (tester) async {
+      await pumpTvApp(
+        tester,
+        SearchScreen(onAnimeTap: (_) => fail('Unexpected detail')),
+        disableAnimations: reduced,
+        overrides: [
+          authAccessProvider.overrideWithValue(const AnonymousAccess()),
+          searchRepositoryProvider.overrideWithValue(FakeSearchRepository()),
+          searchHistoryRepositoryProvider.overrideWithValue(FakeSearchHistoryRepository()),
+        ],
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(query, 'Наруто');
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+
+      Finder foreground(Finder control) => find
+          .descendant(
+            of: control,
+            matching: find.byWidgetPredicate(
+              (widget) => widget is DecoratedBox && widget.position == DecorationPosition.foreground,
+            ),
+          )
+          .first;
+      final fieldFrame = foreground(find.byType(AppInputFrame));
+      final clearFrame = foreground(clear);
+      final submitFrame = foreground(submit);
+
+      Color stroke(Finder frame) {
+        final decoration = tester.widget<DecoratedBox>(frame).decoration;
+        if (decoration case BoxDecoration(:final Border border)) return border.top.color;
+        throw TestFailure('Expected a painted Search form border');
+      }
+
+      final frames = [fieldFrame, clearFrame, submitFrame];
+      final resting = [AppPalette.outline, Colors.transparent, AppPalette.outline];
+      void expectFocusAt(int active) => expect(frames.map(stroke), [
+        for (var i = 0; i < frames.length; i++)
+          if (i == active) AppPalette.focusOutline else resting[i],
+      ]);
+
+      double submitScale() =>
+          (tester.getTopRight(submitFrame).dx - tester.getTopLeft(submitFrame).dx) / tester.getSize(submitFrame).width;
+
+      Future<void> move(LogicalKeyboardKey direction, int from, int to) async {
+        final startScale = from == 2 && !reduced ? 1.025 : 1.0;
+        final endScale = to == 2 && !reduced ? 1.025 : 1.0;
+        await tester.sendKeyEvent(direction);
+        await tester.pump();
+        expectFocusAt(to);
+        expect(submitScale(), closeTo(startScale, 0.001));
+        await tester.pump(const Duration(milliseconds: 60));
+        expectFocusAt(to);
+        if (startScale == endScale) {
+          expect(submitScale(), closeTo(endScale, 0.001));
+        } else {
+          expect(submitScale(), inExclusiveRange(1, 1.025));
+        }
+        await tester.pumpAndSettle();
+        expectFocusAt(to);
+        expect(submitScale(), closeTo(endScale, 0.001));
+      }
+
+      expectFocusAt(0);
+      await move(LogicalKeyboardKey.arrowRight, 0, 1);
+      await move(LogicalKeyboardKey.arrowRight, 1, 2);
+      await move(LogicalKeyboardKey.arrowLeft, 2, 1);
+      await move(LogicalKeyboardKey.arrowLeft, 1, 0);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('leaving search retains a pending query without moving focus on completion', (tester) async {
     final pending = Completer<Result<AnimePage, Failure>>();
     final repository = FakeSearchRepository(load: (_) => pending.future);
     var active = true;
@@ -288,7 +495,7 @@ void main() {
     expect(repository.requests, hasLength(1));
     update(() => active = false);
     await tester.pump();
-    expect(repository.requests.single.cancellation?.isCancelled, isTrue);
+    expect(repository.requests.single.cancellation?.isCancelled, isFalse);
     pending.complete(
       Result.success(
         AnimePage(
@@ -301,8 +508,69 @@ void main() {
     await tester.pump();
     update(() => active = true);
     await tester.pumpAndSettle();
-    expect(find.text('Старый ответ'), findsNothing);
+    expect(find.text('Старый ответ'), findsWidgets);
+    expect(tester.widget<TextField>(query).focusNode?.hasFocus, isTrue);
     expect(repository.requests, hasLength(1));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ten results keep one continuation across a root switch without stealing focus', (tester) async {
+    final pending = Completer<Result<AnimePage, Failure>>();
+    final repository = FakeSearchRepository(
+      load: (request) async {
+        if (request.page == 2) return pending.future;
+        return Result.success(
+          AnimePage(
+            items: List.generate(10, (i) => AnimeSummary(id: i + 1, slug: '${i + 1}-test', title: 'Аниме ${i + 1}')),
+            page: 1,
+            hasNext: true,
+          ),
+        );
+      },
+    );
+    var active = true;
+    late StateSetter update;
+    await pumpTvApp(
+      tester,
+      StatefulBuilder(
+        builder: (_, setState) {
+          update = setState;
+          return SearchScreen(active: active, onAnimeTap: (_) => fail('Unexpected detail'));
+        },
+      ),
+      overrides: [
+        authAccessProvider.overrideWithValue(const AnonymousAccess()),
+        searchRepositoryProvider.overrideWithValue(repository),
+        searchHistoryRepositoryProvider.overrideWithValue(FakeSearchHistoryRepository()),
+      ],
+    );
+    await tester.pumpAndSettle();
+    await tester.enterText(query, 'Наруто');
+    await tester.testTextInput.receiveAction(TextInputAction.search);
+    await tester.pumpAndSettle();
+    for (var i = 0; i < 12 && repository.requests.length < 2; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pump(const Duration(milliseconds: 120));
+    }
+    expect(repository.requests.map((request) => request.page), [1, 2]);
+    update(() => active = false);
+    await tester.pump();
+    expect(repository.requests.last.cancellation?.isCancelled, isFalse);
+    pending.complete(
+      Result.success(
+        AnimePage(
+          items: List.generate(10, (i) => AnimeSummary(id: i + 11, slug: '${i + 11}-test', title: 'Аниме ${i + 11}')),
+          page: 2,
+          hasNext: false,
+        ),
+      ),
+    );
+    await tester.pump();
+    update(() => active = true);
+    await tester.pumpAndSettle();
+    expect(find.text('Результаты для «Наруто» · Найдено: 20'), findsOneWidget);
+    expect(tester.widget<TextField>(query).focusNode?.hasFocus, isTrue);
+    expect(repository.requests.map((request) => request.page), [1, 2]);
     expect(tester.takeException(), isNull);
   });
 
@@ -577,7 +845,8 @@ void main() {
     await pumpSearch(1);
     await tester.pumpAndSettle();
     final normal = tester.getSize(field).height;
-    expect(normal, closeTo(48, 0.01));
+    final tvScale = (compactTvSize.shortestSide / 720).clamp(0.91, 2.0);
+    expect(normal, closeTo((56 * tvScale).clamp(48.0, 96.0), 0.01));
     expect(tester.getSize(submit).height, closeTo(normal, 0.01));
 
     await tester.pumpWidget(const SizedBox.shrink());
@@ -866,12 +1135,24 @@ void main() {
     await tester.enterText(query, 'Наруто');
     await tester.testTextInput.receiveAction(TextInputAction.search);
     await tester.pumpAndSettle();
-    final slot = find.byKey(const ValueKey('tv-catalog-unloaded-slot'), skipOffstage: false).first;
     final viewport = find.byKey(const ValueKey('tv-catalog-poster-rail'));
+    final rail = tester.widget<CatalogPosterRail>(find.byType(CatalogPosterRail));
+    final viewportRect = tester.getRect(viewport);
+    final window = MediaQuery.sizeOf(tester.element(viewport));
+    final step = CatalogPosterRail.stepOf(tester.element(viewport));
+    final anchor = CatalogLayout.horizontalInset(window.width) + CatalogLayout.focusGutter;
+    final cachedOffset = (anchor + 10 * step - viewportRect.width - step / 2).clamp(
+      0.0,
+      rail.controller.position.maxScrollExtent,
+    );
+    rail.controller.jumpTo(cachedOffset);
+    await tester.pump();
+    final slot = find.byKey(const ValueKey('tv-catalog-unloaded-slot'), skipOffstage: false).first;
     expect(slot, findsOneWidget);
     expect(tester.getRect(slot).overlaps(tester.getRect(viewport)), isFalse);
     expect(repository.requests.map((request) => request.page), [1]);
-    tester.widget<CatalogPosterRail>(find.byType(CatalogPosterRail)).controller.jumpTo(300);
+    final overlapOffset = cachedOffset + tester.getRect(slot).left - tester.getRect(viewport).right + 1;
+    rail.controller.jumpTo(overlapOffset.clamp(0.0, rail.controller.position.maxScrollExtent));
     await tester.pump();
     await tester.pump();
     expect(repository.requests.map((request) => request.page), [1, 2]);
@@ -984,15 +1265,12 @@ void main() {
     final poster = FocusManager.instance.primaryFocus;
     expect(poster?.debugLabel, 'Поиск: Аниме');
     await key(LogicalKeyboardKey.arrowUp);
-    expect(focusedControlLabel(tester), 'Смотреть');
-    await key(LogicalKeyboardKey.arrowUp);
     expect(focusedControlLabel(tester), 'Комедия');
     await key(LogicalKeyboardKey.arrowUp);
     expect(tester.widget<TextField>(query).focusNode?.hasFocus, isTrue);
     await key(LogicalKeyboardKey.arrowDown);
     await key(LogicalKeyboardKey.arrowUp);
-    await key(LogicalKeyboardKey.arrowRight);
-    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Избранное тайтла');
+    expect(focusedControlLabel(tester), 'Комедия');
     await key(LogicalKeyboardKey.arrowDown);
     expect(FocusManager.instance.primaryFocus, same(poster));
     expect(repository.requests, hasLength(1));
@@ -1045,9 +1323,6 @@ void main() {
     await tester.pump();
     final offset = scroll.offset;
     expect(offset, greaterThan(0));
-    await key(LogicalKeyboardKey.arrowUp);
-    await settle();
-    expect(focusedControlLabel(tester), 'Смотреть');
     await key(LogicalKeyboardKey.select);
     await settle();
     await tester.binding.handlePopRoute();
@@ -1061,7 +1336,45 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('empty and error share an action-free feedback surface and retain field focus', (tester) async {
+  for (final tv in [true, false]) {
+    testWidgets('history removal and safe clear confirmation tv=$tv', (tester) async {
+      final repository = FakeSearchRepository();
+      final history = FakeSearchHistoryRepository(['Первый запрос', 'Второй запрос']);
+      final screen = SearchScreen(onAnimeTap: (_) => fail('Unexpected detail'));
+      final overrides = [
+        authAccessProvider.overrideWithValue(const AnonymousAccess()),
+        searchRepositoryProvider.overrideWithValue(repository),
+        searchHistoryRepositoryProvider.overrideWithValue(history),
+      ];
+      if (tv) {
+        await pumpTvApp(tester, screen, overrides: overrides);
+      } else {
+        await pumpMobileApp(tester, screen, overrides: overrides);
+      }
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('search-recent-0')), findsOneWidget);
+      expect(find.byKey(const ValueKey('search-remove-0')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('search-remove-0')));
+      await tester.pumpAndSettle();
+      expect(history.writes.last, ['Второй запрос']);
+      expect(repository.requests, isEmpty);
+      await tester.tap(find.text('Очистить всё'));
+      await tester.pumpAndSettle();
+      expect(find.text('Очистить историю поиска?'), findsOneWidget);
+      await tester.tap(find.text('Отмена'));
+      await tester.pumpAndSettle();
+      expect(history.writes.last, ['Второй запрос']);
+      await tester.tap(find.text('Очистить всё'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Очистить всё').last);
+      await tester.pumpAndSettle();
+      expect(history.writes.last, isEmpty);
+      expect(repository.requests, isEmpty);
+      if (tv) expect(tester.widget<TextField>(query).focusNode?.hasFocus, isTrue);
+    });
+  }
+
+  testWidgets('blank and error remain local and retain field focus', (tester) async {
     final settle = tester.pumpAndSettle;
     var attempts = 0;
     final repository = FakeSearchRepository(
@@ -1090,7 +1403,7 @@ void main() {
     await settle();
     await tester.tap(submit);
     await settle();
-    expect(find.text('Ничего не найдено'), findsOneWidget);
+    expect(find.text('Что будем смотреть?'), findsOneWidget);
     expect(feedbackActions, findsNothing);
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await tester.pump();

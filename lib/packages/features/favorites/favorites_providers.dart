@@ -8,3 +8,7 @@ export 'favorites_repository_provider.dart';
 final favoritesControllerProvider = NotifierProvider.autoDispose<FavoritesController, FavoritesState>(
   FavoritesController.new,
 );
+
+final favoriteGuestIntentProvider = Provider<FavoriteGuestIntentStore>((ref) => FavoriteGuestIntentStore());
+
+final favoriteGuestOriginProvider = Provider<Uri?>((ref) => null);

@@ -3,7 +3,6 @@ import 'dart:ui' as ui;
 
 import 'package:anistar_tv/packages/features/anime/anime_providers.dart';
 import 'package:anistar_tv/packages/features/anime/domain/models/anime_details.dart';
-import 'package:anistar_tv/packages/features/anime/domain/models/anime_episode.dart';
 import 'package:anistar_tv/packages/features/anime/domain/models/anime_screen_data.dart';
 import 'package:anistar_tv/packages/features/anime/presentation/screens/anime_screen.dart';
 import 'package:anistar_tv/packages/features/anime/presentation/widgets/anime_hero.dart';
@@ -241,5 +240,5 @@ AnimeScreenData _readyData() => AnimeScreenData(
     isOngoing: false,
     posterUri: Uri.parse('https://fixture.test/replacement.png'),
   ),
-  episodes: const [AnimeEpisode(number: 1, title: 'Первая')],
+  episodes: [animeFixtureEpisode(1, title: 'Первая')],
 );

@@ -6,7 +6,7 @@ import '../../../support/test_app.dart';
 
 void main() {
   for (final reduced in [false, true]) {
-    testWidgets('focus frame preserves geometry and uses enter280 exit180 reduced=$reduced', (tester) async {
+    testWidgets('focus frame preserves geometry and uses 120 ms reduced=$reduced', (tester) async {
       final pump = tester.pump;
       final settle = tester.pumpAndSettle;
       final tween = find.byType(TweenAnimationBuilder<double>);
@@ -38,9 +38,9 @@ void main() {
         expect(painted().top.color, AppPalette.focusOutline);
       } else {
         final frame = tester.widget<TweenAnimationBuilder<double>>(tween);
-        expect(frame.duration, const Duration(milliseconds: 280));
+        expect(frame.duration, const Duration(milliseconds: 120));
         expect(frame.curve, const Cubic(0.215, 0.61, 0.355, 1));
-        await pump(const Duration(milliseconds: 140));
+        await pump(const Duration(milliseconds: 60));
         expect(painted().top.color.a, closeTo(const Cubic(0.215, 0.61, 0.355, 1).transform(0.5), 0.01));
       }
       await settle();
@@ -56,9 +56,9 @@ void main() {
         expect(painted().top.color, Colors.transparent);
       } else {
         final exit = tester.widget<TweenAnimationBuilder<double>>(tween);
-        expect(exit.duration, const Duration(milliseconds: 180));
+        expect(exit.duration, const Duration(milliseconds: 120));
         expect(exit.curve, const Cubic(0.55, 0.055, 0.675, 0.19));
-        await pump(const Duration(milliseconds: 90));
+        await pump(const Duration(milliseconds: 60));
         // Sample the independent exit midpoint after advancing its own clock.
         expect(painted().top.color.a, closeTo(1 - const Cubic(0.55, 0.055, 0.675, 0.19).transform(0.5), 0.01));
       }

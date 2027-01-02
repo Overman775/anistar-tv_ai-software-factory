@@ -33,7 +33,7 @@ class StartupScreen extends ConsumerWidget {
                   Expanded(
                     child: TvStateView(
                       key: const ValueKey('startup_error'),
-                      icon: Icons.error_outline_rounded,
+                      icon: AppIconType.circleAlert,
                       title: status,
                       message: error is Failure ? error.message : 'Не удалось завершить проверку. Повторите попытку.',
                       actionKey: const ValueKey('startup_retry'),

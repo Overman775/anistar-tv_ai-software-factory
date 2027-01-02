@@ -20,40 +20,45 @@ class PlayerChoicesDialog<T> extends StatefulWidget {
 }
 
 class _PlayerChoicesDialogState<T> extends State<PlayerChoicesDialog<T>> {
-  double _rowHeight = 64;
   Size? _lastViewport;
-  double? _lastRowHeight;
   ScrollController? _scrollController;
 
   bool get _adaptiveTv => AppLayoutScope.isTvOf(context);
 
-  double _offsetFor(double rowHeight) {
+  double _offsetFor(BuildContext context, BoxConstraints constraints) {
     final selectedIndex = widget.choices.indexOf(widget.selected);
-
-    return (selectedIndex * rowHeight - rowHeight * 2).clamp(
+    var before = 0.0;
+    var total = 0.0;
+    var selectedHeight = 0.0;
+    for (var index = 0; index < widget.choices.length; index++) {
+      final height = AppChoiceTile.rowExtentOf(
+        context,
+        label: widget.label(widget.choices[index]),
+        width: constraints.maxWidth,
+        adaptiveTv: _adaptiveTv,
+      );
+      if (index == selectedIndex) {
+        before = total;
+        selectedHeight = height;
+      }
+      total += height;
+    }
+    return (before - (constraints.maxHeight - selectedHeight) / 2).clamp(
       0.0,
-      (widget.choices.length * rowHeight - 320).clamp(0.0, double.infinity),
+      (total - constraints.maxHeight).clamp(0.0, double.infinity),
     );
   }
 
-  void _revealAfterResize(Size viewport) {
-    if (_lastViewport == viewport && _lastRowHeight == _rowHeight) return;
-    _lastViewport = viewport;
-    _lastRowHeight = _rowHeight;
+  void _revealAfterResize(BuildContext context, BoxConstraints constraints) {
+    if (_lastViewport == constraints.biggest) return;
+    _lastViewport = constraints.biggest;
     final controller = _scrollController;
     if (controller == null || !controller.hasClients) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || controller != _scrollController || !controller.hasClients) return;
-      final target = _offsetFor(_rowHeight);
+      final target = _offsetFor(context, constraints);
       controller.jumpTo(target.clamp(controller.position.minScrollExtent, controller.position.maxScrollExtent));
     });
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _rowHeight = TvChoiceTile.rowExtentOf(context, adaptiveTv: AppLayoutScope.isTvOf(context));
-    _scrollController ??= ScrollController(initialScrollOffset: _offsetFor(_rowHeight));
   }
 
   @override
@@ -69,15 +74,15 @@ class _PlayerChoicesDialogState<T> extends State<PlayerChoicesDialog<T>> {
     adaptiveTv: true,
     child: LayoutBuilder(
       builder: (context, constraints) {
-        _revealAfterResize(constraints.biggest);
+        _scrollController ??= ScrollController(initialScrollOffset: _offsetFor(context, constraints));
+        _revealAfterResize(context, constraints);
 
         return ListView(
           controller: _scrollController,
-          itemExtent: _rowHeight,
           padding: EdgeInsets.zero,
           children: widget.choices
               .map(
-                (choice) => TvChoiceTile(
+                (choice) => AppChoiceTile(
                   autofocus: choice == widget.selected,
                   selected: choice == widget.selected,
                   adaptiveTv: _adaptiveTv,

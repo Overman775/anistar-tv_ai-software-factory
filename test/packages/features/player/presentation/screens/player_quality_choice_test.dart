@@ -55,7 +55,7 @@ void main() {
   }
 
   Future<void> mount(WidgetTester tester, {required bool mobile, int episode = 1}) async {
-    final screen = PlayerScreen(animeId: 10938, episodeNumber: episode, title: 'Аниме');
+    final screen = PlayerScreen(animeId: 10938, episodeKey: playbackFixtureKey(episode), title: 'Аниме');
     final overrides = [playbackRepositoryProvider.overrideWithValue(repository)];
     if (mobile) {
       await pumpMobileApp(tester, screen, overrides: overrides, wrapInScaffold: false);
@@ -75,9 +75,12 @@ void main() {
     if (mobile) {
       await tester.tap(find.byKey(qualityButton));
     } else {
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-      await tester.pump();
-      for (var i = 0; i < 8 && FocusManager.instance.primaryFocus?.debugLabel != 'Качество'; i++) {
+      const top = {'К сериям', 'Серии', 'Качество'};
+      for (var i = 0; i < 5 && !top.contains(FocusManager.instance.primaryFocus?.debugLabel); i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+        await tester.pump();
+      }
+      for (var i = 0; i < 3 && FocusManager.instance.primaryFocus?.debugLabel != 'Качество'; i++) {
         await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
         await tester.pump();
       }
@@ -113,9 +116,9 @@ void main() {
         await settle(tester);
         expect(find.text('SD 360p'), findsOneWidget);
         expect(find.text('HD 720p'), findsOneWidget);
-        expect(find.byType(TvChoiceTile), findsNWidgets(2));
+        expect(find.byType(AppChoiceTile), findsNWidgets(2));
         final selected = tester
-            .widgetList<TvChoiceTile>(find.byType(TvChoiceTile))
+            .widgetList<AppChoiceTile>(find.byType(AppChoiceTile))
             .singleWhere((tile) => tile.selected);
         expect(selected.label, label);
         if (!mobile) {
@@ -127,7 +130,7 @@ void main() {
         expect(repository.calls, 1);
         expect(video.sources, hasLength(1));
         if (!mobile) {
-          expect(FocusManager.instance.primaryFocus?.debugLabel, 'Видео');
+          expect(FocusManager.instance.primaryFocus?.debugLabel, 'Качество');
         }
         await open(tester, mobile: mobile);
         if (mobile) {
@@ -160,7 +163,7 @@ void main() {
       expect(find.text('HD'), findsNothing);
       await open(tester, mobile: mobile);
       expect(find.text('HD 720p'), findsNothing);
-      expect(find.byType(TvChoiceTile), findsOneWidget);
+      expect(find.byType(AppChoiceTile), findsOneWidget);
       if (mobile) {
         await tester.tap(find.text('SD 360p'));
       } else {
@@ -173,7 +176,7 @@ void main() {
       expect(video.sources, hasLength(1));
       expect(video.disposed, isEmpty);
       if (!mobile) {
-        expect(FocusManager.instance.primaryFocus?.debugLabel, 'Видео');
+        expect(FocusManager.instance.primaryFocus?.debugLabel, 'Качество');
       }
       await unmount(tester);
     });

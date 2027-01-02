@@ -21,7 +21,7 @@ class TvStateView extends StatelessWidget {
     this.onAction,
     this.actionFocusNode,
     this.actionKey,
-    this.actionIcon = Icons.refresh_rounded,
+    this.actionIcon = AppIconType.refresh,
     this.autofocusAction = true,
     this.actionBusy = false,
     this.actionEnabled = true,
@@ -30,11 +30,11 @@ class TvStateView extends StatelessWidget {
 
   final FocusNode? actionFocusNode;
   final Key? actionKey;
-  final IconData actionIcon;
+  final AppIconType actionIcon;
   final bool autofocusAction;
   final bool actionBusy;
   final bool actionEnabled;
-  final IconData icon;
+  final AppIconType icon;
   final String title;
   final String? message;
   final String? actionLabel;
@@ -154,7 +154,7 @@ class TvStateView extends StatelessWidget {
                             shape: BoxShape.circle,
                             border: Border.all(color: colorScheme.primary.withValues(alpha: 0.36)),
                           ),
-                          child: AppIcon.fromMaterial(icon, size: iconExtent, color: colorScheme.primary),
+                          child: AppIcon(icon, size: iconExtent, color: colorScheme.primary),
                         ),
                         SizedBox(height: gap),
                         Semantics(
@@ -184,7 +184,7 @@ class TvStateView extends StatelessWidget {
                                 onPressed: () => onAction?.call(),
                                 enabled: actionEnabled,
                                 busy: actionBusy,
-                                icon: AppIcon.fromMaterial(actionIcon),
+                                icon: AppIcon(actionIcon),
                                 label: actionText,
                               ),
                             ),

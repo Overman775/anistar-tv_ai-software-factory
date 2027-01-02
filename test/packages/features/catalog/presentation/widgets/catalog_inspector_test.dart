@@ -31,6 +31,92 @@ Future<void> _seedBackdrop(String url, Future<ImageInfo> image) async {
 }
 
 void main() {
+  testWidgets('catalog update and date share a baseline and ordinary voiceover is omitted only there', (tester) async {
+    const rich = AnimeSummary(
+      id: 1,
+      slug: '1-test',
+      title: 'История',
+      voiceover: 'Русская озвучка',
+      updateMessage: 'Новая серия',
+      publicationDate: 'Вчера, 23:59',
+    );
+    await pumpTvApp(
+      tester,
+      const SizedBox(width: 650, height: 260, child: CatalogInspectorCopy(anime: rich, catalogPresentation: true)),
+      size: wideTvSize,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Русская озвучка'), findsNothing);
+    expect(tester.widget<CatalogInspectorCopy>(find.byType(CatalogInspectorCopy)).anime.voiceover, 'Русская озвучка');
+    expect(find.text('Новая серия'), findsOneWidget);
+    expect(find.text('•'), findsOneWidget);
+    expect(find.text('Вчера, 23:59'), findsOneWidget);
+    double baseline(String text) {
+      final finder = find.text(text);
+      final context = tester.element(finder);
+      final widget = tester.widget<Text>(finder);
+      final painter = TextPainter(
+        text: TextSpan(text: widget.data, style: DefaultTextStyle.of(context).style.merge(widget.style)),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+        locale: Localizations.maybeLocaleOf(context),
+      )..layout(maxWidth: tester.getSize(finder).width);
+      final result = tester.getTopLeft(finder).dy + painter.computeDistanceToActualBaseline(TextBaseline.alphabetic);
+      painter.dispose();
+      return result;
+    }
+
+    expect(baseline('Новая серия'), closeTo(baseline('Вчера, 23:59'), 0.01));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await pumpTvApp(
+      tester,
+      const SizedBox(
+        width: 650,
+        height: 260,
+        child: CatalogInspectorCopy(
+          anime: AnimeSummary(id: 1, slug: '1-test', title: 'История', publicationDate: 'Вчера, 23:59'),
+          catalogPresentation: true,
+        ),
+      ),
+      size: wideTvSize,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Вчера, 23:59'), findsOneWidget);
+    expect(find.text('•'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await pumpTvApp(
+      tester,
+      const SizedBox(
+        width: 650,
+        height: 260,
+        child: CatalogInspectorCopy(
+          anime: AnimeSummary(
+            id: 1,
+            slug: '1-test',
+            title: 'История',
+            voiceover: 'Японская озвучка',
+            updateMessage: 'Новая серия',
+          ),
+          catalogPresentation: true,
+        ),
+      ),
+      size: wideTvSize,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Японская озвучка'), findsOneWidget);
+    expect(find.text('Новая серия'), findsOneWidget);
+    expect(find.text('•'), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await pumpTvApp(
+      tester,
+      const SizedBox(width: 650, height: 260, child: CatalogInspectorCopy(anime: rich)),
+      size: wideTvSize,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Русская озвучка'), findsOneWidget);
+    expect(find.text('Вчера, 23:59'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
   testWidgets('TV inspector presents a valid rating without an outlined metadata badge', (tester) async {
     final semantics = tester.ensureSemantics();
     const anime = AnimeSummary(id: 1, slug: '1-first', title: 'Первый тайтл', rating: 8.7);

@@ -34,8 +34,9 @@ Future<void> _key(WidgetTester tester, LogicalKeyboardKey key, [int count = 1]) 
 
 Future<void> _focusSortFromPoster(WidgetTester tester) async {
   await _key(tester, LogicalKeyboardKey.arrowUp);
-  expect(focusedControlLabel(tester), 'Смотреть');
-  await _key(tester, LogicalKeyboardKey.arrowRight);
+  if (focusedControlLabel(tester) != 'Сортировка') {
+    await _key(tester, LogicalKeyboardKey.arrowRight);
+  }
   expect(focusedControlLabel(tester), 'Сортировка');
 }
 
@@ -51,7 +52,8 @@ Future<void> _applyTitle(WidgetTester tester) async {
   await _key(tester, LogicalKeyboardKey.select);
 }
 
-Finder _sortChoice(String label) => find.byWidgetPredicate((widget) => widget is TvChoiceTile && widget.label == label);
+Finder _sortChoice(String label) =>
+    find.byWidgetPredicate((widget) => widget is AppChoiceTile && widget.label == label);
 
 Tristate _sortChoiceSelected(WidgetTester tester, String label) => tester.semantics
     .simulatedAccessibilityTraversal()
@@ -68,9 +70,9 @@ Future<void> _openSortWithPopularityDraft(WidgetTester tester) async {
   await _key(tester, LogicalKeyboardKey.select);
   expect(find.byType(CatalogSortSheet), findsOneWidget);
   expect(FocusManager.instance.primaryFocus?.debugLabel, 'sort-option-0');
-  expect(tester.widget<TvChoiceTile>(_sortChoice('По дате')).selected, isTrue);
+  expect(tester.widget<AppChoiceTile>(_sortChoice('По дате')).selected, isTrue);
   expect(_sortChoiceSelected(tester, 'По дате'), Tristate.isTrue);
-  expect(tester.widget<TvChoiceTile>(_sortChoice('По популярности')).selected, isFalse);
+  expect(tester.widget<AppChoiceTile>(_sortChoice('По популярности')).selected, isFalse);
   await _key(tester, LogicalKeyboardKey.arrowDown);
   await _key(tester, LogicalKeyboardKey.select);
   expect(FocusManager.instance.primaryFocus?.debugLabel, 'sort-option-1');
@@ -79,9 +81,9 @@ Future<void> _openSortWithPopularityDraft(WidgetTester tester) async {
 void _expectUnsavedPopularityDraft(WidgetTester tester, FakeCatalogBrowseRepository repository, {required int option}) {
   expect(find.byType(CatalogSortSheet), findsOneWidget);
   expect(FocusManager.instance.primaryFocus?.debugLabel, 'sort-option-$option');
-  expect(tester.widget<TvChoiceTile>(_sortChoice('По популярности')).selected, isTrue);
+  expect(tester.widget<AppChoiceTile>(_sortChoice('По популярности')).selected, isTrue);
   expect(_sortChoiceSelected(tester, 'По популярности'), Tristate.isTrue);
-  expect(tester.widget<TvChoiceTile>(_sortChoice('По убыванию')).selected, isTrue);
+  expect(tester.widget<AppChoiceTile>(_sortChoice('По убыванию')).selected, isTrue);
   expect(repository.requests, hasLength(1));
   expect(tester.getSize(find.byKey(const ValueKey('catalog-navigation-rail'))).width, 72);
 }
@@ -111,6 +113,46 @@ void _expectDefaultSortRestored(FakeCatalogBrowseRepository repository) {
 }
 
 void main() {
+  testWidgets('mobile landscape shows criteria beside direction and preserves apply and cancel request counts', (
+    tester,
+  ) async {
+    final repository = FakeCatalogBrowseRepository(
+      load: (_, page) => const FakeCatalogScreenRepository().getPage(page),
+    );
+    await pumpMobileApp(
+      tester,
+      CatalogScreen(filter: comedyFilter, onAnimeTap: (_) => fail('Unexpected anime selection')),
+      size: const Size(844, 390),
+      wrapInScaffold: false,
+      overrides: [catalogBrowseRepositoryProvider.overrideWithValue(repository)],
+    );
+    await tester.pumpAndSettle();
+    Future<void> choose(String label) async {
+      final choice = _sortChoice(label);
+      await tester.ensureVisible(choice);
+      await tester.tap(choice);
+      await tester.pumpAndSettle();
+    }
+
+    await tester.tap(find.byKey(const ValueKey('catalog-sort')));
+    await tester.pumpAndSettle();
+    expect(
+      tester.getTopLeft(_sortChoice('Сначала новые')).dx,
+      greaterThan(tester.getTopLeft(_sortChoice('По дате')).dx),
+    );
+    expect(repository.requests, hasLength(1));
+    await choose('По популярности');
+    await choose('По возрастанию');
+    await choose('Применить');
+    expect(repository.sorts.last, (criterion: CatalogSortCriterion.popularity, ascending: true));
+    expect(repository.requests, hasLength(2));
+    await tester.tap(find.byKey(const ValueKey('catalog-sort')));
+    await tester.pumpAndSettle();
+    await choose('По дате');
+    await choose('Отмена');
+    expect(repository.requests, hasLength(2));
+    expect(tester.takeException(), isNull);
+  });
   for (final size in [compactTvSize, wideTvSize, const Size(390, 844)]) {
     testWidgets('sort draft, cancel, apply, same selection and focus at $size', (tester) async {
       final repository = FakeCatalogBrowseRepository(
@@ -145,7 +187,7 @@ void main() {
       final appliedSummary = find.text('По алфавиту · А → Я').evaluate().length;
       await _key(tester, LogicalKeyboardKey.select);
       expect(FocusManager.instance.primaryFocus?.debugLabel, 'sort-option-4');
-      expect(tester.widget<TvChoiceTile>(_sortChoice('По алфавиту')).selected, isTrue);
+      expect(tester.widget<AppChoiceTile>(_sortChoice('По алфавиту')).selected, isTrue);
       await _key(tester, LogicalKeyboardKey.arrowDown, 3);
       await _key(tester, LogicalKeyboardKey.select);
       expect(repository.requests.length, 2);
@@ -234,8 +276,8 @@ void main() {
     expect(repository.requests, hasLength(2));
     expect(FocusManager.instance.primaryFocus?.debugLabel, 'Сортировка');
     await _key(tester, LogicalKeyboardKey.select);
-    expect(tester.widget<TvChoiceTile>(_sortChoice('По популярности')).selected, isTrue);
-    expect(tester.widget<TvChoiceTile>(_sortChoice('По убыванию')).selected, isTrue);
+    expect(tester.widget<AppChoiceTile>(_sortChoice('По популярности')).selected, isTrue);
+    expect(tester.widget<AppChoiceTile>(_sortChoice('По убыванию')).selected, isTrue);
     await _key(tester, LogicalKeyboardKey.arrowDown, 6);
     await _key(tester, LogicalKeyboardKey.select);
     await tester.pumpAndSettle();

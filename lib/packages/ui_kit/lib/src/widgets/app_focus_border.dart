@@ -13,6 +13,7 @@ class AppFocusBorder extends StatelessWidget {
     this.color = AppPalette.focusOutline,
     this.restingColor = Colors.transparent,
     this.width = AppSizes.focusStroke,
+    this.immediateStroke = false,
     super.key,
   });
 
@@ -23,6 +24,9 @@ class AppFocusBorder extends StatelessWidget {
   final Color color;
   final Color restingColor;
   final double width;
+
+  /// Switches the stroke immediately and removes the glow as soon as focus leaves.
+  final bool immediateStroke;
 
   @override
   Widget build(BuildContext context) {
@@ -35,6 +39,7 @@ class AppFocusBorder extends StatelessWidget {
             restingColor: restingColor,
             radius: radius,
             width: width,
+            immediateStroke: immediateStroke,
             child: child,
           )
         : ListenableBuilder(
@@ -45,6 +50,7 @@ class AppFocusBorder extends StatelessWidget {
               restingColor: restingColor,
               radius: radius,
               width: width,
+              immediateStroke: immediateStroke,
               child: child,
             ),
           );

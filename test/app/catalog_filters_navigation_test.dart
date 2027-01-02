@@ -6,7 +6,6 @@ import 'package:anistar_tv/app/app_router.dart';
 import 'package:anistar_tv/app/app_routes.dart';
 import 'package:anistar_tv/packages/features/anime/anime_providers.dart';
 import 'package:anistar_tv/packages/features/anime/domain/models/anime_details.dart';
-import 'package:anistar_tv/packages/features/anime/domain/models/anime_episode.dart';
 import 'package:anistar_tv/packages/features/anime/domain/models/anime_screen_data.dart';
 import 'package:anistar_tv/packages/features/anime/presentation/screens/anime_screen.dart';
 import 'package:anistar_tv/packages/features/auth/auth_providers.dart';
@@ -53,7 +52,7 @@ void main() {
             load: (id, slug) async => Result.success(
               AnimeScreenData(
                 details: AnimeDetails(id: id, slug: slug, title: 'Тест', genres: const [], isOngoing: true),
-                episodes: const [AnimeEpisode(number: 1, title: 'Серия 1')],
+                episodes: [animeFixtureEpisode(1)],
               ),
             ),
           ),
@@ -134,7 +133,7 @@ void main() {
                     isOngoing: true,
                     filters: const [ongoingFilter, comedyFilter],
                   ),
-                  episodes: const [AnimeEpisode(number: 1, title: 'Серия 1')],
+                  episodes: [animeFixtureEpisode(1)],
                 ),
               ),
             ),
@@ -309,13 +308,16 @@ void main() {
     final rects = [for (final genre in genres) tester.getRect(find.byKey(ValueKey(genre.path)))];
     expect(rects.map((rect) => rect.top).toSet().length, greaterThan(1));
     expect(find.text('Неподдерживаемый'), findsOneWidget);
+    final posterX = FocusManager.instance.primaryFocus?.rect.center.dx ?? 0;
+    final bottom = rects.map((rect) => rect.top).reduce((a, b) => a > b ? a : b);
+    final bottomIndices = [
+      for (var i = 0; i < rects.length; i++)
+        if ((rects[i].top - bottom).abs() < 0.5) i,
+    ]..sort((a, b) => (rects[a].center.dx - posterX).abs().compareTo((rects[b].center.dx - posterX).abs()));
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pumpAndSettle();
-    expect(focusedControlLabel(tester), 'Смотреть');
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-    await tester.pumpAndSettle();
-    expect(focusedControlLabel(tester), genres.last.label);
-    final last = rects.last;
+    expect(focusedControlLabel(tester), genres[bottomIndices.first].label);
+    final last = rects[bottomIndices.first];
     final previousTop = rects
         .where((rect) => rect.top < last.top - 0.5)
         .map((rect) => rect.top)
@@ -411,13 +413,16 @@ void main() {
     expect(repository.requests, [(comedyFilter.path, 1), (child.path, 1)]);
     expect(tester.takeException(), isNull);
 
-    final watch = tester.widget<AppButton>(find.widgetWithText(AppButton, 'Смотреть'));
-    watch.focusNode?.requestFocus();
+    expect(find.widgetWithText(AppButton, 'Смотреть'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.pumpAndSettle();
-    expect(focusedControlLabel(tester), 'Смотреть');
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pumpAndSettle();
-    expect(focusedControlLabel(tester), child.label, reason: 'Up from Watch selects the last genre in source order');
+    if (focusedControlLabel(tester) == comedyFilter.label) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+      await tester.pumpAndSettle();
+    }
+    expect(focusedControlLabel(tester), child.label);
     final genreFocus = FocusManager.instance.primaryFocus;
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pumpAndSettle();

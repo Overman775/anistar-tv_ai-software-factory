@@ -17,6 +17,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:ui_kit/ui_kit.dart';
 
 import '../../../../../mocks/features/anime/fake_anime_screen_repository.dart';
+import '../../../../../mocks/features/player/fake_playback_repository.dart';
 import '../../../../../support/test_app.dart';
 
 // Widget state and layout are sampled again after each gesture and network response.
@@ -36,10 +37,10 @@ final _data = AnimeScreenData(
     voiceover: 'Озвучивание: AniStar',
     description: List.filled(8, 'История о семье, дружбе и неожиданных приключениях.').join(' '),
   ),
-  episodes: const [
-    AnimeEpisode(number: 1, title: 'Серия 1'),
-    AnimeEpisode(number: 3, title: 'Длинное название третьей серии'),
-    AnimeEpisode(number: 5, title: 'Серия 5'),
+  episodes: [
+    animeFixtureEpisode(1),
+    animeFixtureEpisode(3, title: 'Длинное название третьей серии'),
+    animeFixtureEpisode(5),
   ],
 );
 
@@ -83,29 +84,51 @@ void main() {
       expect(find.bySemanticsLabel('Подробнее'), findsNothing);
       semantics.dispose();
       final detailsRect = tester.getRect(detailsBox);
+      if (authenticated) {
+        expect(tester.getTopLeft(favoriteSlot).dy, wraps ? greaterThan(detailsRect.top) : detailsRect.top);
+      }
       final heading = find.text('Серии');
-      final loadingHeading = tester.getTopLeft(heading);
+      final scrollable = find.byType(Scrollable).first;
+      final loadingPosition = tester.state<ScrollableState>(scrollable).position;
+      await tester.scrollUntilVisible(heading, 120, scrollable: scrollable);
+      await tester.pumpAndSettle();
+      final loadingHeadingY = tester.getTopLeft(heading).dy + loadingPosition.pixels;
       final firstPlaceholder = find
           .descendant(
             of: find.byWidgetPredicate((widget) => widget is Semantics && widget.properties.label == 'Загрузка серий'),
             matching: find.byType(TvSkeletonBox),
           )
           .first;
-      final loadingEpisodeY = tester.getTopLeft(firstPlaceholder).dy;
-      if (authenticated) {
-        expect(tester.getTopLeft(favoriteSlot).dy, wraps ? greaterThan(detailsRect.top) : detailsRect.top);
-      }
-
+      await tester.scrollUntilVisible(firstPlaceholder, 120, scrollable: scrollable);
+      await tester.pumpAndSettle();
+      final loadingEpisodeY = tester.getTopLeft(firstPlaceholder).dy + loadingPosition.pixels;
       pending.complete(Result.success(_data));
       await tester.pumpAndSettle();
-      expect(tester.getTopLeft(heading), loadingHeading);
-      expect(tester.getTopLeft(find.byKey(const ValueKey('mobile-episode-5'))).dy, loadingEpisodeY);
+      final readyScrollable = find.byType(Scrollable).first;
+      final readyPosition = tester.state<ScrollableState>(readyScrollable).position;
+      await tester.scrollUntilVisible(heading, 120, scrollable: readyScrollable);
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(heading).dy + readyPosition.pixels, closeTo(loadingHeadingY, 0.01));
+      final firstEpisode = find.byKey(ValueKey('mobile-episode-${playbackFixtureKey(5)}'));
+      await tester.scrollUntilVisible(firstEpisode, 120, scrollable: readyScrollable);
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(firstEpisode).dy + readyPosition.pixels, closeTo(loadingEpisodeY, 0.01));
       final readyDetails = find.widgetWithText(AppButton, 'Подробнее');
+      await tester.scrollUntilVisible(readyDetails, -120, scrollable: readyScrollable);
+      await tester.pumpAndSettle();
       expect(readyDetails.hitTestable(), findsOneWidget);
-      expect(tester.getRect(readyDetails), detailsRect);
+      expect(tester.getRect(readyDetails).shift(Offset(0, readyPosition.pixels)), detailsRect);
+      expect(tester.getSize(readyDetails).height, greaterThanOrEqualTo(48));
       if (authenticated) {
         final favoriteButton = find.byKey(const ValueKey('favorite-button-1'));
-        expect(tester.getTopLeft(favoriteButton).dy, wraps ? greaterThan(detailsRect.top) : detailsRect.top);
+        await tester.scrollUntilVisible(favoriteButton, 120, scrollable: readyScrollable);
+        await tester.pumpAndSettle();
+        expect(
+          tester.getTopLeft(favoriteButton).dy + readyPosition.pixels,
+          wraps ? greaterThan(detailsRect.top) : detailsRect.top,
+        );
+        expect(tester.getSize(favoriteButton).height, greaterThanOrEqualTo(48));
+        expect(favoriteButton.hitTestable(), findsOneWidget);
       }
       expect(tester.takeException(), isNull);
     });
@@ -124,7 +147,7 @@ void main() {
       ],
     );
     await tester.pumpAndSettle();
-    final episode = find.byKey(const ValueKey('mobile-episode-1'));
+    final episode = find.byKey(ValueKey('mobile-episode-${playbackFixtureKey(1)}'));
     await tester.scrollUntilVisible(episode, 150, scrollable: find.byType(Scrollable).first);
     await tester.pumpAndSettle();
     expect(episode.hitTestable(), findsOneWidget);
@@ -152,19 +175,19 @@ void main() {
     );
     await tester.pumpAndSettle();
     final content = find.byType(MobileAnimeContent);
-    final scroll = find.descendant(of: content, matching: find.byType(ListView));
+    final scroll = find.descendant(of: content, matching: find.byType(CustomScrollView));
     await tester.tap(find.text('Подробнее'));
     await tester.pumpAndSettle();
     final original = tester.widget<MobileAnimeContent>(content);
     final snapshots = ProviderScope.containerOf(tester.element(content)).read(animeKnownEpisodesProvider);
-    expect(snapshots.available(1, 'test').map((episode) => episode.number), [5, 3, 1]);
+    expect(snapshots.available(1, 'test').map((episode) => episode.number), [1, 3, 5]);
     expect(original.expanded, isTrue);
     final position = tester.state<ScrollableState>(find.byType(Scrollable).first).position;
     await _pullAnime(tester, scroll);
     expect(calls, 2);
     expect(snapshots.available(1, 'test'), isEmpty);
     expect(find.byType(RefreshProgressIndicator), findsOneWidget);
-    expect(tester.widget<MobileAnimeContent>(content).data, same(original.data));
+    expect(tester.widget<MobileAnimeContent>(content).data.details, same(original.data.details));
     await _pullAnime(tester, scroll);
     final activeRefresh = tester.widget<MobileAnimeContent>(content).onRefresh();
     expect(tester.widget<MobileAnimeContent>(content).onRefresh(), same(activeRefresh));
@@ -177,7 +200,7 @@ void main() {
     expect(find.byType(RefreshProgressIndicator), findsNothing);
     expect(find.textContaining('Не удалось обновить аниме.'), findsOneWidget);
     expect(snapshots.available(1, 'test'), isEmpty);
-    expect(tester.widget<MobileAnimeContent>(content).data, same(original.data));
+    expect(tester.widget<MobileAnimeContent>(content).data.details, same(original.data.details));
     expect(tester.widget<MobileAnimeContent>(content).expanded, isTrue);
     expect(position.pixels, 120);
     position.jumpTo(0);
@@ -190,14 +213,14 @@ void main() {
           details: _data.details,
           episodes: [
             ..._data.episodes,
-            const AnimeEpisode(number: 7, title: 'Новая серия'),
+            animeFixtureEpisode(7, title: 'Новая серия'),
           ],
         ),
       ),
     );
     await tester.pumpAndSettle();
     expect(calls, 3);
-    expect(snapshots.available(1, 'test').map((episode) => episode.number), [7, 5, 3, 1]);
+    expect(snapshots.available(1, 'test').map((episode) => episode.number), [1, 3, 5, 7]);
     expect(tester.widget<MobileAnimeContent>(content).episodes.first.number, 7);
     expect(tester.widget<MobileAnimeContent>(content).expanded, isTrue);
     expect(position.pixels, 0);
@@ -209,10 +232,7 @@ void main() {
   testWidgets('mobile anime pull refresh on a short landscape list keeps disclosure usable', (tester) async {
     var calls = 0;
     final pending = Completer<Result<AnimeScreenData, Failure>>();
-    final data = AnimeScreenData(
-      details: _data.details,
-      episodes: const [AnimeEpisode(number: 1, title: 'Серия 1')],
-    );
+    final data = AnimeScreenData(details: _data.details, episodes: [animeFixtureEpisode(1)]);
     await pumpMobileApp(
       tester,
       const AnimeScreen(animeId: 1, slug: 'test', fallbackTitle: _title, onEpisodeTap: _ignoreEpisode),
@@ -232,11 +252,18 @@ void main() {
       ],
     );
     await tester.pumpAndSettle();
-    await _pullAnime(tester, find.byType(ListView));
+    await _pullAnime(tester, find.byType(CustomScrollView));
     expect(calls, 2);
-    expect(find.text('Подробнее').hitTestable(), findsOneWidget);
+    final details = find.text('Подробнее');
+    await tester.scrollUntilVisible(details, 120, scrollable: find.byType(Scrollable).first);
+    await tester.pump();
+    expect(details.hitTestable(), findsOneWidget);
+    await tester.tap(details);
+    await tester.pump();
+    expect(tester.widget<MobileAnimeContent>(find.byType(MobileAnimeContent)).expanded, isTrue);
     pending.complete(Result.success(data));
     await tester.pumpAndSettle();
+    expect(tester.widget<MobileAnimeContent>(find.byType(MobileAnimeContent)).expanded, isTrue);
     expect(tester.takeException(), isNull);
   });
 
@@ -260,7 +287,7 @@ void main() {
       ],
     );
     await tester.pumpAndSettle();
-    await _pullAnime(tester, find.byType(ListView));
+    await _pullAnime(tester, find.byType(CustomScrollView));
     expect(calls, 2);
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
@@ -297,7 +324,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(calls, 2);
     expect(find.text(_title), findsOneWidget);
-    expect(find.byKey(const ValueKey('mobile-episode-5')), findsOneWidget);
+    expect(find.byKey(ValueKey('mobile-episode-${playbackFixtureKey(5)}')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -325,7 +352,7 @@ void main() {
     final content = find.byType(MobileAnimeContent);
     expect(tester.widget<MobileAnimeContent>(content).filterActions, isNull);
     final scrollable = find.descendant(of: content, matching: find.byType(Scrollable));
-    final third = find.byKey(const ValueKey('mobile-episode-3'));
+    final third = find.byKey(ValueKey('mobile-episode-${playbackFixtureKey(3)}'));
     await tester.scrollUntilVisible(third, 150, scrollable: scrollable);
     await tester.ensureVisible(third);
     await tester.tap(third);
@@ -341,7 +368,7 @@ void main() {
     await tester.ensureVisible(chip);
     await tester.tap(chip);
     expect(selected?.path, '/anime/comedy/');
-    final episode = find.byKey(const ValueKey('mobile-episode-5'));
+    final episode = find.byKey(ValueKey('mobile-episode-${playbackFixtureKey(5)}'));
     await tester.scrollUntilVisible(episode, 200, scrollable: scrollable);
     await tester.ensureVisible(episode);
     await tester.pumpAndSettle();
@@ -391,22 +418,18 @@ void main() {
     final otherLabel = find.text(other);
     await tester.scrollUntilVisible(find.text('Смотреть также'), 140, scrollable: scrollable);
     await tester.pumpAndSettle();
-    final currentTarget = find.ancestor(of: currentLabel, matching: find.byType(TvFocusable));
     final otherTarget = find.ancestor(of: otherLabel, matching: find.byType(TvFocusable));
-    final currentRect = tester.getRect(currentTarget);
     final otherRect = tester.getRect(otherTarget);
-    expect(currentTarget.hitTestable(), findsOneWidget);
+    expect(find.ancestor(of: currentLabel, matching: find.byType(TvFocusable)), findsNothing);
+    expect(currentLabel.hitTestable(), findsOneWidget);
     expect(otherTarget.hitTestable(), findsOneWidget);
-    expect(currentRect.height, greaterThanOrEqualTo(48));
     expect(otherRect.height, greaterThanOrEqualTo(48));
-    expect(otherRect.top - currentRect.bottom, 8);
     expect(tester.getSize(otherLabel).height, greaterThan(40));
     expect(tester.widget<Text>(otherLabel).maxLines, isNull);
     expect(find.descendant(of: otherTarget, matching: find.byType(AppIcon)), findsNothing);
-    await tester.tapAt(currentRect.bottomCenter + const Offset(0, -4));
+    await tester.tap(currentLabel);
     await tester.pumpAndSettle();
     expect(opened, isEmpty);
-    expect(tester.widget<TvFocusable>(currentTarget).focusNode?.hasFocus, isTrue);
     final otherEdge = tester.getRect(otherTarget).topCenter + const Offset(0, 4);
     await tester.tapAt(otherEdge);
     await tester.pumpAndSettle();
@@ -452,13 +475,22 @@ void main() {
               prepare: (tester) async {
                 await tester.pumpAndSettle();
                 expect(tester.takeException(), isNull);
-                if (!loading && profile == GoldenProfile.phoneLandscape && textScale == GoldenTextScale.large) {
-                  expect(find.text('Подробнее').hitTestable(), findsOneWidget);
-                }
               },
             );
             if (!loading) {
-              final episode = find.byKey(const ValueKey('mobile-episode-5'));
+              if (profile == GoldenProfile.phoneLandscape && textScale == GoldenTextScale.large) {
+                final details = find.text('Подробнее');
+                await tester.scrollUntilVisible(details, 160, scrollable: find.byType(Scrollable).first);
+                await tester.pumpAndSettle();
+                expect(details.hitTestable(), findsOneWidget);
+                await tester.tap(details);
+                await tester.pumpAndSettle();
+                expect(tester.widget<MobileAnimeContent>(find.byType(MobileAnimeContent)).expanded, isTrue);
+                await tester.tap(details);
+                await tester.pumpAndSettle();
+                expect(tester.widget<MobileAnimeContent>(find.byType(MobileAnimeContent)).expanded, isFalse);
+              }
+              final episode = find.byKey(ValueKey('mobile-episode-${playbackFixtureKey(5)}'));
               await tester.scrollUntilVisible(episode, 200, scrollable: find.byType(Scrollable).first);
               await tester.pumpAndSettle();
               expect(episode.hitTestable(), findsOneWidget);

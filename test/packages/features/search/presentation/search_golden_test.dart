@@ -163,7 +163,7 @@ void main() {
               final recent = find.byKey(const ValueKey('search-recent-0'));
               _expectAction(tester, recent, 'Наруто');
               _expectAction(tester, find.byKey(const ValueKey('search-remove-0')), 'Удалить запрос Наруто');
-              _expectAction(tester, find.widgetWithText(TextButton, 'Очистить'), 'Очистить');
+              _expectAction(tester, find.widgetWithText(TextButton, 'Очистить всё'), 'Очистить всё');
               await tester.tap(find.byKey(const ValueKey('search-remove-1')));
               await settle();
               expect(find.byKey(const ValueKey('search-recent-1')), findsNothing);

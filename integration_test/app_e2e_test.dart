@@ -14,6 +14,7 @@ import 'package:anistar_tv/packages/features/catalog/presentation/screens/genres
 import 'package:anistar_tv/packages/features/catalog/presentation/widgets/anime_card.dart';
 import 'package:anistar_tv/packages/features/catalog/presentation/widgets/catalog_navigation_rail.dart';
 import 'package:anistar_tv/packages/features/player/presentation/screens/player_screen.dart';
+import 'package:anistar_tv/packages/features/player/presentation/widgets/player_seek_bar.dart';
 import 'package:anistar_tv/packages/features/player/presentation/widgets/player_view.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -617,6 +618,8 @@ void main() {
     await E2eHarness.waitFor(tester, () => find.text('SD 360p').evaluate().isNotEmpty, 'remote chooser');
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     await E2eHarness.waitFor(tester, () => find.text('SD 360p').evaluate().isEmpty, 'cancel chooser');
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'Качество');
+    await RemoteControls.focusPlay(tester);
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await E2eHarness.waitFor(tester, () => !player.value.isPlaying, 'remote pause after cancellation');
     expect(identical(player, E2eHarness.requirePlayer(tester)), isTrue);
@@ -630,6 +633,7 @@ void main() {
     expect(player.value.isPlaying, isTrue);
     await tester.sendKeyEvent(LogicalKeyboardKey.mediaPause);
     await E2eHarness.waitFor(tester, () => !player.value.isPlaying, 'dedicated media pause');
+    await RemoteControls.focusTimeline(tester);
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await E2eHarness.waitFor(tester, () => player.value.position.inSeconds >= 10, 'remote seek after cancellation');
     await RemoteControls.backToEpisodes(tester);
@@ -646,10 +650,11 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.mediaPause);
     await E2eHarness.waitFor(tester, () => !player.value.isPlaying, 'pause for seek hold');
     await player.seekTo(const Duration(seconds: 15));
+    await RemoteControls.focusTimeline(tester);
     await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowLeft);
     await E2eHarness.waitFor(
       tester,
-      () => tester.widget<Slider>(find.byType(Slider)).value == 0,
+      () => tester.widget<PlayerSeekBar>(find.byType(PlayerSeekBar)).value.value.target == Duration.zero,
       'held rewind preview to start',
     );
     expect(player.value.position, const Duration(seconds: 15), reason: 'hold must not seek native video');
@@ -663,12 +668,7 @@ void main() {
     await E2eHarness.waitFor(tester, () => player.value.position.inSeconds == 10, 'one short seek step');
     await tester.pump(const Duration(milliseconds: 800));
     expect(player.value.position.inSeconds, 10, reason: 'release stops native repeat');
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-    await E2eHarness.waitFor(
-      tester,
-      () => FocusManager.instance.primaryFocus?.debugLabel == 'Пауза / воспроизведение',
-      'play focus',
-    );
+    await RemoteControls.focusPlay(tester);
     await tester.pump(const Duration(seconds: 5));
     expect(_controlsVisible(tester), isTrue, reason: 'paused controls stay visible');
     await player.seekTo(Duration.zero);
@@ -677,7 +677,7 @@ void main() {
     await E2eHarness.waitFor(tester, () => !_controlsVisible(tester), 'hide after play focus');
     await E2eHarness.waitFor(tester, () => FocusManager.instance.primaryFocus?.debugLabel == 'Видео', 'hidden focus');
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-    await E2eHarness.waitFor(tester, () => FocusManager.instance.primaryFocus?.debugLabel == 'К сериям', 'Back focus');
+    await E2eHarness.waitFor(tester, () => FocusManager.instance.primaryFocus?.debugLabel == 'Серии', 'episodes focus');
     await tester.pump(const Duration(seconds: 3));
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     await tester.pump(const Duration(seconds: 2));
@@ -689,7 +689,10 @@ void main() {
     await tester.pump(const Duration(milliseconds: 600));
     await tester.binding.handlePopRoute();
     await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowLeft);
-    await E2eHarness.waitFor(tester, () => find.byType(PlayerScreen).evaluate().isEmpty, 'Back during hold');
+    await tester.pump();
+    expect(find.byType(PlayerScreen), findsOneWidget, reason: 'first Back cancels active hold');
+    await tester.binding.handlePopRoute();
+    await E2eHarness.waitFor(tester, () => find.byType(PlayerScreen).evaluate().isEmpty, 'second Back closes player');
     await E2eHarness.expectScreenAwake(tester, false);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -744,6 +747,7 @@ void main() {
     expect(player.formatHint, VideoFormat.hls);
     expect(player.dataSource, endsWith('720.mp4'));
     expect(player.value.size.height, 720);
+    await RemoteControls.focusTimeline(tester);
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await E2eHarness.waitFor(tester, () => player.value.position.inSeconds >= 10, 'remote seek');
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
@@ -765,11 +769,12 @@ void main() {
     expect(player.value.size.height, 360);
     expect(player.value.isPlaying, isFalse);
     expect((player.value.position - pausedPosition).abs(), lessThan(const Duration(seconds: 2)));
+    await RemoteControls.focusPlay(tester);
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     await E2eHarness.waitFor(tester, () => player.value.isPlaying, 'resume');
     await RemoteControls.openEpisodes(tester);
     await E2eHarness.waitFor(tester, () => find.text('Серия 2').evaluate().isNotEmpty, 'episode dialog');
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     await tester.sendKeyEvent(LogicalKeyboardKey.select);
     final firstEpisode = player;
     await E2eHarness.waitFor(

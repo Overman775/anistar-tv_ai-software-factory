@@ -7,6 +7,7 @@ import 'package:anistar_tv/packages/features/catalog/domain/models/anime_summary
 import 'package:anistar_tv/packages/features/catalog/domain/models/catalog_filter.dart';
 import 'package:anistar_tv/packages/features/catalog/presentation/mobile/mobile_anime_card.dart';
 import 'package:anistar_tv/packages/features/catalog/presentation/screens/catalog_screen.dart';
+import 'package:anistar_tv/packages/features/catalog/presentation/widgets/catalog_layout.dart';
 import 'package:anistar_tv/packages/features/favorites/favorites_providers.dart';
 import 'package:anistar_tv/packages/features/home/presentation/screens/home_screen.dart';
 import 'package:core/data.dart';
@@ -58,6 +59,37 @@ void main() {
   final genresDestination = destinations.at(3);
   final firstCard = find.byKey(const ValueKey(1));
   final longCatalogOverride = catalogRepositoryProvider.overrideWithValue(longMobileCatalog());
+
+  test('default mobile layout retains the existing search column limits', () {
+    expect(CatalogLayout.mobileColumnCount(328, 1, landscape: false), 2);
+    expect(CatalogLayout.mobileColumnCount(796, 1, landscape: true), 4);
+    expect(CatalogLayout.mobileColumnCount(772, 1, landscape: false), 2);
+  });
+
+  for (final (size, scale, columns) in <(Size, double, int)>[
+    (const Size(360, 800), 1, 2),
+    (const Size(390, 844), 1, 2),
+    (const Size(820, 1180), 1, 4),
+    (const Size(844, 390), 1, 5),
+    (const Size(320, 844), 2, 1),
+  ]) {
+    testWidgets('catalog uses $columns columns at $size and text scale $scale', (tester) async {
+      await pumpMobileApp(
+        tester,
+        const CatalogScreen(onAnimeTap: ignoreAnimeTap),
+        size: size,
+        textScale: scale,
+        wrapInScaffold: false,
+        overrides: [longCatalogOverride],
+      );
+      await tester.pumpAndSettle();
+      final grid = tester.widget<SliverGrid>(find.byType(SliverGrid));
+      final delegate = grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
+      expect(delegate.crossAxisCount, columns);
+      expect(find.byType(MobileAnimeCard), findsWidgets);
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   // Pumps must execute after each gesture; geometry must be sampled again after layout.
   // These stateful operations cannot be replaced with a cached return value.
@@ -299,7 +331,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('mobile tabs retain catalog scroll while section return refreshes site state', (tester) async {
+  testWidgets('mobile tabs retain catalog scroll and data on section return', (tester) async {
     final requests = <int>[];
     final favorites = FakeFavoritesRepository()..ids.add(101);
     await pumpMobileApp(
@@ -353,12 +385,12 @@ void main() {
     expect(controller.offset, offset);
     // System Back must also reveal the header on the restored destination.
     expect(visibleAccount, findsOneWidget);
-    expect(requests, [1, 1]);
+    expect(requests, [1]);
     expect(favorites.pages, [1]);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('mobile catalog requests continuation only below 500dp remaining', (tester) async {
+  testWidgets('mobile catalog requests continuation at 400dp remaining', (tester) async {
     final requests = <int>[];
     final firstPage = await longMobileCatalog().getPage(1);
     final items = firstPage.when(
@@ -383,20 +415,18 @@ void main() {
     await tester.pumpAndSettle();
     final controller = mobileCatalogController(tester, catalogScroll);
     final position = controller.position;
-    controller.jumpTo(position.maxScrollExtent - 500);
+    controller.jumpTo(position.maxScrollExtent - 401);
     await tester.pumpAndSettle();
-    expect(position.extentAfter, 500);
+    expect(position.extentAfter, 401);
     expect(requests, [1]);
-    controller.jumpTo(position.maxScrollExtent - 499);
-    expect(position.extentAfter, 499);
+    controller.jumpTo(position.maxScrollExtent - 400);
+    expect(position.extentAfter, 400);
     await tester.pumpAndSettle();
     expect(requests, [1, 2]);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('two mobile catalog pages keep their scroll and fresh favorite flags after section return', (
-    tester,
-  ) async {
+  testWidgets('two mobile catalog pages keep their scroll and data after section return', (tester) async {
     var favoriteOnSite = false;
     final requests = <int>[];
     await pumpMobileApp(
@@ -447,9 +477,9 @@ void main() {
     expect(controller.offset, offset);
     final returnedMetrics = readMetrics();
     expect(returnedMetrics.maxScrollExtent + returnedMetrics.viewportDimension, contentExtent);
-    expect(requests, [1, 2, 1, 2]);
+    expect(requests, [1, 2]);
     final secondPage = tester.widget<MobileAnimeCard>(find.byKey(const ValueKey(13)));
-    expect(secondPage.anime.isFavorite, isTrue);
+    expect(secondPage.anime.isFavorite, isFalse);
     expect(tester.takeException(), isNull);
   });
 

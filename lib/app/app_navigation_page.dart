@@ -2,8 +2,10 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:ui_kit/ui_kit.dart';
 
+import '../packages/features/player/domain/models/playback_session.dart';
+
 /// Fades the player route without transforming its video surface.
-class AppNavigationPage extends CustomTransitionPage<void> {
+class AppNavigationPage extends CustomTransitionPage<PlayerReturn> {
   AppNavigationPage({required BuildContext context, required LocalKey key, required super.child})
     : super(
         key: key,

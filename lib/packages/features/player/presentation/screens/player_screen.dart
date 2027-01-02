@@ -3,13 +3,16 @@ import 'dart:async';
 import 'package:app_logging/app_logging.dart';
 import 'package:app_logging/providers.dart';
 import 'package:core/data.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:ui_kit/ui_kit.dart';
 import 'package:video_player/video_player.dart';
 
+import '../../../auth/auth_providers.dart';
 import '../../../watch_history/watched_episodes.dart';
+import '../../domain/models/playback_episode.dart';
 import '../../domain/models/playback_failure.dart';
 import '../../domain/models/playback_quality.dart';
 import '../../domain/models/playback_refresh_budget.dart';
@@ -18,32 +21,40 @@ import '../../player_providers.dart';
 import '../playback_quality_label.dart';
 import '../playback_screen_awake.dart';
 import '../player_route_observer.dart';
-import '../player_seek_hold.dart';
+import '../player_seek_coordinator.dart';
+import '../player_seek_queue.dart';
 import '../widgets/player_choices_dialog.dart';
 import '../widgets/player_control_button.dart';
 import '../widgets/player_episode_choices_dialog.dart';
+import '../widgets/player_progress.dart';
 import '../widgets/player_retry_view.dart';
+import '../widgets/player_seek_bar.dart';
 import '../widgets/player_view.dart';
 
 class PlayerScreen extends ConsumerStatefulWidget {
   const PlayerScreen({
     required this.animeId,
-    required this.episodeNumber,
     required this.title,
-    this.onEpisodeChanged,
+    this.episodeNumber,
+    this.episodeKey,
+    this.reversed = true,
+    this.routeToken,
     super.key,
   });
 
   final int animeId;
-  final int episodeNumber;
+  final int? episodeNumber;
+  final String? episodeKey;
   final String title;
-  final ValueChanged<int>? onEpisodeChanged;
+  final bool reversed;
+  final Object? routeToken;
 
   @override
   ConsumerState<PlayerScreen> createState() => _PlayerScreenState();
 }
 
-class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBindingObserver, RouteAware {
+class _PlayerScreenState extends ConsumerState<PlayerScreen>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver, RouteAware {
   late Future<_PlayerData> _future;
   late final Logger _logger;
   late final PlaybackScreenAwake _screenAwake;
@@ -56,44 +67,79 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
   final _controlsFocus = FocusNode(debugLabel: 'Меню видео', skipTraversal: true);
   final _backFocus = FocusNode(debugLabel: 'К сериям');
   final _playFocus = FocusNode(debugLabel: 'Пауза / воспроизведение');
+  final _episodesFocus = FocusNode(debugLabel: 'Серии');
+  final _qualityFocus = FocusNode(debugLabel: 'Качество');
+  final _timelineFocus = FocusNode(debugLabel: 'Позиция видео');
   Timer? _controlsTimer;
-  late final PlayerSeekHold _seekHold;
+  final Stopwatch _seekClock = Stopwatch()..start();
+  PlayerSeekCoordinator? _seekCoordinator;
+  PlayerSeekQueue? _seekQueue;
+  Timer? _seekTimer;
+  late final Ticker _seekTicker;
+  Timer? _seekArmTimer;
+  LogicalKeyboardKey? _seekArmKey;
+  LogicalKeyboardKey? _swallowBackKey;
+  FocusNode? _seekArmFocus;
+  Timer? _edgeTapTimer;
+  Duration? _edgeTapAt;
+  Offset? _edgeTapPosition;
+  int? _edgeTapSide;
+  LogicalKeyboardKey? _seekKey;
   FocusNode? _seekFocus;
-  Duration? _seekTarget;
-  Duration? _seekPreview;
-  Duration? _pendingSeek;
-  VideoPlayerController? _seekingPlayer;
+  final ValueNotifier<PlayerSeekVisual> _seekVisual = ValueNotifier(
+    const PlayerSeekVisual(
+      duration: Duration.zero,
+      target: Duration.zero,
+      shown: Duration.zero,
+      buffered: Duration.zero,
+      enabled: false,
+    ),
+  );
+  bool _seekReducedMotion = false;
   VideoPlayerController? _controller;
   bool _controlsVisible = true;
   bool _disposed = false;
   bool _popped = false;
   bool _isTv = true;
   bool _scrubbing = false;
+  bool _draggingSeek = false;
+  int _seekCaptureGeneration = 0;
   bool _panelOpen = false;
   int _initializationId = 0;
   late int _episodeNumber;
+  String? _episodeKey;
+  int? _legacyNumber;
+  PlayerReturn? _lastReturn;
   PlaybackQuality _quality = PlaybackQuality.high;
   PlaybackSession? _session;
   final PlaybackRefreshBudget _refreshBudget = PlaybackRefreshBudget();
-  final Set<int> _markedEpisodes = {};
+  final Set<String> _markedEpisodes = {};
   late final String? _historyAccount;
+  late final String _origin;
+  late final int? _accessGeneration;
   Duration _resumePosition = Duration.zero;
   bool _resumePlaying = true;
+  int _playIntent = 0;
+  bool _desiredPlaying = true;
 
   @override
   void initState() {
     super.initState();
+    _seekTicker = createTicker(_onSeekFrame);
     _logger = ref.read(loggerProvider);
     _screenAwake = PlaybackScreenAwake(_logger);
-    _seekHold = PlayerSeekHold(_previewSeek, onRelease: _releaseSeek, onCancel: _cancelSeekPreview);
     HardwareKeyboard.instance.addHandler(_observeKey);
     FocusManager.instance.addListener(_onFocusChanged);
     _appResumed = WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
     WidgetsBinding.instance.addObserver(this);
     unawaited(_screenAwake.setEnabled(false));
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky));
-    _episodeNumber = widget.episodeNumber;
+    _episodeNumber = widget.episodeNumber ?? 0;
+    _legacyNumber = widget.episodeNumber;
+    _episodeKey = widget.episodeKey;
     _historyAccount = ref.read(watchHistoryAccountProvider);
+    _origin = ref.read(playbackOriginProvider);
+    _accessGeneration = ref.read(authControllerProvider).value?.profileContextGeneration;
     _future = _initialize(++_initializationId);
     _focusNode.requestFocus();
   }
@@ -125,9 +171,38 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
       );
     }
     final error = snapshot.error;
+    if (error is PlaybackSelectionFailure) {
+      final available = error.episodes.any((episode) => episode.canPlay);
+      return Stack(
+        fit: StackFit.expand,
+        children: [
+          TvStateView(
+            icon: AppIconType.circleAlert,
+            title: available ? 'Выберите серию' : 'Список серий недоступен',
+            message: available ? error.message : 'Нет доступных для воспроизведения серий.',
+            actionLabel: available ? 'Выбрать серию' : 'Вернуться',
+            onAction: available ? () => unawaited(_chooseLegacyEpisode(error)) : _backToEpisodes,
+            adaptiveTv: true,
+          ),
+          if (available)
+            Positioned(
+              top: 8,
+              left: 8,
+              child: SafeArea(
+                child: PlayerControlButton(
+                  buttonKey: 'player-back',
+                  label: 'К сериям',
+                  onPressed: _backToEpisodes,
+                  child: const AppIcon(AppIconType.arrowLeft),
+                ),
+              ),
+            ),
+        ],
+      );
+    }
     if (error != null) {
       return PlayerRetryView(
-        icon: Icons.wifi_off_rounded,
+        icon: AppIconType.circleAlert,
         title: 'Видео не запустилось',
         message: error is Failure
             ? error.message
@@ -139,29 +214,36 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
 
     final data = snapshot.requireData;
 
+    final episodeKey = _episodeKey;
     return PlayerView(
-      onPreviousEpisode: data.session.previousEpisode(_episodeNumber) == null ? null : _previousEpisode,
-      onNextEpisode: data.session.nextEpisode(_episodeNumber) == null ? null : _nextEpisode,
+      onPreviousEpisode: episodeKey == null || data.session.previousByKey(episodeKey) == null ? null : _previousEpisode,
+      onNextEpisode: episodeKey == null || data.session.nextByKey(episodeKey) == null ? null : _nextEpisode,
       onBack: _backToEpisodes,
       onReturnToVideo: _returnToVideo,
       controlsFocusNode: _controlsFocus,
+      episodesFocusNode: _episodesFocus,
+      timelineFocusNode: _timelineFocus,
+      qualityFocusNode: _qualityFocus,
+      onArmSeek: _armCenterSeek,
       backFocusNode: _backFocus,
       playFocusNode: _playFocus,
       controller: data.controller,
       controlsVisible: _controlsVisible,
-      previewPosition: _seekPreview,
+      seekVisual: _seekVisual,
+      onSeekPoint: _seekPoint,
+      onSeekDrag: _seekDrag,
+      onSeekRelease: _seekRelease,
+      onSeekCancel: _cancelActiveSeek,
+      onVideoTapAt: _onVideoTapAt,
       episodeNumber: _episodeNumber,
       onSelectQuality: _selectQuality,
       onSelectEpisode: _selectEpisode,
       onPlayPause: _togglePlayback,
       onRetry: _retry,
-      onSeek: _seek,
-      onSeekRelative: _seekRelative,
+      onSeekRelative: _seekRelativeFromControl,
       onSeekKeyEvent: _handleSeekKey,
       onShowControls: _onVideoTap,
       onRotate: _isTv ? null : _rotateScreen,
-      onInteractionStart: _startScrubbing,
-      onInteractionEnd: _endScrubbing,
       session: data.session,
       title: widget.title,
     );
@@ -170,6 +252,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
   KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
     if (_panelOpen) return KeyEventResult.ignored;
     if (_focusNode.hasPrimaryFocus && _controller != null && _handleSeekKey(event)) {
+      if (event is KeyDownEvent) {
+        _showControls();
+        _focusMenu(_timelineFocus, movingSeek: true);
+      }
       return KeyEventResult.handled;
     }
     if (event is! KeyDownEvent || _controller == null) {
@@ -196,11 +282,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
         event.logicalKey == LogicalKeyboardKey.space ||
         event.logicalKey == LogicalKeyboardKey.mediaPlayPause ||
         event.logicalKey == LogicalKeyboardKey.gameButtonA) {
+      _focusMenu(_playFocus);
       _togglePlayback();
     } else if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
-      _focusMenu(_backFocus);
+      _focusMenu(_episodesFocus);
     } else if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
-      _focusMenu(_playFocus);
+      _focusMenu(_seekVisual.value.enabled ? _timelineFocus : _playFocus);
     } else {
       return KeyEventResult.ignored;
     }
@@ -217,11 +304,33 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
         !_focusNode.hasFocus) {
       return false;
     }
+    final key = event.logicalKey;
+    if (_swallowBackKey == key && event is KeyUpEvent) {
+      _swallowBackKey = null;
+      return true;
+    }
+    final isBack =
+        key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.browserBack ||
+        key == LogicalKeyboardKey.backspace ||
+        key == LogicalKeyboardKey.goBack;
+    if (isBack && event is KeyDownEvent && _hasUnfinishedSeek) {
+      _swallowBackKey = key;
+      _cancelActiveSeek();
+      return true;
+    }
+    if (key == LogicalKeyboardKey.goBack && event is KeyDownEvent) {
+      _swallowBackKey = key;
+      _backToEpisodes();
+      return true;
+    }
+    if (isBack) return false;
     if (event is KeyUpEvent) {
-      _seekHold.handle(event);
+      if (_seekArmKey == key) _cancelSeekArm();
+      _handleSeekKey(event);
     } else if (event is KeyDownEvent || event is KeyRepeatEvent) {
       if (event.logicalKey != LogicalKeyboardKey.arrowLeft && event.logicalKey != LogicalKeyboardKey.arrowRight) {
-        _seekHold.stop();
+        _interruptSeek();
       }
       _showControls();
     }
@@ -245,12 +354,27 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
       _seekFocus = FocusManager.instance.primaryFocus;
     }
 
-    return _seekHold.handle(event);
+    final key = event.logicalKey;
+    if (key != LogicalKeyboardKey.arrowLeft && key != LogicalKeyboardKey.arrowRight) return false;
+    final seek = _seekCoordinator;
+    if (seek == null) return false;
+    if (event is KeyDownEvent) {
+      _seekKey = key;
+      seek.begin(key == LogicalKeyboardKey.arrowRight ? 1 : -1);
+      _seekChanged();
+    } else if (event is KeyUpEvent && key == _seekKey) {
+      _seekKey = null;
+      seek.release(paused: !player.value.isPlaying);
+      _seekChanged();
+      _scheduleControlsHide();
+    }
+    return true;
   }
 
   void _onFocusChanged() {
-    if (_seekHold.isActive && FocusManager.instance.primaryFocus != _seekFocus) {
-      _seekHold.stop();
+    if (_seekArmKey != null && FocusManager.instance.primaryFocus != _seekArmFocus) _cancelSeekArm();
+    if ((_seekCoordinator?.isHeld ?? false) && FocusManager.instance.primaryFocus != _seekFocus) {
+      _cancelSeekGesture();
     }
     if (!_disposed && _controlsVisible && _appResumed && (_route?.isCurrent ?? true) && _focusNode.hasFocus) {
       _scheduleControlsHide();
@@ -258,15 +382,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
   }
 
   void _backToEpisodes() {
-    _seekHold.stop();
-    unawaited(Navigator.of(context).maybePop());
+    _clearEdgeTap();
+    if (_hasUnfinishedSeek) {
+      _cancelActiveSeek();
+      return;
+    }
+    _cancelSeekGesture();
+    if (_popped) return;
+    _popped = true;
+    _seekCoordinator?.cancelPending();
+    _initializationId++;
+    Navigator.of(context).pop(_lastReturn);
   }
 
-  void _focusMenu(FocusNode target) {
+  void _focusMenu(FocusNode target, {bool movingSeek = false}) {
     // Hidden controls are excluded from focus until the next frame.
     WidgetsBinding.instance
       ..addPostFrameCallback((_) {
         if (mounted && !_disposed && target.context != null) {
+          if (movingSeek && (_seekCoordinator?.isHeld ?? false)) _seekFocus = target;
           target.requestFocus();
         }
       })
@@ -279,12 +413,42 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
     _showControls();
   }
 
+  bool get _hasUnfinishedSeek => _seekArmKey != null || (_seekCoordinator?.isHeld ?? false) || _scrubbing;
+
+  void _cancelSeekArm() {
+    _seekArmTimer?.cancel();
+    _seekArmTimer = null;
+    _seekArmKey = null;
+    _seekArmFocus = null;
+  }
+
+  void _armCenterSeek(LogicalKeyboardKey key, FocusNode target) {
+    if (_seekArmKey == key || _panelOpen || _seekCoordinator == null) return;
+    _cancelSeekArm();
+    _seekArmKey = key;
+    _seekArmFocus = target;
+    _seekArmTimer = Timer(const Duration(milliseconds: 310), () {
+      if (_seekArmKey != key || FocusManager.instance.primaryFocus != target || !_isCurrent(_initializationId)) {
+        _cancelSeekArm();
+        return;
+      }
+      _cancelSeekArm();
+      _seekKey = key;
+      _seekFocus = target;
+      _seekCoordinator?.begin(key == LogicalKeyboardKey.arrowRight ? 1 : -1, recognized: true);
+      _seekChanged();
+      _focusMenu(_timelineFocus, movingSeek: true);
+    });
+  }
+
   Future<_PlayerData> _initialize(int initializationId) async {
     if (!_isCurrent(initializationId)) {
       throw const _PlaybackInitializationCancelled();
     }
     try {
       return await _openSource(initializationId);
+    } on _SourceUnavailable catch (error, stackTrace) {
+      Error.throwWithStackTrace(error.failure, stackTrace);
     } on _PlaybackInitializationCancelled {
       rethrow;
     } on Object catch (_, stackTrace) {
@@ -304,10 +468,31 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
   }
 
   Future<_PlayerData> _openSource(int initializationId) async {
-    final sessionResult = await ref
-        .read(playbackRepositoryProvider)
-        .createSession(animeId: widget.animeId, episodeNumber: _episodeNumber, quality: _quality);
-    final session = sessionResult.when(failure: (failure) => throw failure, success: (session) => session);
+    late final PlaybackSession session;
+    try {
+      final sessionResult = await ref
+          .read(playbackRepositoryProvider)
+          .createSession(
+            animeId: widget.animeId,
+            episodeKey: _episodeKey,
+            episodeNumber: _episodeKey == null ? _legacyNumber : null,
+            quality: _quality,
+          );
+      session = sessionResult.when(
+        failure: (failure) => throw _SourceUnavailable(failure),
+        success: (session) => session,
+      );
+    } on _SourceUnavailable {
+      rethrow;
+    } on Object catch (_, stackTrace) {
+      if (!_isCurrent(initializationId)) {
+        Error.throwWithStackTrace(const _PlaybackInitializationCancelled(), stackTrace);
+      }
+      Error.throwWithStackTrace(
+        const _SourceUnavailable(PlaybackFailure(message: 'Не удалось загрузить видео. Повторите попытку.')),
+        stackTrace,
+      );
+    }
     if (!_isCurrent(initializationId)) {
       throw const _PlaybackInitializationCancelled();
     }
@@ -344,11 +529,31 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
         throw const _PlaybackInitializationCancelled();
       }
       _session = session;
+      final openedKey = session.selectedEpisodeKey;
+      if (openedKey != null) {
+        _episodeKey = openedKey;
+        _legacyNumber = null;
+        final opened = session.episodes.where((episode) => episode.key == openedKey).firstOrNull;
+        if (opened != null) _episodeNumber = opened.number;
+        _lastReturn = PlayerReturn(
+          animeId: widget.animeId,
+          episodeKey: openedKey,
+          reversed: widget.reversed,
+          episodes: session.episodes,
+          origin: _origin,
+          accessGeneration: _accessGeneration,
+          accessScope: _historyAccount,
+          routeToken: widget.routeToken ?? this,
+        );
+      }
+      _setupSeek(player);
+      _publishSeek();
       player.addListener(_onPlayerChanged);
       _updateScreenAwake();
       _markStarted(player);
       _scheduleControlsHide();
-      _logger.infoFor<PlayerScreen>('Playback started (episode $_episodeNumber, ${session.selectedQuality.height}p)');
+      if (_isTv && _routeActive && _appResumed) _focusMenu(_playFocus);
+      _logger.infoFor<PlayerScreen>('Playback started (${session.selectedQuality.height}p)');
 
       return _PlayerData(controller: player, session: session);
     } on Object catch (_, stackTrace) {
@@ -370,10 +575,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
       return;
     }
     _updateScreenAwake();
+    var seek = _seekCoordinator;
+    final duration = player.value.duration.inMicroseconds / Duration.microsecondsPerSecond;
+    if (seek != null && (duration <= 0 || !duration.isFinite || seek.duration != duration)) {
+      _cancelSeekGesture();
+      seek.cancelPending();
+      _seekCoordinator = null;
+      seek = null;
+    }
+    if (seek == null && player.value.isInitialized && !player.value.hasError && duration > 0 && duration.isFinite) {
+      _setupSeek(player);
+      seek = _seekCoordinator;
+    }
+    if (seek != null) seek.confirmed = player.value.position.inMicroseconds / Duration.microsecondsPerSecond;
     if (player.value.hasError) {
-      _seekHold.stop();
+      seek?.cancelPending();
+      _cancelSeekGesture();
     }
     if (!player.value.hasError) {
+      _publishSeek();
       _markStarted(player);
       _resumePosition = player.value.position;
       final wasPlaying = _resumePlaying;
@@ -402,14 +622,22 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
   }
 
   void _markStarted(VideoPlayerController player) {
-    if (_popped || !identical(_controller, player) || !player.value.isPlaying || player.value.hasError) return;
+    if (!_isCurrent(_initializationId) ||
+        !identical(_controller, player) ||
+        !player.value.isPlaying ||
+        player.value.hasError)
+      return;
     final account = ref.read(watchHistoryAccountProvider);
-    final episode = _episodeNumber;
+    final episode = _session?.selectedEpisodeKey;
     final anime = widget.animeId;
     if (account == null ||
+        episode == null ||
+        episode != _episodeKey ||
+        !_routeActive ||
+        !(_route?.isCurrent ?? true) ||
         account != _historyAccount ||
         !_markedEpisodes.add(episode) ||
-        _session?.watchedEpisodes.contains(episode) == true) {
+        _session?.episodes.any((item) => item.key == episode && item.isWatched) == true) {
       return;
     }
     final history = ref.read(watchedEpisodesProvider(anime).notifier);
@@ -419,7 +647,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
             mounted &&
             !_disposed &&
             anime == widget.animeId &&
-            episode == _episodeNumber &&
+            episode == _episodeKey &&
+            identical(_controller, player) &&
             ref.read(watchHistoryAccountProvider) == account) {
           ScaffoldMessenger.of(context)
               .showSnackBar(const SnackBar(content: Text('Не удалось сохранить отметку просмотра.')));
@@ -428,18 +657,25 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
     );
   }
 
-  void _onControlsTimer() {
+  bool get _canAutoHideControls {
     final value = _controller?.value;
-    if (!mounted ||
-        !_appResumed ||
-        !(_route?.isCurrent ?? true) ||
-        value == null ||
-        !value.isPlaying ||
-        value.isCompleted ||
-        value.hasError) {
-      return;
-    }
-    if (_seekHold.isActive || _scrubbing) {
+    return mounted &&
+        !_disposed &&
+        !_popped &&
+        _appResumed &&
+        _routeActive &&
+        (_route?.isCurrent ?? true) &&
+        !_panelOpen &&
+        value != null &&
+        value.isInitialized &&
+        value.isPlaying &&
+        !value.isCompleted &&
+        !value.hasError;
+  }
+
+  void _onControlsTimer() {
+    if (!_canAutoHideControls) return;
+    if ((_seekCoordinator?.isHeld ?? false) || _scrubbing) {
       _scheduleControlsHide();
 
       return;
@@ -458,10 +694,14 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
       return;
     }
     _controlsTimer?.cancel();
+    _playIntent++;
+    _clearEdgeTap();
     _scrubbing = false;
-    _seekHold.stop();
-    _pendingSeek = null;
-    _seekTarget = null;
+    _cancelSeekGesture();
+    _seekCoordinator?.cancelPending();
+    _seekQueue?.reset();
+    _seekCoordinator = null;
+    _seekQueue = null;
     if (resetBudget) _refreshBudget.reset();
     final player = _controller;
     if (preservePosition && player != null && !player.value.hasError) {
@@ -472,6 +712,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
       _resumePlaying = true;
     }
     _controller = null;
+    _publishSeek();
     _updateScreenAwake();
     _session = null;
     player?.removeListener(_onPlayerChanged);
@@ -500,7 +741,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
       ),
     );
     if (_isCurrent(initializationId)) {
-      _returnToVideo();
+      _focusMenu(_qualityFocus);
     }
     if (!_isCurrent(initializationId) || choice == null || choice == session.selectedQuality) {
       return;
@@ -509,16 +750,46 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
     _reload(resetBudget: true, preservePosition: true);
   }
 
-  void _previousEpisode() => _switchEpisode(_session?.previousEpisode(_episodeNumber));
+  void _previousEpisode() {
+    final key = _episodeKey;
+    _switchEpisode(key == null ? null : _session?.previousByKey(key));
+  }
 
-  void _nextEpisode() => _switchEpisode(_session?.nextEpisode(_episodeNumber));
+  void _nextEpisode() {
+    final key = _episodeKey;
+    _switchEpisode(key == null ? null : _session?.nextByKey(key));
+  }
 
-  void _switchEpisode(int? number) {
-    if (number == null || number == _episodeNumber) {
+  void _switchEpisode(PlaybackEpisode? episode) {
+    if (episode == null || !episode.canPlay || episode.key == _episodeKey) {
       return;
     }
-    _episodeNumber = number;
-    widget.onEpisodeChanged?.call(number);
+    _episodeKey = episode.key;
+    _legacyNumber = null;
+    _reload(resetBudget: true, preservePosition: false);
+  }
+
+  Future<void> _chooseLegacyEpisode(PlaybackSelectionFailure failure) async {
+    final initializationId = _initializationId;
+    bool current() =>
+        _isCurrent(initializationId) &&
+        _routeActive &&
+        (_route?.isCurrent ?? true) &&
+        ref.read(watchHistoryAccountProvider) == _historyAccount;
+    if (_panelOpen || !current()) return;
+    final choice = await _showPanel<String>(
+      (_) => PlayerEpisodeChoicesDialog(
+        episodes: failure.episodes,
+        selectedKey: null,
+        reversed: widget.reversed,
+        showWatched: _historyAccount != null,
+      ),
+      episodes: true,
+    );
+    if (!current() || choice == null || !failure.episodes.any((episode) => episode.key == choice && episode.canPlay))
+      return;
+    _episodeKey = choice;
+    _legacyNumber = null;
     _reload(resetBudget: true, preservePosition: false);
   }
 
@@ -532,8 +803,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
     }
     if (_panelOpen) return;
     final anime = widget.animeId;
-    final selected = _episodeNumber;
-    final choice = await _showPanel<int>(
+    final selected = _episodeKey;
+    final choice = await _showPanel<String>(
       (_) => Consumer(
         builder: (context, sheetRef, _) {
           final account = sheetRef.watch(watchHistoryAccountProvider);
@@ -543,28 +814,33 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
 
           return PlayerEpisodeChoicesDialog(
             episodes: session.episodes,
-            selected: selected,
-            watchedEpisodeNumbers: confirmed ?? const <int>{},
+            selectedKey: selected,
+            watchedKeys: confirmed ?? const <String>{},
+            reversed: widget.reversed,
             showWatched: canWatch,
           );
         },
       ),
+      episodes: true,
     );
     if (_isCurrent(initializationId)) {
-      _returnToVideo();
+      _focusMenu(_episodesFocus);
     }
-    if (!_isCurrent(initializationId) || choice == null || choice == _episodeNumber) {
+    if (!_isCurrent(initializationId) || choice == null || choice == _episodeKey) {
       return;
     }
-    _switchEpisode(choice);
+    _switchEpisode(session.episodes.where((episode) => episode.key == choice).firstOrNull);
   }
 
-  Future<T?> _showPanel<T>(WidgetBuilder builder) async {
+  Future<T?> _showPanel<T>(WidgetBuilder builder, {bool episodes = false}) async {
+    _clearEdgeTap();
     _panelOpen = true;
-    _seekHold.stop();
+    _interruptSeek();
     _controlsTimer?.cancel();
     try {
-      return await showAppActionSheet<T>(context: context, builder: builder);
+      return await (episodes
+          ? showPlayerEpisodePanel<T>(context: context, builder: builder)
+          : showAppActionSheet<T>(context: context, builder: builder));
     } finally {
       _panelOpen = false;
     }
@@ -572,101 +848,194 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
 
   void _scheduleControlsHide() {
     _controlsTimer?.cancel();
-    if (_panelOpen || _seekHold.isActive) {
+    if (_panelOpen || (_seekCoordinator?.isHeld ?? false)) {
       return;
     }
     _controlsTimer = Timer(const Duration(seconds: 4), _onControlsTimer);
   }
 
-  void _previewSeek(Duration offset) {
-    final player = _controller;
-    if (_popped || player == null || !player.value.isInitialized || player.value.hasError) {
-      _seekHold.stop();
+  Duration _seekNow() => ref.read(playbackSeekClockProvider)?.call() ?? _seekClock.elapsed;
 
-      return;
-    }
-    final target = (_seekPreview ?? _seekTarget ?? player.value.position) + offset;
-    setState(() {
-      _seekPreview = Duration(milliseconds: target.inMilliseconds.clamp(0, player.value.duration.inMilliseconds));
-      _controlsVisible = true;
-    });
-    _controlsTimer?.cancel();
+  void _setupSeek(VideoPlayerController player) {
+    final duration = player.value.duration.inMicroseconds / Duration.microsecondsPerSecond;
+    if (duration <= 0 || !duration.isFinite) return;
+    final generation = _initializationId;
+    final queue = _seekQueue ??= PlayerSeekQueue(
+      seek: (seconds) async {
+        if (!_isCurrent(generation) || !identical(_controller, player) || player.value.hasError) return;
+        await player.seekTo(Duration(microseconds: (seconds * Duration.microsecondsPerSecond).round()));
+      },
+      onError: (error, stackTrace) {
+        if (_isCurrent(generation) && identical(_controller, player)) {
+          player.value = player.value.copyWith(errorDescription: 'Не удалось выполнить команду видеоплеера.');
+        }
+      },
+      onChanged: () {
+        scheduleMicrotask(() {
+          if (mounted && _isCurrent(generation) && identical(_controller, player)) _seekChanged();
+        });
+      },
+    );
+    _seekCoordinator = PlayerSeekCoordinator(
+      queue: queue,
+      now: _seekNow,
+      duration: duration,
+      confirmed: player.value.position.inMicroseconds / Duration.microsecondsPerSecond,
+    );
   }
 
-  void _releaseSeek() {
-    final target = _seekPreview;
-    _cancelSeekPreview();
-    if (target != null) {
-      _seek(target);
+  void _seekChanged() {
+    _seekTimer?.cancel();
+    final seek = _seekCoordinator;
+    if (seek == null || _disposed || _popped || !_appResumed || !_routeActive) {
+      _seekTicker.stop();
+      return;
     }
+    seek.advance();
+    _publishSeek();
+    final deadline = seek.nextDeadline;
+    if (deadline != null) {
+      final delay = deadline - _seekNow();
+      _seekTimer = Timer(delay.isNegative ? Duration.zero : delay, _seekChanged);
+    }
+    _syncSeekTicker();
+  }
+
+  void _onSeekFrame(Duration elapsed) {
+    _publishSeek();
+    _syncSeekTicker();
+  }
+
+  void _syncSeekTicker() {
+    final seek = _seekCoordinator;
+    final needsFrame =
+        !_disposed &&
+        !_popped &&
+        _appResumed &&
+        _routeActive &&
+        seek != null &&
+        seek.needsFrames(reducedMotion: _seekReducedMotion);
+    if (needsFrame && !_seekTicker.isActive) {
+      _seekTicker.start();
+    } else if (!needsFrame && _seekTicker.isActive) {
+      _seekTicker.stop();
+    }
+  }
+
+  void _interruptSeek() {
+    _cancelSeekArm();
+    _seekKey = null;
+    _scrubbing = false;
+    _draggingSeek = false;
+    _seekCaptureGeneration++;
+    _seekCoordinator?.interrupt();
+    _seekChanged();
+  }
+
+  void _cancelActiveSeek() {
+    if (!_hasUnfinishedSeek) return;
+    _cancelSeekGesture();
+    if (_controlsVisible && _canAutoHideControls) _scheduleControlsHide();
+  }
+
+  void _cancelSeekGesture() {
+    _cancelSeekArm();
+    _seekKey = null;
+    _scrubbing = false;
+    _draggingSeek = false;
+    _seekCaptureGeneration++;
+    _seekCoordinator?.cancel();
+    _seekTimer?.cancel();
+    _seekTicker.stop();
+    _publishSeek();
+  }
+
+  void _publishSeek() {
+    final seek = _seekCoordinator;
+    final player = _controller;
+    if (_disposed) return;
+    if (seek == null ||
+        player == null ||
+        !player.value.isInitialized ||
+        player.value.hasError ||
+        player.value.duration <= Duration.zero) {
+      final duration = player?.value.duration ?? Duration.zero;
+      _seekVisual.value = PlayerSeekVisual(
+        duration: duration > Duration.zero ? duration : Duration.zero,
+        target: Duration.zero,
+        shown: Duration.zero,
+        buffered: Duration.zero,
+        enabled: false,
+        captureGeneration: _seekCaptureGeneration,
+      );
+      return;
+    }
+    final value = player.value;
+    Duration asDuration(double seconds) => Duration(
+      microseconds: (seconds * Duration.microsecondsPerSecond).round().clamp(0, value.duration.inMicroseconds),
+    );
+    final origin = seek.origin;
+    _seekVisual.value = PlayerSeekVisual(
+      duration: value.duration,
+      target: asDuration(seek.hasDraft ? seek.target : (seek.echoTarget ?? seek.target)),
+      shown: asDuration(seek.shown(reducedMotion: _seekReducedMotion)),
+      buffered: playerBufferedAt(value.buffered, value.position, value.duration),
+      origin: origin == null ? null : asDuration(origin),
+      showTip: seek.hasDraft || seek.echoTarget != null,
+      scrubbing: seek.isAccelerating || _draggingSeek,
+      enabled: value.isInitialized && !value.hasError,
+      captureGeneration: _seekCaptureGeneration,
+    );
+  }
+
+  void _seekPoint(double seconds) {
+    _clearEdgeTap();
+    final seek = _seekCoordinator;
+    if (seek == null) return;
+    if (_isTv) {
+      // The timeline keeps focus when dragging hides the center row.
+      _seekFocus = _timelineFocus;
+      _timelineFocus.requestFocus();
+    }
+    _scrubbing = true;
+    _controlsTimer?.cancel();
+    seek.beginAbsolute(seconds);
+    _seekChanged();
+  }
+
+  void _seekDrag(double seconds) {
+    if (!_scrubbing || !(_seekCoordinator?.isHeld ?? false)) return;
+    _draggingSeek = true;
+    _seekCoordinator?.dragAbsolute(seconds);
+    _seekChanged();
+  }
+
+  void _seekRelease() {
+    if (!_scrubbing || !(_seekCoordinator?.isHeld ?? false)) return;
+    _scrubbing = false;
+    _draggingSeek = false;
+    _seekCoordinator?.releaseAbsolute(reducedMotion: _seekReducedMotion);
+    _seekChanged();
     _scheduleControlsHide();
   }
 
-  void _cancelSeekPreview() {
-    if (_seekPreview == null) {
-      return;
-    }
-    if (_disposed) {
-      _seekPreview = null;
-    } else {
-      setState(() => _seekPreview = null);
-    }
-  }
-
-  void _seek(Duration position) {
-    _seekHold.stop();
-    final player = _controller;
-    if (_popped || player == null || !player.value.isInitialized || player.value.hasError) {
-      return;
-    }
-    final target = Duration(milliseconds: position.inMilliseconds.clamp(0, player.value.duration.inMilliseconds));
-    final previous = _seekTarget ?? player.value.position;
-    _showControls();
-    if (target == previous) {
-      return;
-    }
-    _seekTarget = target;
-    _pendingSeek = target;
-    if (!identical(_seekingPlayer, player)) {
-      unawaited(_drainSeeks(player));
-    }
-  }
-
-  Future<void> _drainSeeks(VideoPlayerController player) async {
-    _seekingPlayer = player;
-    try {
-      while (!_disposed && identical(player, _controller) && !player.value.hasError) {
-        final target = _pendingSeek;
-        if (target == null) {
-          break;
-        }
-        _pendingSeek = null;
-        await _runPlayerCommand((current) => current.seekTo(target));
-      }
-    } finally {
-      if (identical(_seekingPlayer, player)) {
-        _seekingPlayer = null;
-        if (identical(player, _controller)) {
-          _seekTarget = null;
-          _pendingSeek = null;
-        }
-      }
-    }
-  }
-
   void _seekRelative(Duration offset) {
-    final controller = _controller;
-    if (controller == null) {
-      return;
-    }
-    final duration = controller.value.duration;
-    final target = (_seekTarget ?? controller.value.position) + offset;
-    final clamped = Duration(milliseconds: target.inMilliseconds.clamp(0, duration.inMilliseconds));
-    _seek(clamped);
+    final player = _controller;
+    final seek = _seekCoordinator;
+    if (_popped || player == null || seek == null || offset == Duration.zero) return;
+    seek
+      ..begin(offset.isNegative ? -1 : 1)
+      ..release(paused: !player.value.isPlaying);
+    _seekChanged();
+    _showControls();
+  }
+
+  void _seekRelativeFromControl(Duration offset) {
+    _clearEdgeTap();
+    _seekRelative(offset);
   }
 
   void _onPointerDown(PointerDownEvent event) {
-    _seekHold.stop();
     if (_isTv) {
       _showControls();
     } else {
@@ -675,6 +1044,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
   }
 
   void _rotateScreen() {
+    _clearEdgeTap();
     final landscape = MediaQuery.orientationOf(context) == Orientation.landscape;
     unawaited(
       SystemChrome.setPreferredOrientations(
@@ -683,17 +1053,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
             : [DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight],
       ),
     );
-    _showControls();
-  }
-
-  void _startScrubbing() {
-    _seekHold.stop();
-    _scrubbing = true;
-    _controlsTimer?.cancel();
-  }
-
-  void _endScrubbing() {
-    _scrubbing = false;
     _showControls();
   }
 
@@ -708,6 +1067,59 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
     }
   }
 
+  void _clearEdgeTap() {
+    _edgeTapTimer?.cancel();
+    _edgeTapTimer = null;
+    _edgeTapAt = null;
+    _edgeTapPosition = null;
+    _edgeTapSide = null;
+  }
+
+  void _onVideoTapAt(TapUpDetails details, Rect frame) {
+    if (frame.width <= 0 || _panelOpen || _popped) return;
+    if (!frame.contains(details.localPosition)) {
+      _clearEdgeTap();
+      _onVideoTap();
+      return;
+    }
+    final x = (details.localPosition.dx - frame.left) / frame.width;
+    var side = 0;
+    if (x < .4) {
+      side = -1;
+    } else if (x > .6) {
+      side = 1;
+    }
+    if (side == 0) {
+      _clearEdgeTap();
+      _onVideoTap();
+      return;
+    }
+    final instant = _seekNow();
+    final lastAt = _edgeTapAt;
+    final lastPosition = _edgeTapPosition;
+    final matches =
+        lastAt != null &&
+        lastPosition != null &&
+        _edgeTapSide == side &&
+        instant - lastAt < const Duration(milliseconds: 320) &&
+        (details.globalPosition - lastPosition).distance < 64;
+    _edgeTapTimer?.cancel();
+    final wasVisible = _controlsVisible;
+    if (matches) {
+      _seekRelative(Duration(seconds: side * 10));
+    } else if (!_controlsVisible) {
+      _showControls();
+    }
+    final deferHide = !matches && wasVisible && _controller?.value.isPlaying == true;
+    _edgeTapAt = instant;
+    _edgeTapPosition = details.globalPosition;
+    _edgeTapSide = side;
+    _edgeTapTimer = Timer(const Duration(milliseconds: 320), () {
+      _clearEdgeTap();
+      if (deferHide && mounted && !_popped && !_panelOpen) _onVideoTap();
+    });
+  }
+
   void _showControls() {
     if (!_controlsVisible) {
       setState(() => _controlsVisible = true);
@@ -716,6 +1128,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
   }
 
   void _togglePlayback() {
+    _clearEdgeTap();
     final controller = _controller;
     if (controller == null) {
       return;
@@ -726,16 +1139,40 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
 
   void _setPlaying(bool playing) {
     if (_popped) return;
-    _seekHold.stop();
+    final intent = ++_playIntent;
+    _desiredPlaying = playing;
+    _interruptSeek();
     if (!_appResumed) {
       _lifecycleResumePlaying = playing;
       if (playing) {
         return;
       }
     }
+    final current = _controller;
+    if (current != null && current.value.isPlaying == playing && (!playing || !current.value.isCompleted)) return;
     if (playing) {
       _logger.debugFor<PlayerScreen>('Resuming playback');
-      unawaited(_runPlayerCommand((player) => player.play()));
+      final generation = _initializationId;
+      final queue = _seekQueue;
+      unawaited(
+        _runPlayerCommand((player) async {
+          Future<void> playCurrent() async {
+            if (!_isCurrent(generation) || !identical(_controller, player) || !_appResumed || intent != _playIntent)
+              return;
+            // video_player restarts completed media itself; serialize its seek with our queue.
+            await player.play();
+            if (_isCurrent(generation) && identical(_controller, player) && intent != _playIntent && !_desiredPlaying) {
+              await player.pause();
+            }
+          }
+
+          if (queue == null) {
+            await playCurrent();
+          } else {
+            await queue.runExclusive(playCurrent);
+          }
+        }),
+      );
       _scheduleControlsHide();
     } else {
       _logger.debugFor<PlayerScreen>('Pausing playback');
@@ -747,7 +1184,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
     }
   }
 
-  bool _isCurrent(int initializationId) => !_disposed && !_popped && initializationId == _initializationId;
+  bool _isCurrent(int initializationId) =>
+      !_disposed &&
+      !_popped &&
+      initializationId == _initializationId &&
+      ref.read(playbackOriginProvider) == _origin &&
+      ref.read(authControllerProvider).value?.profileContextGeneration == _accessGeneration;
 
   Future<void> _runPlayerCommand(Future<void> Function(VideoPlayerController) command) async {
     final player = _controller;
@@ -783,6 +1225,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final media = MediaQuery.of(context);
+    _seekReducedMotion = media.disableAnimations || media.accessibleNavigation;
     _isTv = AppLayoutScope.isTvOf(context);
     final route = ModalRoute.of(context);
     final observer = Navigator.of(context).widget.observers.whereType<PlayerRouteObserver>().firstOrNull;
@@ -801,10 +1245,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
     if (_popped) return;
     final resumed = state == AppLifecycleState.resumed;
     if (_appResumed && !resumed) {
+      _clearEdgeTap();
       _lifecycleResumePlaying = _controller?.value.isPlaying ?? _resumePlaying;
       _appResumed = false;
       _scrubbing = false;
-      _seekHold.stop();
+      _cancelSeekGesture();
+      _seekCoordinator?.cancelPending();
       _controlsTimer?.cancel();
       _updateScreenAwake();
       unawaited(_runPlayerCommand((player) => player.pause()));
@@ -820,8 +1266,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
 
   @override
   void didPushNext() {
+    _clearEdgeTap();
     _routeActive = false;
-    _seekHold.stop();
+    _cancelSeekGesture();
     _controlsTimer?.cancel();
     _updateScreenAwake();
   }
@@ -834,10 +1281,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
 
   @override
   void didPop() {
+    _clearEdgeTap();
     _popped = true;
+    _seekCoordinator?.cancelPending();
     _initializationId++;
     _routeActive = false;
-    _seekHold.stop();
+    _cancelSeekGesture();
     _controlsTimer?.cancel();
     _updateScreenAwake();
   }
@@ -845,11 +1294,16 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
   @override
   void didUpdateWidget(covariant PlayerScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.animeId != widget.animeId || oldWidget.episodeNumber != widget.episodeNumber) {
+    if (oldWidget.animeId != widget.animeId ||
+        oldWidget.episodeNumber != widget.episodeNumber ||
+        oldWidget.episodeKey != widget.episodeKey) {
       if (oldWidget.animeId != widget.animeId) {
         _markedEpisodes.clear();
       }
-      _episodeNumber = widget.episodeNumber;
+      _episodeNumber = widget.episodeNumber ?? 0;
+      _legacyNumber = widget.episodeNumber;
+      _episodeKey = widget.episodeKey;
+      _lastReturn = null;
       _quality = PlaybackQuality.high;
       _restart(resetBudget: true, preservePosition: false);
     }
@@ -859,7 +1313,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
   void dispose() {
     _logger.debugFor<PlayerScreen>('Disposing player');
     _disposed = true;
-    _seekHold.stop();
+    _clearEdgeTap();
+    _cancelSeekGesture();
+    _seekCoordinator?.cancelPending();
+    _seekQueue?.reset();
+    _seekTimer?.cancel();
+    _seekTicker.dispose();
+    _seekVisual.dispose();
     HardwareKeyboard.instance.removeHandler(_observeKey);
     FocusManager.instance.removeListener(_onFocusChanged);
     _updateScreenAwake();
@@ -877,6 +1337,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
     _controlsFocus.dispose();
     _backFocus.dispose();
     _playFocus.dispose();
+    _episodesFocus.dispose();
+    _qualityFocus.dispose();
+    _timelineFocus.dispose();
     if (_isTv) {
       unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []));
     } else {
@@ -887,18 +1350,29 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> with WidgetsBinding
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
-    backgroundColor: AppPalette.playerBackground,
-    body: Listener(
-      onPointerDown: _onPointerDown,
-      child: Focus(
-        autofocus: true,
-        focusNode: _focusNode,
-        onKeyEvent: _handleKey,
-        child: FutureBuilder<_PlayerData>(future: _future, builder: _buildFuture),
+  Widget build(BuildContext context) => PopScope<PlayerReturn>(
+    canPop: false,
+    onPopInvokedWithResult: (didPop, _) {
+      if (!didPop && !_panelOpen) _backToEpisodes();
+    },
+    child: Scaffold(
+      backgroundColor: AppPalette.playerBackground,
+      body: Listener(
+        onPointerDown: _onPointerDown,
+        child: Focus(
+          autofocus: true,
+          focusNode: _focusNode,
+          onKeyEvent: _handleKey,
+          child: FutureBuilder<_PlayerData>(future: _future, builder: _buildFuture),
+        ),
       ),
     ),
   );
+}
+
+final class _SourceUnavailable implements Exception {
+  final Failure failure;
+  const _SourceUnavailable(this.failure);
 }
 
 final class _PlayerData {

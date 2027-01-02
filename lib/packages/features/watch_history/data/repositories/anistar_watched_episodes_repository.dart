@@ -13,7 +13,7 @@ final class AnistarWatchedEpisodesRepository extends BaseRepository implements W
     : _account = account ?? (() => null);
 
   @override
-  Future<Result<Set<int>, Failure>> getWatched(int animeId) => makeApiCall(
+  Future<Result<Set<String>, Failure>> getWatched(int animeId) => makeApiCall(
     () => mapAnistarErrors(() async {
       if (animeId <= 0) {
         throw const RequestFailure(message: 'Некорректный номер аниме.');
@@ -23,30 +23,27 @@ final class AnistarWatchedEpisodesRepository extends BaseRepository implements W
       if (_account() != account) {
         throw const RequestFailure(message: 'Аккаунт изменился.');
       }
-      if (watched.any((number) => number <= 0)) {
-        throw const RequestFailure(message: 'Некорректные номера серий.');
-      }
-
-      return Set.unmodifiable(watched);
+      return Set.unmodifiable(watched.map((key) => key.value));
     }),
   );
 
   @override
-  Future<Result<Set<int>, Failure>> markStarted({required int animeId, required int episodeNumber}) => makeApiCall(
+  Future<Result<Set<String>, Failure>> markStarted({required int animeId, required String episodeKey}) => makeApiCall(
     () => mapAnistarErrors(() async {
-      if (animeId <= 0 || episodeNumber <= 0) {
+      final key = AnistarEpisodeKey.parse(episodeKey);
+      if (animeId <= 0 || key == null) {
         throw const RequestFailure(message: 'Некорректный номер аниме или серии.');
       }
       final account = _requireAccount();
-      final watched = await _client.markWatched(animeId: animeId, episodeNumber: episodeNumber);
+      final watched = await _client.markWatched(animeId: animeId, episodeKey: key);
       if (_account() != account) {
         throw const RequestFailure(message: 'Аккаунт изменился.');
       }
-      if (watched.any((number) => number <= 0) || !watched.contains(episodeNumber)) {
+      if (!watched.contains(key)) {
         throw const RequestFailure(message: 'AniStar не подтвердил отметку просмотра.');
       }
 
-      return Set.unmodifiable(watched);
+      return Set.unmodifiable(watched.map((item) => item.value));
     }),
   );
 

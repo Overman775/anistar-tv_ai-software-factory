@@ -8,7 +8,7 @@ void main() {
   testWidgets('renders a title, optional subtitle and trailing content', (tester) async {
     await pumpTvApp(
       tester,
-      const TvSectionHeader(title: 'Серии', subtitle: 'Все доступные выпуски', trailing: Text('12')),
+      const AppSectionHeader(title: 'Серии', subtitle: 'Все доступные выпуски', trailing: Text('12')),
     );
 
     expect(find.text('Серии'), findsOneWidget);

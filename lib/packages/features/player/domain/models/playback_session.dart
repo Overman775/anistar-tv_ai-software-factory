@@ -1,3 +1,5 @@
+import '../../../anime/domain/models/episode_order.dart';
+
 import 'playback_episode.dart';
 import 'playback_quality.dart';
 
@@ -9,6 +11,7 @@ final class PlaybackSession {
   final Map<String, String> httpHeaders;
   final List<PlaybackEpisode> episodes;
   final DateTime? expiresAt;
+  final String? selectedEpisodeKey;
 
   PlaybackSession({
     required this.manifestUri,
@@ -18,30 +21,46 @@ final class PlaybackSession {
     required List<PlaybackEpisode> episodes,
     Map<String, String> httpHeaders = const {},
     this.expiresAt,
+    this.selectedEpisodeKey,
   }) : availableQualities = List.unmodifiable(availableQualities),
        httpHeaders = Map.unmodifiable(httpHeaders),
        episodes = List.unmodifiable(episodes);
 
-  List<int> get episodeNumbers => List.unmodifiable(episodes.map((episode) => episode.number));
+  Set<String> get watchedKeys => Set.unmodifiable(
+    episodes.where((episode) => episode.isWatched).map((episode) => episode.key).whereType<String>(),
+  );
 
-  Set<int> get watchedEpisodes =>
-      Set.unmodifiable(episodes.where((episode) => episode.isWatched).map((episode) => episode.number));
+  EpisodeOrder<PlaybackEpisode> get episodeOrder => EpisodeOrder(
+    episodes,
+    numberOf: (episode) => episode.exactNumber,
+    sourceIndexOf: (episode) => episode.sourceIndex,
+    keyOf: (episode) => episode.key,
+    available: (episode) => episode.canPlay,
+  );
 
-  int? previousEpisode(int current) {
-    int? previous;
-    for (final episode in episodes) {
-      final number = episode.number;
-      if (number < current && (previous == null || number > previous)) previous = number;
-    }
-    return previous;
-  }
+  PlaybackEpisode? previousByKey(String key) => episodeOrder.neighbour(key, next: false);
+  PlaybackEpisode? nextByKey(String key) => episodeOrder.neighbour(key, next: true);
+}
 
-  int? nextEpisode(int current) {
-    int? next;
-    for (final episode in episodes) {
-      final number = episode.number;
-      if (number > current && (next == null || number < next)) next = number;
-    }
-    return next;
-  }
+/// Safe route result: no manifests, headers or source media identifiers.
+final class PlayerReturn {
+  final int animeId;
+  final String episodeKey;
+  final bool reversed;
+  final List<PlaybackEpisode> episodes;
+  final String origin;
+  final String? accessScope;
+  final int? accessGeneration;
+  final Object routeToken;
+
+  PlayerReturn({
+    required this.animeId,
+    required this.episodeKey,
+    required this.reversed,
+    required List<PlaybackEpisode> episodes,
+    required this.origin,
+    required this.accessScope,
+    required this.routeToken,
+    required this.accessGeneration,
+  }) : episodes = List.unmodifiable(episodes);
 }

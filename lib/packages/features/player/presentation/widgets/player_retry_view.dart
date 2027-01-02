@@ -14,7 +14,7 @@ class PlayerRetryView extends StatefulWidget {
     super.key,
   });
 
-  final IconData icon;
+  final AppIconType icon;
   final String title;
   final String message;
   final VoidCallback onRetry;

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -5,6 +7,7 @@ import 'package:ui_kit/ui_kit.dart';
 
 import '../../../catalog/presentation/widgets/anime_card.dart';
 import '../../../catalog/presentation/widgets/catalog_navigation_rail.dart';
+import '../../../common/presentation/widgets/account_identity.dart';
 import '../home_destination.dart';
 
 /// The same menu/focus contract for root sections and nested routes.
@@ -135,8 +138,8 @@ class _TvRouteShellState extends State<TvRouteShell> {
       if (event is KeyDownEvent || event is KeyRepeatEvent) {
         final nodes = [
           for (final destination in _destinations) _menuFocus[destination]!,
-          if (widget.onSignIn != null || widget.onSignOut != null) _accountFocus,
           if (widget.onOpenLogs != null) _logsFocus,
+          if (widget.onSignIn != null || widget.onSignOut != null) _accountFocus,
         ];
         final index = nodes.indexOf(FocusManager.instance.primaryFocus ?? node);
         nodes[(index + (key == LogicalKeyboardKey.arrowDown ? 1 : -1)).clamp(0, nodes.length - 1)].requestFocus();
@@ -148,11 +151,11 @@ class _TvRouteShellState extends State<TvRouteShell> {
     return key == LogicalKeyboardKey.arrowLeft ? KeyEventResult.handled : KeyEventResult.ignored;
   }
 
-  IconData _icon(HomeDestination destination) => switch (destination) {
-    HomeDestination.home => Icons.home_outlined,
-    HomeDestination.search => Icons.search,
-    HomeDestination.favorites => Icons.favorite_border_rounded,
-    HomeDestination.genres => Icons.category_outlined,
+  AppIconType _icon(HomeDestination destination) => switch (destination) {
+    HomeDestination.home => AppIconType.home,
+    HomeDestination.search => AppIconType.search,
+    HomeDestination.favorites => AppIconType.heart,
+    HomeDestination.genres => AppIconType.layoutGrid,
   };
 
   String _key(HomeDestination destination) => switch (destination) {
@@ -173,27 +176,63 @@ class _TvRouteShellState extends State<TvRouteShell> {
         selected: destination == widget.destination,
         autofocus: false,
       ),
-    if (widget.onSignIn != null || widget.onSignOut != null)
-      (
-        key: ValueKey(widget.onSignIn != null ? 'catalog-sign-in' : 'catalog-account'),
-        icon: widget.onSignIn != null ? Icons.login : Icons.logout,
-        label: widget.onSignIn != null ? 'Войти' : 'Выйти из аккаунта',
-        focusNode: _accountFocus,
-        onPressed: () => (widget.onSignIn ?? widget.onSignOut)?.call(),
-        selected: false,
-        autofocus: false,
-      ),
     if (widget.onOpenLogs case final action?)
       (
         key: const ValueKey('catalog-logs'),
-        icon: Icons.article_outlined,
+        icon: AppIconType.list,
         label: 'Открыть логи',
         focusNode: _logsFocus,
         onPressed: action,
         selected: false,
         autofocus: false,
       ),
+    if (widget.onSignIn != null || widget.onSignOut != null)
+      (
+        key: ValueKey(widget.onSignIn != null ? 'catalog-sign-in' : 'catalog-account'),
+        icon: widget.onSignIn != null ? AppIconType.logIn : AppIconType.user,
+        label: widget.onSignIn != null ? 'Войти' : 'Профиль',
+        focusNode: _accountFocus,
+        onPressed: () {
+          final signIn = widget.onSignIn;
+          if (signIn != null) {
+            signIn();
+          } else {
+            unawaited(_openProfile());
+          }
+        },
+        selected: false,
+        autofocus: false,
+      ),
   ];
+
+  Future<void> _openProfile() async {
+    final signOut = await showAppActionSheet<bool>(
+      context: context,
+      builder: (sheetContext) => AppActionSheet(
+        title: 'Профиль',
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (widget.accountName case final name?) ...[
+              AccountIdentity(name: name, imageUrl: widget.accountImageUrl),
+              const SizedBox(height: AppSpacing.lg),
+            ],
+            AppButton(
+              autofocus: true,
+              label: 'Выйти из аккаунта',
+              onPressed: () {
+                Navigator.of(sheetContext).pop(true);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (signOut == true) widget.onSignOut?.call();
+    if (ModalRoute.of(context)?.isCurrent != false) _accountFocus.requestFocus();
+  }
 
   void _onPopInvoked(bool didPop, Object? result) {
     if (didPop || widget.consumeBack?.call() == true) {

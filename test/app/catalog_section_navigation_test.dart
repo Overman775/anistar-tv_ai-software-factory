@@ -2,6 +2,8 @@
 
 import 'dart:async';
 
+import 'package:anistar/providers.dart';
+import 'package:anistar_tv/app/app.dart';
 import 'package:anistar_tv/app/app_router.dart';
 import 'package:anistar_tv/app/app_routes.dart';
 import 'package:anistar_tv/packages/features/anime/anime_providers.dart';
@@ -10,6 +12,7 @@ import 'package:anistar_tv/packages/features/anime/domain/models/anime_episode.d
 import 'package:anistar_tv/packages/features/anime/domain/models/anime_screen_data.dart';
 import 'package:anistar_tv/packages/features/anime/presentation/screens/anime_screen.dart';
 import 'package:anistar_tv/packages/features/auth/auth_providers.dart';
+import 'package:anistar_tv/packages/features/auth/presentation/login_screen.dart';
 import 'package:anistar_tv/packages/features/catalog/catalog_providers.dart';
 import 'package:anistar_tv/packages/features/catalog/domain/models/anime_page.dart';
 import 'package:anistar_tv/packages/features/catalog/domain/models/anime_summary.dart';
@@ -20,6 +23,7 @@ import 'package:anistar_tv/packages/features/catalog/presentation/widgets/catalo
 import 'package:anistar_tv/packages/features/catalog/presentation/widgets/catalog_navigation_rail.dart';
 import 'package:anistar_tv/packages/features/catalog/presentation/widgets/catalog_poster_rail.dart';
 import 'package:anistar_tv/packages/features/favorites/favorites_providers.dart';
+import 'package:anistar_tv/packages/features/favorites/presentation/favorite_actions_sheet.dart';
 import 'package:anistar_tv/packages/features/home/presentation/home_destination.dart';
 import 'package:anistar_tv/packages/features/home/presentation/screens/home_screen.dart';
 import 'package:anistar_tv/packages/features/player/domain/models/playback_session.dart';
@@ -38,6 +42,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:ui_kit/ui_kit.dart';
 
 import '../mocks/features/anime/fake_anime_screen_repository.dart';
+import '../mocks/features/auth/fake_auth_repository.dart';
 import '../mocks/features/catalog/fake_catalog_browse_repository.dart';
 import '../mocks/features/catalog/fake_catalog_screen_repository.dart';
 import '../mocks/features/fake_watched_episodes_repository.dart';
@@ -45,6 +50,16 @@ import '../mocks/features/favorites/fake_favorites_repository.dart';
 import '../mocks/features/player/fake_playback_repository.dart';
 import '../mocks/features/search/fake_search_repository.dart';
 import '../support/test_app.dart';
+
+AnimeEpisode _episode(int number, String title, {bool watched = false}) => AnimeEpisode(
+  number: number,
+  numberText: '$number',
+  key: playbackFixtureKey(number),
+  sourceIndex: number,
+  isAvailable: true,
+  title: title,
+  isWatched: watched,
+);
 
 FakeCatalogScreenRepository _nonFavoriteCatalog() => FakeCatalogScreenRepository(
   load: (page) async => Result.success(
@@ -61,13 +76,88 @@ FakeCatalogScreenRepository _nonFavoriteCatalog() => FakeCatalogScreenRepository
 );
 
 void main() {
+  for (final changeOrigin in [false, true]) {
+    testWidgets('guest favorite intent requires the same origin and a new OK; origin change=$changeOrigin', (
+      tester,
+    ) async {
+      final auth = FakeAuthRepository();
+      addTearDown(auth.close);
+      final favorites = FakeFavoritesRepository();
+      var origin = Uri.parse('https://first.test/');
+      var reads = 0;
+      final catalog = FakeCatalogScreenRepository(
+        load: (_) async {
+          reads++;
+          return Result.success(
+            AnimePage(
+              items: reads == 1 ? const [AnimeSummary(id: 17, slug: '17-test', title: 'Тайтл 17')] : const [],
+              page: 1,
+              hasNext: false,
+            ),
+          );
+        },
+      );
+      await pumpTvApp(
+        tester,
+        const App(),
+        wrapInScaffold: false,
+        overrides: [
+          anistarActiveMirrorProvider.overrideWithBuild((_, _) => origin),
+          authRepositoryProvider.overrideWithValue(auth),
+          favoriteGuestOriginProvider.overrideWith((ref) => ref.watch(anistarActiveMirrorProvider)),
+          favoritesAccountProvider.overrideWith((ref) => ref.watch(authAccessProvider).account),
+          catalogRepositoryProvider.overrideWithValue(catalog),
+          favoritesRepositoryProvider.overrideWithValue(favorites),
+        ],
+      );
+      await tester.pumpAndSettle();
+      final container = ProviderScope.containerOf(tester.element(find.byType(App)));
+      await tester.tap(find.byKey(const ValueKey('intro_guest')));
+      await tester.pumpAndSettle();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.select);
+      await tester.pump(const Duration(milliseconds: 550));
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+      expect(find.byType(FavoriteActionsSheet), findsOneWidget);
+      await tester.tap(find.widgetWithText(AppButton, 'Войти, чтобы добавить в избранное'));
+      await tester.pumpAndSettle();
+      expect(find.byType(LoginScreen), findsOneWidget);
+      expect(container.read(favoriteGuestIntentProvider).pending?.origin, origin);
+      expect(favorites.writes, isEmpty);
+      if (changeOrigin) {
+        origin = Uri.parse('https://second.test/');
+        container.invalidate(anistarActiveMirrorProvider);
+        await tester.pumpAndSettle();
+        expect(container.read(anistarActiveMirrorProvider), origin);
+      }
+      await container.read(authControllerProvider.notifier).signIn('fixture', 'fixture');
+      await tester.pumpAndSettle();
+      expect(container.read(authAccessProvider), isA<AuthenticatedAccess>());
+      expect(favorites.pages, isEmpty);
+      expect(favorites.writes, isEmpty);
+      if (changeOrigin) {
+        expect(find.byType(FavoriteActionsSheet), findsNothing);
+        expect(favorites.statusReads, isEmpty);
+      } else {
+        final sheet = tester.widget<FavoriteActionsSheet>(find.byType(FavoriteActionsSheet));
+        expect((sheet.animeId, sheet.slug), (17, '17-test'));
+        expect(reads, 2);
+        expect(favorites.statusReads, [17]);
+        expect(find.widgetWithText(AppButton, 'Добавить в избранное'), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.select);
+        await tester.pumpAndSettle();
+        expect(favorites.writes, [true]);
+      }
+      expect(tester.takeException(), isNull);
+    });
+  }
   for (final (guest, marks, target) in <(bool, Set<int>, int)>[
     (false, {}, 2),
     (false, {2}, 5),
     (false, {2, 5, 8}, 2),
     (true, {2, 5, 8}, 2),
   ]) {
-    testWidgets('Home Watch fallback then episode $target guest=$guest marks=$marks', (tester) async {
+    testWidgets('Home poster opens details then selected episode $target guest=$guest marks=$marks', (tester) async {
       final router = AppRouter(AppLogger.logger);
       addTearDown(router.dispose);
       var detailReads = 0;
@@ -78,16 +168,18 @@ void main() {
             AnimeScreenData(
               details: AnimeDetails(id: id, slug: slug, title: 'Тест', genres: const [], isOngoing: false),
               episodes: [
-                AnimeEpisode(number: 8, title: 'Восемь', isWatched: guest),
-                const AnimeEpisode(number: 2, title: 'Два'),
-                const AnimeEpisode(number: 5, title: 'Пять'),
+                _episode(8, 'Восемь', watched: guest),
+                _episode(2, 'Два'),
+                _episode(5, 'Пять'),
               ],
             ),
           );
         },
       );
-      final watched = FakeWatchedEpisodesRepository()..watched[1] = marks;
-      final playback = FakePlaybackRepository()..pending = Completer<Result<PlaybackSession, Failure>>();
+      final watched = FakeWatchedEpisodesRepository()..watched[1] = marks.map(playbackFixtureKey).toSet();
+      final playback = FakePlaybackRepository()
+        ..episodes = playbackFixtureEpisodes([2, 5, 8])
+        ..pending = Completer<Result<PlaybackSession, Failure>>();
       final catalog = FakeCatalogScreenRepository(
         load: (page) async => Result.success(
           AnimePage(
@@ -117,32 +209,22 @@ void main() {
       final menu = tester.element(find.byType(CatalogNavigationRail));
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
       await tester.pumpAndSettle();
-      expect(focusedControlLabel(tester), 'Смотреть');
+      expect(FocusManager.instance.primaryFocus, same(poster));
+      expect(find.widgetWithText(AppButton, 'Смотреть'), findsNothing);
       expect(detailReads, 0);
       await tester.sendKeyEvent(LogicalKeyboardKey.select);
       await tester.pumpAndSettle();
       expect(find.byType(AnimeScreen), findsOneWidget);
       expect(detailReads, 1);
-      await tester.binding.handlePopRoute();
-      await tester.pumpAndSettle();
-      expect(FocusManager.instance.primaryFocus, same(poster));
-      await tester.sendKeyEvent(LogicalKeyboardKey.select);
-      await tester.pumpAndSettle();
-      expect(find.byType(AnimeScreen), findsOneWidget, reason: 'poster OK remains a detail route');
-      expect(detailReads, 2);
-      await tester.binding.handlePopRoute();
-      await tester.pumpAndSettle();
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-      await tester.pumpAndSettle();
-      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.tap(find.byKey(ValueKey(playbackFixtureKey(target))));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(find.byType(PlayerScreen), findsOneWidget);
       expect(find.byType(CatalogNavigationRail), findsNothing);
       expect(tester.getRect(find.byType(PlayerScreen)).left, 0);
       final player = tester.widget<PlayerScreen>(find.byType(PlayerScreen));
-      expect((player.animeId, player.episodeNumber), (1, target));
-      expect(detailReads, 2, reason: 'Watch does not fetch details speculatively');
+      expect((player.animeId, player.episodeKey), (1, playbackFixtureKey(target)));
+      expect(detailReads, 1);
       await tester.binding.handlePopRoute();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 30));
@@ -152,6 +234,9 @@ void main() {
         tester.view.physicalSize.width / tester.view.devicePixelRatio,
       );
       await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byType(AnimeScreen), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
       expect(tester.element(find.byType(CatalogNavigationRail)), same(menu));
       expect(FocusManager.instance.primaryFocus, same(poster));
       expect(tester.takeException(), isNull);
@@ -159,7 +244,7 @@ void main() {
   }
 
   for (final source in ['favorites', 'search', 'filter']) {
-    testWidgets('$source Watch opens known episode and restores its poster', (tester) async {
+    testWidgets('$source opens an episode and restores its poster', (tester) async {
       final router = AppRouter(AppLogger.logger);
       addTearDown(router.dispose);
       var reads = 0;
@@ -169,11 +254,7 @@ void main() {
           return Result.success(
             AnimeScreenData(
               details: AnimeDetails(id: id, slug: slug, title: 'Тест', genres: const [], isOngoing: false),
-              episodes: const [
-                AnimeEpisode(number: 8, title: 'Восемь'),
-                AnimeEpisode(number: 2, title: 'Два'),
-                AnimeEpisode(number: 5, title: 'Пять'),
-              ],
+              episodes: [_episode(8, 'Восемь'), _episode(2, 'Два'), _episode(5, 'Пять')],
             ),
           );
         },
@@ -193,8 +274,10 @@ void main() {
       final search = FakeSearchRepository(
         load: (request) async => Result.success(AnimePage(items: items, page: request.page, hasNext: false)),
       );
-      final watched = FakeWatchedEpisodesRepository()..watched[1] = {2};
-      final playback = FakePlaybackRepository()..pending = Completer<Result<PlaybackSession, Failure>>();
+      final watched = FakeWatchedEpisodesRepository()..watched[1] = {playbackFixtureKey(2)};
+      final playback = FakePlaybackRepository()
+        ..episodes = playbackFixtureEpisodes([2, 5, 8])
+        ..pending = Completer<Result<PlaybackSession, Failure>>();
       await pumpTvApp(
         tester,
         MaterialApp.router(routerConfig: router.router, theme: AppTheme.darkTheme),
@@ -248,18 +331,21 @@ void main() {
       final offset = scroll.offset;
       expect(offset, 17);
       expect(poster?.context?.findAncestorWidgetOfExactType<AnimeCard>()?.anime.id, 1);
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-      await tester.pumpAndSettle();
-      expect(focusedControlLabel(tester), 'Смотреть');
+      expect(find.widgetWithText(AppButton, 'Смотреть'), findsNothing);
       await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+      expect(find.byType(AnimeScreen), findsOneWidget);
+      await tester.tap(find.byKey(ValueKey(playbackFixtureKey(5))));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       final player = tester.widget<PlayerScreen>(find.byType(PlayerScreen));
-      expect((player.animeId, player.episodeNumber), (1, 5));
-      expect(reads, 1);
+      expect((player.animeId, player.episodeKey), (1, playbackFixtureKey(5)));
+      expect(reads, 2);
       await tester.binding.handlePopRoute();
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
       expect(FocusManager.instance.primaryFocus, same(poster));
       expect(scroll.offset, offset);
       if (source == 'search') {
@@ -271,14 +357,19 @@ void main() {
   }
 
   for (final fadeIn in [false, true]) {
-    testWidgets('Watch during fade resolves the current selected title fadeIn=$fadeIn', (tester) async {
+    testWidgets('poster OK during fade resolves the current selected title fadeIn=$fadeIn', (tester) async {
       final router = AppRouter(AppLogger.logger);
       addTearDown(router.dispose);
       var reads = 0;
       final details = FakeAnimeScreenRepository(
-        load: (_, _) async {
+        load: (id, slug) async {
           reads++;
-          throw StateError('no speculative load');
+          return Result.success(
+            AnimeScreenData(
+              details: AnimeDetails(id: id, slug: slug, title: 'Тест', genres: const [], isOngoing: false),
+              episodes: [_episode(5, 'Пять')],
+            ),
+          );
         },
       );
       final playback = FakePlaybackRepository()..pending = Completer<Result<PlaybackSession, Failure>>();
@@ -307,8 +398,6 @@ void main() {
         ],
       );
       await tester.pumpAndSettle();
-      final container = ProviderScope.containerOf(tester.element(find.byType(HomeScreen)));
-      container.read(animeKnownEpisodesProvider).beginLoad(2, '2-test')(const [AnimeEpisode(number: 5, title: 'Пять')]);
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 150));
@@ -322,20 +411,17 @@ void main() {
           .singleWhere((view) => view.anime.id == (fadeIn ? 2 : 1));
       final scene = find.ancestor(of: find.byWidget(copy), matching: find.byType(FadeTransition)).first;
       expect(tester.widget<FadeTransition>(scene).opacity.value, inExclusiveRange(0, 1));
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-      await tester.pump();
-      await tester.sendKeyEvent(LogicalKeyboardKey.select);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 400));
-      final player = tester.widget<PlayerScreen>(find.byType(PlayerScreen));
-      expect((player.animeId, player.episodeNumber), (2, 5));
       expect(reads, 0);
+      await tester.sendKeyEvent(LogicalKeyboardKey.select);
+      await tester.pumpAndSettle();
+      expect(tester.widget<AnimeScreen>(find.byType(AnimeScreen)).animeId, 2);
+      expect(reads, 1);
       expect(tester.takeException(), isNull);
     });
   }
 
   for (final scenario in ['empty', 'pending', 'wrong-slug']) {
-    testWidgets('Watch falls back to details for $scenario episode snapshot', (tester) async {
+    testWidgets('poster opens details for $scenario episode snapshot', (tester) async {
       final router = AppRouter(AppLogger.logger);
       addTearDown(router.dispose);
       var reads = 0;
@@ -345,7 +431,7 @@ void main() {
           return Result.success(
             AnimeScreenData(
               details: AnimeDetails(id: id, slug: slug, title: 'Тест', genres: const [], isOngoing: false),
-              episodes: const [AnimeEpisode(number: 5, title: 'Пять')],
+              episodes: [_episode(5, 'Пять')],
             ),
           );
         },
@@ -374,11 +460,9 @@ void main() {
       final snapshots = ProviderScope.containerOf(tester.element(find.byType(HomeScreen)))
           .read(animeKnownEpisodesProvider);
       if (scenario == 'wrong-slug') {
-        snapshots.beginLoad(1, '1-other')(const [AnimeEpisode(number: 5, title: 'Пять')]);
+        snapshots.beginLoad(1, '1-other')([_episode(5, 'Пять')]);
       } else {
-        snapshots.beginLoad(1, '1-test')(
-          scenario == 'pending' ? const [AnimeEpisode(number: 5, title: 'Пять')] : const [],
-        );
+        snapshots.beginLoad(1, '1-test')(scenario == 'pending' ? [_episode(5, 'Пять')] : const []);
         if (scenario == 'pending') snapshots.beginLoad(1, '1-test');
       }
       await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
@@ -449,7 +533,7 @@ void main() {
   }
 
   for (final source in ['home', 'favorites', 'filter']) {
-    testWidgets('$source Watch return restores non-anchor offset, selection and focus without reloading', (
+    testWidgets('$source poster return restores non-anchor offset, selection and focus without reloading', (
       tester,
     ) async {
       const author = CatalogFilter(label: 'Автор', path: '/filter/author/%f1%E8+%fd/');
@@ -503,9 +587,6 @@ void main() {
       await tester.pump();
       final offset = scroll.offset;
       expect(offset, isPositive);
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-      await tester.pumpAndSettle();
-      expect(focusedControlLabel(tester), 'Смотреть');
       expect(tester.widget<CatalogInspectorCopy>(find.byType(CatalogInspectorCopy)).anime.id, id);
       await tester.sendKeyEvent(LogicalKeyboardKey.select);
       await tester.pumpAndSettle();
@@ -537,8 +618,11 @@ void main() {
     );
     final favorites = FakeFavoritesRepository()
       ..load = (page) async => Result.success(AnimePage(items: items, page: page, hasNext: false));
+    final searchItems = [
+      for (final item in items) AnimeSummary(id: item.id, slug: item.slug, title: item.title, isFavorite: true),
+    ];
     final search = FakeSearchRepository(
-      load: (request) async => Result.success(AnimePage(items: items, page: request.page, hasNext: false)),
+      load: (request) async => Result.success(AnimePage(items: searchItems, page: request.page, hasNext: false)),
     );
     await pumpTvApp(
       tester,
@@ -609,8 +693,8 @@ void main() {
     expect(searchScroll.offset, searchOffset);
     expect(tester.widget<TextField>(find.byKey(const ValueKey('search-query'))).controller?.text, 'Наруто');
     expect(search.requests, hasLength(1));
-    expect(homeRequests, 2);
-    expect(favorites.pages.length, greaterThanOrEqualTo(2));
+    expect(homeRequests, 1);
+    expect(favorites.pages, [1]);
     final query = tester.widget<TextField>(find.byKey(const ValueKey('search-query')));
     expect(query.focusNode?.hasFocus, isTrue);
     expect(query.readOnly, isFalse);
@@ -660,10 +744,7 @@ void main() {
     });
   }
 
-  testWidgets('second empty favorites activation retains its content action after asynchronous refresh', (
-    tester,
-  ) async {
-    final refreshed = Completer<Result<AnimePage, Failure>>();
+  testWidgets('second empty favorites activation retains its content action without rereading', (tester) async {
     final favorites = FakeFavoritesRepository();
     await pumpTvApp(
       tester,
@@ -707,23 +788,20 @@ void main() {
     }
     await key(LogicalKeyboardKey.select);
     await settle();
-    favorites.load = (_) => refreshed.future;
+    favorites.load = (_) => fail('Visited favorites must not be reread on section activation');
     await openFavorites();
     await tester.pump(const Duration(milliseconds: 300));
     expectContentAction();
-    refreshed.complete(Result.success(AnimePage(items: [], page: 1, hasNext: false)));
     await settle();
     expectContentAction();
-    expect(favorites.pages, [1, 1]);
+    expect(favorites.pages, [1]);
     await key(LogicalKeyboardKey.select);
     await settle();
     expect(find.byType(AnimeCard), findsWidgets);
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('retained Home rereads site favorites on section activation and clears the temporary display cache', (
-    tester,
-  ) async {
+  testWidgets('retained Home keeps its confirmed content without rereading on section activation', (tester) async {
     var favoriteOnSite = false;
     final requests = <int>[];
     await pumpTvApp(
@@ -764,8 +842,8 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('catalog-tab-false')));
     await settle();
     expect(tester.state(catalog), same(initialState));
-    expect(requests, [1, 1]);
-    expect(marker, findsOneWidget);
+    expect(requests, [1]);
+    expect(marker, findsNothing);
     expect(tester.takeException(), isNull);
   });
 

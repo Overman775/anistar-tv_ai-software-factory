@@ -18,11 +18,15 @@ class MobileAnimeSkeleton extends StatelessWidget {
       32,
     ),
     children: [
-      Semantics(header: true, child: Text(title, style: AppContentTypography.detailTitleOf(context))),
+      Semantics(header: true, child: Text(title, style: AppTypography.detailTitleOf(context))),
       const SizedBox(height: AppSpacing.lg),
       AnimeCardActions(showFavorite: showFavorite),
       const SizedBox(height: AppSpacing.xl),
-      AppSectionHeader(title: 'Серии', titleStyle: AppContentTypography.sectionTitleOf(context)),
+      AppSectionHeader(
+        title: 'Серии',
+        titleStyle: AppTypography.sectionTitleOf(context),
+        trailing: const AnimeOrderPlaceholder(),
+      ),
       const SizedBox(height: AppSpacing.md),
       Semantics(
         label: 'Загрузка серий',

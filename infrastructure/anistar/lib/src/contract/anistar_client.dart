@@ -5,6 +5,7 @@ import 'anistar_catalog_filter_dto.dart';
 import 'anistar_catalog_page_dto.dart';
 import 'anistar_catalog_sort.dart';
 import 'anistar_episode_dto.dart';
+import 'anistar_episode_key.dart';
 
 /// The application-wide data boundary for AniStar repositories.
 ///
@@ -29,6 +30,6 @@ abstract interface class AnistarClient {
   Future<bool> favoriteStatus({required int animeId, required String slug});
   Future<bool> setFavorite({required int animeId, required String slug, required bool favorite});
   Future<List<AnistarEpisodeDto>> episodes(int animeId);
-  Future<Set<int>> watchedEpisodes(int animeId);
-  Future<Set<int>> markWatched({required int animeId, required int episodeNumber});
+  Future<Set<AnistarEpisodeKey>> watchedEpisodes(int animeId);
+  Future<Set<AnistarEpisodeKey>> markWatched({required int animeId, required AnistarEpisodeKey episodeKey});
 }
