@@ -10,17 +10,37 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from factory.checks import factory_check
-from factory.checks.command import Execution
+from factory.checks.command import Execution, matches_execution
 from factory.checks.factory_check import file_sha256, make_environment
+from factory.database.sqlite.adapter import project_store
+from factory.project.profile_rules import trusted_local_checks
 from factory.runtime.commands.boundary import CommandConditions, command_conditions
 from factory.runtime.commands.verification import is_filtered_make
 
 if TYPE_CHECKING:
+    from factory.project.contracts import ProjectData
     from factory.runtime.contracts import ExecutionReceipt
 
 
 def uses_make_checker(execution: Execution) -> bool:
     return execution.get("runner") == "factory-check" or is_filtered_make(execution)
+
+
+def check_execution(
+    root: Path, profile: ProjectData, check_id: str, execution: Execution
+) -> Execution:
+    """Resolve the installed receiver's Local default without changing the pinned plan."""
+    if "sandbox" in execution:
+        return execution
+    selected = project_store(root)
+    if selected is None or selected.run_id is None or selected.installation.is_source:
+        return execution
+    registered = trusted_local_checks(profile).get(check_id)
+    if registered is None:
+        return execution
+    if not matches_execution(registered["execution"], execution):
+        raise ValueError(f"Local check differs from registered execution: {check_id}")
+    return {**execution, "sandbox": "trusted-local"}
 
 
 @dataclass
@@ -58,7 +78,9 @@ class VerificationEnvironment:
         return self._observed[key]
 
 
-def record_environment(root: Path, record: ExecutionReceipt) -> dict[str, str | None]:
+def record_environment(
+    root: Path, record: ExecutionReceipt, profile: ProjectData
+) -> dict[str, str | None]:
     """Record the host and immediate launchers. External tools/services remain unproven."""
     python = platform.python_version()
     environment: dict[str, str | None] = {
@@ -69,7 +91,7 @@ def record_environment(root: Path, record: ExecutionReceipt) -> dict[str, str | 
     }
     observed = VerificationEnvironment(root)
     for spec in [record["spec"], *(stage["spec"] for stage in record.get("composite_stages", []))]:
-        execution = spec["execution"]
+        execution = check_execution(root, profile, spec["id"], spec["execution"])
         if not execution["argv"]:
             continue
         cwd = root / execution["cwd"]
@@ -96,6 +118,6 @@ def record_environment(root: Path, record: ExecutionReceipt) -> dict[str, str | 
     return environment
 
 
-def environment_current(root: Path, record: ExecutionReceipt) -> bool:
+def environment_current(root: Path, record: ExecutionReceipt, profile: ProjectData) -> bool:
     # Earlier launcher-only evidence cannot establish the command's environment.
-    return record["environment"] == record_environment(root, record)
+    return record["environment"] == record_environment(root, record, profile)

@@ -3,8 +3,10 @@
 import argparse
 import datetime
 import json
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 
 SCHEMA_VERSION = 2
@@ -22,8 +24,18 @@ def duration_seconds(started_at, finished_at):
         return None
 
 
+def record_location(record, text):
+    if record['done'] or 'location' in record:
+        return
+    for frame in re.finditer(r'(file:///[^\s()]+?):(\d+):(\d+)\b', text):
+        if frame[1] in record['sources']:
+            record['location'] = dict(file=unquote(urlparse(frame[1]).path), line=frame[2], column=frame[3])
+            return
+
+
 def read_records(event_file):
     records = {}
+    suites = {}
     if not event_file.exists():
         return records, ['Flutter JSONL event report was not created.'], False
     try:
@@ -47,7 +59,12 @@ def read_records(event_file):
         if final_done_seen:
             issues.append(f'Flutter JSONL contains an event after final done at line {line_number}.')
             continue
-        if event.get('type') == 'testStart' and isinstance(event.get('test'), dict):
+        if event.get('type') == 'suite' and isinstance(event.get('suite'), dict):
+            suite = event['suite']
+            source = suite.get('path')
+            if type(suite.get('id')) is int and isinstance(source, str) and Path(source).is_absolute():
+                suites[suite['id']] = Path(source).as_uri()
+        elif event.get('type') == 'testStart' and isinstance(event.get('test'), dict):
             test = event['test']
             test_id = test.get('id')
             name = test.get('name')
@@ -58,9 +75,23 @@ def read_records(event_file):
                     'done': False,
                     'hidden': test.get('hidden', False),
                     'messages': [],
+                    'sources': (suites.get(test.get('suiteID')), test.get('root_url')),
+                    'details': [],
                 }
+        elif event.get('type') == 'print' and event.get('testID') in records:
+            record = records[event['testID']]
+            # Flutter sends the assertion and frames in separate print events.
+            message = str(event.get('message', ''))
+            record_location(record, message)
+            for line in message.splitlines():
+                if record['done'] or len(record['details']) == 6:
+                    break
+                text = line.strip()
+                if text.startswith(('Expected:', 'Actual:', 'Timed out:', 'Error:', 'Golden')):
+                    record['details'].append(text[:500])
         elif event.get('type') == 'error' and event.get('testID') in records:
             record = records[event['testID']]
+            record_location(record, str(event.get('stackTrace', '')))
             record['messages'].append(
                 str(event.get('error', '')) + '\n' + str(event.get('stackTrace', '')),
             )
@@ -87,7 +118,10 @@ def read_records(event_file):
                 stream_complete = True
             elif success is False:
                 stream_complete = True
-                issues.append('Flutter JSONL final done event reported failure.')
+                # A completed test failure is an outcome. Only an unexplained
+                # failed terminal message signals an inconsistent event stream.
+                if not any(item['done'] and item.get('result') in ('failure', 'error') for item in records.values()):
+                    issues.append('Flutter JSONL final done event reported failure.')
             else:
                 issues.append('Flutter JSONL final done event must contain a boolean success value.')
     if not final_done_seen:
@@ -106,6 +140,9 @@ def add_cases(suite, records, classname):
             classname=classname,
             time=str(max(0, record.get('end', record['start']) - record['start']) / 1000),
         )
+        if record.get('result') in ('failure', 'error'):
+            record['messages'][:0] = record['details']
+            case.attrib.update(record.get('location', {}))
         if not record['done']:
             ET.SubElement(case, 'error', message='Test did not complete').text = '\n'.join(record['messages'])
         elif record['messages'] and record.get('result') == 'success':

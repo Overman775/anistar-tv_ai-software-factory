@@ -11,7 +11,8 @@ choices the project leaves open.
 
 - **Installed Local** — use [project attachment](../factory-install/references/integration.md#project-local-scope).
   Start with `factory project init --preview`. Show the exact policy,
-  inputs and any skill collisions. Leave staging, commit and trust to the owner.
+  inputs and any skill collisions. Identify the commands in `trusted_local_checks`
+  that run as the user. Leave staging, commit and trust to the owner.
 - **Source checkout** — follow `project` in `.factory/factory.yaml`.
   Default to `project/project.yaml` only without a selection. Keep other
   settings. Adapt only applicable [example](../../project/project.example.yaml)

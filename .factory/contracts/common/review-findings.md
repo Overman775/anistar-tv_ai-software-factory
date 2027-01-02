@@ -22,10 +22,12 @@ Only the assigned author submits `finding_updates`.
  "evidence":"cart.py:7 now sums all prices. Verify pending."}]}
 ```
 
-Judge rechecks `ready` as `fixed` or `open` with evidence. Only independent
-review can dismiss or reopen. Reuse the ID on recurrence. Preserve owner
-and blocking status. For misattribution explain and dismiss the old item
-with proof, then file the defect against the right owner under a new ID.
+Set boolean `blocking` on every new finding. On recheck reuse the same task
+and ID. An omitted flag inherits its registered value. Never change owner
+or blocking status. Judge rechecks `ready` as `fixed` or `open` with evidence.
+Only independent review can dismiss or reopen. For misattribution explain
+and dismiss the old item with proof. File the defect against the right
+owner under a new ID.
 
 ## Acceptance
 

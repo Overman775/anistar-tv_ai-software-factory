@@ -611,7 +611,7 @@ class Ledger(RunJournal):
                 }
             )
             current["assignment"] = assignment
-            if current["role"] == "implementer" and current["attempt"] == 1 and n.get("owns"):
+            if current["role"] == "implementer" and n.get("owns"):
                 current["initial_owned_files"] = snapshot(
                     self.root,
                     [

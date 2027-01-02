@@ -8,13 +8,44 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, NoReturn
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 
-from factory.runtime.commands.process import ProcessResult, run_process
+from factory.runtime.commands.process import ProcessResult, require_group_exit, run_process
+
+
+@pytest.mark.level("unit")
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+@pytest.mark.parametrize(
+    ("platform", "responses", "error", "signals"),
+    [
+        ("darwin", [ProcessLookupError], None, [0]),
+        ("darwin", [PermissionError, ProcessLookupError], None, [0, 0]),
+        ("darwin", [PermissionError, PermissionError], ValueError, [0, 0]),
+        ("darwin", [PermissionError, None], ValueError, [0, 0]),
+        ("darwin", [None, None], ValueError, [0, 9]),  # SIGKILL on a visible group
+        ("linux", [PermissionError], PermissionError, [0]),
+    ],
+)
+def test_reaped_group_requires_confirmed_exit(
+    platform: str,
+    responses: list[type[OSError] | None],
+    error: type[Exception] | None,
+    signals: list[int],
+) -> None:
+    with (
+        patch.object(sys, "platform", platform),
+        patch.object(os, "killpg", side_effect=responses) as probe,
+        patch("factory.runtime.commands.process.time") as clock,
+    ):
+        clock.monotonic.side_effect = [0, 0, 1]
+        with pytest.raises(error) if error else nullcontext():
+            require_group_exit(123)
+        assert probe.call_args_list == [call(123, value) for value in signals]
 
 
 class CommandProcessTests(unittest.TestCase):

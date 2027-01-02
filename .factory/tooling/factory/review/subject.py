@@ -800,6 +800,7 @@ def capture_local(
     profile: str | None,
     policy_base: str | None = None,
     improvement_start: ImprovementStart | None = None,
+    binary_patch: bool = True,
 ) -> tuple[LocalSnapshot, str]:
     head, revision = local_snapshot.accepted_base(root, base)
     trusted = policy_base or revision
@@ -813,6 +814,7 @@ def capture_local(
         scope=scope,
         policy=access,
         improvement_start=improvement_start,
+        binary_patch=binary_patch,
     ), active_profile
 
 

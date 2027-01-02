@@ -1,7 +1,7 @@
 """SQLite implementation of the workflow run repository."""
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import cast
@@ -72,17 +72,25 @@ def worker_pool_available(root: Path, pool: str, profile_limit: int, dispatch: s
         return workflow_db.shared_pool_available(db, root, pool, profile_limit, dispatch)
 
 
-def create_run(root: Path, state: State, evidence: tuple[artifacts.Artifact, ...]) -> None:
+def create_run(root: Path, state: State, evidence: Iterable[artifacts.Artifact]) -> None:
     workflow_db.save(root, state, create=True, evidence=evidence)
 
 
-def save_progress(root: Path, state: State, evidence: tuple[artifacts.Artifact, ...]) -> None:
+def save_progress(root: Path, state: State, evidence: Iterable[artifacts.Artifact]) -> None:
     workflow_db.save(root, state, evidence=evidence)
 
 
-def store_artifact(root: Path, run: str, artifact: artifacts.Artifact) -> None:
+def store_artifact(
+    root: Path,
+    run: str,
+    artifact: artifacts.Artifact,
+    *,
+    attachments: Iterable[artifacts.Artifact] = (),
+) -> None:
     with workflow_db.database(root) as db:
         artifacts.put(db, run, artifact)
+        for item in attachments:
+            artifacts.put(db, run, item)
 
 
 def artifact_head(root: Path, run: str) -> int:

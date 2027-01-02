@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
-from factory.checks.command import validate_execution
+from factory.checks.command import matches_execution, validate_execution
 from factory.checks.ordering import command_dependencies
 from factory.decisions.decision_contract import validate_answers
 from factory.project.contracts import ProjectData
@@ -21,6 +21,7 @@ from factory.project.profile_rules import (
     require,
     required_checks,
     review_followup_commands,
+    trusted_local_checks,
 )
 from factory.review.protocol.shapes import AdditionalCheck
 from factory.runtime.workflow_core import graph_identity
@@ -106,11 +107,13 @@ def active_commands(manifest: Mapping[str, Any], profile: ProjectData) -> list[d
     )
     # Implement forwards its slice checks to final Review as additional checks.
     # Resolve capabilities from the frozen profile, never from the request.
+    defaults = trusted_local_checks(profile)
+    implemented = project_checks(profile, all_processes=False)
     forwarded = {
         item["id"]: item
-        for item in project_checks(profile, all_processes=False)
+        for item in implemented
         if item["kind"] != "observation"
-        and "sandbox" in item["execution"]
+        and ("sandbox" in item["execution"] or item["id"] in defaults)
         and item["id"] in ids
         and item["id"] not in by_id
     }
@@ -120,10 +123,12 @@ def active_commands(manifest: Mapping[str, Any], profile: ProjectData) -> list[d
             "scope": list(local["observed"]) if local else manifest["scope_files"],
             "policy_decisions": manifest.get("policy_decisions", {}),
         }
-        final = any(item["level"] == "final" for item in forwarded.values())
-        applicable = {item["id"] for item in required_checks(profile, task, final=final)}
-        require(forwarded.keys() <= applicable, "Inapplicable sandboxed Implement check")
+        # A slice can depend on a final command already selected or verified by the engine.
         verified = set(manifest.get("implement_verified_checks", []))
+        included = by_id.keys() | ids | verified
+        final = any(item["level"] == "final" and item["id"] in included for item in implemented)
+        applicable = {item["id"] for item in required_checks(profile, task, final=final)}
+        require(forwarded.keys() <= applicable, "Inapplicable registered Implement check")
         for key, item in forwarded.items():
             registered = normalize(dict(item))
             if "after" in registered:
@@ -134,6 +139,7 @@ def active_commands(manifest: Mapping[str, Any], profile: ProjectData) -> list[d
         key = check["id"]
         original = by_id.get(key)
         if original is None:
+            require(key not in defaults, "Inapplicable registered Review check: " + key)
             require(
                 "sandbox" not in check["execution"], "Sandbox options require a registered check"
             )
@@ -144,9 +150,7 @@ def active_commands(manifest: Mapping[str, Any], profile: ProjectData) -> list[d
             check["method"] == original["method"]
             and check.get("kind") == original["kind"]
             and check.get("after", original.get("after", [])) == original.get("after", [])
-            and {k: v for k, v in old.items() if k != "inputs"}
-            == {k: v for k, v in new.items() if k != "inputs"}
-            and set(old.get("inputs", [])) <= set(new.get("inputs", [])),
+            and matches_execution(old, new),
             "additional check changes registered Review command: " + key,
         )
         by_id[key] = {**original, "execution": new}

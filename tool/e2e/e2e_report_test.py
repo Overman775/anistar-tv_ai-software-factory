@@ -30,6 +30,41 @@ class E2eReportTest(unittest.TestCase):
             exit_code=exit_code, phase=phase, started_at='2026-10-11T00:00:00+00:00',
         )
 
+    def test_failure_and_assertion_are_bound_to_the_same_execution(self):
+        events = []
+        for key, path, status in [(1, 'a', 'success'), (2, 'b', 'failure'), (3, 'c', 'failure')]:
+            url = f'file:///test/{path}.dart'
+            test = {'id': key, 'name': 'same', 'suiteID': key + 3}
+            if key == 3:
+                test['root_url'] = url
+            else:
+                events.append({'type': 'suite', 'suite': {'id': key + 3, 'path': f'/test/{path}.dart'}})
+            frame = f'#2 ({url}:{key}:5)'
+            events.extend([
+                {'type': 'testStart', 'test': test},
+                {'type': 'print', 'testID': key, 'message': f'Expected: {path}'},
+                {'type': 'print', 'testID': key, 'message': '  Actual: mismatch'},
+                {'type': 'print', 'testID': key, 'message': '#1 (file:///test/helper.dart:13:2)'},
+                {'type': 'error', 'testID': key, 'stackTrace': frame} if key == 3 else
+                {'type': 'print', 'testID': key, 'message': frame},
+                {'type': 'testDone', 'testID': key, 'result': status},
+            ])
+        events.extend([
+            {'type': 'print', 'testID': 2, 'message': 'Expected: late'},
+            {'type': 'done', 'success': False},
+        ])
+        (self.directory / 'flutter-events.jsonl').write_text('\n'.join(json.dumps(item) for item in events))
+        summary = self.host_report(self.directory, exit_code=1)
+        self.assertEqual((summary['status'], summary['failures'], summary['event_stream_issues']), ('failed', 2, []))
+        cases = ET.parse(self.directory / 'junit.xml').getroot().findall('testcase')
+        self.assertIsNone(cases[0].find('failure'))
+        for index, path in [(1, 'b'), (2, 'c')]:
+            case = cases[index]
+            self.assertEqual((case.get('file'), case.get('line'), case.get('column')),
+                             (f'/test/{path}.dart', str(index + 1), '5'))
+            self.assertEqual(case.find('failure').text.splitlines()[:2], [f'Expected: {path}', 'Actual: mismatch'])
+            self.assertNotIn('late', case.find('failure').text)
+
     def test_preflight_failure_without_flutter_events_is_a_junit_error(self):
         self.report(self.directory, exit_code=1, phase='preflight')
         suite = ET.parse(self.directory / 'junit.xml').getroot()

@@ -31,7 +31,12 @@ from factory.isolated_runs.contracts import (
     bound_collect_shape,
 )
 from factory.runtime.contracts import State
-from factory.runtime.history.artifact_ref import ArtifactDocument, validate_entries
+from factory.runtime.history.artifact_ref import (
+    ArtifactDocument,
+    binary_references,
+    validate_entries,
+    verify_attachments,
+)
 from factory.runtime.knowledge.teacher_models import TeacherJob
 from factory.runtime.state_io import parse_state
 from factory.runtime.workflow_core import Invalid, digest, graph_identity, require
@@ -433,6 +438,10 @@ def verify_closed_journal(journal: ClosedJournal) -> dict[tuple[str, str], objec
         )
         require(graph_state.seal(db, run_id, rows) == journal.seal, "Closed journal digest differs")
         documents = {(kind, key): graph_documents.read(db, kind, key) for kind, key in keys}
+        inventory = {entry.descriptor.path: entry.descriptor for entry in journal.entries}
+        for (kind, _), document in documents.items():
+            if kind in {"packet", "inline-packet"}:
+                verify_attachments(binary_references(run_id, document), inventory)
         event = state.get("final_teacher_event")
         require(
             (event is not None) == (seed is not None) == (state["status"] == "completed"),

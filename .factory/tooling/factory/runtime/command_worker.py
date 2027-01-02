@@ -57,7 +57,7 @@ from factory.runtime.commands.boundary import (
     run_project_process,
     state_paths,
 )
-from factory.runtime.commands.conditions import environment_current
+from factory.runtime.commands.conditions import check_execution, environment_current
 from factory.runtime.commands.execution import CheckExecution
 from factory.runtime.commands.process import ProcessResult, exit_error
 from factory.runtime.commands.workspace import CheckWorkspace, check_workspace
@@ -81,6 +81,7 @@ from factory.runtime.workflow_core import (
 from factory.runtime.workflow_core import lock as lock
 
 if TYPE_CHECKING:
+    from factory.project.contracts import ProjectData
     from factory.runtime.run_journal import RunJournal
 
 
@@ -319,7 +320,7 @@ def project_check_resource(root: Path, owner: str, *, wait: bool = False) -> Ite
         yield marker
 
 
-def own(ledger: RunJournal, execution_id: str) -> ExecutionReceipt:
+def own(ledger: RunJournal, execution_id: str) -> tuple[ExecutionReceipt, ProjectData]:
     # A delayed supervisor rechecks the durable intent before running any project code.
     for attempt in range(100):
         try:
@@ -365,7 +366,7 @@ def own(ledger: RunJournal, execution_id: str) -> ExecutionReceipt:
                     }
                 )
                 ledger.save(state, "check_process", node=node["id"], execution_id=execution_id)
-                return record
+                return record, state["config"]["_project"]["data"]
         except Invalid as exc:
             if not str(exc).startswith("Ledger locked") or attempt == 99:
                 raise
@@ -395,11 +396,11 @@ def supervise(ledger: RunJournal, execution_id: str) -> None:
         engine = "engine_grant" in ledger.read()["executions"][execution_id]
         if engine:
             with mutation(ledger.root):
-                record = own(ledger, execution_id)
+                record, profile = own(ledger, execution_id)
         else:
-            record = own(ledger, execution_id)
+            record, profile = own(ledger, execution_id)
         atomic_json(marker, {"kind": "implement", "owner": execution_id, "pid": os.getpid()})
-        _execute(ledger, execution_id, record, marker=marker)
+        _execute(ledger, execution_id, record, profile, marker=marker)
         marker.unlink()
 
 
@@ -724,19 +725,19 @@ def _run_project_check(
     root: Path,
     marker: Path,
     execution_id: str,
-    spec: ExecutableCheck,
+    check_id: str,
+    execution: Execution,
     cwd: Path,
     log: Path,
     before: dict[str, str],
 ) -> tuple[ProcessResult, list[verification.Verification] | None]:
-    execution = spec["execution"]
     try:
         with check_workspace(root, cwd, execution.get("sandbox"), before) as view:
             started = time.time()
             result = timed_process(
                 marker,
                 execution_id,
-                spec["id"],
+                check_id,
                 execution,
                 view.cwd if view else cwd,
                 log,
@@ -767,6 +768,7 @@ def _execute(
     ledger: RunJournal,
     execution_id: str,
     record: ExecutionReceipt,
+    profile: ProjectData,
     *,
     marker: Path,
 ) -> None:
@@ -783,12 +785,12 @@ def _execute(
             "Command inputs drifted before launch"
             if before_all != record["files"]
             else "Command environment changed before launch"
-            if not environment_current(ledger.root, record)
+            if not environment_current(ledger.root, record, profile)
             else None
         )
         for stage in stages:
             stage_id, spec, output = stage["execution_id"], stage["spec"], stage["output"]
-            execution = spec["execution"]
+            execution = check_execution(ledger.root, profile, spec["id"], spec["execution"])
             cwd = (
                 ledger.root if execution["cwd"] == "." else relative(ledger.root, execution["cwd"])
             )
@@ -835,7 +837,7 @@ def _execute(
                 )
             else:
                 result, private_observations = _run_project_check(
-                    ledger.root, marker, execution_id, spec, cwd, log, before
+                    ledger.root, marker, execution_id, spec["id"], execution, cwd, log, before
                 )
             after = snapshot(ledger.root, scope)
             if any(before[p] != after[p] for p in scope if p not in execution.get("outputs", [])):
@@ -884,8 +886,11 @@ def _execute(
                     for item in verification_result
                 )
             ):
-                result["error"] = (
-                    result["error"] or "Missing nonempty structured test execution evidence"
+                result["error"] = result["error"] or (
+                    f"Command exited with code {result['exit_code']} without evidence of "
+                    "completed tests. Inspect the command log"
+                    if result["exit_code"]
+                    else "Missing nonempty structured test execution evidence"
                 )
             if factory_runner or execution.get("result_format") or spec["kind"] == "tests":
                 result["error"] = result["error"] or verification.observation_error(

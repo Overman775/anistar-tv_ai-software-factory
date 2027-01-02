@@ -2,6 +2,11 @@
 
 The graph selects roles and order. Apply these constraints to the task.
 
+Before dispatch trace shared interfaces to affected consumers, tests and
+fixtures. Assign each required write to a task. Order overlapping writers
+explicitly. Keep read-only dependencies out of write grants. Resolve
+missing authority before starting affected work.
+
 - **Feature.** Split by observable outcome, across layers as needed. Give
   each task one Implementer, clear ownership and an agreed interface.
   Track deferred requirements through integrated verification and acceptance.

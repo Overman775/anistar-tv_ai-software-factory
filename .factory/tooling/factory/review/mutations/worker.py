@@ -5,7 +5,6 @@ from __future__ import annotations
 import ctypes
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -35,6 +34,7 @@ from factory.review.protocol.shapes import LocalSnapshot
 from factory.review.run_tool_checks import run_command
 from factory.runtime.command_worker import group_live, project_check_resource
 from factory.runtime.commands.boundary import command_conditions
+from factory.runtime.commands.process import require_group_exit
 from factory.runtime.workflow_core import (
     atomic_json,
     graph_identity,
@@ -326,13 +326,8 @@ def _mutant_command(
             project_root=Path(run.subject["workspace"]),
             writable=(scratch.resolve(),),
         )
-    pid = state.pop("child_pid", None)
-    if os.name == "posix" and pid is not None and group_live(pid):
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        raise ValueError("Mutation command left an active process group")
+    require_group_exit(state.get("child_pid"))
+    state.pop("child_pid", None)
     atomic_json(journal, state)
     paths = [Path(result[key]) for key in ("stdout_path", "stderr_path")]
     code = result["exit_code"]
@@ -475,6 +470,9 @@ def _run(
             "Candidate files changed during mutation execution",
         )
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        if "child_pid" in state:
+            # Reconciliation owns the copy and reservation until exit is confirmed.
+            raise
         error = str(exc) or type(exc).__name__
     return MutationReceipt(
         review_id=manifest["review_id"],
@@ -527,20 +525,23 @@ def execute(
             return MutationReceipt.model_validate(saved["result"]).model_dump(mode="json")
         require(attempt["status"] == "running", "Reconcile the original mutation attempt")
         journal.parent.mkdir(parents=True, exist_ok=True)
-        temp = _temporary_root(root)
-        with tempfile.TemporaryDirectory(prefix=_PREFIX, dir=temp) as temporary:
-            state = {
-                "attempt_id": attempt_id,
-                "scenario_id": scenario_id,
-                "worker_pid": os.getpid(),
-                "workspace": temporary,
-                "result": None,
-            }
+        temporary = tempfile.mkdtemp(prefix=_PREFIX, dir=_temporary_root(root))
+        state: dict[str, Any] = {
+            "attempt_id": attempt_id,
+            "scenario_id": scenario_id,
+            "worker_pid": os.getpid(),
+            "workspace": temporary,
+            "result": None,
+        }
+        try:
             atomic_json(journal, state)
             atomic_json(marker, {"kind": "mutation", "owner": attempt_id})
             result = _run(run, manifest, root, Path(temporary), scenario, patch, journal, state)
             state["result"] = result.model_dump(mode="json")
             atomic_json(journal, state)
+        finally:
+            if "child_pid" not in state:
+                _cleanup(temporary)
         marker.unlink()
         return result.model_dump(mode="json")
 

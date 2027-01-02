@@ -51,7 +51,10 @@ gates:
             - run
             - check
           cwd: .
-          result_format: anistar-quality
+          result_format:
+            root: build/quality
+            suites: [prepare, format-check, analyze, dcm, unit, goldens, tooling, version]
+            tests: [unit, goldens]
           timeout_seconds: 3600
           sandbox: trusted-local
           inputs:
@@ -83,11 +86,20 @@ gates:
             - run
             - test:e2e
           cwd: .
-          result_format: anistar-quality
+          result_format:
+            root: build/e2e
+            suites: ['e2e:tv', 'e2e:mobile']
+            tests: ['e2e:tv', 'e2e:mobile']
+            aggregate: e2e
           timeout_seconds: 3600
           inputs:
             - pubspec.yaml
             - pubspec.lock
+            - scripts/e2e-all.sh
+            - scripts/e2e-tv.sh
+            - scripts/e2e-mobile.sh
+            - scripts/e2e.sh
+            - tool/e2e/e2e_report.py
         after:
           - anistar-check
       - id: anistar-build-android-prod-apk

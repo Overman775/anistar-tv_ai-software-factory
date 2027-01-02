@@ -474,16 +474,7 @@ def prepare_prompt(
             ledger.save_artifacts(
                 s,
                 "packet_prepared" if pilot_tool else "prompt_prepared",
-                (
-                    Artifact(
-                        meta["path"],
-                        "packet",
-                        document.content,
-                        node_id,
-                        v["dispatch_id"],
-                        document=document.packet,
-                    ),
-                ),
+                document.artifacts(s, meta["path"]),
                 node=node_id,
                 session=session,
                 dispatch_id=v["dispatch_id"],

@@ -21,7 +21,7 @@ class E2eScriptsTest(unittest.TestCase):
         (self.project / 'tool/e2e').mkdir(parents=True)
         (self.project / 'tool/quality').mkdir(parents=True)
         source = Path(__file__).resolve().parents[2]
-        for name in ('e2e.sh', 'e2e-tv.sh', 'e2e-mobile.sh', 'e2e-all.sh'):
+        for name in ('e2e.sh', 'e2e-tv.sh', 'e2e-mobile.sh', 'e2e-all.sh', 'quality_runner.sh'):
             shutil.copyfile(source / 'scripts' / name, self.project / 'scripts' / name)
         for name in ('emulator_selection.py', 'emulator_profile.py', 'e2e_report.py'):
             shutil.copyfile(source / 'tool/e2e' / name, self.project / 'tool/e2e' / name)
@@ -248,11 +248,29 @@ elif 'test' in args:
         self.assertEqual((directory / 'flutter-events.jsonl').read_text(), 'old successful test results')
         self.assertFalse((directory / 'summary.json').exists())
 
+    def test_missing_tool_does_not_report_an_executed_quality_stage(self):
+        for args in [('gate', 'analyze'), ('analyze',)]:
+            result = self.cli('quality_runner.sh', [], *args)
+            self.assertEqual(result.returncode, 127)
+            self.assertIn('Missing executable flutter', result.stderr)
+            self.assertFalse((self.project / 'build/quality').exists())
+
+        # An actual tool can return the same code after it starts.
+        flutter = Path(self.environment['ANISTAR_FLUTTER_SDK']) / 'bin/flutter'
+        flutter.parent.mkdir(parents=True)
+        flutter.write_text('#!/bin/sh\nexit 127\n')
+        flutter.chmod(0o755)
+        result = self.cli('quality_runner.sh', [], 'analyze')
+        self.assertEqual(result.returncode, 127)
+        self.assertIn('FAIL suite=analyze ', result.stdout)
+        self.assertNotIn('FAIL suite=', result.stderr)
+
     def test_all_runs_mobile_after_failed_tv_test_and_releases_shared_build_lock(self):
         self.fake_successful_build_tools()
         self.environment['ANISTAR_FAKE_TV_EXIT'] = '4'
         result = self.cli('e2e-all.sh', self.ready_devices())
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('FAIL suite=e2e scope=full report=', result.stdout)
         # Only the failed child is tailed to the concise aggregate console;
         # every child keeps its SDK output in its own artifact.
         self.assertEqual(result.stdout.count('FAKE SDK test invocation'), 1)

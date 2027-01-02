@@ -1,12 +1,15 @@
 """Pinned review evidence uses the actual candidate and registered execution."""
 
 import base64
+import random
 import subprocess
 from typing import Any
 
 import pytest
 
+from factory.database.sqlite import workflow_db
 from factory.review import local_snapshot
+from factory.review.protocol.diff import patch_bytes, patch_text
 from factory.runtime.contracts import PacketRef, State
 from factory.runtime.history.document import render
 from factory.runtime.packets.content import packet_confirmed
@@ -30,7 +33,7 @@ class GitFixture(WorkflowFixture):
         (self.root / "lib/example.dart").write_text("before\n")
         (self.root / "private.txt").write_text("secret\n")
         git("init", "--quiet", "-b", "main")
-        git("add", "lib/example.dart", "private.txt", "AGENTS.md")
+        git("add", "lib", "private.txt", "AGENTS.md")
         git(
             "-c",
             "user.email=fixture@invalid",
@@ -114,6 +117,94 @@ def test_pinned_judge_receives_large_scoped_diff_and_receipt(
         capture(state, node, dependency_results(state, node))
     state["final_review"]["base_sha"] = None
     assert capture(state, node, dependency_results(state, node)) is None
+
+
+@pytest.mark.level("integration")
+@pytest.mark.parametrize("missing", [False, True])
+def test_judge_keeps_binary_sides_once_outside_the_mixed_patch(
+    request: pytest.FixtureRequest,
+    missing: bool,
+) -> None:
+    binary = b"\0" + random.Random(42).randbytes(262_144)
+    previous = binary if missing else b"\0old contents"
+    assets = ["lib/old", "lib/archive.zip", "lib/tool.exe"]
+
+    class Assets(GitFixture):
+        product_change = b"caf\xe9\n"
+
+        def start(self, node: str, handle: str | None = None) -> None:
+            super().start(node, handle)
+            if node == "write-label":
+                (self.root / assets[0]).unlink()
+                for name in assets[1:]:
+                    (self.root / name).write_bytes(binary)
+
+    f = Assets(request.addfinalizer)
+    (f.root / assets[0]).write_bytes(previous)
+    f.g["tasks"]["label"]["scope"].extend(assets)
+    next(n for n in f.g["nodes"] if n["id"] == "write-label")["owns"].extend(assets)
+    f.enable_verifier()
+    registered_fixture(f, "valid")
+    assert run_selected(f)["result"] == "PASS"
+    f.start("review-label", "judge")
+    evidence = f.ledger.packet("review-label")["judge_evidence"]
+    compact = base64.b64decode(evidence["diff_base64"], validate=True)
+    assert b"+caf\xe9\n" in compact
+    assert b"GIT binary patch" not in compact and len(compact) < 2048
+    # Standalone Review keeps its replayable source, including old and new binary sides.
+    replay = {"local_snapshot": local_snapshot.capture(f.root, base=f.base, scope=assets)}
+    assert b"GIT binary patch" in patch_bytes(replay)
+    view = patch_text(replay, only=set(assets[1:]))
+    assert view.count("Binary files differ") == 2 and len(view) < 1024
+    assert assets[0] not in view
+    meta, chunk, delivered = read_bound_packet(f, "review-label", "judge")
+    assert render({"judge_evidence": evidence}) in delivered
+    manifest = evidence["binary"]
+    side = {"mode": "100644", "sha256": digest(binary)}
+    assert manifest["files"] == {
+        assets[0]: {"old": {**side, "sha256": digest(previous)}, "new": None},
+        assets[1]: {"old": None, "new": side},
+        assets[2]: {"old": None, "new": side},
+    }
+    run = meta["run_id"]
+    name = f"{manifest['directory']}/{digest(binary)}"
+    history = f.ledger.history
+    old_name = f"{manifest['directory']}/{digest(previous)}"
+    assert {a["path"] for a in history.listing(f.root, run) if a["kind"] == "attachment"} == {
+        name,
+        old_name,
+    }
+    if not missing:
+        f.ledger.confirm_packet(
+            "review-label", meta, chunk["acknowledgement"], chunk["materials"], recipient="judge"
+        )
+        assert packet_confirmed(f.ledger.read()["nodes"]["review-label"])
+        f.ledger.finish("review-label", f.report("review-label", verdict="APPROVE"))
+        f.ledger.archive("cancelled", "Fixture ended after review")
+        history.export(f.root, run, old_name, f.root / "before")
+        assert (f.root / "before").read_bytes() == previous
+        history.export(f.root, run, name, f.root / "after")
+        assert (f.root / "after").read_bytes() == binary
+        return
+    history.export(f.root, run, name, f.root / "copy")
+    assert (f.root / "copy").read_bytes() == binary
+    (f.root / assets[1]).write_bytes(binary[:-1])
+    with pytest.raises(Invalid, match="invalidated|Judge evidence changed"):
+        f.ledger.confirm_packet(
+            "review-label", meta, chunk["acknowledgement"], chunk["materials"], recipient="judge"
+        )
+    (f.root / assets[1]).write_bytes(binary)
+    with workflow_db.database(f.root) as db:
+        db.execute("DELETE FROM artifacts WHERE run_id=? AND path=?", (run, name))
+    with pytest.raises(Invalid, match="attachment"):
+        f.ledger.confirm_packet(
+            "review-label", meta, chunk["acknowledgement"], chunk["materials"], recipient="judge"
+        )
+    assert not packet_confirmed(f.ledger.read()["nodes"]["review-label"])
+    f.ledger.unknown("review-label", "Lost attachment")
+    f.ledger.resolve("review-label", "blocked", "Fixture stopped")
+    with pytest.raises(Invalid, match="attachment"):
+        f.ledger.archive("cancelled", "Missing evidence")
 
 
 @pytest.mark.level("integration")

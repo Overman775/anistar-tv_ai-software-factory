@@ -14,7 +14,13 @@ from factory.integrations.contracts import load_card
 from factory.integrations.graphify import launcher_path, shared_python_path, skill_directory
 from factory.locations import Installation, resolve_project
 from factory.ocr import isolated_environment
-from factory.project.profile_io import configured_policy, snapshot, use_project_locations
+from factory.project.profile_io import (
+    configured_policy,
+    fingerprint,
+    sha,
+    snapshot,
+    use_project_locations,
+)
 from tests.factory.integrations.test_install_home import download as download
 from tests.factory.integrations.test_install_home import execute
 from tests.factory.integrations.test_install_home import offline as offline
@@ -111,6 +117,25 @@ gates:
     command.write_text("#!/bin/sh\nexit 0\n")
     command.chmod(0o755)
     _revision(a)
+    review = _init(factory, env, a, "--preview")
+    assert review["trusted_local_checks"] == ["fixture-command"]
+    assert "user" in review["next_action"]
+    files = {name: sha((a / name).read_bytes()) for name in review["files"]}
+    assert review["policy_sha256"] == fingerprint(
+        {"files": files, "trusted_local_checks": ["fixture-command"]}
+    )
+    refused, _ = execute(
+        factory,
+        env,
+        "project",
+        "--workspace",
+        str(a),
+        "init",
+        "--trust",
+        fingerprint(files),
+        passes=False,
+    )
+    assert "does not match" in str(refused)
     initial = _approve(factory, env, a)
     assert initial["status"] == "ready"
     assert [check["id"] for check in initial["checks"]] == ["fixture-command"]

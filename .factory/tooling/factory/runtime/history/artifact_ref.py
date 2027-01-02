@@ -1,10 +1,15 @@
 """Immutable reference to evidence for a run."""
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from factory.runtime.workflow_core import require
+from pydantic import TypeAdapter
+from typing_extensions import TypedDict
+
+from factory.review.protocol.shapes import LocalFileSides
+from factory.runtime.workflow_core import acceptance_guard, require
 
 
 @dataclass(frozen=True)
@@ -98,6 +103,47 @@ class Descriptor:
                 self.document_id and self.node_id and self.dispatch_id,
                 "Structured artifact is missing its document or dispatch reference",
             )
+
+
+class BinaryEvidence(TypedDict):
+    directory: str
+    files: dict[str, LocalFileSides]
+
+
+_BINARY_EVIDENCE = TypeAdapter[BinaryEvidence](BinaryEvidence)
+
+
+def binary_directory(run: str) -> str:
+    return f".factory/memory/history/{run}/judge"
+
+
+def binary_references(run: str, packet: object) -> dict[str, str]:
+    evidence = packet.get("judge_evidence") if isinstance(packet, dict) else None
+    if not isinstance(evidence, dict) or "binary" not in evidence:
+        return {}
+    manifest = acceptance_guard(_BINARY_EVIDENCE.validate_python, evidence["binary"])
+    directory = binary_directory(run)
+    require(manifest["directory"] == directory, "Wrong binary attachment directory")
+    return {
+        f"{directory}/{side['sha256']}": side["sha256"]
+        for sides in manifest["files"].values()
+        for side in (sides["old"], sides["new"])
+        if side is not None
+    }
+
+
+def verify_attachments(references: Mapping[str, str], inventory: Mapping[str, Descriptor]) -> None:
+    for name, checksum in references.items():
+        item = inventory.get(name)
+        require(
+            item is not None
+            and item.kind == "attachment"
+            and item.sha256 == checksum
+            and item.node_id is None
+            and item.dispatch_id is None
+            and item.document_id is None,
+            f"Missing or changed binary attachment: {name}",
+        )
 
 
 def _hex_id(value: str, length: int) -> bool:

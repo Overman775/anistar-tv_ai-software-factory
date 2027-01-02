@@ -19,6 +19,7 @@ from factory.git_environment import checkout_environment
 from factory.review import selection
 from factory.review.path_policy import PathPolicy
 from factory.review.protocol.contracts import valid_scope_path
+from factory.review.protocol.diff import BINARY_NOTICE, parse_diff
 from factory.review.protocol.shapes import (
     ImprovementStart,
     LocalFile,
@@ -165,6 +166,10 @@ def _canonical_diff(data: bytes) -> bytes:
                 b"diff --git " + quote + b"a/" + path + quote + b" " + quote + b"b/" + path + quote
             )
             headers = True
+        elif headers and line.startswith(b"Binary files "):
+            # The canonical header already identifies the path, without temporary prefixes.
+            line = BINARY_NOTICE.encode()
+            headers = False
         elif line.startswith((b"@@", b"GIT binary patch")):
             headers = False
         elif headers and line.startswith((b"--- ", b"+++ ")):
@@ -173,7 +178,7 @@ def _canonical_diff(data: bytes) -> bytes:
     return b"\n".join(output)
 
 
-def _patch(folder: Path) -> bytes:
+def _patch(folder: Path, *, binary_patch: bool = True) -> bytes:
     command = subprocess.run(
         [
             "git",
@@ -186,7 +191,7 @@ def _patch(folder: Path) -> bytes:
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
-            "--binary",
+            *(["--binary"] if binary_patch else []),
             "--full-index",
             "--no-renames",
             "--no-relative",
@@ -208,7 +213,9 @@ def _patch(folder: Path) -> bytes:
     return _canonical_diff(command.stdout)
 
 
-def capture(root: Path, *, base: str | None, scope: list[str] | None) -> LocalSnapshot:
+def capture(
+    root: Path, *, base: str | None, scope: list[str] | None, binary_patch: bool = True
+) -> LocalSnapshot:
     root = root.resolve()
     head = _git(root, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
     base = (
@@ -242,7 +249,7 @@ def capture(root: Path, *, base: str | None, scope: list[str] | None) -> LocalSn
                 "new": observed[path],
             }
         require(bool(files), "Local review found no change in the requested scope")
-        diff = _patch(folder)
+        diff = _patch(folder, binary_patch=binary_patch)
     require(
         _git(root, "rev-parse", "--verify", "HEAD").decode().strip() == head,
         "Git HEAD changed during local capture",
@@ -430,9 +437,8 @@ def capture_filtered(
     scope: list[str] | None,
     policy: PathPolicy,
     improvement_start: ImprovementStart | None = None,
+    binary_patch: bool = True,
 ) -> LocalSnapshot:
-    from factory.review.protocol.diff import parse_diff
-
     asked = set(scope) if scope is not None else None
     saved = improvement_start["files"] if improvement_start else {}
     if improvement_start:
@@ -481,7 +487,7 @@ def capture_filtered(
             if new_blob := current_blob(root, path):
                 require(new_blob.identity() == files[path]["new"], "File changed during capture")
                 new_blob.write(folder / "new" / path)
-        diff = _patch(folder) if visible else b""
+        diff = _patch(folder, binary_patch=binary_patch) if visible else b""
     selection.record_counts(rows, parse_diff(diff.decode("utf-8", errors="replace")))
     # Exact renames are a file operation even when the staging patch uses separate paths.
     for row in rows:

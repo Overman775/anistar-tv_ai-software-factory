@@ -1,5 +1,6 @@
 """Executable controls for the Review mutation assignment and separate physical results."""
 
+import os
 import subprocess
 import sys
 from copy import deepcopy
@@ -7,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from unittest import TestCase
+from unittest.mock import patch
 
 import pytest
 
@@ -15,9 +17,11 @@ from factory.graphs.program import compile_program
 from factory.paths import FACTORY_ROOT
 from factory.processes.records import Attempt, ProcessRun, ProcessState
 from factory.processes.routing import Offer
+from factory.project.project import review_snapshot
 from factory.review import command_execution, decisions, local_snapshot, mutations, reviewer_jobs
 from factory.review.mutations.contracts import CommandRef
-from factory.runtime.workflow_core import digest
+from factory.runtime.command_worker import project_check_resource
+from factory.runtime.workflow_core import digest, read_json
 
 PRODUCT = """\
 import sqlite3
@@ -147,6 +151,10 @@ class MutationTests(TestCase):
         self.product = self.root / "product.py"
         self.product.write_text(PRODUCT)
         (self.root / "checks.py").write_text(CHECKS)
+        (self.root / "AGENTS.md").write_text("Loyalty project rules.\n")
+        profile = self.root / ".factory/project/project.yaml"
+        profile.parent.mkdir(parents=True)
+        profile.write_text("id: loyalty\n")
         (self.root / ".gitignore").write_text(".factory/memory/\n*.sqlite\n")
         git(self.root, "add", ".")
         git(
@@ -176,7 +184,7 @@ class MutationTests(TestCase):
             "scope_files": list(local["files"]),
             "context": {"requirements": [{"id": "R-01", "text": "One order awards 100 points"}]},
             "assignments": [],
-            "project_policy": {"sha256": "b" * 64},
+            "project_policy": review_snapshot(self.root, local["base_sha"]),
             "checks": [
                 command(key, str(self.root / "checks.py")) if key == "balance-obs" else command(key)
                 for key in (
@@ -427,6 +435,40 @@ class MutationTests(TestCase):
         self.assertEqual(status["open"], ["S1"])
 
     @pytest.mark.level("integration")
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+    def test_unconfirmed_exit_keeps_mutation_reserved_until_reconciliation(self) -> None:
+        from factory.review.mutations import worker
+
+        state = self.prepare([scenario("S1", "balance", "100", "200")], {"S1": answer(1.0)})
+        self.patches(state["batch"], {"S1": fault(INSERT, DOUBLE)})
+        attempt = self.claim("S1")
+        args = (self.process, self.manifest, self.root, "S1", attempt)
+        with (
+            patch.object(worker, "require_group_exit", side_effect=ValueError("exit uncertain")),
+            self.assertRaisesRegex(ValueError, "exit uncertain"),
+        ):
+            self.execute("S1", attempt)
+        saved = read_json(worker._journal(self.root, self.process) / f"{attempt}.json")
+        workspace = Path(saved["workspace"])
+        self.addCleanup(worker._cleanup, str(workspace))
+        self.assertIsNone(saved["result"])
+        self.assertGreater(saved["child_pid"], 0)
+        with (
+            patch.object(worker, "_worker_live", return_value=False),
+            patch.object(worker, "group_live", side_effect=[True, False]),
+        ):
+            with self.assertRaisesRegex(ValueError, "command remains live"):
+                mutations.reconcile(*args, stopped=True)
+            self.assertTrue(workspace.is_dir())
+            with self.assertRaisesRegex(ValueError, "unresolved owner"):
+                with project_check_resource(self.root, "another"):
+                    self.fail("The original command still owns the reservation")
+            self.assertIsNone(mutations.reconcile(*args, stopped=True))
+        self.assertFalse(workspace.exists())
+        with project_check_resource(self.root, "another") as marker:
+            self.assertFalse(marker.exists())
+
+    @pytest.mark.level("integration")
     def test_equal_mutant_balance_does_not_establish_sensitivity(self) -> None:
         s1 = scenario("S1", "balance", "100", "200")
         state = self.prepare([s1], {"S1": answer(1.0)})
@@ -531,8 +573,6 @@ class MutationTests(TestCase):
 
     @pytest.mark.level("integration")
     def test_mutation_requires_its_own_supported_plan_before_launch(self) -> None:
-        from unittest.mock import patch
-
         from factory.review.mutations import worker
 
         item = scenario("S2", "threshold", "900", "1000")

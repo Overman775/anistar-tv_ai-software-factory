@@ -17,6 +17,8 @@ from factory.review.protocol.contracts import (
 )
 from factory.review.source_lines import source_lines
 
+BINARY_NOTICE = "Binary files differ"
+
 
 def decode_git_path(value: str) -> str:
     output = bytearray()
@@ -208,15 +210,19 @@ def patch_bytes(manifest: dict[str, Any]) -> bytes:
 
 
 def patch_text(manifest: dict[str, Any], *, only: set[str] | None = None) -> str:
+    """Render review material. Replay and verification consume patch_bytes directly."""
     text = patch_bytes(manifest).decode("utf-8", errors="replace")
-    if only is None:
+    if only is None and "\nGIT binary patch" not in text:
         return text
     result = []
-    append = False
+    append = only is None
     for line in StringIO(text):
         if line.startswith("diff --git "):
             old, new = _read_header(line.rstrip("\r\n"))
-            append = old in only or new in only
+            append = only is None or old in only or new in only
+        if append and line.rstrip("\r\n") == "GIT binary patch":
+            result.append(BINARY_NOTICE + "\n")
+            append = False
         if append:
             result.append(line)
     return "".join(result)

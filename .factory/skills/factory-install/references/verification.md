@@ -58,7 +58,7 @@ checks after update, repair or visibility changes.
 ## Configuration and host
 
 From the checkout run `factory project init --preview`. Check tracked policy
-and inputs, selected profiles and discovery. Verify [Git exclusions](exclusions.md)
+and inputs, `trusted_local_checks`, selected profiles and discovery. Verify [Git exclusions](exclusions.md)
 and actual client access separately. Report missing settings and authorization.
 Check the existing project-scoped Context7 registration, then
 [discovery and a public lookup per consumer](integration.md#mcp).

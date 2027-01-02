@@ -13,7 +13,7 @@ import unittest
 from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
@@ -34,11 +34,14 @@ from factory.project.profile_io import (
 from factory.project.profile_rules import (
     check_task,
     matches,
+    registered_check,
     required_checks,
     review_criteria,
     validate,
 )
 from factory.project.project import review_snapshot
+from factory.runtime.contracts import Graph
+from factory.runtime.graph_inputs import ProposedGraph
 from factory.runtime.workflow_config import load_config
 from factory.runtime.workflow_core import Invalid
 from factory.runtime.workflow_graph import expand_intake_checks, validate_graph
@@ -50,6 +53,28 @@ from tests.factory.runtime import workflow_fixture
 from tests.factory.runtime.store_fixture import has_current, overwrite
 
 ROOT = workflow_fixture.ROOT
+
+
+def fixture_proposal(graph: ProposedGraph) -> ProposedGraph:
+    """Apply the sample consumer's own policy only inside this fixture."""
+    profile = load_profile(ROOT / "project/project.yaml")["data"]
+    [task] = graph["tasks"].values()
+    task["policy_decisions"] = {
+        "dart-changes": {
+            "probability": 0.1,
+            "reason": "Static checks run at completion",
+            "source": "fixture",
+        },
+        "application-changes": {
+            "probability": 0.9,
+            "reason": "Application behavior changes",
+            "source": "fixture",
+        },
+    }
+    check = registered_check(profile, "anistar-test-e2e", task["scope"])
+    check["criteria"] = task["acceptance_ids"]
+    task["required_checks"] = [check]
+    return graph
 
 
 @pytest.mark.level("integration")
@@ -234,7 +259,7 @@ class ProjectTests(unittest.TestCase):
                 path = fixture.root / document["path"]
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("Fixture document", encoding="utf-8")
-            graph = example.proposal()
+            graph = fixture_proposal(example.proposal())
             fixture.config["_defaults"]["implementer"] = "middle-implementer"
             full = expand_intake_checks(graph, fixture.config)
             task_id = next(iter(full["tasks"]))
@@ -256,14 +281,14 @@ class ProjectTests(unittest.TestCase):
             conflict["tasks"][task_id]["required_checks"][0]["method"] = "Conflicting check"
             with self.assertRaisesRegex(Invalid, "missing/changed"):
                 expand_intake_checks(conflict, fixture.config)
-            saved = fixture.ledger.init(graph, fixture.config)["graph"]
+            saved = fixture.ledger.init(cast(Graph, graph), fixture.config)["graph"]
             self.assertEqual(full["tasks"], saved["tasks"])
             validate_graph(saved, fixture.config, fixture.root)
 
     def test_compact_checks_keep_additional_inputs(self) -> None:
         fixture = workflow_fixture.WorkflowFixture(self.addCleanup)
         fixture.config["_project"] = load_profile(ROOT / "project/project.yaml")
-        graph = example_workflow.proposal()
+        graph = fixture_proposal(example_workflow.proposal())
         graph["tasks"]["label"]["project_check_inputs"] = {"anistar-check": ["extra.txt"]}
         task = expand_intake_checks(graph, fixture.config)["tasks"]["label"]
         check_task(fixture.config["_project"]["data"], task, final=True)
@@ -1332,7 +1357,7 @@ class ProjectIntegrationTests(unittest.TestCase):
 
         f = self.f
         config = load_config(ROOT / "factory.yaml")
-        graph = expand_intake_checks(reviewed_slice.proposal(), config)
+        graph = expand_intake_checks(fixture_proposal(reviewed_slice.proposal()), config)
         validate_graph(graph, config, f.root)
         next(n for n in graph["nodes"] if n["id"] == "verify")["agent"] = "implementer"
         with self.assertRaisesRegex(Invalid, "belongs to the engine"):

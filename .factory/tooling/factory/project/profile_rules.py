@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
-from factory.checks.command import literal_make_target
+from factory.checks.command import literal_make_target, matches_execution, supports_sandbox
 from factory.checks.contracts import CheckSpec
 from factory.decisions.decision_contract import validate_answers, validate_definition
 from factory.project.contracts import (
@@ -210,6 +210,26 @@ def validate_extensions(profile: ProjectData) -> None:
         )
 
 
+_SANDBOX_BOUNDARIES = {"implement.verify", "code-review.complete"}
+
+
+def trusted_local_checks(profile: ProjectData) -> dict[str, ProjectCommand]:
+    """Registered physical checks covered by the installed Local project approval."""
+    checks: dict[str, ProjectCommand] = {}
+    for gate in profile.get("gates", []):
+        if not set(gate["at"]) <= _SANDBOX_BOUNDARIES:
+            continue
+        for check in gate.get("checks", []):
+            if check["kind"] == "observation" or check["kind"] == "codegen":
+                continue
+            execution = check["execution"]
+            if execution.get("sandbox", "trusted-local") == "trusted-local" and supports_sandbox(
+                execution
+            ):
+                checks[check["id"]] = check
+    return checks
+
+
 def validate(raw: object) -> ProjectData:
     try:
         profile = PROJECT.validate_python(raw)
@@ -290,6 +310,11 @@ def validate(raw: object) -> ProjectData:
         )
         if check["kind"] != "observation":
             execution = check["execution"]
+            report = execution.get("result_format")
+            require(
+                check["kind"] != "tests" or report is None or "tests" in report,
+                "A structured test command must declare test suites",
+            )
             relative(execution["cwd"])
             strings(execution.get("inputs", []), "inputs", empty=True)
             outputs = execution.get("outputs", [])
@@ -451,22 +476,18 @@ def check_definition(
     """Preserve execution authority while allowing task criteria and stronger input pins."""
     candidate = deepcopy(actual)
     message = f"missing/changed {label} check: {expected['id']}"
-    if expected["kind"] != "observation" and isinstance(candidate, dict):
-        execution = candidate.get("execution")
-        if not (isinstance(execution, dict)):
+    if expected["kind"] != "observation" and candidate is not None:
+        if candidate["kind"] == "observation" or not isinstance(candidate.get("execution"), dict):
             raise ValueError("Project policy: " + message)
+        execution = candidate["execution"]
         inputs = execution.get("inputs", [])
         strings(inputs, "check inputs", empty=True)
         for path in inputs:
             relative(path)
-        require(set(expected["execution"].get("inputs", [])) <= set(inputs), message)
+        require(matches_execution(expected["execution"], execution), message)
         # check_plan validates the task's criterion bindings independently.
         candidate["criteria"] = expected["criteria"]
-        # Task-specific inputs strengthen freshness without changing the command.
-        if "inputs" in expected["execution"]:
-            execution["inputs"] = expected["execution"]["inputs"]
-        else:
-            execution.pop("inputs", None)
+        candidate["execution"] = expected["execution"]
     require(candidate == expected, message)
 
 
@@ -589,8 +610,7 @@ def validate_gate_containers(profile: ProjectData) -> None:
         for item in gate.get("checks", []):
             if item["kind"] != "observation" and "sandbox" in item["execution"]:
                 require(
-                    set(gate["at"]) <= {"implement.verify", "code-review.complete"}
-                    and item["kind"] != "codegen",
+                    set(gate["at"]) <= _SANDBOX_BOUNDARIES and item["kind"] != "codegen",
                     "Sandbox options require a registered Verify or Review command",
                 )
         if REVIEW_FOLLOWUP_BOUNDARY in gate["at"]:

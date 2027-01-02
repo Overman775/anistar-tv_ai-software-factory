@@ -1,4 +1,4 @@
-"""Publish a typed example proposal in the current checkout."""
+"""Example for a project that registers the ui-regression check and owns its Makefile."""
 
 from pathlib import Path
 
@@ -53,56 +53,20 @@ def proposal() -> ProposedGraph:
                 "acceptance_ids": ["AC-01", "AC-02"],
                 "required_checks": [
                     {
-                        "id": "anistar-test-e2e",
+                        "id": "ui-regression",
                         "category": "project",
                         "criteria": ["AC-01", "AC-02"],
-                        "method": "AniStar required test:e2e",
+                        "method": "Run the project UI regression tests",
                         "kind": "tests",
                         "execution": {
-                            "argv": ["fvm", "dart", "run", "melos", "run", "test:e2e"],
+                            "argv": ["make", "test"],
                             "cwd": ".",
-                            "result_format": "anistar-quality",
-                            "timeout_seconds": 3600,
-                            "inputs": ["pubspec.yaml", "pubspec.lock"],
+                            "timeout_seconds": 600,
+                            "inputs": ["Makefile"],
                         },
                     }
                 ],
-                "policy_decisions": {
-                    "dart-changes": {
-                        "reason": "Planned "
-                        "final "
-                        "anistar-check "
-                        "runs the "
-                        "complete "
-                        "static "
-                        "triplet on "
-                        "the "
-                        "integrated "
-                        "candidate; "
-                        "no explicit "
-                        "early "
-                        "static "
-                        "requirement.",
-                        "probability": 0.1,
-                        "source": "agent:coordinator (illustrative estimate)",
-                    },
-                    "application-changes": {
-                        "reason": "Example "
-                        "assumes "
-                        "application/Dart "
-                        "behavior "
-                        "changes; "
-                        "replace "
-                        "with "
-                        "actual "
-                        "scoped "
-                        "evidence "
-                        "before "
-                        "use.",
-                        "probability": 0.9,
-                        "source": "agent:coordinator (illustrative estimate)",
-                    },
-                },
+                "policy_decisions": {},
                 "project_check_inputs": {},
             }
         },

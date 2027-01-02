@@ -325,6 +325,57 @@ class EscalationTests(unittest.TestCase):
         return dict(route["request"])
 
     @pytest.mark.level("integration")
+    def test_judge_recheck_uses_registered_severity_for_correction(self) -> None:
+        f = self.f
+        f.config["profiles"]["middle-implementer"]["escalation"] = {
+            "to": "senior-implementer",
+            "after_failed_attempts": 2,
+        }
+        f.init()
+        for attempt in (1, 2):
+            f.start("write-label")
+            updates = (
+                [dict(id="REV-1", status="ready", evidence="Changed label")] if attempt == 2 else []
+            )
+            f.ledger.finish("write-label", f.report("write-label", finding_updates=updates))
+            self.assertEqual(f.verify()["outcome"], "PASS")
+            f.start("review-label")
+            finding: dict[str, Any] = dict(id="REV-1", status="open", evidence="Still reproducible")
+            draft = f.report(
+                "review-label",
+                "FAIL",
+                stage_result="NEEDS_WORK",
+                verdict="NEEDS_WORK",
+                findings=[finding],
+            )
+            del draft["files"], draft["evidence"]
+            if attempt == 1:
+                finding.update(owner_role="implementer", summary="Inconsistent label")
+                with self.assertRaisesRegex(Invalid, "blocking"):
+                    f.ledger.prepare_report("review-label", draft, [], submit=True)
+                finding["blocking"] = True
+            report = f.ledger.prepare_report("review-label", draft, [], submit=True)
+            self.assertTrue(report["findings"][0]["blocking"])
+            self.assertEqual(
+                report, f.ledger.prepare_report("review-label", draft, [], submit=True)
+            )
+            f.ledger.finish("review-label", report)
+            state = f.ledger.read()
+            request = dict(
+                author_dispatch_id=state["nodes"]["write-label"]["dispatch_id"],
+                evidence_node="review-label",
+                evidence_dispatch_id=report["dispatch_id"],
+                kind="quality",
+                cause="review",
+                reason="Defect confirmed",
+                terminal_evidence="Reviewer returned",
+                handoff="Resolve REV-1",
+            )
+            decision = f.ledger.correct("write-label", request)
+            self.assertEqual(decision["failure_count"], attempt)
+            self.assertEqual(decision["decision"], "retry" if attempt == 1 else "escalate")
+
+    @pytest.mark.level("integration")
     def test_profiles_keep_one_task_budget_and_stop_after_senior_failure(self) -> None:
         f = self.f
         cast(ExecutionPolicy, f.config["execution"])["max_repairs"] = 2

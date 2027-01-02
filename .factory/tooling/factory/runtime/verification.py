@@ -123,4 +123,7 @@ def require_current(
         snapshot(journal.root, record["input_scope"]) == record["files"],
         "Verification inputs changed since reservation",
     )
-    require(environment_current(journal.root, record), "Verification environment changed")
+    require(
+        environment_current(journal.root, record, state["config"]["_project"]["data"]),
+        "Verification environment changed",
+    )

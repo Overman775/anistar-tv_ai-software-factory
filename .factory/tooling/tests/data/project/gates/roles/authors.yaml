@@ -18,7 +18,9 @@ gates:
             - run
             - analyze
           cwd: .
-          result_format: anistar-quality
+          result_format:
+            root: build/quality
+            suites: [prepare, analyze]
           timeout_seconds: 3600
           inputs:
             - pubspec.yaml
@@ -38,7 +40,9 @@ gates:
             - run
             - dcm
           cwd: .
-          result_format: anistar-quality
+          result_format:
+            root: build/quality
+            suites: [prepare, dcm]
           timeout_seconds: 3600
           inputs:
             - pubspec.yaml
@@ -59,7 +63,9 @@ gates:
             - run
             - format:check
           cwd: .
-          result_format: anistar-quality
+          result_format:
+            root: build/quality
+            suites: [prepare, format-check]
           timeout_seconds: 3600
           inputs:
             - pubspec.yaml

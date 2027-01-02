@@ -15,7 +15,9 @@ from factory.runtime.history.artifact_ref import (
     ArtifactEntry,
     ArtifactPage,
     ArtifactRange,
+    binary_references,
     validate_entries,
+    verify_attachments,
 )
 from factory.runtime.history.artifact_ref import Artifact as Artifact
 from factory.runtime.history.artifact_ref import Descriptor as Descriptor
@@ -156,10 +158,9 @@ def original_bytes(db: sqlite3.Connection, page: ArtifactPage) -> Generator[byte
         yield from contents(db, run, descriptor.path, descriptor.sha256)
 
 
-def closed_descriptors(db: sqlite3.Connection, run: str) -> dict[str, Descriptor]:
-    descriptors: dict[str, Descriptor] = {}
-    live = {
-        row[0]: row
+def live_descriptors(db: sqlite3.Connection, run: str) -> dict[str, Descriptor]:
+    return {
+        row[0]: Descriptor(*row)
         for row in db.execute(
             """SELECT a.path,a.kind,a.node_id,a.dispatch_id,a.sha256,a.document_id,length(b.body)
                FROM artifacts a LEFT JOIN artifact_blobs b USING(sha256)
@@ -167,6 +168,11 @@ def closed_descriptors(db: sqlite3.Connection, run: str) -> dict[str, Descriptor
             (run,),
         )
     }
+
+
+def closed_descriptors(db: sqlite3.Connection, run: str) -> dict[str, Descriptor]:
+    descriptors: dict[str, Descriptor] = {}
+    live = live_descriptors(db, run)
     for original in db.execute(
         """SELECT path,kind,node_id,dispatch_id,sha256,document_id FROM sealed_artifacts
            WHERE run_id=? ORDER BY path""",
@@ -177,10 +183,10 @@ def closed_descriptors(db: sqlite3.Connection, run: str) -> dict[str, Descriptor
         require(current is not None, f"Missing or changed artifact: {path}")
         assert current is not None
         require(
-            original == current[:-1] and current[-1] is not None,
+            list(original) == current.logical()[:-1] and current.size is not None,
             f"Sealed artifact inventory mismatch: {path}",
         )
-        descriptors[path] = Descriptor(*current)
+        descriptors[path] = current
     require(not live, "Extra artifact inventory entry")
     return descriptors
 
@@ -222,6 +228,13 @@ def verify_manifest(db: sqlite3.Connection, run: str, expected: dict[str, str]) 
             for _ in _blob_chunks(db, blob_id, checksum, path):
                 pass
             checked.add(checksum)
+    inventory = live_descriptors(db, run)
+    for item in inventory.values():
+        if item.kind in {"packet", "inline-packet"}:
+            item.validate(run)
+            assert item.document_id is not None
+            packet = graph_documents.read(db, item.kind, item.document_id)
+            verify_attachments(binary_references(run, packet), inventory)
 
 
 def read(db: sqlite3.Connection, run: str, name: str, checksum: str) -> bytes:

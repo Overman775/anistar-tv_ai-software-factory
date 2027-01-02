@@ -4,6 +4,7 @@ import os
 import selectors
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping
@@ -185,6 +186,36 @@ def run_process(
                 log.flush()
                 os.fsync(log.fileno())
     return {"exit_code": code, "error": error}
+
+
+def require_group_exit(pid: int | None) -> None:
+    """Confirm a reaped command left no descendants before accepting its output."""
+    if pid is None or os.name != "posix":
+        return
+    deadline = None
+    while True:
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError as exc:
+            # Darwin can return EPERM while a group has only zombies. Only ESRCH
+            # proves disappearance. Never signal a group after losing sight of it.
+            if sys.platform != "darwin":
+                raise
+            if deadline is None:
+                deadline = time.monotonic() + 0.5
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("Cannot confirm command process group exit") from exc
+            time.sleep(min(remaining, 0.02))
+            continue
+        if deadline is None:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        raise ValueError("Command left a process group; reconcile the original attempt")
 
 
 def exit_error(code: int | None) -> str | None:

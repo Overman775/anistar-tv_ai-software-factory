@@ -23,6 +23,8 @@ Prepare only initial state. Preserve transactions, permissions, timing,
 shared history and restarts that matter. Let the real component produce
 the transition. A reader test may seed a receipt. Check substitutes
 against real output. Control clocks, randomness and ordering. Synchronize with events.
+Where observable behavior depends on timing, check intermediate states,
+both completion orders and late input after cancellation.
 
 Reproduce the original failure and verify the fix. Within assigned
 [checks](../../gates/common/verification-rules.md) show red then green

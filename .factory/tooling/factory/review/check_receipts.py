@@ -8,7 +8,7 @@ from typing import Any, Literal, cast
 
 from pydantic import TypeAdapter, ValidationError
 
-from factory.checks.command import literal_make_target
+from factory.checks.command import ReportFormat, literal_make_target
 from factory.checks.contracts import ExecutableCheck
 from factory.review.check_receipt_contract import CheckSelection, CheckStageResult, ReportedStage
 from factory.review.command_plan import resolve_command
@@ -18,16 +18,6 @@ from factory.runtime.workflow_core import graph_identity
 
 _SELECTION = TypeAdapter[CheckSelection](CheckSelection)
 STAGES = TypeAdapter[list[CheckStageResult]](list[CheckStageResult])
-ANISTAR_CHECK_STAGES = [
-    "prepare",
-    "format-check",
-    "analyze",
-    "dcm",
-    "unit",
-    "goldens",
-    "tooling",
-    "version",
-]
 
 
 def requires_selection(spec: Mapping[str, Any]) -> bool:
@@ -142,17 +132,8 @@ def test_failure_error(spec: dict[str, Any], observations: list[ReportedStage]) 
 
 
 def reported_ids(spec: Mapping[str, Any]) -> list[str]:
-    execution = spec["execution"]
-    if execution.get("result_format") == "anistar-quality" and execution["argv"] == [
-        "fvm",
-        "dart",
-        "run",
-        "melos",
-        "run",
-        "check",
-    ]:
-        return ANISTAR_CHECK_STAGES
-    return []
+    report = spec["execution"].get("result_format")
+    return verification.reported_suites(cast(ReportFormat, report)) if report is not None else []
 
 
 def stage_execution_id(attempt_id: str, stage_id: str) -> str:

@@ -2,7 +2,7 @@
 
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -309,7 +309,7 @@ def _settle_shared_waiters(db: sqlite3.Connection, root: Path, state: State) -> 
 
 
 def save(
-    root: Path, state: State, *, create: bool = False, evidence: tuple[Artifact, ...] = ()
+    root: Path, state: State, *, create: bool = False, evidence: Iterable[Artifact] = ()
 ) -> None:
     state = parse_state(state)
     with database(root) as db:

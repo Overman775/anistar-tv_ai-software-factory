@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 from factory.runtime.contracts import Dispatch, Node, PacketRef, State, agent_key
-from factory.runtime.history.artifact_ref import Artifact
 from factory.runtime.packets.content import (
     PacketDocument,
     acknowledgement,
@@ -50,14 +49,8 @@ def packet(journal: RunJournal, node_id: str) -> dict[str, Any]:
         journal.runs.store_artifact(
             journal.root,
             s["run_id"],
-            Artifact(
-                name,
-                "inline-packet",
-                document.content,
-                node_id,
-                v["dispatch_id"],
-                document=document.packet,
-            ),
+            document.artifact(name, inline=True),
+            attachments=document.attachments(s),
         )
         return packet
 
@@ -91,16 +84,7 @@ def prepare_packet(
             journal.save_artifacts(
                 s,
                 "packet_prepared",
-                (
-                    Artifact(
-                        meta["path"],
-                        "packet",
-                        document.content,
-                        node_id,
-                        v["dispatch_id"],
-                        document=document.packet,
-                    ),
-                ),
+                document.artifacts(s, meta["path"]),
                 node=node_id,
                 dispatch_id=v["dispatch_id"],
             )

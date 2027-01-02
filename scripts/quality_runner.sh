@@ -57,11 +57,23 @@ print("scope={} completed={} passed={} failures={} errors={}".format(
     echo "OK suite=$suite $label report=$directory"
     return
   fi
-  echo "FAIL suite=$suite $label report=$directory log=$log_file" >&2
+  echo "FAIL suite=$suite $label report=$directory log=$log_file"
   [[ ! -f $log_file ]] || tail -n 80 "$log_file" >&2
 }
 
+# Missing prerequisites stop before a stage can claim an execution.
+require_tools() {
+  local tool
+  for tool in "$@"; do
+    if ! type -P "$tool" >/dev/null; then
+      echo "Missing executable ${tool##*/}" >&2
+      return 127
+    fi
+  done
+}
+
 prepare() {
+  require_tools "$sdk_dir/bin/flutter" "$sdk_dir/bin/dart"
   local directory
   directory=$(create_run_directory prepare full)
   local started_at
@@ -93,6 +105,7 @@ prepare() {
 run_stage() {
   local suite=$1
   shift
+  require_tools "$1"
   local directory
   directory=$(create_run_directory "$suite" full)
   local started_at
@@ -125,6 +138,7 @@ run_host_tests() {
   local scope=full
   [[ $selector_count == 0 && -z $structured_selectors ]] || scope=filtered
   if [[ $prepare_requested == 1 ]]; then prepare; fi
+  require_tools "$sdk_dir/bin/flutter"
   local directory
   directory=$(create_run_directory "$suite" "$scope")
   local started_at
@@ -244,6 +258,7 @@ parse_host_selectors() {
 
 case $action in
   format)
+    require_tools "$sdk_dir/bin/dart"
     run_stage format bash -euo pipefail -c '
       find lib infrastructure test integration_test tool/quality \
         -type d \( -name build -o -name .dart_tool \) -prune -o \
@@ -253,6 +268,7 @@ case $action in
     '
     ;;
   format-check)
+    require_tools "$sdk_dir/bin/dart"
     run_stage format-check bash -euo pipefail -c '
       find lib infrastructure test integration_test tool/quality \
         -type d \( -name build -o -name .dart_tool \) -prune -o \

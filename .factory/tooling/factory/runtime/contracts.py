@@ -978,6 +978,7 @@ class DeliveryVolume(TypedDict):
 @with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class LedgerEvent(TypedDict):
     approval: NotRequired[ApprovalRequest]
+    owned_changes: NotRequired[dict[Nonblank, Nonblank]]
     repair: NotRequired[RepairIntent]
     route: NotRequired[list[str]]
     lesson_retro: NotRequired[RetroNote]
@@ -1065,6 +1066,7 @@ class CorrectionSummary(TypedDict):
 @with_config(ConfigDict(strict=True, extra="forbid", defer_build=True))
 class CorrectionRecord(CorrectionSummary):
     baseline_repair: NotRequired[bool]
+    inherited_writes: NotRequired[dict[Nonblank, Nonblank]]
     request_hash: Nonblank
     task_id: Nonblank
     node_id: Nonblank

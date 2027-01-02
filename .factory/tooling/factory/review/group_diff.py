@@ -65,10 +65,7 @@ def _positions(section: list[str]) -> Iterator[tuple[int | None, int | None]]:
 def _single_section(sections: list[list[str]], operation: Operation) -> list[str]:
     matches = [section for section in sections if _match(section, operation)]
     require(len(matches) == 1, "Cannot bind Review operation to a unique diff section")
-    section = matches[0]
-    if "GIT binary patch" in section:
-        return section[: section.index("GIT binary patch") + 1]
-    return section
+    return matches[0]
 
 
 def _readable_section(diff: str, operation: Operation) -> list[str]:

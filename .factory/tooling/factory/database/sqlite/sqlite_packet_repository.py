@@ -4,6 +4,7 @@ from pathlib import Path
 
 from factory.database.sqlite import artifacts, workflow_db
 from factory.runtime.contracts import PacketRef
+from factory.runtime.history import artifact_ref
 from factory.runtime.packets.delivery import PacketDelivery
 from factory.runtime.workflow_core import require
 
@@ -11,6 +12,15 @@ from factory.runtime.workflow_core import require
 def read_packet(root: Path, meta: PacketRef) -> bytes:
     with workflow_db.database(root) as db:
         return artifacts.read(db, meta["run_id"], meta["path"], meta["sha256"])
+
+
+def verify_attachments(root: Path, run: str, expected: dict[str, str]) -> None:
+    with workflow_db.read_only(), workflow_db.database(root) as db:
+        db.execute("BEGIN")
+        artifact_ref.verify_attachments(expected, artifacts.live_descriptors(db, run))
+        for name, checksum in expected.items():
+            for _ in artifacts.contents(db, run, name, checksum):
+                pass
 
 
 def save_receipt(root: Path, packet: PacketRef, recipient: str, progress: PacketDelivery) -> None:

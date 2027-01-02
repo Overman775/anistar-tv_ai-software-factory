@@ -298,8 +298,9 @@ config_pin="$(.factory/tooling/bin/cli workflow config)"
 
 For authorized direct work, publish the graph with
 `factory.runtime.graph_inputs.propose(Path.cwd(), graph)` as in the
-[example](../tooling/examples/example_workflow.py). Supply real sources,
-paths, policy and commands. Pass the returned ID to `cli workflow validate ID`,
+[example](../tooling/examples/example_workflow.py). Both examples assume a
+project that registers a `ui-regression` check using its own Makefile. Supply
+the actual sources, paths, policy and commands of the target project. Pass the returned ID to `cli workflow validate ID`,
 then `cli workflow init ID --config-pin PIN`. Wait for successful initialization
 before writes. IDs from `runs propose` belong to `runs submit` only.
 
@@ -566,8 +567,8 @@ for each command's `execution`. Include every external input the command
 reads. For example, a test might require this definition.
 
 ```json
-{"argv": ["flutter", "test", "test/preference_test.dart"], "cwd": ".",
- "timeout_seconds": 600, "inputs": ["pubspec.yaml", "pubspec.lock", "test/preference_test.dart"]}
+{"argv": ["make", "test"], "cwd": ".",
+ "timeout_seconds": 600, "inputs": ["Makefile"]}
 ```
 
 Runtime drives registered checks. In authorized source diagnostics use
@@ -601,11 +602,71 @@ actual coverage even on exit zero. Local logs and before/after hashes
 cannot prove host isolation, transient changes, external service state
 or a reproducible environment. Verify live integrations in the consumer project.
 
-### Registered Local checks
+### Project report contract
 
-For a trusted project on macOS or Linux, set this field in the physical
-`execution` of a registered Verify or Review check that needs the developer's
-installed tools, settings or caches. Replace the whole previous sandbox block.
+Use `execution.result_format` only for a physical read-only command whose
+project-owned runner emits this protocol. Keep the runner and any adapter
+in the project. Pin their files as inputs. A declaration grants no access.
+
+```yaml
+result_format:
+  root: artifacts/checks
+  suites: [bootstrap, http, database]
+  tests: [http, database]
+```
+
+Every successful stage prints one line such as
+`OK suite=http scope=full report=artifacts/checks/attempt/http`.
+Use `FAIL` on failure. `PARTIAL PASS` requires filtered scope. Report paths
+are relative to the command directory or absolute within that root.
+Use fresh, real directories and files without symlinks. Each directory
+holds a fresh `summary.json` like this test result. Use the actual
+ISO 8601 command time for `started_at`.
+
+```json
+{"suite":"http","phase":"run","scope":"full","exit_code":0,
+ "started_at":"2027-01-02T10:00:00Z","event_stream_complete":true,
+ "completed_test_count":2,"skipped_test_count":0,"passed":2,"failures":0,"errors":0}
+```
+
+Declare test suites explicitly, including those inside a static check.
+Test counts must balance. A full run requires positive completion and
+zero skips. Put stream defects in `event_stream_issues` and assertion
+diagnostics in optional `junit.xml`. Use `testcase` attributes `file`,
+`line` and `column` for locations. A failed stage may provide `stage.log`.
+Other stages need just the suite, phase, scope, start time and exit code.
+
+For a test-only group, optional `aggregate: combined` requires an additional
+marker and summary. Its `runs` array must contain the exact child objects
+in declaration order, with matching `scope` and `status` of `passed` or
+`failed` on the aggregate. Optional fields are `schema_version` and `suite`.
+Current counts the validated children once. Missing, stale, contradictory,
+unexpected or duplicate evidence blocks a pass. File selection requires
+its own execution contract.
+
+Only the current report declaration is supported. Start a fresh intake
+with a current profile. The engine does not convert previous configurations,
+runs or archives.
+
+## Registered Local checks
+
+In installed Local Shared and Worktree on macOS and Linux, review
+`factory project init --preview` before approving the checkout. Inspect the
+commands in `checks` and the IDs in `trusted_local_checks` that run with your
+account's permissions. The approval hash covers the file inputs and these IDs.
+Review changed policy or inputs again before starting another run.
+
+No additional configuration is needed for ordinary registered Verify and
+Review completion checks. An explicit `execution.sandbox` takes precedence.
+Observations, generators, updates, commands with declared outputs, the
+Factory checker and filtered Make keep their own rules.
+Composite commands follow each registered stage's policy. Additional Review
+checks cannot acquire local permissions by reusing a registered ID.
+
+Direct source runs have no Local attachment. To use the developer environment
+there, set the following field in the registered command's `execution`.
+An [external approval](#continue-after-an-external-approval) after a failed
+check remains a separate decision.
 
 ```yaml
 sandbox: trusted-local
@@ -613,7 +674,7 @@ sandbox: trusted-local
 
 This runs with your account's permissions, including
 access to personal files, Factory state and the network. Trust the candidate
-code, scripts and dependencies before opting in. The engine adds no OS sandbox.
+code, scripts and dependencies before approval. The engine adds no OS sandbox.
 The check receives your home, filtered absolute PATH, user and locale settings,
 TMPDIR and XDG directories. Other host variables are withheld. The receipt
 binds the launch environment and executable. A project that needs a particular
@@ -622,18 +683,24 @@ SDK version must verify it. Keep generated files outside pinned inputs.
 Direct source execution and installed Local Shared use the project directory.
 In installed Worktree each command gets a temporary copy of the candidate,
 including new and ignored files, excluding `.git` and `.factory`. The engine
+accepts only relative symlinks resolving inside the project. Absolute links
+and links to an external SDK block preparation even in ignored directories.
+Make external tools available through the local environment. The engine
 reads reports before discarding the copy. This keeps build outputs out of
 the next task's Git inventory. Checks must work without Git metadata or
 files generated by an earlier check in its temporary directory.
 
-Review and approve changed project policy before a new installed run. Docker
+For installed projects the engine verifies the active Local reservation,
+approved policy and executable inputs before launch. Docker
 and OpenSandbox reject this setting. A failed launch never retries with
 different permissions.
 
 ### Registered macOS checks
 
-For a trusted physical Verify or Review command, add only the needed
-`execution.sandbox` fields. Omit the block to keep the existing policy.
+To restrict a specific registered check on macOS, set `execution.sandbox`
+to a mapping. This replaces normal installed Local execution. Direct source
+checks on macOS already use a temporary home without network access or
+project writes when the field is absent.
 
 ```yaml
 sandbox:
@@ -641,7 +708,7 @@ sandbox:
   home_links:
     .tools/sdk: sdk/1
   writable: [build, coverage]
-  writable_files: [android/local.properties]
+  writable_files: [config/build.local]
   local_services: true
 ```
 
@@ -653,9 +720,9 @@ stable while a run depends on it. Verify and Review bind receipts to file
 contents, link targets, file identity, permissions and modification times.
 A change to status time (`ctime`) alone triggers a new content hash and
 keeps the receipt valid if the file still matches.
-Each command gets a fresh home. Links point into that copy. Links or
-writable paths request a private project tree with current tracked
-files and pinned inputs. Declare new dependencies in `inputs`. The runner
+Each command gets a fresh home. Links point into that copy. Links,
+writable paths and `refresh_input_mtime` request a private project tree
+with current tracked files and pinned inputs. Declare new dependencies in `inputs`. The runner
 creates empty `writable` directories and only the parents of `writable_files`.
 List exact root-relative paths, including nested packages. Keep them disjoint from
 inputs and the command directory's ancestors. The private tree excludes
@@ -665,7 +732,30 @@ The runner captures fresh reports before deleting the tree. Only the command
 log and observations survive. Build products and golden comparison files
 are discarded.
 
-Enable `local_services` only for trusted local TCP tests. Bind explicitly
+If checkout order makes a tool touch an unchanged input, list that file in
+`execution.inputs` and set `sandbox.refresh_input_mtime: [dependencies.lock]`.
+The runner updates the modification time only on the designated private
+copies before command start. It preserves bytes, modes and originals.
+This grants no write access. Use distinct regular files, disjoint from links
+and writable paths. Missing files stop the launch. Omit this option when
+the check depends on original modification times.
+
+With a private project tree, `hide_checkout_and_home: true` denies data reads
+and writes in the original checkout, the configured home and the macOS
+account home. Receipts bind both the logical and resolved paths. Metadata
+may remain visible. Keep launchers and dependencies outside these roots.
+For Java directory checks, `writable_parents: true` grants `file-write-data`
+on the immediate parent directories of `writable` entries in the copy.
+This grants no permission to create siblings or modify their contents.
+
+Use `system_info` to request individual macOS reads. List each name once.
+`cpu_brand` selects `machdep.cpu.brand_string`, `cpu_count` selects `hw.ncpu`,
+and `network_interfaces` selects `net.routetable.0.0.3.0` for `getifaddrs`.
+The last option exposes host interface information.
+
+Enable `local_services` only for trusted local TCP tests. With that setting,
+`local_udp: true` also permits local UDP for tools such as Gradle. Both
+rules cover all localhost ports, including existing listeners. Bind explicitly
 to `127.0.0.1`. The host shares its local services with the check and
 macOS may accept wildcard binds. The policy grants no external network
 access. Processes in this sandbox can signal each other. Verify device,

@@ -8,14 +8,16 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import file_digest, sha256
 from pathlib import Path
 
-from factory.checks.command import SandboxPolicy, sandbox_paths
+from factory.checks.command import CommandSandbox, SandboxPolicy, sandbox_paths
 from factory.git_environment import checkout_environment
 from factory.runtime.workflow_core import relative, snapshot
 
@@ -25,9 +27,20 @@ class PrivateWorkspace:
     source_cwd: Path
     cwd: Path
     home: Path
-    writable: tuple[Path, ...]
-    writable_files: tuple[Path, ...]
-    local_services: bool
+    source_root: Path
+    options: CommandSandbox
+
+    @property
+    def project(self) -> Path:
+        return self.home.parent / "project"
+
+    @property
+    def writable(self) -> tuple[Path, ...]:
+        return tuple(self.project / name for name in self.options.get("writable", []))
+
+    @property
+    def writable_files(self) -> tuple[Path, ...]:
+        return tuple(self.project / name for name in self.options.get("writable_files", []))
 
 
 @dataclass(frozen=True)
@@ -193,6 +206,16 @@ def _materialize(root: Path, draft: Path, files: set[str], pinned: set[str]) -> 
         shutil.copy2(source, dest)
 
 
+def _refresh_input_mtime(draft: Path, paths: list[str], pinned: set[str]) -> None:
+    # Set the copy time before command start, without a write grant for the child.
+    stamp = time.time_ns()
+    for name in paths:
+        target = relative(draft, name)
+        if name not in pinned or not target.is_file():
+            raise ValueError(f"Expected a pinned regular input: {name}")
+        os.utime(target, ns=(target.stat().st_atime_ns, stamp), follow_symlinks=False)
+
+
 @contextmanager
 def check_workspace(
     root: Path,
@@ -228,10 +251,9 @@ def check_workspace(
             yield view
             return
         home = area / "home"
-        writable: list[Path] = []
-        writable_files: list[Path] = []
         mounts = [Path(name.casefold()) for name in sandbox_paths(options)]
-        if mounts:
+        refresh = options.get("refresh_input_mtime", [])
+        if mounts or refresh:
             pinned = set(inputs)
             for name in pinned:
                 path = Path(name.casefold())
@@ -241,6 +263,7 @@ def check_workspace(
                     raise ValueError(f"Private path overlaps pinned input: {name}")
             files = _project_files(root) if exported_files is None else exported_files
             _materialize(root, draft, files, pinned)
+            _refresh_input_mtime(draft, refresh, pinned)
             cwd = draft / source_cwd.relative_to(root)
             for name in sandbox_paths(options):
                 target_path = relative(draft, name)
@@ -248,10 +271,7 @@ def check_workspace(
                     raise ValueError(f"Private path overlaps check inputs or cwd: {name}")
                 target_path.parent.mkdir(parents=True, exist_ok=True)
             for name in options.get("writable", []):
-                folder = draft / name
-                folder.mkdir()
-                writable.append(folder)
-            writable_files.extend(draft / name for name in options.get("writable_files", []))
+                (draft / name).mkdir()
         _prepare_home(home, options.get("home"))
         for name, target in options.get("home_links", {}).items():
             link = relative(draft, name)
@@ -259,11 +279,4 @@ def check_workspace(
             if not directory.is_dir():
                 raise ValueError(f"Invalid private tool directory: {name}")
             link.symlink_to(directory, target_is_directory=True)
-        yield PrivateWorkspace(
-            source_cwd,
-            cwd,
-            home,
-            tuple(writable),
-            tuple(writable_files),
-            options.get("local_services", False),
-        )
+        yield PrivateWorkspace(source_cwd, cwd, home, root, deepcopy(options))

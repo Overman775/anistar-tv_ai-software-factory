@@ -124,6 +124,6 @@ hash-locked dependency lists. Use `UV_CACHE_DIR` to select a custom cache.
 Explicit setup may install packages within authorized scope. Normal checks run
 offline and preserve source.
 Verify runtime in a clean runtime-only environment as well as the dev environment.
-Verify the installed copy with a temporary profile, without Lab/specs or AniStar inputs.
+Verify the installed copy with a temporary profile, without Lab specs or a consumer checkout.
 Test Python 3.14; verify launchers on
 their respective operating systems. Local success does not prove other platforms.

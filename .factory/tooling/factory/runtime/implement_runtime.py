@@ -51,6 +51,7 @@ from factory.runtime.contracts import (
 )
 from factory.runtime.history import report_history
 from factory.runtime.packets.content import packet_confirmed
+from factory.runtime.reports.review_findings import blocking_severity
 from factory.runtime.scheduling import dispatch, escalation
 from factory.runtime.scheduling.escalation import CorrectionRequest
 from factory.runtime.scheduling.escalation_policy import RepairBudget
@@ -61,7 +62,14 @@ from factory.runtime.state_io import parse_report
 from factory.runtime.transitions import packets
 from factory.runtime.transport.evidence import accepted_prompt
 from factory.runtime.workflow import Ledger
-from factory.runtime.workflow_core import Invalid, graph_identity, lock, require, snapshot
+from factory.runtime.workflow_core import (
+    Invalid,
+    acceptance_guard,
+    graph_identity,
+    lock,
+    require,
+    snapshot,
+)
 from factory.runtime.workflow_graph import ancestors
 
 
@@ -823,14 +831,8 @@ def _failure_identity(report: Report, state: State) -> str:
         if finding["status"] != "open":
             continue
         task_id = finding.get("task_id", report["task_id"])
-        if "blocking" in finding:
-            blocking = finding["blocking"]
-        else:
-            registered = state.get("review_findings", {}).get(task_id, {}).get(finding["id"])
-            require(registered is not None, "Missing registered review finding identity")
-            assert registered is not None
-            blocking = registered["blocking"]
-        if blocking:
+        registered = state.get("review_findings", {}).get(task_id, {}).get(finding["id"])
+        if acceptance_guard(blocking_severity, finding, registered):
             blocking_findings.append([task_id, finding["id"]])
     return graph_identity(
         [
@@ -2035,9 +2037,9 @@ def _install_macos_report(
     from factory.runtime.reports import finish_requirements, write_handoff
     from factory.runtime.reports.review_findings import (
         FindingHandoffError,
+        bind_reviewer_identity,
         missing_blocking_findings,
         validate_author_handoff,
-        validate_reviewer_identity,
     )
     from factory.runtime.workflow_core import atomic_json
 
@@ -2090,7 +2092,7 @@ def _install_macos_report(
             "Stale report identity",
         )
         validate_author_handoff(state, node, parsed)
-        validate_reviewer_identity(state, node, parsed)
+        bind_reviewer_identity(state, node, parsed)
         if role == "verifier":
             requirements = verifier.verifier_requirements(state, node)
             missing = sorted(

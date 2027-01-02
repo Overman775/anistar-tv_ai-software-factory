@@ -22,7 +22,7 @@ from factory.runtime.commands.workspace import (
 )
 
 if TYPE_CHECKING:
-    from factory.checks.command import SandboxPolicy
+    from factory.checks.command import CommandSandbox, SandboxPolicy
     from factory.locations import ProjectLocations
 
 
@@ -40,6 +40,7 @@ _MACOS_POLICY = (
     '(allow file-write* (literal "/dev/null") (subpath (param "SCRATCH")))',
 )
 _WRITE_RULE = '(allow file-write* (subpath (param "{}")))'
+_PARENT_RULE = '(allow file-write-data (literal (param "{}")))'
 _OUTPUT_RULE = '(allow file-write* (literal (param "{}")))'
 _PROTECTED_RULE = '(deny file-read-data file-write* (subpath (param "{}")))'
 _TOOL_RULES = (
@@ -50,10 +51,25 @@ _LOCAL_SERVICES = (
     '(allow network-bind network-inbound (local tcp "localhost:*"))',
     '(allow network-outbound (remote tcp "localhost:*"))',
 )
+_LOCAL_UDP = (
+    '(allow network-bind network-inbound (local udp "localhost:*"))',
+    '(allow network-outbound (remote udp "localhost:*"))',
+)
 
 
-def _tool_rules(local_services: bool) -> tuple[str, ...]:
-    return _TOOL_RULES + (_LOCAL_SERVICES if local_services else ())
+_SYSTEM_INFO = {
+    "cpu_count": '(allow sysctl-read (sysctl-name "hw.ncpu"))',
+    "cpu_brand": '(allow sysctl-read (sysctl-name "machdep.cpu.brand_string"))',
+    # Darwin getifaddrs during local cache lock initialization.
+    "network_interfaces": '(allow sysctl-read (sysctl-name "net.routetable.0.0.3.0"))',
+}
+
+
+def _tool_rules(options: CommandSandbox) -> tuple[str, ...]:
+    rules = _TOOL_RULES + tuple(_SYSTEM_INFO[name] for name in options.get("system_info", []))
+    if not options.get("local_services"):
+        return rules
+    return rules + _LOCAL_SERVICES + (_LOCAL_UDP if options.get("local_udp") else ())
 
 
 class BoundaryUnavailable(OSError):
@@ -111,7 +127,7 @@ def sandbox_command(
     ]
     policy = list(_MACOS_POLICY)
     if workspace is not None:
-        policy.extend(_tool_rules(workspace.local_services))
+        policy.extend(_tool_rules(workspace.options))
     for index, folder in enumerate(writable):
         path_to_write = folder.resolve(strict=True)
         if path_to_write != folder or not folder.is_dir() or cwd.is_relative_to(folder):
@@ -119,6 +135,15 @@ def sandbox_command(
         name = f"WRITE{index}"
         effective.extend(["-D", f"{name}={folder}"])
         policy.append(_WRITE_RULE.format(name))
+    if workspace is not None and workspace.options.get("writable_parents"):
+        # Gradle checks File.canWrite on each project directory. Match the directory
+        # itself, never its contents, and never a parent in the source checkout.
+        for index, parent in enumerate(sorted({p.parent for p in workspace.writable})):
+            if not parent.is_relative_to(workspace.project):
+                raise BoundaryUnavailable("Expected a private output parent")
+            name = f"PARENT{index}"
+            effective.extend(["-D", f"{name}={parent}"])
+            policy.append(_PARENT_RULE.format(name))
     for index, output_path in enumerate(writable_files):
         if (
             output_path.resolve() != output_path
@@ -495,15 +520,35 @@ def _source_checkout(root: Path) -> bool:
     return sys.platform in {"linux", "win32"} and _unbound_source(root)
 
 
+def _protected_roots(root: Path, sandbox: SandboxPolicy | None) -> tuple[Path, ...]:
+    paths = state_paths(root)
+    if isinstance(sandbox, dict) and sandbox.get("hide_checkout_and_home"):
+        if sys.platform != "darwin":
+            raise BoundaryUnavailable("Host file restrictions require a private macOS check")
+        import pwd
+
+        # A build JVM may consult the account record independently of HOME.
+        account = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        configured = Path.home()
+        if not account.is_absolute() or not configured.is_absolute():
+            raise BoundaryUnavailable("Expected absolute home directories")
+        paths = (*paths, root, configured, account)
+    return paths
+
+
 def _command_settings(
-    root: Path, env: Mapping[str, str] | None, *, developer: bool = False
+    root: Path,
+    env: Mapping[str, str] | None,
+    *,
+    developer: bool = False,
+    sandbox: SandboxPolicy | None = None,
 ) -> tuple[dict[str, str], list[Path], list[Path] | None]:
     """Project the physical boundary onto stable paths for receipt comparisons."""
     environment = os.environ if env is None else env
     # Each launch gets different private paths for the same scratch roles.
     scratch = Path("<private-scratch>")
     protected = sorted(
-        {path for folder in state_paths(root) for path in (folder, folder.resolve())}
+        {path for folder in _protected_roots(root, sandbox) for path in (folder, folder.resolve())}
     )
     if developer or (sys.platform == "linux" and not _source_checkout(root)):
         resolved = sorted({folder.resolve() for folder in protected})
@@ -543,7 +588,7 @@ def command_conditions(
     from factory.project.profile_io import detached_config_project
 
     child, protected, restricted = _command_settings(
-        root, env, developer=sandbox == "trusted-local"
+        root, env, developer=sandbox == "trusted-local", sandbox=sandbox
     )
     executable = _command_executable(argument, cwd, child, restricted) if argument else None
     # Checker routes launch absolute, resolved Make rather than its PATH entry.
@@ -578,7 +623,10 @@ def command_conditions(
             if name not in homes:
                 homes[name] = home_identity(name)
             seed = homes[name]
-        policy = [policy, sandbox, list(_tool_rules(sandbox.get("local_services", False))), seed]
+        rules = _tool_rules(sandbox)
+        if sandbox.get("writable_parents"):
+            rules += (_PARENT_RULE,)
+        policy = [policy, sandbox, list(rules), seed]
     launcher, digest = _resolved_executable(executable)
     return {
         "environment": child,
@@ -624,10 +672,18 @@ def run_project_process(
                 path.resolve().is_relative_to(project_root.resolve()) for path in writable_files
             ):
                 raise BoundaryUnavailable("Project command outputs require a private working copy")
-            protected = (*state_paths(project_root), *logs)
             policy = execution.get("sandbox") if isinstance(execution, dict) else None
-            if isinstance(policy, dict) and workspace is None:
+            if isinstance(policy, dict) and not isinstance(workspace, PrivateWorkspace):
                 raise BoundaryUnavailable("Registered sandbox requires a prepared check workspace")
+            if isinstance(workspace, PrivateWorkspace) and (
+                policy != workspace.options
+                or workspace.source_root != project_root.resolve()
+                or writable
+                or writable_files
+                or ocr_context is not None
+            ):
+                raise BoundaryUnavailable("Private workspace differs from registered sandbox")
+            protected = (*_protected_roots(project_root, policy), *logs)
             if workspace is not None and cwd != workspace.cwd:
                 raise BoundaryUnavailable("Registered check workspace differs from launch")
             developer = policy == "trusted-local"

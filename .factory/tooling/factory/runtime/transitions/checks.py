@@ -408,7 +408,8 @@ def _check_intent(
             for cid in child_ids
         ],
     }
-    record["environment"] = record_environment(journal.root, record)
+    profile = state["config"]["_project"]["data"]
+    record["environment"] = record_environment(journal.root, record, profile)
     prior = previous.get(check_id)
     if (
         (engine or "source" in state["config"])
@@ -417,7 +418,7 @@ def _check_intent(
         and prior["spec"] == record["spec"]
         and prior["files"] == record["files"] == prior.get("after_files")
         and len(prior.get("composite_stages", [])) == len(child_ids)
-        and environment_current(journal.root, prior)
+        and environment_current(journal.root, prior, profile)
     ):
         check_output(journal.root, state, prior)
         raise Invalid(
@@ -463,7 +464,10 @@ def reconcile_check(
                     check_config(state)
                     journal.check_sources(state, task)
                     require(
-                        environment_current(journal.root, record), "Command environment changed"
+                        environment_current(
+                            journal.root, record, state["config"]["_project"]["data"]
+                        ),
+                        "Command environment changed",
                     )
             except Invalid as exc:
                 error = str(exc)

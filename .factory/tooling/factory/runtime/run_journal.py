@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
@@ -86,7 +87,7 @@ class RunJournal:
         self,
         state: State,
         event: str,
-        artifact_writes: tuple[Artifact, ...],
+        artifact_writes: Iterable[Artifact],
         /,
         **details: object,
     ) -> None:

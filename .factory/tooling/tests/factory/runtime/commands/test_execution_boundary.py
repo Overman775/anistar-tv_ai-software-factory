@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from examples.example_workflow import proposal as example_proposal
 
 from factory.checks.factory_check import retain_report
@@ -24,13 +25,22 @@ from factory.isolated_runs.host import Host
 from factory.isolated_runs.project import prepare_bound_storage
 from factory.locations import physical_checkout, resolve_project, resolve_runtime
 from factory.project.contracts import ProjectData
-from factory.project.profile_io import use_detached_project, use_project_locations
+from factory.project.profile_io import (
+    load_installed_profile,
+    use_detached_project,
+    use_project_locations,
+)
+from factory.project.project import review_snapshot
+from factory.review import command_execution, local_snapshot
+from factory.review.check_receipts import receipt_errors
+from factory.review.protocol.plan import prepare
 from factory.runtime.command_worker import _capture_generator_outputs, _generator_view
 from factory.runtime.commands.boundary import (
     BoundaryUnavailable,
     _detached_linux_command,
     run_project_process,
 )
+from factory.runtime.commands.conditions import check_execution
 from factory.runtime.commands.process import ProcessResult
 from factory.runtime.commands.workspace import check_workspace
 from factory.runtime.graph_inputs import load_run_intake
@@ -615,14 +625,18 @@ if test -f "$HOME/edit-input"; then echo altered > lib/example.dart; fi
 printf '%s\n' checked
 """
     (intake.root / ".gitignore").write_text("build/\n")
-    intake.gates.write_text(
-        intake.gates.read_text()
-        .replace(
-            """argv: [sh, -c, 'test "$(cat lib/example.dart)" = label']""",
-            f"sandbox: trusted-local\n          argv: {json.dumps(['/bin/sh', '-c', code])}",
-        )
-        .replace("argv: [verify-label]", "argv: [./verify-label]")
+    gates = yaml.safe_load(intake.gates.read_text())["gates"]
+    label, behavior_check = gates[0]["checks"]
+    label["execution"]["argv"] = ["./verify-label"]
+    behavior_check["execution"]["argv"] = ["/bin/sh", "-c", code]
+    gates.append(
+        {
+            "id": "review",
+            "at": ["code-review.complete"],
+            "checks": [{**behavior_check, "id": "review-local"}],
+        }
     )
+    intake.gates.write_text(yaml.safe_dump({"gates": gates}))
     script = intake.root / "verify-label"
     script.write_text('#!/bin/sh\ntest "$HOME" = "$TMPDIR" && test "$XDG_CONFIG_HOME" = "$HOME"\n')
     script.chmod(0o755)
@@ -692,11 +706,18 @@ printf '%s\n' checked
             for check in task["required_checks"]
             if check["kind"] != "observation"
         }
-        behavior = executions["behavior"]
+        profile = load_installed_profile(managed.installation, workspace)["data"]
+        raw = executions["behavior"]
+        behavior = check_execution(workspace, profile, "behavior", raw)
+        assert "sandbox" not in raw and behavior["sandbox"] == "trusted-local"
+        with pytest.raises(ValueError, match="differs from registered"):
+            check_execution(workspace, profile, "behavior", {**raw, "argv": ["other"]})
+        ordinary = check_execution(workspace, profile, "unregistered", executions["label-check"])
+        assert "sandbox" not in ordinary
         with monkeypatch.context() as platform:
             platform.setattr(sys, "platform", "linux")
             default = run_project_process(
-                executions["label-check"],
+                ordinary,
                 workspace,
                 tmp_path / "default.log",
                 project_root=workspace,
@@ -725,6 +746,7 @@ printf '%s\n' checked
         assert actual == {"exit_code": 0, "error": None}, log.read_text()
         assert log.read_text() == "checked\n"
         assert len(started) == 1
+        _review_installed_local(workspace)
         if mode == "worktree":
             assert worktree_inventory(workspace, "HEAD") == inventory
             (developer / "edit-input").touch()
@@ -772,6 +794,32 @@ printf '%s\n' checked
         )
         assert "requires a local project check" in str(held["error"])
         assert not started
+
+
+def _review_installed_local(workspace: Path) -> None:
+    scope = ["lib/example.dart", "lib/added.dart"]
+    local = local_snapshot.capture(workspace, base=None, scope=scope)
+    manifest = prepare(
+        {
+            "review_id": "installed-local",
+            "mode": "local",
+            "target": "Check the candidate using the local toolchain",
+            "base_sha": local["base_sha"],
+            "head_sha": local["head_sha"],
+            "local_snapshot": local,
+            "scope_files": scope,
+            "diff_sha256": local["diff_sha256"],
+            "project_policy": review_snapshot(workspace, local["base_sha"]),
+            "context": {"sources": [], "requirements": [], "limitations": ["Fixture"], "pr": None},
+            "command_selection_reason": "Registered Review command",
+        }
+    )
+    with command_execution.project_checks(workspace, manifest, "review-local", "check") as marker:
+        result = command_execution.run_check(
+            workspace, manifest, "review-local", "check", marker=marker
+        )
+    assert result["status"] == "PASS", result["stages"]
+    assert receipt_errors(manifest, result) == []
 
 
 @pytest.mark.skipif(

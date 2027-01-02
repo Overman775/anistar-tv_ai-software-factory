@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import unittest
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Literal
+from unittest.mock import patch
 
 import pytest
 import yaml
@@ -803,6 +805,79 @@ class IntegrationFindingTests(unittest.TestCase):
             summary="Integration regression",
             evidence="Current failing scenario",
         )
+
+    def _shared_regression(self, *, drift: bool) -> tuple[dict[str, Any], str]:
+        f = self.f
+        path = "lib/example.dart"
+        self.enterContext(patch.dict(os.environ, {"TZ": "UTC"}))
+        f.g["agents"]["author"]["profile"] = "middle-implementer"
+        f.config["_defaults"]["implementer"] = "middle-implementer"
+        f.g["agents"]["other"] = dict(role="implementer", profile="middle-implementer")
+        writer = next(n for n in f.g["nodes"] if n["id"] == "write-second")
+        writer["agent"] = "other"
+        dependency = "lib/dependency.txt"
+        writer["owns"].append(dependency)
+        for key in ("second", "integrated"):
+            f.g["tasks"][key]["scope"].append(dependency)
+        (f.root / dependency).write_text("initial")
+        (check,) = f.verification_commands
+        f.register_checks(
+            {
+                **check,
+                "kind": "static",
+                "execution": {
+                    **check["execution"],
+                    "inputs": [dependency],
+                    "argv": [
+                        sys.executable,
+                        "-c",
+                        "from pathlib import Path; assert Path('lib/example.dart').read_text() == 'before'",
+                    ],
+                },
+            }
+        )
+        f.init()
+        self.first()
+        f.start("write-second")
+        (f.root / path).write_text("changed downstream")
+        (f.root / dependency).write_text("changed too")
+        f.ledger.finish(
+            "write-second", f.report("write-second", "BLOCKED", stage_result="SOURCE_DRIFT")
+        )
+        prior = f.ledger.read()
+        source = prior["nodes"]["write-second"]["dispatch_id"]
+        if drift:
+            os.environ["TZ"] = "Pacific/Honolulu"
+        f.ledger.reintake(deepcopy(prior["graph"]), "Refresh shared scope", "Owner approved")
+        f.start("write-label", self.author_handle())
+        f.ledger.finish("write-label", f.report("write-label"))
+        self.assertEqual("FAIL", f.verify()["outcome"])
+        return f.ledger.next_actions()["verification_repairs"]["verify-label"]["request"], source
+
+    @pytest.mark.level("integration")
+    def test_changed_environment_prevents_inherited_write_exemption(self) -> None:
+        request, _ = self._shared_regression(drift=True)
+        decision = self.f.ledger.correct("write-label", request)
+        self.assertNotIn("inherited_writes", decision)
+        self.assertEqual(1, decision["failure_count"])
+
+    @pytest.mark.level("integration")
+    def test_reaccepted_foreign_write_costs_repair_without_rejecting_the_profile(self) -> None:
+        f = self.f
+        path = "lib/example.dart"
+        request, source = self._shared_regression(drift=False)
+        decision = f.ledger.correct("write-label", request)
+        self.assertEqual(("retry", 0), (decision["decision"], decision["failure_count"]))
+        self.assertEqual({path: source, "lib/dependency.txt": source}, decision["inherited_writes"])
+        self.assertEqual(decision, f.ledger.correct("write-label", request))
+        f.start("write-label", self.author_handle())
+        self.assertEqual(1, RepairBudget(f.ledger.read(), "label").used)
+        (f.root / path).write_text("new local defect")
+        f.ledger.finish("write-label", f.report("write-label"))
+        self.assertEqual("FAIL", f.verify()["outcome"])
+        repair = f.ledger.next_actions()["verification_repairs"]["verify-label"]["request"]
+        rejected = f.ledger.correct("write-label", repair)
+        self.assertEqual(("escalate", 1), (rejected["decision"], rejected["failure_count"]))
 
     @pytest.mark.level("integration")
     def test_engine_runs_final_gates_before_independent_judge_reviews(self) -> None:

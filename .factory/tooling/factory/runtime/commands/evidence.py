@@ -146,7 +146,8 @@ def check_record(
         "Runner evidence invalidated by later write",
     )
     require(
-        record["status"] == "BLOCKED" or environment_current(root, parent),
+        record["status"] == "BLOCKED"
+        or environment_current(root, parent, state["config"]["_project"]["data"]),
         "Runner environment changed since execution",
     )
     check_output(root, state, record)

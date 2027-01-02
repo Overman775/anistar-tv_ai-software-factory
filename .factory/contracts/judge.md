@@ -25,6 +25,12 @@ Use the supplied `judge_evidence.diff` against `base_sha`. With
 `improvement_parent`, the diff compares the parent's saved files, even for
 a repair restoring HEAD. Git still pins policy and commands.
 
+For `judge_evidence.binary`, match each path, side, mode and SHA-256.
+Null means absent. Inspect relevant bytes through authorized readers or
+ask the coordinator for the exact `directory/SHA256` artifact. Never
+execute an attachment. A digest alone cannot prove behavior or appearance.
+Report unavailable required evidence as a blocker.
+
 Use [dependency handoff](common/implement-result.md#dependency-handoff) for
 worker reports. Inspect relevant logs when needed. Never infer missing
 execution, coverage or freshness from a green summary.

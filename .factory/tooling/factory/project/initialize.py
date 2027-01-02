@@ -31,7 +31,7 @@ from factory.project.profile_io import (
     safe_path,
     sha,
 )
-from factory.project.profile_rules import project_checks
+from factory.project.profile_rules import project_checks, trusted_local_checks
 from factory.review.review_policy import INSTALLED_PROFILE
 from factory.runtime.workflow_config import expand_profiles, validate_installed_settings
 from factory.runtime.workflow_core import atomic_json, require
@@ -110,6 +110,12 @@ def _matches_commit(root: Path, head: str, files: dict[str, str]) -> list[str]:
     return changed
 
 
+def _approval_hash(policy: Policy, files: dict[str, str]) -> str:
+    return fingerprint(
+        {"files": files, "trusted_local_checks": sorted(trusted_local_checks(policy["data"]))}
+    )
+
+
 def _project_policy(installation: Installation, root: Path) -> Policy:
     return configured_policy(installation.method / "factory.yaml", root, installation=installation)
 
@@ -156,7 +162,7 @@ def require_run_command_trust(locations: ProjectLocations, approved_base: str) -
     policy = load_installed_profile(locations.installation, root)
     _, hashes = _inputs(root, policy, read_declared=approved_input)
     require(
-        _trusted(locations, fingerprint(hashes)),
+        _trusted(locations, _approval_hash(policy, hashes)),
         "Project policy or executable command inputs differ from the approval for the pinned base",
     )
 
@@ -177,7 +183,8 @@ def _require_approved_inputs(
 ) -> None:
     _, hashes = _inputs(root, policy)
     require(
-        not _matches_commit(root, base, hashes) and _trusted(locations, fingerprint(hashes)),
+        not _matches_commit(root, base, hashes)
+        and _trusted(locations, _approval_hash(policy, hashes)),
         "Project policy or command inputs differ from the approved Git profile. "
         "Review and commit them, then run project init --trust with the new policy hash.",
     )
@@ -215,7 +222,8 @@ def _register(locations: ProjectLocations, policy_hash: str) -> dict[str, str]:
         policy = _project_policy(installation, root)
         _, files = _inputs(root, policy)
         require(
-            fingerprint(files) == policy_hash and not _matches_commit(root, _head(root), files),
+            _approval_hash(policy, files) == policy_hash
+            and not _matches_commit(root, _head(root), files),
             "Project policy changed after review. Run project init again.",
         )
         receipt = safe_path(locations.control_state, "skill-links.json", exists=False)
@@ -258,7 +266,8 @@ def initialize(installation: Installation, args: argparse.Namespace) -> dict[str
     policy = _project_policy(installation, root)
     commands, files = _inputs(root, policy)
     changed = _matches_commit(root, head, files)
-    policy_hash = fingerprint(files)
+    policy_hash = _approval_hash(policy, files)
+    local = sorted(trusted_local_checks(policy["data"]))
     targets = _skills(installation, policy)
     receipt = locations.control_state / "skill-links.json" if locations is not None else None
     states = visibility.register_project(
@@ -269,6 +278,7 @@ def initialize(installation: Installation, args: argparse.Namespace) -> dict[str
             "policy": INSTALLED_PROFILE,
             "files": sorted(files),
             "checks": commands,
+            "trusted_local_checks": local,
             "policy_sha256": policy_hash,
             "skills": states,
             "uncommitted_inputs": changed,
@@ -287,10 +297,18 @@ def initialize(installation: Installation, args: argparse.Namespace) -> dict[str
         )
     trusted = locations is not None and _trusted(locations, policy_hash)
     if args.trust is None and not trusted:
+        warning = (
+            "Listed trusted_local_checks run as your user in Shared and Worktree. "
+            "Project code can access personal files and the network. "
+            if local
+            else ""
+        )
         return {
             **display,
             "status": "trust_required",
-            "next_action": f"Review the commands and run factory project init --trust {policy_hash}.",
+            "next_action": (
+                f"{warning}Review the commands and run factory project init --trust {policy_hash}."
+            ),
         }
     if args.preview:
         return {**display, "status": "preview"}

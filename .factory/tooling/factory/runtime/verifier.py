@@ -390,7 +390,9 @@ def profile_path(state: State) -> str:
     return (Path(policy["profile_root"]) / Path(policy["path"]).name).as_posix()
 
 
-def capture_candidate(root: Path, state: State, node: Node) -> LocalSnapshot:
+def capture_candidate(
+    root: Path, state: State, node: Node, *, binary_patch: bool = True
+) -> LocalSnapshot:
     cycle = state["final_review"]
     local, _ = subject.capture_local(
         root,
@@ -400,6 +402,7 @@ def capture_candidate(root: Path, state: State, node: Node) -> LocalSnapshot:
         scope=state["graph"]["tasks"][node["task"]]["scope"],
         profile=profile_path(state),
         improvement_start=state.get("improvement_start") if cycle["launch"] == "auto" else None,
+        binary_patch=binary_patch,
     )
     return local
 

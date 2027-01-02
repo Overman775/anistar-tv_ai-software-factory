@@ -26,7 +26,9 @@ In each Git checkout with an initial commit run `factory project init --preview`
 For a missing profile agree on an ID, preview with `--id ID` and run
 `factory project init --id ID`. Skip creation for a tracked profile.
 The owner reviews and commits the exact `.factory/project.yaml` and listed
-inputs, reviews a fresh preview and approves that hash with
+inputs. In a fresh preview, show the commands and highlight `trusted_local_checks`.
+In Shared and Worktree these checks can access the user's files and network
+with the user's permissions. The owner approves the reviewed hash with
 `factory project init --trust SHA256`. Stop on legacy `.factory/factory.yaml`
 or discovery conflicts. Each clone attaches separately to the same installation.
 

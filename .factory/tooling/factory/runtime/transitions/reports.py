@@ -180,6 +180,7 @@ def prepare_report(
             and report.get("slice_id", task["slice"]) == task["slice"],
             "Stale report identity",
         )
+        acceptance_guard(review_findings.bind_reviewer_identity, state, node, report)
         outcome = report["outcome"]
         require_pass = outcome == "PASS"
         selected_ids = list(receipt_ids)
@@ -353,6 +354,7 @@ def finish(
                 submission["report_id"] == graph_identity(["submission", report]),
                 "Superseded report submission",
             )
+        acceptance_guard(review_findings.bind_reviewer_identity, s, n, report)
         outcome = report["outcome"]
         if outcome == "PASS":
             for case in report.get("applied_cases", []):
@@ -432,6 +434,12 @@ def finish(
                 "report_ref": report_ref,
             }
         )
+        # A blocked handoff can leave changes too. Use only engine-verified owned bytes.
+        changes = {
+            path: report["files"][path]
+            for path, before in v.get("initial_owned_files", {}).items()
+            if report["files"][path] != before
+        }
         journal.save_artifacts(
             s,
             "finished",
@@ -441,6 +449,7 @@ def finish(
             outcome=outcome,
             decision=decision,
             reason=report["summary"],
+            **({"owned_changes": changes} if changes else {}),
             **(
                 {"usage": [row.model_dump(mode="json", exclude_none=True) for row in committed]}
                 if committed

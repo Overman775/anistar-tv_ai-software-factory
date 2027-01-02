@@ -8,19 +8,23 @@ import re
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import datetime
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Literal, NotRequired
-from urllib.parse import unquote, urlparse
+from typing import TYPE_CHECKING, Any, Literal, NotRequired
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
 from typing_extensions import TypedDict
 
 from factory import file_reader
 from factory.checks import factory_check
-from factory.checks.command import Execution, literal_make_target
+from factory.checks.command import (
+    Execution,
+    ReportFormat,
+    ResultFormat,
+    literal_make_target,
+)
 from factory.checks.contracts import ExecutableCheck, TestSelection
 from factory.checks.factory_check import Report, file_sha256, make_environment
 from factory.runtime.commands.process import ProcessResult, exit_error
@@ -270,9 +274,50 @@ def _consistent_counts(counts: dict[str, int]) -> bool:
     return outcomes == completed if "passed" in counts else outcomes <= completed
 
 
+def reported_suites(report: ReportFormat) -> list[str]:
+    return [report["aggregate"]] if "aggregate" in report else report["suites"]
+
+
+def _declared_results(
+    report: ReportFormat, observations: list[Verification], passed: bool
+) -> str | None:
+    expected = set(reported_suites(report))
+    actual = {item["suite"] for item in observations}
+    if (
+        len(actual) != len(observations)
+        or not actual <= expected
+        or (passed and actual != expected)
+    ):
+        return "Reported suites differ from the pinned command"
+    if not passed and not any(item["result"] == "FAIL" for item in observations):
+        return "Failed command without a failing report"
+    for item in observations:
+        if item["suite"] in report.get("tests", []) or "aggregate" in report:
+            if (
+                item.get("complete") is not True
+                or not set(_COUNTS) <= item["counts"].keys()
+                or not item["counts"]["completed_test_count"]
+            ):
+                return "Incomplete test execution evidence"
+        elif "complete" in item:
+            return "Unexpected test execution evidence"
+    return None
+
+
 def observation_error(
     execution: Execution, observations: list[Verification], *, passed: bool
 ) -> str | None:
+    report = execution.get("result_format")
+    if report is not None:
+        if issue := _declared_results(report, observations, passed):
+            return issue
+        mode = selection_mode(execution)
+        if any(item["scope"] != mode for item in observations):
+            return "Reported scope differs from the pinned command mode"
+        if mode == "full" and any(
+            item["counts"].get("skipped_test_count") for item in observations
+        ):
+            return "Full structured run contains skipped tests"
     if is_filtered_make(execution) and (
         len(observations) != 1
         or observations[0]["suite"] != "test"
@@ -559,7 +604,20 @@ def read_artifact(path: Path) -> str:
 
 
 def short(text: str) -> str:
-    return " ".join(text.split())[:500]
+    compact = " ".join(text.split())
+    return compact if len(compact) <= 500 else compact[:488] + " [truncated]"
+
+
+def _diagnostic_sample(messages: Iterable[str]) -> list[str]:
+    sample: list[str] = []
+    for message in messages:
+        if not message or message in sample:
+            continue
+        if len(sample) == 8:
+            sample.append("[truncated] Inspect the retained log for more diagnostics.")
+            break
+        sample.append(message)
+    return sample
 
 
 def _failures(directory: Path, started: float) -> list[Failure]:
@@ -577,150 +635,13 @@ def _failures(directory: Path, started: float) -> list[Failure]:
             continue
         text = problem.text or problem.get("message", "") or ""
         failure: Failure = {"name": case.get("name", "unnamed"), "diagnostic": short(text)}
-        location = re.search(r"(?:file://)?([^\s()]+\.(?:dart|py|js|ts)):(\d+)(?::\d+)?", text)
-        if location:
-            failure["location"] = location.group(0)
+        if source := case.get("file"):
+            failure["path"] = source
+            if line := case.get("line"):
+                column = case.get("column")
+                failure["location"] = f"{source}:{line}" + (f":{column}" if column else "")
         failures.append(failure)
     return failures
-
-
-def _event_message(failure: Failure, text: str) -> None:
-    locations = re.findall(r"(?:file://)?([^\s()]+\.dart):(\d+)(?::(\d+))?", text)
-    project = next(
-        (item for item in locations if "/test/" in item[0] or item[0].startswith("test/")), None
-    )
-    if project is not None:
-        failure["location"] = ":".join(part for part in project if part)
-    lines = text.splitlines()
-    useful = [
-        line.strip()
-        for line in lines
-        if line.strip()
-        and not line.startswith(
-            (
-                "═",
-                "#",
-                "<",
-                "When the exception",
-                "This was caught",
-                "The test description",
-                "The following",
-            )
-        )
-    ]
-    if any(
-        marker in text
-        for marker in ("Expected:", "Actual:", "TestFailure", "Golden", "Exception", "Error:")
-    ):
-        failure["diagnostic"] = short(" ".join(useful[:7]))
-
-
-def _enrich_failures(directory: Path, failures: list[Failure], started: float) -> None:
-    """Stream protocol messages for failing identities only; never retain passing cases."""
-    path = directory / "flutter-events.jsonl"
-    if not failures or not path.is_file():
-        return
-    if path.is_symlink() or path.stat().st_mtime < started:
-        raise ValueError("Invalid or stale Flutter event artifact")
-    names = {failure["name"] for failure in failures}
-    by_id: dict[int, Failure] = {}
-    failed_ids: set[int] = set()
-    reused_ids: set[int] = set()
-    suites: dict[int, str] = {}
-    with path.open(encoding="utf-8", errors="replace") as stream:
-        for line in iter(lambda: stream.readline(1_000_001), ""):
-            if len(line) > 1_000_000:
-                continue
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            if event.get("type") == "suite":
-                suite = event.get("suite", {})
-                if (
-                    isinstance(suite, dict)
-                    and type(suite.get("id")) is int
-                    and isinstance(suite.get("path"), str)
-                ):
-                    suites[suite["id"]] = suite["path"]
-            elif event.get("type") == "testStart":
-                test = event.get("test", {})
-                if (
-                    not isinstance(test, dict)
-                    or not isinstance(test.get("name"), str)
-                    or test["name"] not in names
-                    or type(test.get("id")) is not int
-                ):
-                    continue
-                if test["id"] in by_id:
-                    reused_ids.add(test["id"])
-                    continue
-                failure: Failure = {
-                    "name": test["name"],
-                    "diagnostic": "Failure observed in Flutter protocol; see retained log",
-                }
-                by_id[test["id"]] = failure
-                url = test.get("root_url") or test.get("url")
-                suite_id = test.get("rootSuiteID", test.get("suiteID"))
-                file = (
-                    unquote(urlparse(url).path)
-                    if isinstance(url, str) and url.startswith("file:")
-                    else suites.get(suite_id)
-                    if type(suite_id) is int
-                    else None
-                )
-                if file:
-                    failure["path"] = file
-                    number = test.get("root_line") if test.get("root_url") else test.get("line")
-                    failure.setdefault(
-                        "location", file + (":" + str(number) if type(number) is int else "")
-                    )
-            elif type(event.get("testID")) is int and event["testID"] in by_id:
-                failure = by_id[event["testID"]]
-                if event.get("type") == "print" and isinstance(event.get("message"), str):
-                    _event_message(failure, event["message"])
-                elif event.get("type") == "testDone" and event.get("result") in {
-                    "failure",
-                    "error",
-                }:
-                    failed_ids.add(event["testID"])
-                elif event.get("type") == "error":
-                    failed_ids.add(event["testID"])
-                    if (
-                        failure["diagnostic"]
-                        == "Failure observed in Flutter protocol; see retained log"
-                    ):
-                        failure["diagnostic"] = short(str(event.get("error", "")))
-                    _event_message(
-                        failure,
-                        str(event.get("error", "")) + "\n" + str(event.get("stackTrace", "")),
-                    )
-
-    _commit_failed_events(failures, by_id, failed_ids, reused_ids)
-
-
-def _commit_failed_events(
-    failures: list[Failure], by_id: dict[int, Failure], failed_ids: set[int], reused_ids: set[int]
-) -> None:
-    for name in {failure["name"] for failure in failures}:
-        indexes = [index for index, failure in enumerate(failures) if failure["name"] == name]
-        observed = [
-            failure
-            for test_id, failure in by_id.items()
-            if failure["name"] == name and test_id in failed_ids and test_id not in reused_ids
-        ]
-        if len(observed) != len(indexes):
-            continue
-        for index, observed_failure in zip(indexes, observed, strict=True):
-            if (
-                len(indexes) == 1
-                and observed_failure["diagnostic"]
-                == "Failure observed in Flutter protocol; see retained log"
-            ):
-                observed_failure["diagnostic"] = failures[index]["diagnostic"]
-            failures[index] = observed_failure
 
 
 def _unittest_failures(lines: list[str]) -> list[Failure]:
@@ -747,41 +668,29 @@ def _unittest_failures(lines: list[str]) -> list[Failure]:
     return failures
 
 
-def _report(directory: Path, started: float) -> Verification:
-    data = json.loads(read_artifact(directory / "summary.json"))
-    if "runs" in data:
-        runs = data["runs"]
-        if not isinstance(runs, list) or not runs:
-            raise ValueError("Missing aggregate child reports")
-        data = {
-            "suite": "e2e",
-            "scope": data["scope"],
-            "phase": "e2e",
-            "started_at": min(item["started_at"] for item in runs),
-            "exit_code": 0 if data["status"] == "passed" else 1,
-            **{
-                key: sum(item.get(key, 0) for item in runs)
-                for key in (
-                    "completed_test_count",
-                    "skipped_test_count",
-                    "passed",
-                    "failures",
-                    "errors",
-                )
-            },
-            "event_stream_complete": all(
-                item.get("event_stream_complete") is True for item in runs
-            ),
-            "event_stream_issues": [
-                issue for item in runs for issue in item.get("event_stream_issues", [])
-            ],
-        }
+_COUNTS = ("completed_test_count", "skipped_test_count", "passed", "failures", "errors")
+
+
+def _report(
+    directory: Path,
+    data: dict[str, Any],
+    started: float,
+    *,
+    is_tests: bool,
+    children: list[Verification] | None = None,
+) -> Verification:
     if (
         not all(
             isinstance(data.get(key), str) and data[key].strip()
             for key in ("suite", "scope", "phase", "started_at")
         )
         or type(data.get("exit_code")) is not int
+        or (
+            "status" in data
+            and data["status"] != ("passed" if data["exit_code"] == 0 else "failed")
+        )
+        or not isinstance(data.get("event_stream_issues", []), list)
+        or any(not isinstance(item, str) for item in data.get("event_stream_issues", []))
     ):
         raise ValueError("Invalid report identity or exit status")
     # Printed paths alone cannot authorize stale build artifacts from earlier attempts.
@@ -793,7 +702,7 @@ def _report(directory: Path, started: float) -> Verification:
         raise ValueError("Report predates command")
     counts = {
         key: data[key]
-        for key in ("completed_test_count", "skipped_test_count", "passed", "failures", "errors")
+        for key in (*_COUNTS, "selected")
         if type(data.get(key)) is int and data[key] >= 0
     }
     diagnostics = [
@@ -801,16 +710,29 @@ def _report(directory: Path, started: float) -> Verification:
     ]
     if data.get("event_stream_complete") is False:
         diagnostics.append("Incomplete test event stream")
-    is_tests = data["suite"] in {"unit", "goldens", "e2e"} or str(data["suite"]).startswith("e2e:")
     if is_tests and not (
         type(data.get("completed_test_count")) is int and data["completed_test_count"] > 0
     ):
         diagnostics.append("Missing nonzero completed test count")
-    if not _consistent_counts(counts):
-        diagnostics.append("Inconsistent completed/pass/failure/error counts")
+    if any(
+        key in data and key not in counts for key in (*_COUNTS, "selected")
+    ) or not _consistent_counts(counts):
+        return invalid_report("Inconsistent completed/pass/failure/error counts")
     failures = _failures(directory, started)
-    _enrich_failures(directory, failures, started)
-    if counts.get("failures", 0) + counts.get("errors", 0) > len(failures):
+    if children and data["exit_code"] != 0:
+        failed = [child for child in children if child["result"] == "FAIL"]
+        diagnostics.append(short("Failed suites: " + ", ".join(c["suite"] for c in failed)))
+        diagnostics.extend(
+            short(f"{child['suite']}: {message}")
+            for child in failed
+            for message in child["diagnostics"]
+        )
+        failures = [
+            {**case, "name": f"{child['suite']}: {case['name']}"}
+            for child in failed
+            for case in child["failures"]
+        ]
+    elif counts.get("failures", 0) + counts.get("errors", 0) > len(failures):
         diagnostics.append("Some failed test identities unavailable; inspect retained log")
     if is_tests and data.get("event_stream_complete") is not True:
         diagnostics.append("Missing complete test event stream evidence")
@@ -836,16 +758,14 @@ def _report(directory: Path, started: float) -> Verification:
     if is_tests:
         result["complete"] = (
             data.get("event_stream_complete") is True
-            and {"completed_test_count", "skipped_test_count", "passed", "failures", "errors"}
-            <= counts.keys()
+            and set(_COUNTS) <= counts.keys()
             and counts.get("completed_test_count", 0) > 0
             and counts.get("completed_test_count")
             == sum(counts.get(key, 0) for key in ("passed", "failures", "errors"))
-            and all(
-                issue == "Flutter JSONL final done event reported failure."
-                for issue in data.get("event_stream_issues", [])
-            )
+            and not data.get("event_stream_issues")
         )
+        if not result["complete"]:
+            result["result"] = "BLOCKED"
     log = directory / "stage.log"
     if result["result"] != "PASS" and log.is_file():
         if log.stat().st_mtime < started:
@@ -857,7 +777,7 @@ def _report(directory: Path, started: float) -> Verification:
                 r"error|warning|exception|failed|not found|info [•:]|^Changed ", line, re.IGNORECASE
             )
         )
-        result["diagnostics"] = result["diagnostics"][:8]
+    result["diagnostics"] = _diagnostic_sample(result["diagnostics"])
     return result
 
 
@@ -873,19 +793,129 @@ def invalid_report(reason: str) -> Verification:
     }
 
 
+def _load_summary(root: Path, base: Path, name: str, started: float) -> tuple[Path, dict[str, Any]]:
+    directory = Path(name)
+    if directory.is_absolute():
+        directory = directory.relative_to(
+            root if directory.is_relative_to(root) else root.resolve()
+        )
+    if any(
+        part.casefold() in {"..", ".git", ".factory"} for part in directory.parts
+    ) or not directory.is_relative_to(base):
+        raise ValueError("Report outside declared root")
+    directory = root.resolve() / directory
+    path = directory / "summary.json"
+    if (
+        path.resolve(strict=True) != path
+        or not started <= path.stat().st_mtime <= datetime.now().timestamp()
+    ):
+        raise ValueError("Report path or timestamp differs from this command")
+    data = json.loads(read_artifact(path))
+    if not isinstance(data, dict):
+        raise ValueError("Expected an object report")
+    return directory, data
+
+
+def _aggregate(
+    name: str,
+    directory: Path,
+    data: dict[str, Any],
+    children: list[Verification],
+    summaries: list[dict[str, Any]],
+    started: float,
+) -> Verification:
+    passed = all(child["result"] == "PASS" for child in children)
+    if (
+        set(data) - {"status", "scope", "schema_version", "suite", "runs"}
+        or data["status"] != ("passed" if passed else "failed")
+        or data.get("suite", name) != name
+        or any(
+            child.get("complete") is not True
+            or child["result"] == "BLOCKED"
+            or child["scope"] != data["scope"]
+            for child in children
+        )
+        or json.dumps(data["runs"], sort_keys=True) != json.dumps(summaries, sort_keys=True)
+    ):
+        return invalid_report("Aggregate differs from current child reports")
+    summary = {
+        "suite": name,
+        "scope": data["scope"],
+        "phase": name,
+        "started_at": summaries[0]["started_at"],
+        "exit_code": 0 if passed else 1,
+        "event_stream_complete": True,
+        **{key: sum(child["counts"][key] for child in children) for key in _COUNTS},
+    }
+    return _report(directory, summary, started, is_tests=True, children=children)
+
+
+def _structured(
+    lines: list[str], root: Path, started: float, report: ReportFormat, exit_code: int | None
+) -> list[Verification]:
+    aggregate = report.get("aggregate")
+    suites = report["suites"]
+    base = Path(report["root"])
+    entries: dict[str, tuple[Path, dict[str, Any]]] = {}
+    for line in lines:
+        match = re.match(
+            r"(OK|FAIL|PARTIAL PASS) suite=(\S+) ((?:\S+ )*?)report=(.+?)(?: log=| \(does not satisfy|$)",
+            line,
+        )
+        if not match:
+            continue
+        status, suite, fields, name = match.groups()
+        if suite in entries or (suite not in suites and suite != aggregate):
+            return [invalid_report("Duplicate or unexpected report")]
+        directory, data = _load_summary(root, base, name, started)
+        if suite == aggregate:
+            passed = data["status"] == "passed"
+        else:
+            if data["suite"] != suite or "runs" in data:
+                return [invalid_report("Report identity differs from its marker")]
+            passed = data["exit_code"] == 0
+        if (
+            (status != "FAIL") != passed
+            or (status == "PARTIAL PASS" and data["scope"] != "filtered")
+            or any(f != "scope=" + data["scope"] for f in fields.split() if f.startswith("scope="))
+        ):
+            return [invalid_report("Report status or scope differs from its marker")]
+        entries[suite] = directory, data
+    if not entries:
+        return [invalid_report("Expected current structured command report unavailable")]
+    if (aggregate or exit_code == 0) and any(suite not in entries for suite in suites):
+        return [invalid_report("Missing required suite report")]
+    results = [
+        _report(*entries[suite], started, is_tests=suite in report.get("tests", []))
+        for suite in suites
+        if suite in entries
+    ]
+    if aggregate:
+        if aggregate not in entries:
+            return [invalid_report("Missing aggregate report")]
+        return [
+            _aggregate(
+                aggregate,
+                *entries[aggregate],
+                results,
+                [entries[suite][1] for suite in suites],
+                started,
+            )
+        ]
+    return results
+
+
 def capture(
     log: Path,
     root: Path,
     started: float,
     exit_code: int | None = None,
     *,
-    result_format: str | None = None,
+    result_format: ResultFormat | None = None,
     formatting_paths: dict[str, str] | None = None,
     stderr: Path | None = None,
 ) -> list[Verification]:
     """Only inspect reports explicitly emitted by this physical command, within its root."""
-    results = []
-    seen = set()
     try:
         lines = read_artifact(log).splitlines()
         if stderr is not None:
@@ -894,38 +924,20 @@ def capture(
         return [invalid_report("Command log unavailable or exceeds artifact read limit")]
     if formatting_paths is not None:
         return [_lint_observation(lines, formatting_paths, exit_code)]
-    for line in lines:
-        match = (
-            re.match(
-                r"(?:OK|FAIL|PARTIAL PASS) suite=\S+ .*? report=(.+?)(?: log=| \(does not satisfy|$)",
-                line,
-            )
-            if result_format == "anistar-quality"
-            else None
-        )
-        if not match or match[1] in seen:
-            continue
-        seen.add(match[1])
-        directory = Path(match[1])
-        if not directory.is_absolute():
-            directory = root / directory
-        if (
-            not any(
-                directory.resolve().is_relative_to(root.resolve() / part)
-                for part in ("build/quality", "build/e2e")
-            )
-            or directory.is_symlink()
-        ):
-            continue
+    if result_format:
         try:
-            results.append(_report(directory, started))
-        except OSError, ValueError, KeyError, TypeError, ET.ParseError:
-            results.append(invalid_report("Current structured report unavailable or invalid"))
-    if not results:
-        return [_unstructured_observation(lines, exit_code, result_format)]
-    if any(item["suite"] == "e2e" for item in results):
-        results = [item for item in results if not item["suite"].startswith("e2e:")]
-    return results
+            return _structured(lines, root, started, result_format, exit_code)
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            OverflowError,
+            RecursionError,
+            ET.ParseError,
+        ):
+            return [invalid_report("Current structured report unavailable or invalid")]
+    return [_unstructured_observation(lines, exit_code)]
 
 
 def _unittest_summary(lines: list[str]) -> tuple[dict[str, int], str | None]:
@@ -958,25 +970,21 @@ def _unittest_summary(lines: list[str]) -> tuple[dict[str, int], str | None]:
     return counts, match[1]
 
 
-def _unstructured_observation(
-    lines: list[str], exit_code: int | None, result_format: str | None
-) -> Verification:
+def _unstructured_observation(lines: list[str], exit_code: int | None) -> Verification:
     # Remove terminal styling only for recognition. The retained logs stay byte-for-byte intact.
     lines = [re.sub(r"\x1b\[[0-9;:]*m", "", line) if "\x1b[" in line else line for line in lines]
-    diagnostics = [
+    diagnostics = _diagnostic_sample(
         short(line)
         for line in lines
         if re.search(
             r"(?:Error:|Exception:|error [•:]|FAILED |No tests ran|No tests found|command not found)",
             line,
         )
-    ][:8]
+    )
     counts, status = _unittest_summary(lines)
     failures = _unittest_failures(lines)
     if status == "incomplete":
         diagnostics.append("Incomplete unittest result footer")
-    if result_format:
-        diagnostics.append("Expected current structured command report unavailable")
     empty = ("completed_test_count" in counts and counts["completed_test_count"] <= 0) or any(
         re.match(r"\s*(?:=+\s*|error:\s*)?no tests (?:ran|found)\b", line, re.IGNORECASE)
         for line in lines
@@ -993,7 +1001,7 @@ def _unstructured_observation(
         "scope": "unknown",
         "phase": "command",
         "result": "BLOCKED"
-        if exit_code is None or empty or contradictory or status == "incomplete" or result_format
+        if exit_code is None or empty or contradictory or status == "incomplete"
         else "PASS"
         if exit_code == 0
         else "FAIL",

@@ -146,7 +146,7 @@ def _record(
 def _unavailable_reason(
     root: Path, evidence: FailureComparison, spec: dict[str, Any]
 ) -> str | None:
-    if reported_ids(spec):
+    if len(reported_ids(spec)) > 1:
         return "The failing internal stage has no separately executable pinned command"
     if evidence["candidate_exit_code"] >= 126:
         return "The candidate exit cannot establish a normal command failure"
@@ -224,6 +224,7 @@ def _baseline_manifest(
     return {
         "mode": "feature",
         "candidate_checkout": str(checkout),
+        "project_policy": manifest["project_policy"],
         "snapshot_id": graph_identity([evidence["baseline_sha"], evidence["baseline_attempt_id"]]),
         "scope_files": paths,
         "source_sha256": snapshot(checkout, paths),

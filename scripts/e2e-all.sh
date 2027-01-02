@@ -66,6 +66,6 @@ aggregate_status=0
 if [[ $aggregate_status == 0 ]]; then
   echo "OK suite=e2e scope=full report=$run_dir"
 else
-  echo "FAIL suite=e2e scope=full report=$run_dir" >&2
+  echo "FAIL suite=e2e scope=full report=$run_dir"
 fi
 exit "$aggregate_status"

@@ -3,6 +3,7 @@
 import json
 import os
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,11 +25,13 @@ from factory.runtime.contracts import (
     agent_key,
 )
 from factory.runtime.history import report_history
+from factory.runtime.history.artifact_ref import Artifact, binary_references
 from factory.runtime.history.document import render
 from factory.runtime.history.history_repository import HistoryRepository
 from factory.runtime.packets.delivery import CorrectionDelivery, PacketDelivery, VerifiedContinuity
 from factory.runtime.packets.repository import PacketRepository
 from factory.runtime.reports import finish_requirements
+from factory.runtime.scheduling import judge_evidence
 from factory.runtime.scheduling.assignment import (
     ImplementPacket,
     dependency_results,
@@ -71,6 +74,24 @@ class PacketDocument:
     def from_value(cls, raw: object) -> PacketDocument:
         packet = acceptance_guard(validate_packet, raw)
         return cls(packet, render(packet))
+
+    def artifact(self, name: str, *, inline: bool = False) -> Artifact:
+        return Artifact(
+            name,
+            "inline-packet" if inline else "packet",
+            self.content,
+            self.packet["node_id"],
+            self.packet["dispatch_id"],
+            document=self.packet,
+        )
+
+    def attachments(self, state: State) -> Iterator[Artifact]:
+        if evidence := self.packet.get("judge_evidence"):
+            yield from judge_evidence.attachments(state, evidence)
+
+    def artifacts(self, state: State, name: str) -> Iterator[Artifact]:
+        yield self.artifact(name)
+        yield from self.attachments(state)
 
     def delivery_content(self) -> bytes:
         correction = self.packet.get("correction_delivery")
@@ -438,10 +459,9 @@ def read_packet_document(
         "Packet content identity mismatch",
     )
     if packet["role"] == "judge":
-        from factory.runtime.scheduling.judge_evidence import capture
-
         require(
-            packet.get("judge_evidence") == capture(s, n, packet["dependency_results"]),
+            packet.get("judge_evidence")
+            == judge_evidence.capture(s, n, packet["dependency_results"]),
             "Judge evidence changed since packet capture",
         )
     if correction := packet.get("correction_delivery"):
@@ -567,6 +587,8 @@ def confirm_delivery(
             and materials == material_digest(document.packet),
             "Confirm final chunk ordinal/digest and mandatory material set",
         )
+    if expected := binary_references(meta["run_id"], document.packet):
+        packets.verify_attachments(root, meta["run_id"], expected)
     progress = packets.delivery_state(root, meta, final, recipient)
     current = PacketDelivery(progress["served"], progress["acknowledged"])
     updated = current.confirm(final)

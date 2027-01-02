@@ -20,7 +20,10 @@ gates:
             - run
             - check
           cwd: .
-          result_format: anistar-quality
+          result_format:
+            root: build/quality
+            suites: [prepare, format-check, analyze, dcm, unit, goldens, tooling, version]
+            tests: [unit, goldens]
           timeout_seconds: 3600
           inputs:
             - pubspec.yaml
@@ -40,7 +43,11 @@ gates:
             - run
             - test:e2e
           cwd: .
-          result_format: anistar-quality
+          result_format:
+            root: build/e2e
+            suites: ['e2e:tv', 'e2e:mobile']
+            tests: ['e2e:tv', 'e2e:mobile']
+            aggregate: e2e
           timeout_seconds: 3600
           inputs:
             - pubspec.yaml

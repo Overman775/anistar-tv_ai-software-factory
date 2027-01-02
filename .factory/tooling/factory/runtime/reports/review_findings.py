@@ -288,8 +288,19 @@ def _changed_identity(finding: Finding, old: FindingRecord) -> str | None:
     return None
 
 
-def validate_reviewer_identity(state: State, node: Node, report: ReportCore) -> None:
-    """Reject changes to registered identity before persisting a draft."""
+def blocking_severity(finding: Finding, registered: FindingRecord | None) -> bool:
+    if "blocking" in finding:
+        return finding["blocking"]
+    if registered is None:
+        raise FindingHandoffError(
+            "Missing registered review finding identity. New review finding needs boolean blocking",
+            "finding_blocking",
+        )
+    return registered["blocking"]
+
+
+def bind_reviewer_identity(state: State, node: Node, report: ReportCore) -> None:
+    """Complete open findings on the parsed draft before sealing any evidence."""
     if not _reviewer(state, node):
         return
     allowed = review_tasks(state, node["task"])
@@ -300,6 +311,8 @@ def validate_reviewer_identity(state: State, node: Node, report: ReportCore) -> 
         if tid not in allowed:
             continue
         old = registry.get(tid, {}).get(fid)
+        if finding["status"] == "open":
+            finding["blocking"] = blocking_severity(finding, old)
         if old is None:
             continue
         field = _changed_identity(finding, old)
@@ -419,15 +432,8 @@ def validated_registry(
             ensure(status in {"open", "fixed", "dismissed"}, "Invalid reviewer finding status")
             if old is None:
                 ensure(status == "open", "New review finding must start open")
-                ensure(
-                    type(update.get("blocking")) is bool, "Review finding needs boolean blocking"
-                )
                 old = _new_finding(state, node, tid, finding)
                 items[fid] = old
-            ensure(
-                _changed_identity(finding, old) is None,
-                "Cannot rewrite finding identity or severity",
-            )
             if status == "fixed":
                 ensure(
                     old.get("status") in {"ready", "fixed"},

@@ -16,8 +16,9 @@ After YAML edits run both `yaml-lint` and `yaml-contracts` when available
 (`make yaml` for a development distribution). Load the actual profile
 even without dev tools. Check changed document paths separately.
 
-- Local — inspect `factory project init --preview`. Respect attachment
-  and owner trust before querying the changed policy.
+- Local — inspect `factory project init --preview`. Show changes to
+  `trusted_local_checks` and their commands before the owner approves
+  the new hash. Verify attachment before querying the changed policy.
 - Source — load linked definitions via
   `.factory/tooling/bin/cli catalog --config .factory/factory.yaml --json`.
   Replace `factory` below with `.factory/tooling/bin/cli`.

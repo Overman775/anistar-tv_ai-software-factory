@@ -24,7 +24,9 @@ Apply [risk and independence](router.md#select-the-team). Give Judge the accepte
 
 Only the coordinator grants execution, corrects or accepts. Get action, target and budget from status and `workflow explain NODE --dispatch TICKET`. Follow [correction](README.md#correct-a-failed-assignment-or-hand-off-a-blocker) and [escalation](router.md#named-profiles-and-escalation).
 
-Return proven defects to the author with dispatch, source, paths and evidence. Open a separate BugHunter assignment for each new unclear symptom or contradiction. Reinvestigate unexplained recurrence. Preserve prior diagnoses and independent findings.
+Return proven defects to the authorized writer with dispatch, source, paths and evidence. Supply relevant missing or truncated diagnostics from the verified log within approved access. Never edit or format the candidate as coordinator.
+
+Open a separate BugHunter assignment for each new unclear symptom or contradiction. Reinvestigate unexplained recurrence. Preserve prior diagnoses and independent findings.
 
 ## Sessions and recovery
 

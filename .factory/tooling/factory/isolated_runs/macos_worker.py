@@ -880,6 +880,7 @@ def _mcp_send(channel: str, request: object, *, timeout: int | None) -> object:
         message = (
             {
                 "decision_reply": "Invalid Decision submission. Follow submission_schema.",
+                "finding_blocking": "Set blocking to true or false for each new open finding.",
                 "finding_evidence": "Supply evidence for each finding_updates entry.",
                 "finding_id": "Use each assigned finding ID once in finding_updates.",
                 "finding_owner": "Use finding_updates with status ready for this assignment's findings.",

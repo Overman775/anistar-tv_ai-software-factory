@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import json
 import os
-import signal
 import subprocess
 import tarfile
 import tempfile
@@ -58,8 +57,12 @@ from factory.review.run_tool_checks import run_command
 from factory.runtime.command_worker import group_live, project_check_resource
 from factory.runtime.commands import verification
 from factory.runtime.commands.boundary import make_for_project, run_project_process
-from factory.runtime.commands.conditions import VerificationEnvironment, uses_make_checker
-from factory.runtime.commands.process import ProcessResult
+from factory.runtime.commands.conditions import (
+    VerificationEnvironment,
+    check_execution,
+    uses_make_checker,
+)
+from factory.runtime.commands.process import ProcessResult, require_group_exit
 from factory.runtime.commands.workspace import check_workspace
 from factory.runtime.workflow_core import (
     atomic_json,
@@ -111,7 +114,9 @@ def _plan_inputs(
     scope = {**candidate, **snapshot(root, plan.inputs)}
     identity: list[object] = [plan.manifest["snapshot_id"], revision, scope]
     for spec in plan.stages:
-        execution = spec["execution"]
+        execution = check_execution(
+            root, plan.manifest["project_policy"]["profile"], spec["id"], spec["execution"]
+        )
         checkout = (root / execution["cwd"]).resolve()
         launcher, prepared = subject.command_launcher(root, revision, checkout, execution["argv"])
         identity.append(environment.conditions(checkout, execution, launcher=launcher))
@@ -322,15 +327,6 @@ def _run_filtered_stage(
     )
 
 
-def _require_process_exit(pid: int | None) -> None:
-    if os.name == "posix" and pid is not None and group_live(pid):
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        raise ValueError("Command left a process group; reconcile the original attempt")
-
-
 def _physical_stage(
     root: Path,
     plan: CommandPlan,
@@ -347,7 +343,9 @@ def _physical_stage(
 ) -> tuple[CheckStageResult, CommandResult]:
     scope, current_hash = _inputs(root, plan, revision)
     require(state["input_hash"] == current_hash, "Review command inputs drifted before launch")
-    execution = spec["execution"]
+    execution = check_execution(
+        root, plan.manifest["project_policy"]["profile"], spec["id"], spec["execution"]
+    )
     argv, cwd = execution["argv"], execution["cwd"]
     directory = (root if cwd == "." else relative(root, cwd)).resolve()
     stage_id = stage_execution_id(state["attempt_id"], spec["id"])
@@ -435,7 +433,7 @@ def _physical_stage(
                     )
         ended_at = time.time()
         pid = state["pending"]["pid"]
-        _require_process_exit(pid)
+        require_group_exit(pid)
         result["argv"] = argv
         logs = [Path(result[name]) for name in ("stdout_path", "stderr_path")]
         report_error = None

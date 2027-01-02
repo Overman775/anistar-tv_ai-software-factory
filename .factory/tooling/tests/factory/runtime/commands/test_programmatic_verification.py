@@ -56,6 +56,7 @@ def ready(
     temporary: Path,
     *,
     execution: dict[str, object] | None = None,
+    kind: Literal["static", "tests"] = "static",
     children: tuple[dict[str, object], ...] = (),
     reserve: bool = True,
     approval: dict[str, str] | None = None,
@@ -86,7 +87,7 @@ def ready(
                         "checks": [
                             {
                                 "id": CHECK,
-                                "kind": "tests" if execution is None else "static",
+                                "kind": "tests" if execution is None else kind,
                                 "level": "slice",
                                 "method": "Check the selected behavior",
                                 **(approval or {}),

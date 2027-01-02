@@ -168,6 +168,12 @@ def _git(
         )
     except OSError, subprocess.TimeoutExpired:
         raise Invalid(f"Cannot run Git {args[0]} for Worktree input") from None
+    if (
+        result.returncode == 129
+        and args[0] == "check-attr"
+        and any(arg.startswith("--source=") for arg in args)
+    ):
+        raise Invalid("Worktree snapshots require Git with check-attr --source support")
     require(
         (result.returncode == 0 and not result.stderr)
         or (optional and result.returncode == 1 and not (result.stdout or result.stderr)),

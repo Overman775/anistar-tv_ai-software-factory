@@ -13,10 +13,16 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from factory.checks.command import Execution, ReportFormat
 from factory.checks.contracts import ExecutableCheck
 from factory.checks.contracts import TestSelection as SelectionEvidence
 from factory.runtime.command_worker import _registered_formatting_paths
-from factory.runtime.commands.verification import Verification, capture, selected_tests
+from factory.runtime.commands.verification import (
+    Verification,
+    capture,
+    observation_error,
+    selected_tests,
+)
 from factory.runtime.contracts import ExecutionReceipt
 from factory.runtime.scheduling.escalation import engine_repair
 from factory.runtime.workflow import Ledger
@@ -24,6 +30,7 @@ from factory.runtime.workflow_config import check_config
 from factory.runtime.workflow_core import Invalid
 from tests.factory.runtime.workflow_fixture import WorkflowFixture
 
+_UNIT: ReportFormat = {"root": "build/quality", "suites": ["unit"], "tests": ["unit"]}
 _MARKER_CONTROLS = (
     ("with-skip", "filtered", 3, 2, 1, True),
     ("without-skipped-key", "filtered", 2, 2, None, True),
@@ -53,6 +60,7 @@ def _quality_summary(scope: str, completed: int, skipped: int) -> dict[str, obje
         "phase": "flutter-tests",
         "exit_code": 0,
         "completed_test_count": completed,
+        "selected": completed + skipped,
         "skipped_test_count": skipped,
         "passed": completed,
         "failures": 0,
@@ -121,7 +129,7 @@ class VerificationCaptureTests(unittest.TestCase):
             },
         }
         if structured:
-            spec["execution"]["result_format"] = "anistar-quality"
+            spec["execution"]["result_format"] = _UNIT
         selection, _ = selected_tests(log, spec, {}, observations)
         return selection
 
@@ -161,7 +169,7 @@ class VerificationCaptureTests(unittest.TestCase):
                 data = _quality_summary(scope, completed, skipped)
                 data["started_at"] = datetime.now(UTC).isoformat()
                 (directory / "summary.json").write_text(json.dumps(data))
-                observations = capture(log, self.root, started, 0, result_format="anistar-quality")
+                observations = capture(log, self.root, started, 0, result_format=_UNIT)
                 [observation] = observations
                 self.assertEqual(
                     ("unit", scope, "flutter-tests"),
@@ -275,7 +283,7 @@ class VerificationCaptureTests(unittest.TestCase):
         self.assertEqual(result["failures"][0]["name"], "test_widget (WidgetTests)")
 
     @pytest.mark.level("integration")
-    def test_anistar_reports_with_spaces_and_static_success(self) -> None:
+    def test_reports_with_spaces_and_static_success(self) -> None:
         directory = self.root / "build/quality/analyze with spaces"
         directory.mkdir(parents=True)
         (directory / "summary.json").write_text(
@@ -291,12 +299,38 @@ class VerificationCaptureTests(unittest.TestCase):
         )
         log = self.root / "current.log"
         log.write_text(f"OK suite=analyze scope=full report={directory}\n")
-        result = capture(log, self.root, time.time() - 10, 0, result_format="anistar-quality")[0]
+        result = capture(
+            log,
+            self.root,
+            time.time() - 10,
+            0,
+            result_format={"root": "build/quality", "suites": ["analyze"]},
+        )[0]
         self.assertEqual(result["result"], "PASS")
         self.assertEqual(result["counts"], {})
         self.assertEqual(result["diagnostics"], [])
-        stale = capture(log, self.root, time.time() + 10, 0, result_format="anistar-quality")
+        stale = capture(
+            log,
+            self.root,
+            time.time() + 10,
+            0,
+            result_format={"root": "build/quality", "suites": ["analyze"]},
+        )
         self.assertEqual(stale[0]["result"], "BLOCKED")
+        summary = directory / "summary.json"
+        summary.write_text(summary.read_text().replace('"full"', '"filtered"'))
+        log.write_text(f"PARTIAL PASS suite=analyze scope=filtered report={directory}")
+        report: ReportFormat = {"root": "build/quality", "suites": ["analyze"]}
+        items = capture(log, self.root, time.time() - 10, 0, result_format=report)
+        execution: Execution = {
+            "argv": ["lint"],
+            "cwd": ".",
+            "timeout_seconds": 10,
+            "result_format": report,
+        }
+        self.assertIsNotNone(observation_error(execution, items, passed=True))
+        execution["mode"] = "filtered"
+        self.assertIsNone(observation_error(execution, items, passed=True))
 
     @pytest.mark.level("integration")
     def test_generic_zero_incomplete_and_skipped_counts(self) -> None:
@@ -328,7 +362,7 @@ class VerificationCaptureTests(unittest.TestCase):
         )
 
     @pytest.mark.level("integration")
-    def test_e2e_aggregate_does_not_double_count_child_suites(self) -> None:
+    def test_aggregate_requires_exact_children_and_counts_each_once(self) -> None:
         base = {
             "scope": "full",
             "phase": "flutter-tests",
@@ -342,17 +376,23 @@ class VerificationCaptureTests(unittest.TestCase):
             "event_stream_complete": True,
             "event_stream_issues": [],
         }
-        root = self.root / "build/e2e"
+        report: ReportFormat = {
+            "root": "out/summaries",
+            "suites": ["db", "http"],
+            "tests": ["db", "http"],
+            "aggregate": "service",
+        }
+        root = self.root / report["root"]
         root.mkdir(parents=True)
         for name, data in (
-            ("tv", {**base, "suite": "e2e:tv"}),
-            ("mobile", {**base, "suite": "e2e:mobile"}),
+            ("db", {**base, "suite": "db"}),
+            ("http", {**base, "suite": "http"}),
             (
-                "all",
+                "service",
                 {
                     "scope": "full",
                     "status": "passed",
-                    "runs": [{**base, "suite": "e2e:tv"}, {**base, "suite": "e2e:mobile"}],
+                    "runs": [{**base, "suite": "db"}, {**base, "suite": "http"}],
                 },
             ),
         ):
@@ -362,20 +402,111 @@ class VerificationCaptureTests(unittest.TestCase):
         log = self.root / "e2e.log"
         log.write_text(
             "".join(
-                f"OK suite=e2e:{name} scope=full report={root / name}\n"
-                for name in ("tv", "mobile", "all")
+                f"OK suite={name} scope=full report={root / name}\n"
+                for name in ("db", "http", "service")
             )
         )
-        results = capture(log, self.root, time.time() - 10, 0, result_format="anistar-quality")
-        self.assertEqual(len(results), 1)
-        self.assertEqual(results[0]["counts"]["passed"], 4)
+
+        def run() -> Verification:
+            [item] = capture(log, self.root, time.time() - 10, 0, result_format=report)
+            return item
+
+        successful = run()
+        self.assertEqual(successful["counts"]["passed"], 4)
+        execution: Execution = {
+            "argv": ["task", "test"],
+            "cwd": ".",
+            "timeout_seconds": 10,
+            "result_format": report,
+        }
+        self.assertIsNone(observation_error(execution, [successful], passed=True))
+        skipped: Verification = {
+            **successful,
+            "counts": {**successful["counts"], "skipped_test_count": 1},
+        }
+        self.assertIn("skipped", observation_error(execution, [skipped], passed=True) or "")
+        self.assertIsNotNone(observation_error(execution, [], passed=True))
+        original = log.read_text()
+        for index in range(3):
+            log.write_text(
+                "".join(line for i, line in enumerate(original.splitlines(True)) if i != index)
+            )
+            self.assertEqual(run()["result"], "BLOCKED")
+        log.write_text(original)
+        aggregate = root / "service/summary.json"
+        initial = aggregate.read_text()
+        for key, value in (("exit_code", 1), ("passed", 1), ("event_stream_complete", False)):
+            aggregate.write_text(json.dumps({**json.loads(initial), key: value}))
+            self.assertEqual(run()["result"], "BLOCKED")
+        aggregate.write_text(initial)
+        child = root / "db/summary.json"
+        child.write_text(
+            json.dumps({**base, "suite": "db", "completed_test_count": 1, "passed": 1})
+        )
+        self.assertEqual(run()["result"], "BLOCKED")
+        failed = [
+            {**base, "suite": suite, "exit_code": 1, "passed": 1, "failures": 1}
+            for suite in ("db", "http")
+        ]
+        for item in failed:
+            (root / str(item["suite"]) / "summary.json").write_text(json.dumps(item))
+        (root / "db/stage.log").write_text(
+            "error: wrong row count\n" + "\n".join(f"warning: {n}" for n in range(10))
+        )
+        (root / "http/junit.xml").write_text(
+            '<testsuite><testcase name="save"><failure>timeout</failure></testcase></testsuite>'
+        )
+        aggregate.write_text(json.dumps({"scope": "full", "status": "failed", "runs": failed}))
+        log.write_text(original.replace("OK suite=", "FAIL suite="))
+        [failure] = capture(log, self.root, time.time() - 10, 1, result_format=report)
+        self.assertEqual("FAIL", failure["result"])
+        self.assertEqual("Failed suites: db, http", failure["diagnostics"][0])
+        self.assertEqual("http: save", failure["failures"][0]["name"])
+        self.assertIn("db: error: wrong row count", failure["diagnostics"])
+
+    @pytest.mark.level("integration")
+    def test_required_suites_and_locations_are_bound_to_the_command(self) -> None:
+        report: ReportFormat = {"root": "results", "suites": ["setup", "lint"]}
+        log = self.root / "build.log"
+        start = time.time() - 1
+        lines = []
+        for suite in report["suites"]:
+            directory = self.root / "results" / suite
+            directory.mkdir(parents=True)
+            data = dict(
+                suite=suite,
+                scope="full",
+                phase="static",
+                started_at=datetime.now(UTC).isoformat(),
+                exit_code=0,
+            )
+            (directory / "summary.json").write_text(json.dumps(data))
+            lines.append(f"OK suite={suite} scope=full report=results/{suite}\n")
+
+        def observe(text: str) -> list[str]:
+            log.write_text(text)
+            return [r["result"] for r in capture(log, self.root, start, 0, result_format=report)]
+
+        valid = "".join(lines)
+        self.assertEqual(observe(valid), ["PASS", "PASS"])
+        (self.root / "results/link").symlink_to("lint", target_is_directory=True)
+        for text in (
+            lines[0],
+            valid + lines[0],
+            valid.replace("suite=lint", "suite=wrong"),
+            valid.replace("results/lint", "results/link"),
+            valid.replace("results/lint", "results/setup"),
+        ):
+            self.assertIn("BLOCKED", observe(text))
+        os.utime(self.root / "results/lint/summary.json", (0, 0))
+        self.assertIn("BLOCKED", observe(valid))
 
     @pytest.mark.level("integration")
     def test_opted_in_missing_or_false_green_report_is_blocked(self) -> None:
         log = self.root / "missing.log"
         log.write_text("command exited successfully\n")
         self.assertEqual(
-            capture(log, self.root, time.time(), 0, result_format="anistar-quality")[0]["result"],
+            capture(log, self.root, time.time(), 0, result_format=_UNIT)[0]["result"],
             "BLOCKED",
         )
         self.assertEqual(capture(log, self.root, time.time(), 0)[0]["result"], "PASS")
@@ -398,76 +529,41 @@ class VerificationCaptureTests(unittest.TestCase):
             {"exit_code": "0"},
             {"completed_test_count": None},
             {"event_stream_complete": False},
+            {"passed": 2, "failures": 0, "skipped_test_count": 0, "selected": 3},
         ):
             with self.subTest(changes=changes):
                 (directory / "summary.json").write_text(json.dumps({**base, **changes}))
                 log.write_text(f"OK suite=unit scope=full report={directory}\n")
                 self.assertEqual(
-                    capture(log, self.root, time.time() - 10, 0, result_format="anistar-quality")[
-                        0
-                    ]["result"],
+                    capture(log, self.root, time.time() - 10, 0, result_format=_UNIT)[0]["result"],
                     "BLOCKED",
                 )
 
     @pytest.mark.level("integration")
-    def test_real_flutter_failure_protocol_supplies_assertion_and_location(self) -> None:
-        directory = self.root / "build/quality/goldens-protocol"
+    def test_junit_identifies_failing_cases_with_the_same_name(self) -> None:
+        directory = self.root / "build/quality/cases"
         directory.mkdir(parents=True)
         data = {
-            "suite": "goldens",
-            "scope": "full",
-            "phase": "flutter-tests",
-            "exit_code": 1,
+            **_quality_summary("full", 3, 0),
             "started_at": datetime.now(UTC).isoformat(),
-            "completed_test_count": 50,
-            "passed": 48,
+            "exit_code": 1,
             "failures": 2,
-            "errors": 0,
-            "event_stream_complete": True,
+            "passed": 1,
         }
         (directory / "summary.json").write_text(json.dumps(data))
         (directory / "junit.xml").write_text(
-            '<testsuite><testcase name="broken"><error>Test failed. See exception logs above.</error></testcase></testsuite>'
+            '<testsuite><testcase name="same" file="ok.swift"/>'
+            '<testcase name="same" file="a.swift" line="2" column="5"><failure>expected one</failure></testcase>'
+            '<testcase name="same" file="b.swift" line="8"><failure>expected two</failure></testcase></testsuite>'
         )
-        events = [
-            {"type": "suite", "suite": {"id": 0, "path": "/project/test/widget_test.dart"}},
-            {"type": "testStart", "test": {"id": 5, "name": "passing-name", "suiteID": 0}},
-            {"type": "print", "testID": 5, "message": "Do not deliver this passing case"},
-            {
-                "type": "testStart",
-                "test": {
-                    "id": 7,
-                    "name": "broken",
-                    "suiteID": 0,
-                    "root_line": 24,
-                    "root_url": "file:///project/test/widget_test.dart",
-                    "url": "package:flutter_test/src/widget_tester.dart",
-                    "line": 174,
-                },
-            },
-            {
-                "type": "print",
-                "testID": 7,
-                "message": "The following TestFailure was thrown:\nExpected: exactly one matching candidate\nActual: Found 0 widgets\n#4 main (file:///project/test/widget_test.dart:36:5)",
-            },
-            {
-                "type": "error",
-                "testID": 7,
-                "error": "Test failed. See exception logs above.",
-                "stackTrace": "",
-            },
-        ]
-        (directory / "flutter-events.jsonl").write_text(
-            "".join(json.dumps(event) + "\n" for event in events)
+        log = self.root / "cases.log"
+        log.write_text(f"FAIL suite=unit scope=full report={directory}\n")
+        [result] = capture(log, self.root, time.time() - 10, 1, result_format=_UNIT)
+        self.assertEqual(result["result"], "FAIL")
+        self.assertEqual(
+            [(f["location"], f["diagnostic"]) for f in result["failures"]],
+            [("a.swift:2:5", "expected one"), ("b.swift:8", "expected two")],
         )
-        log = self.root / "current.log"
-        log.write_text(f"FAIL suite=goldens scope=full report={directory}\n")
-        result = capture(log, self.root, time.time() - 10, 1, result_format="anistar-quality")[0]
-        failure = result["failures"][0]
-        self.assertEqual(failure["location"], "/project/test/widget_test.dart:36:5")
-        self.assertEqual(failure["path"], "/project/test/widget_test.dart")
-        self.assertIn("Expected: exactly one", failure["diagnostic"])
-        self.assertNotIn("passing-name", json.dumps(result))
 
     @pytest.mark.level("integration")
     def test_failed_analyzer_info_and_format_paths_are_preserved(self) -> None:
@@ -491,75 +587,25 @@ class VerificationCaptureTests(unittest.TestCase):
             )
             (directory / "stage.log").write_text(message + "\n")
             log.write_text(f"FAIL suite={suite} scope=full report={directory}\n")
-            result = capture(log, self.root, time.time() - 10, 1, result_format="anistar-quality")[
-                0
-            ]
+            result = capture(
+                log,
+                self.root,
+                time.time() - 10,
+                1,
+                result_format={"root": "build/quality", "suites": [suite]},
+            )[0]
             self.assertEqual(result["diagnostics"], [message])
-
-    @pytest.mark.level("integration")
-    def test_duplicate_flutter_names_bind_only_to_failing_execution_ids(self) -> None:
-        from factory.runtime.commands.verification import Failure, _enrich_failures
-
-        directory = self.root / "duplicate-events"
-        directory.mkdir()
-        events = []
-        for test_id, path, failed, line in (
-            (1, "passing", False, 11),
-            (2, "failure_a", True, 22),
-            (3, "failure_b", True, 33),
-        ):
-            events.extend(
-                [
-                    {
-                        "type": "testStart",
-                        "test": {
-                            "id": test_id,
-                            "name": "shared name",
-                            "root_url": f"file:///project/test/{path}.dart",
-                            "root_line": 1,
-                        },
-                    },
-                    {
-                        "type": "print",
-                        "testID": test_id,
-                        "message": f"Expected: {path}\nActual: mismatch\n#4 main (file:///project/test/{path}.dart:{line}:5)",
-                    },
-                    {
-                        "type": "testDone",
-                        "testID": test_id,
-                        "result": "failure" if failed else "success",
-                        "skipped": False,
-                    },
-                ]
-            )
-        # A passing execution can finish last; it must not overwrite either failed location.
-        events.append(
-            {
-                "type": "print",
-                "testID": 1,
-                "message": "Expected: passing late\n#4 main (file:///project/test/passing.dart:99:5)",
-            }
-        )
-        (directory / "flutter-events.jsonl").write_text(
-            "".join(json.dumps(event) + "\n" for event in events)
-        )
-        failures: list[Failure] = [
-            {"name": "shared name", "diagnostic": "JUnit failure"},
-            {"name": "shared name", "diagnostic": "JUnit failure"},
-        ]
-        _enrich_failures(directory, failures, time.time() - 10)
-        self.assertEqual(
-            [failure["location"] for failure in failures],
-            ["/project/test/failure_a.dart:22:5", "/project/test/failure_b.dart:33:5"],
-        )
-        self.assertNotIn("passing", json.dumps(failures))
-        ambiguous: list[Failure] = [
-            {"name": "shared name", "diagnostic": "Unmatched JUnit identity"}
-        ]
-        _enrich_failures(directory, ambiguous, time.time() - 10)
-        self.assertEqual(
-            ambiguous, [{"name": "shared name", "diagnostic": "Unmatched JUnit identity"}]
-        )
+            more = [f"warning: issue {n}" for n in range(9)]
+            (directory / "stage.log").write_text("\n".join([message] * 12 + more))
+            clipped = capture(
+                log,
+                self.root,
+                time.time() - 10,
+                1,
+                result_format={"root": "build/quality", "suites": [suite]},
+            )[0]["diagnostics"]
+            self.assertEqual(clipped[:2], [message, more[0]])
+            self.assertIn("[truncated]", clipped[-1])
 
 
 class EngineVerificationReceiptTests(unittest.TestCase):
@@ -579,7 +625,7 @@ class EngineVerificationReceiptTests(unittest.TestCase):
     def test_expected_incomplete_report_blocks_canonical_receipt(self) -> None:
         fixture = WorkflowFixture(self.addCleanup)
         execution = fixture.g["tasks"]["label"]["required_checks"][0]["execution"]
-        execution["result_format"] = "anistar-quality"
+        execution["result_format"] = _UNIT
         script = "print('OK suite=unit scope=full report=build/quality/missing')"
         execution["argv"] = [sys.executable, "-c", script]
         self.register_behavior(fixture)
@@ -634,6 +680,11 @@ class EngineVerificationReceiptTests(unittest.TestCase):
         self.assertIn("[truncated]", quoted)
         self.assertNotIn("unrelated passing check", quoted)
         self.assertNotIn("x" * 2049, quoted)
+        observed["diagnostics"] = []
+        missing = engine_repair(sample, node)
+        assert missing is not None
+        self.assertIn("No diagnostic detail", missing[1]["handoff"])
+        self.assertIn(receipt["output"], missing[1]["handoff"])
         fixture.ledger.correct(*repair)
         fixture.start("write-label", "corrected-author")
         correction = fixture.ledger.packet("write-label")["correction"]
@@ -689,14 +740,14 @@ class EngineVerificationReceiptTests(unittest.TestCase):
     def test_missing_structured_summary_blocks_green_filtered_command(self) -> None:
         receipt = self.filtered_receipt(
             "print('OK suite=unit scope=filtered report=build/quality/missing')",
-            result_format="anistar-quality",
+            result_format=_UNIT,
         )
         self.assertEqual("BLOCKED", receipt["status"])
         self.assertNotIn("selection", receipt)
         self.assertIn("evidence", receipt["error"] or "")
 
     def filtered_receipt(
-        self, script: str, *, result_format: str | None = None
+        self, script: str, *, result_format: ReportFormat | None = None
     ) -> ExecutionReceipt:
         fixture = WorkflowFixture(self.addCleanup)
         execution = fixture.g["tasks"]["label"]["required_checks"][0]["execution"]

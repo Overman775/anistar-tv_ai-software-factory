@@ -16,7 +16,7 @@ from factory.environment import use_environment
 from factory.isolated_runs import macos_worker
 from factory.isolated_runs.binding import CONTROL, Binding
 from factory.runtime.implement_runtime import _attempt_address, _install_macos_report
-from factory.runtime.reports.review_findings import FindingHandoffError, validate_reviewer_identity
+from factory.runtime.reports.review_findings import FindingHandoffError, bind_reviewer_identity
 from factory.runtime.state_io import DRAFT
 from factory.runtime.workflow_core import graph_identity
 from tests.factory.runtime.workflow_fixture import WorkflowFixture
@@ -121,7 +121,7 @@ def test_registered_finding_rejected_before_pending_and_corrected(
         qualified_draft = deepcopy(bad)
         qualified_draft["findings"][0]["task_id"] = "label"
         with pytest.raises(FindingHandoffError) as qualified_error:
-            validate_reviewer_identity(
+            bind_reviewer_identity(
                 qualified_state, qualified_node, DRAFT.validate_python(qualified_draft)
             )
         assert qualified_error.value.finding_id == "label:REV-1"

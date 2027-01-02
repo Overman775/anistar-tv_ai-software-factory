@@ -45,9 +45,10 @@ from tests.factory.isolated_runs.test_public_intake import Intake
 from tests.factory.isolated_runs.test_task_result import Project
 from tests.factory.isolated_runs.test_task_result import project as project
 
-pytestmark = [
-    pytest.mark.skipif(sys.platform != "darwin", reason="installed native macOS checkout"),
-]
+pytestmark = pytest.mark.skipif(
+    sys.platform not in {"darwin", "linux"} or os.geteuid() == 0,
+    reason="installed Local requires a personal macOS or Linux user",
+)
 
 
 def _client(shell: LocalShell, fixture: Path, *, barrier_timeout: int = 35) -> None:
@@ -186,9 +187,10 @@ def _setup(
         }
         if local_reports and task == "a-two":
             # The next writer must still integrate after a check leaves ignored files.
+            (intake.root.parent / "local-toolchain").write_text("ready")
             (intake.root / ".gitignore").write_text("build/\n")
-            check["execution"]["sandbox"] = "trusted-local"
             check["execution"]["argv"][-1] += (
+                ' && test "$(cat "$HOME/local-toolchain")" = ready'
                 " && mkdir -p build/quality && echo checked > build/quality/summary"
             )
         gates.append(
@@ -655,7 +657,7 @@ def test_installed_checkout_grants_and_combined_candidate(
         slots=slots,
         conflict=conflict,
         conjunction=conjunction,
-        local_reports=mode == "worktree" and slots == 1 and not handoff,
+        local_reports=mode == "shared" or (slots == 1 and not handoff),
     )
     _client(shell, fixture)
     proposed = shell.invoke(intake.root, "propose", "--file", str(intake.file))["id"]

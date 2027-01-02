@@ -20,6 +20,8 @@ determine how to observe work, never whether silence is failure. Prefer events.
 With a blocking call wait for return, then validate the handoff. Inspect
 available status when needed and stay responsive to user steering.
 Ask for a checkpoint when useful for visibility or a reported blocker.
+Before context exhaustion, preserve changed paths, unfinished work,
+open decisions and evidence references in the current handoff channel.
 
 Silence is not failure. A wait timeout means only that no event arrived
 during this poll. Missing artifacts and unchanged status do not terminate

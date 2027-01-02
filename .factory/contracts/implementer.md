@@ -13,7 +13,9 @@ Generation never proves verification.
 
 ## Handoff
 
-On correction repair the code or test. Keep the original finding ID and owner.
+On correction inspect all related diagnostics and affected consumers.
+Fix the common cause and matching in-scope cases together. Request missing
+evidence for an unclear failure. Keep the original finding ID and owner.
 Report `ready` with changed evidence for independent recheck. Only the reviewer
 can close the finding.
 
